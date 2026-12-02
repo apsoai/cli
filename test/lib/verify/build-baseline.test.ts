@@ -47,4 +47,15 @@ describe("buildBaseline", () => {
     expect(result.name).toBe("baseline");
     expect(result.output).toContain("boom");
   });
+
+  test("invalid baseline returns a failed step instead of throwing", async () => {
+    const { projectDir, apsorc, failBin, dataDir } = setup([]);
+    fs.writeFileSync(apsorc, "{ not json");
+
+    const result = await buildBaseline(projectDir, apsorc, dataDir, failBin);
+
+    expect(result.ok).toBe(false);
+    expect(result.name).toBe("baseline");
+    expect(result.output).toContain("boom");
+  });
 });
