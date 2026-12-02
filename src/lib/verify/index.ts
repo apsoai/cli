@@ -92,6 +92,12 @@ export async function buildBaseline(
   dataDir: string,
   cliBin: string
 ): Promise<Step> {
+  // Nothing deployed yet: the scratch database stays empty, so the first
+  // migration creates every table. generate refuses an empty schema.
+  const { entities } = parseApsorcV2(
+    JSON.parse(fs.readFileSync(baselineApsorc).toString())
+  );
+  if (entities.length === 0) return { name: "baseline", ok: true };
   const copy = fs.mkdtempSync(path.join(os.tmpdir(), "apso-baseline-"));
   try {
     fs.cpSync(projectDir, copy, {
