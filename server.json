@@ -6,12 +6,12 @@
     "url": "https://github.com/apsoai/cli",
     "source": "github"
   },
-  "version": "0.11.0",
+  "version": "0.59.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@apso/cli",
-      "version": "0.11.0",
+      "version": "0.59.1",
       "transport": {
         "type": "stdio",
         "args": ["mcp", "serve"]
