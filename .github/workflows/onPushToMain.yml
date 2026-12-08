@@ -238,6 +238,28 @@ jobs:
 
         ./mcp-publisher validate
         ./mcp-publisher login github-oidc
-        ./mcp-publisher publish
+
+        # Wait for npm CDN propagation before asking the MCP Registry to verify the new version
+        for i in $(seq 1 12); do
+          code=$(curl -s -o /dev/null -w "%{http_code}" "https://registry.npmjs.org/@apso/cli/${VERSION}")
+          if [ "$code" = "200" ]; then
+            echo "npm @apso/cli@${VERSION} visible (attempt $i)"
+            break
+          fi
+          echo "Waiting for npm @apso/cli@${VERSION} (HTTP $code, attempt $i/12)..."
+          sleep 5
+        done
+
+        # Retry publish in case the MCP Registry's npm CDN edge lags behind ours
+        published=0
+        for i in $(seq 1 5); do
+          if ./mcp-publisher publish; then
+            published=1
+            break
+          fi
+          echo "MCP Registry publish attempt $i/5 failed; retrying in 15s..."
+          sleep 15
+        done
         rm -f ./mcp-publisher
+        [ "$published" -eq 1 ]
 
