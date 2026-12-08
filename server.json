@@ -1,7 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.apsoai/apso",
+  "title": "Apso",
   "description": "Design schemas, generate APIs (NestJS, FastAPI, Go), and deploy backends.",
+  "websiteUrl": "https://apso.ai",
   "repository": {
     "url": "https://github.com/apsoai/cli",
     "source": "github"
@@ -13,9 +15,18 @@
       "identifier": "@apso/cli",
       "version": "0.59.1",
       "transport": {
-        "type": "stdio",
-        "args": ["mcp", "serve"]
-      }
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ]
     }
   ]
 }
