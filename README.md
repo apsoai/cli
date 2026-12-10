@@ -209,9 +209,15 @@ apso generate --skip-format
 | Option | Description | Default |
 |--------|-------------|---------|
 | `-l, --language` | Target language (`typescript`, `python`, `go`) | _(from .apsorc or prompted)_ |
-| `--skip-format` | Skip Prettier formatting after generation | `false` |
+| `--skip-format` | Skip Biome formatting after generation (TypeScript only) | `false` |
 
 Generated files are placed in `src/autogen/`. These files are overwritten on each run. Place custom code in `src/extensions/` to avoid losing changes.
+
+For TypeScript, the CLI formats `src/autogen` with its bundled Biome config (double quotes, line width 100, 2-space indent). Running another formatter over that directory rewrites every file on each regeneration. If your project uses Prettier, add `src/autogen` to `.prettierignore`:
+
+```text title=".prettierignore"
+src/autogen
+```
 
 ### `apso dev`
 

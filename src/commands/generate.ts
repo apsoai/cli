@@ -42,7 +42,7 @@ export default class Generate extends BaseCommand {
   static flags = {
     help: Flags.help({ char: "h" }),
     "skip-format": Flags.boolean({
-      description: "Skip the formatting step (useful when prettier is not available)",
+      description: "Skip Biome formatting after generation (TypeScript only)",
       default: false,
     }),
     language: Flags.string({
