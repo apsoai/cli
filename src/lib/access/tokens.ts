@@ -78,10 +78,16 @@ export function setClaim(payload: Record<string, any>, path: string | undefined,
   at[parts[parts.length - 1]] = value;
 }
 
+/** The claims a provider reads the tenant from, in the order the service tries them. */
+export const tenantClaimsOf = (auth: ResolvedJwtAuth): string[] =>
+  [...new Set([auth.claims.workspaceId, auth.claims.organizationId].filter((c): c is string => Boolean(c)))];
+
 export interface Caller {
   /** The tenant claim; leave out for a token with no tenant. */
   tenant?: string;
   roles?: string[];
+  /** More claims, as named, under the ones above. */
+  extra?: Record<string, unknown>;
 }
 
 export interface Issuer {
@@ -89,6 +95,8 @@ export interface Issuer {
   env: Record<string, string>;
   /** True when the auth block names a roles claim, so a token can carry roles. */
   roles: boolean;
+  /** The claims the provider reads the tenant from, as the "no tenant" 403 names them. */
+  tenantClaims: string[];
   user(caller?: Caller): Headers;
   /** Tokens a service must refuse, each named for what is wrong with it. */
   badTokens(): { label: string; headers: Headers }[];
@@ -117,8 +125,9 @@ export async function startIssuer(auth: ResolvedJwtAuth): Promise<Issuer> {
   // A Better Auth service with no audience set expects the origin of its issuer as the audience.
   const audience = auth.audience ?? (auth.provider === "better-auth" ? new URL(issuer).origin : undefined);
 
-  const claims = ({ tenant, roles }: Caller = {}): Record<string, unknown> => {
+  const claims = ({ tenant, roles, extra }: Caller = {}): Record<string, unknown> => {
     const payload: Record<string, unknown> = {
+      ...extra,
       iss: issuer,
       aud: audience,
       azp: auth.authorizedParties[0],
@@ -139,6 +148,7 @@ export async function startIssuer(auth: ResolvedJwtAuth): Promise<Issuer> {
   return {
     env: { AUTH_JWT_ISSUER: issuer, AUTH_JWKS_URI: `${issuer}jwks.json` },
     roles: Boolean(auth.claims.roles),
+    tenantClaims: tenantClaimsOf(auth),
     user: (caller) => bearer(sign(claims(caller), alg, keys.privateKey)),
     badTokens: () => [
       bad("a token that is not a JWT", "not.a.jwt"),

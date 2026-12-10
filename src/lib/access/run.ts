@@ -101,6 +101,8 @@ export async function accessTest(
           key,
           user: issuer?.user,
           roles: issuer?.roles,
+          tenantClaims: issuer?.tenantClaims,
+          provider: providers[0]?.provider,
           badTokens: issuer?.badTokens(),
           mcp: (headers) => connectMcp(base, headers),
           log,

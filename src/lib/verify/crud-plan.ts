@@ -11,6 +11,7 @@ import {
   getRelationshipForTemplate,
   getRelationshipIdField,
 } from "../utils/relationships";
+import { getRelationshipName } from "../utils/relationships/parse";
 
 const DATE = "2024-01-01T00:00:00.000Z";
 
@@ -112,8 +113,13 @@ export function planCrud(
   const skipped: CrudPlan["skipped"] = [];
   for (const entity of entities) {
     const payload: Record<string, unknown> = {};
+    // A service caller names the tenant on create: the scopeBy field, or the
+    // foreign key of the first parent in a path, is required even when nullable.
+    const tenant = new Set(
+      [entity.scopeBy ?? []].flat().map((s) => String(s).split(".")[0])
+    );
     const bad = (entity.fields || [])
-      .filter((field) => required(field))
+      .filter((field) => required(field) || tenant.has(field.name))
       .find((field) => {
         payload[field.name] = sampleValue(field);
         return payload[field.name] === undefined;
@@ -130,7 +136,12 @@ export function planCrud(
     );
     const keys = keyFieldsOf(entity, relationships);
     const parents = manyToOne
-      .filter((r) => !r.nullable)
+      .filter(
+        (r) =>
+          !r.nullable ||
+          tenant.has(getRelationshipIdField(r)) ||
+          tenant.has(getRelationshipName(r))
+      )
       .map((r) => ({ property: getRelationshipIdField(r), entity: r.name }));
     pending.push({
       name: entity.name,

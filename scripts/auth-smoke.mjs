@@ -646,6 +646,14 @@ async function jwtCase(name, p, boot) {
     requestLine(t, "a role outside the list is refused through a select embed by the relation check", await logged(s, "GET", `${ORGS}?${load("invoices")}`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:read");
     requestLine(t, "a role outside a hand-written route's own permission is refused by the permission guard", await logged(s, "POST", `${route("Invoices")}/1/approve`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:approve");
   }
+  if (name === "jwt" && language === "typescript") {
+    const both = await logged(s, "GET", PROJECTS, { headers: { ...valid("1"), ...key(KEY) } });
+    t.assert(
+      "[R4] log, a request with an API key and a user token is one service caller, logged with no userId (206.3)",
+      both.res.status === 200 && both.line?.caller?.type === "service" && both.line.caller.userId === undefined,
+      `${both.res.status} ${JSON.stringify(both.line)}`
+    );
+  }
   if (name === "jwt") {
     await keyNextToSignIn(base, t, valid("1"), bearer(sign({ ...p.claims("1"), app_metadata: { org_id: "1", roles: ["member"] } })));
     const platform = await boot({ ...PLATFORM, ...(TWO_ADDRESSES ? { APSO_INTERNAL_AUTH_ISSUER: APSO_ISSUER } : {}) });
@@ -666,8 +674,8 @@ async function jwtCase(name, p, boot) {
 async function schemaCases(p, boot, t, sign) {
   const { base } = await boot({ APSO_API_KEY: KEY });
   const rolesClaim = authTypes.resolveJwtAuth(p.auth).claims.roles;
-  const user = ({ tenant, roles = [] } = {}) => {
-    const claims = p.claims(tenant);
+  const user = ({ tenant, roles = [], extra = {} } = {}) => {
+    const claims = { ...extra, ...p.claims(tenant) };
     // Clerk's role claim (o.rol) is one role, not a list.
     if (roles.length > 0) access.setClaim(claims, rolesClaim, p.auth.provider === "clerk" ? roles[0] : roles);
     return { authorization: `Bearer ${sign(claims)}` };
@@ -680,6 +688,8 @@ async function schemaCases(p, boot, t, sign) {
     key: key(KEY),
     user,
     roles: Boolean(rolesClaim),
+    tenantClaims: access.tenantClaimsOf(authTypes.resolveJwtAuth(p.auth)),
+    provider: p.auth.provider,
     mcp: (headers) => access.connectMcp(base, headers),
     log: console.log,
     warn: (line) => warnings.add(line),
@@ -1051,7 +1061,7 @@ const SERVICE_ID = "svc_smoke";
 let PLATFORM; // the environment the platform's provisioner sets; filled in once the JWKS server is up
 
 const key = (k) => ({ "x-api-key": k });
-const message = (res) => res.json?.message ?? res.json?.error ?? res.json?.detail?.message ?? "";
+const message = (res) => res.json?.message ?? res.json?.error ?? (typeof res.json?.detail === "string" ? res.json.detail : res.json?.detail?.message) ?? "";
 const bodyRequestId = (res) => res.json?.requestId ?? res.json?.detail?.requestId;
 /** A token as the gateway signs it for a checked key. */
 const serviceToken = (claims = {}, opts = {}) => {
@@ -1289,6 +1299,19 @@ async function gatewayNextToSignIn(base, t, user) {
   t.expect("[R16] platform mode: a bad service token is refused even with a valid user token", await call("GET", base + ORGS, { headers: { ...user, ...serviceToken({ aud: "svc_other" }) } }), 401);
   t.expect("[R15] platform mode: a valid service token is a service caller", await call("GET", base + PROJECTS, { headers: serviceToken() }), 200);
   t.expect("[R1] platform mode: no credential", await call("GET", base + ORGS), 401);
+  // A gateway token whose sub names an Apso user is a service caller too: it lists every tenant's rows.
+  const made = [];
+  for (const name of ["Acme", "Beta"]) {
+    const org = await call("POST", base + ORGS, { headers: serviceToken(), body: { name } });
+    const project = await call("POST", base + PROJECTS, { headers: serviceToken(), body: { title: `For ${name}`, organizationId: org.json?.id } });
+    made.push(project.json?.id);
+  }
+  const asApsoUser = await call("GET", `${base}${PROJECTS}?limit=100`, { headers: serviceToken({ sub: "user:42" }) });
+  t.assert(
+    "[R4] platform mode: a service token whose sub names an Apso user is a service caller, which lists both tenants' rows (206.13)",
+    asApsoUser.status === 200 && made.every((id) => id !== undefined && rows(asApsoUser.json).some((p) => p.id === id)),
+    `${asApsoUser.status} ${asApsoUser.text.slice(0, 200)}`
+  );
   if (TWO_ADDRESSES) {
     t.assert("[R29] platform mode: /mcp refuses a valid service token", (await mcpList(`${base}/mcp`, serviceToken())).status === 401);
     const used = await mcpUse(`${base}/mcp/internal`, serviceToken());
@@ -1487,15 +1510,15 @@ const cases = { "no-auth": {}, ...providers(`http://127.0.0.1:${jwksPort}`) };
   const bearer = (token) => ({ authorization: `Bearer ${token}` });
   // Staff tokens: tenant in "org", roles in "roles", permissions in "permissions".
   const staffClaims = (org, extra = {}) => ({ iss: STAFF, aud: "staff-api", sub: "staff_1", org, roles: ["member"], ...extra });
-  // Customer tokens: tenant in "tenant.id", roles in "groups", permissions in "perms".
-  const customerClaims = (tenant, extra = {}) => ({ iss: CUSTOMERS, aud: "customer-api", sub: "auth0|cust_1", tenant: tenant === undefined ? undefined : { id: tenant }, groups: ["member"], ...extra });
+  // Customer tokens: tenant in "tenant_id", roles in "groups", permissions in "perms".
+  const customerClaims = (tenant, extra = {}) => ({ iss: CUSTOMERS, aud: "customer-api", sub: "auth0|cust_1", tenant_id: tenant, groups: ["member"], ...extra });
   const staff = (org, extra) => bearer(mint(staffClaims(org, extra)));
   const customer = (tenant, extra) => bearer(mint(customerClaims(tenant, extra), { key: customerKey.privateKey }));
 
   cases["two-issuers"] = {
     auth: [
       { provider: "jwt", jwt: { issuer: STAFF, audience: "staff-api" }, claims: { workspaceId: "org" } },
-      { provider: "auth0", jwt: { issuer: CUSTOMERS, audience: "customer-api", jwksUri: `${CUSTOMERS}jwks` }, claims: { workspaceId: "tenant.id", roles: "groups", permissions: "perms" } },
+      { provider: "auth0", jwt: { issuer: CUSTOMERS, audience: "customer-api", jwksUri: `${CUSTOMERS}jwks` }, claims: { workspaceId: "tenant_id", roles: "groups", permissions: "perms" } },
     ],
     run: async (name, _p, boot) => {
       const t = checker(name);
@@ -1524,16 +1547,24 @@ const cases = { "no-auth": {}, ...providers(`http://127.0.0.1:${jwksPort}`) };
       const has = (res, id) => res.status === 200 && rows(res.json).some((row) => row.id === id);
       const lacks = (res, id) => res.status === 200 && !rows(res.json).some((row) => row.id === id);
       t.assert("[R8] the project is stored under the tenant in the first issuer's claim (org)", String(project.json?.organizationId) === id1, `organizationId=${project.json?.organizationId}`);
-      t.assert("[R6] second issuer's user of the same tenant (tenant.id) lists the project", has(await get(customer(id1), PROJECTS), pid));
+      t.assert("[R6] second issuer's user of the same tenant (tenant_id) lists the project", has(await get(customer(id1), PROJECTS), pid));
       t.assert("[R6] second issuer's user of another tenant does not list it", lacks(await get(customer(id2), PROJECTS), pid));
       t.expect("[R6] second issuer's user of another tenant cannot read it", await get(customer(id2), `${PROJECTS}/${pid}`), 403, 404);
       const theirs = await call("POST", base + PROJECTS, { headers: customer(id2), body: { title: "Customer made", organizationId: Number(id1) } });
       if (t.expect("[R6] second issuer's user creates a project", theirs, 200, 201)) {
-        t.assert("[R8] it is stored under the tenant in the second issuer's claim (tenant.id)", String(theirs.json?.organizationId) === id2, `organizationId=${theirs.json?.organizationId}`);
+        t.assert("[R8] it is stored under the tenant in the second issuer's claim (tenant_id)", String(theirs.json?.organizationId) === id2, `organizationId=${theirs.json?.organizationId}`);
         t.assert("[R6] first issuer's user of another tenant does not list it", lacks(await get(staff(id1), PROJECTS), theirs.json.id));
       }
-      t.expect("[R9] a second-issuer token that names its tenant the first issuer's way (org) has no tenant", await get(customer(undefined, { org: id1 }), PROJECTS), 403);
-      t.expect("[R9] a first-issuer token that names its tenant the second issuer's way (tenant.id) has no tenant", await get(staff(undefined, { tenant: { id: id1 } }), PROJECTS), 403);
+      const customerNoTenant = await get(customer(undefined, { org: id1 }), PROJECTS);
+      t.expect("[R9] a second-issuer token that names its tenant the first issuer's way (org) has no tenant", customerNoTenant, 403);
+      t.assert(
+        "[R9] that 403 names the second issuer's tenant claim, not the first issuer's (206.6)",
+        message(customerNoTenant) === 'No tenant in the auth context: the token has no "tenant_id" claim' && !message(customerNoTenant).includes("org"),
+        customerNoTenant.text.slice(0, 300)
+      );
+      const staffNoTenant = await get(staff(undefined, { tenant_id: id1 }), PROJECTS);
+      t.expect("[R9] a first-issuer token that names its tenant the second issuer's way (tenant_id) has no tenant", staffNoTenant, 403);
+      t.assert("[R9] that 403 names the first issuer's tenant claim (206.6)", message(staffNoTenant) === 'No tenant in the auth context: the token has no "org" claim', staffNoTenant.text.slice(0, 300));
 
       // Roles come from each issuer's own claim too: "support" skips the scope on tickets.
       const TICKETS = route("Tickets");
@@ -1572,6 +1603,27 @@ const cases = { "no-auth": {}, ...providers(`http://127.0.0.1:${jwksPort}`) };
         t.assert(`[R22] mcp accepts a token the ${who} issuer issued for the MCP endpoint`, tools > 0);
       }
       t.assert("[R22] mcp refuses a token from an issuer that is not listed", (await rpc(bearer(mint(staffClaims(id1, { iss: "https://evil.example/", aud: `${base}/mcp` }))))).status === 401);
+      return t.failures;
+    },
+  };
+
+  // A provider that maps no tenant claim: generate warns (R27), and a user's
+  // request to a tenant-scoped entity gets a 403 that says so.
+  cases["no-tenant-claim"] = {
+    auth: { provider: "jwt", jwt: { issuer: STAFF, audience: "staff-api" } },
+    run: async (name, _p, boot) => {
+      const t = checker(name);
+      const { base } = await boot();
+      const user = staff(undefined);
+      t.expect("[R1] a signed-in user reaches an entity with no scopeBy", await call("GET", base + ORGS, { headers: user }), 200);
+      for (const [method, body] of [["GET"], ["POST", { title: "Roadmap" }]]) {
+        const res = await call(method, base + PROJECTS, { headers: user, body });
+        t.assert(
+          `[R9,R27] ${method} ${PROJECTS} with a provider that maps no tenant claim gets a 403 that says so (206.7)`,
+          res.status === 403 && message(res) === 'No tenant in the auth context: auth provider "jwt" maps no tenant claim',
+          `${res.status} ${res.text.slice(0, 300)}`
+        );
+      }
       return t.failures;
     },
   };

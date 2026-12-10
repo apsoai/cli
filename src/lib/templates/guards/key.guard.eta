@@ -12,7 +12,7 @@
  * 3. Neither: API keys are off and only signed-in users are accepted. A
  *    service with no sign-in configured then refuses every request.
  *
- * A caller with a valid key is a service caller (request.auth.serviceId): it
+ * A caller with a valid key is a service caller (request.auth.kind 'service'): it
  * may call any route, is not tenant-scoped and skips role permission checks.
  * A request whose key fails is refused, whatever else it carries.
  * The gateway's token names an API key (sub "apikey:<id>") or, for a member
@@ -37,7 +37,7 @@ import { Reflector } from '@nestjs/core';
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 <% if (it.hasAuth) { %>
-import { AuthGuard, IS_PUBLIC_KEY<% if (it.mcpAuth) { %>, MCP_SIGN_IN<% } %> } from './auth.guard';
+import { AuthContext, AuthGuard, IS_PUBLIC_KEY<% if (it.mcpAuth) { %>, MCP_SIGN_IN<% } %> } from './auth.guard';
 <% } else if (it.scopedEntities.length > 0) { %>
 import { IS_PUBLIC_KEY } from './scope.guard';
 <% } else { %>
@@ -54,8 +54,10 @@ export const Public =
   };
 <% } %>
 
-/** What request.auth holds for a caller that presented a valid API key. */
+/** What request.auth holds for a caller that presented a valid API key or service token. */
 export interface ServiceCaller {
+  /** Always 'service'. Set by the key path only, never from a token claim. */
+  kind: 'service';
   /**
    * The key's id: from the platform, or the first 8 hex digits of its SHA-256.
    * For an Apso user the gateway vouches for, "user:<Apso user id>".
@@ -64,6 +66,11 @@ export interface ServiceCaller {
   roles: string[];
   permissions: string[];
 }
+<% if (it.hasAuth) { %>
+
+/** What request.auth holds on an authenticated request, told apart by kind. Public routes have none. */
+export type Caller = AuthContext | ServiceCaller;
+<% } %>
 
 const NO_SOURCE =
   'This service has no API key source and no sign-in configured, so it refuses every request. Set APSO_API_KEY in its environment; "apso dev" creates a development key in .env.';
@@ -242,7 +249,9 @@ export class ApiKeyGuard implements CanActivate {
       if (!key) return false;
       this.refuse(request, KEYS_OFF, 'api keys are off');
     }
-    const caller: ServiceCaller = { serviceId: serviceId as string, roles: [], permissions: [] };
+    // The one place a service caller is made: an API key or the gateway's
+    // service token, including one whose sub names an Apso user.
+    const caller: ServiceCaller = { kind: 'service', serviceId: serviceId as string, roles: [], permissions: [] };
     request.auth = caller;
     // The key's id, never the key. An Apso user the gateway vouches for is logged by user id.
     request.apso = { ...request.apso, caller: { type: 'service', ...(userId ? { userId } : { keyId: caller.serviceId }) } };

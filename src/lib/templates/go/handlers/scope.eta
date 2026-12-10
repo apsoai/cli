@@ -3,7 +3,10 @@
 package handlers
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -13,16 +16,48 @@ import (
 )
 
 // scopeError answers a scoped entity's service error: 403 when the caller has
-// no tenant or the body names a row it cannot read, 404 when the row is missing or belongs to another tenant.
-// It reports whether it wrote a response.
+// no tenant or the body names a row it cannot read, 400 when a service caller
+// leaves the tenant without a value, 404 when the row is missing or belongs
+// to another tenant. It reports whether it wrote a response.
 func scopeError(c *gin.Context, err error) bool {
 	if errors.Is(err, services.ErrForbidden) || errors.Is(err, middleware.ErrReference) {
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 		return true
 	}
+	if errors.Is(err, services.ErrTenantRequired) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return true
+	}
 	if strings.HasSuffix(err.Error(), "not found") {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return true
+	}
+	return false
+}
+
+// clearsTenant answers 400 and reports true when a service caller's update
+// sets one of the scopeBy fields (JSON names) to null or "", which would leave
+// the row with no tenant. The update DTO's pointer fields cannot tell null
+// from absent, so the raw body is read, and put back for the binding.
+func clearsTenant(c *gin.Context, fields ...string) bool {
+	if a, _ := middleware.FromContext(c.Request.Context()); a == nil || a.Kind != "service" {
+		return false
+	}
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		return false
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
+	var sent map[string]json.RawMessage
+	if json.Unmarshal(body, &sent) != nil {
+		return false
+	}
+	for _, field := range fields {
+		if v, ok := sent[field]; ok {
+			if s := string(bytes.TrimSpace(v)); s == "null" || s == `""` {
+				return scopeError(c, services.TenantRequired(field))
+			}
+		}
 	}
 	return false
 }

@@ -34,7 +34,7 @@ export const SkipScopeCheck = () =>
 /**
  * Import Public decorator from auth.guard to avoid duplicate exports
  */
-import { IS_PUBLIC_KEY, Public } from './auth.guard';
+import { IS_PUBLIC_KEY, Public, noTenant } from './auth.guard';
 export { IS_PUBLIC_KEY, Public };
 <% } else { %>
 /**
@@ -175,8 +175,11 @@ export class ScopeGuard implements CanActivate {
 
     const request = context.switchToHttp().getRequest();
 
-    // A service caller (valid API key) is not tenant-scoped.
-    if (request.auth?.serviceId) {
+    // A service caller (API key or service token) is not tenant-scoped.
+    if (request.auth?.kind === 'service') {
+<% if (it.hasAuth) { %>
+      this.requireServiceTenant(request);
+<% } %>
       return true;
     }
 
@@ -260,6 +263,49 @@ export class ScopeGuard implements CanActivate {
     return true;
   }
 
+<% if (it.hasAuth) { %>
+  /**
+   * A service caller is not tenant-scoped, so it names the tenant itself: a
+   * row stored with no tenant is one no user can reach. On the generated
+   * create and bulk create routes every row (all of them, before any is
+   * written) must give each direct scopeBy field, and the foreign key of a
+   * path through a parent (projectId for project.organizationId), a value that
+   * is not absent, null or empty; on the generated update and replace routes
+   * such a field sent as null or empty is refused. Custom routes are not
+   * checked.
+   */
+  private requireServiceTenant(request: any): void {
+    const method = request.method;
+    if (method !== 'POST' && method !== 'PUT' && method !== 'PATCH') {
+      return;
+    }
+    const [, route, ...rest] = String(request.route?.path || request.path).split('/');
+    const scopeConfig = ENTITY_SCOPES[(route ?? '').toLowerCase()];
+    if (!scopeConfig) {
+      return;
+    }
+    const bulk = method === 'POST' && rest.length === 1 && rest[0] === 'bulk';
+    const create = method === 'POST' && (rest.length === 0 || bulk);
+    const update = method !== 'POST' && rest.length === Object.keys(scopeConfig.key).length && rest.every((s) => s.startsWith(':'));
+    if (!create && !update) {
+      return;
+    }
+    const rows: unknown[] = bulk ? (Array.isArray(request.body?.bulk) ? request.body.bulk : []) : [request.body];
+    const lacks = (row: any, field: string) =>
+      row === null || typeof row !== 'object' || Array.isArray(row)
+        ? true
+        : Object.prototype.hasOwnProperty.call(row, field)
+          ? row[field] === null || row[field] === ''
+          : create;
+    for (const scope of scopeConfig.scopes) {
+      const field = scope.direct ? scope.field : scope.fkField;
+      if (field && rows.some((row) => lacks(row, field))) {
+        throw new BadRequestException(`${field} is required: a service caller names the tenant on create`);
+      }
+    }
+  }
+
+<% } %>
   /**
    * The key of the row a route names: every key column and its path segment.
    * Undefined when the route carries no key (list, create) or only part of one.
@@ -383,7 +429,7 @@ export class ScopeGuard implements CanActivate {
         const scopeValue = this.getScopeValue(request, scope.contextKey);
 <% if (it.hasAuth) { %>
         if (!scopeValue) {
-          throw new ForbiddenException('No tenant in the auth context');
+          throw noTenant(request.auth);
         }
         // Always the caller's tenant, never one from the body.
         for (const item of this.bodyItems(request.body)) {
@@ -557,7 +603,7 @@ export class ScopeGuard implements CanActivate {
 <% if (it.hasAuth) { %>
     for (const scope of scopeConfig.scopes) {
       if (scope.direct && !this.getScopeValue(request, scope.contextKey)) {
-        throw new ForbiddenException('No tenant in the auth context');
+        throw noTenant(request.auth);
       }
     }
 <% } else { %>
@@ -595,7 +641,7 @@ export class ScopeGuard implements CanActivate {
       if (!scope.fkField || !scope.parentEntity || !scope.parentPath) continue;
       const scopeValue = this.getScopeValue(request, scope.contextKey);
       if (!scopeValue) {
-        throw new ForbiddenException('No tenant in the auth context');
+        throw noTenant(request.auth);
       }
       // ponytail: loads every parent id in the tenant per request; switch to a
       // subquery filter if a tenant grows past tens of thousands of parents.

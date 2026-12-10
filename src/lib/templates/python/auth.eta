@@ -14,7 +14,7 @@ wins:
 3. Neither: API keys are off and only signed-in users are accepted. A service
    with no sign-in configured then refuses every request.
 
-A caller with a valid key is a service caller (AuthContext.service_id): it may
+A caller with a valid key is a service caller (AuthContext.kind "service"): it may
 call any route and is not tenant-scoped. A request whose key fails is refused,
 whatever else it carries.
 <% if (it.jwt) { %>
@@ -51,6 +51,9 @@ from starlette.concurrency import run_in_threadpool
 class AuthContext:
     """The normalized identity of the caller."""
 
+    # "user" for a signed-in user, "service" for an API key or service token.
+    # Set only by the path that accepted the credential, never from a claim.
+    kind: Optional[str] = None
     user_id: Optional[str] = None
     email: Optional[str] = None
     service_id: Optional[str] = None
@@ -62,6 +65,8 @@ class AuthContext:
     provider: Optional[str] = None
     # Permission strings from the token ("invoice:delete"), read by permissions.py.
     permissions: List[str] = field(default_factory=list)
+    # The claims the signing provider reads the tenant from, for the "no tenant" 403.
+    tenant_claims: List[str] = field(default_factory=list)
     claims: dict = field(default_factory=dict)
 
 
@@ -72,6 +77,20 @@ def get_auth_context(request: Request) -> Optional[AuthContext]:
 
 def _unauthorized(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+
+
+def no_tenant(auth: Optional[AuthContext]) -> HTTPException:
+    """
+    The 403 for a user caller with no tenant, from every place that needs one:
+    it names the claims the signing provider reads the tenant from, or says the
+    provider maps none.
+    """
+    claims = auth.tenant_claims if auth is not None else []
+    if claims:
+        why = "the token has no " + " or ".join(f'"{c}"' for c in claims) + " claim"
+    else:
+        why = f'auth provider "{auth.provider if auth is not None else None}" maps no tenant claim'
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"No tenant in the auth context: {why}")
 <% if (it.jwt) { %>
 
 
@@ -215,6 +234,7 @@ async def _require_user(request: Request) -> AuthContext:
         _claim(payload, CLAIMS.get("organizationId"))
     )
     ctx = AuthContext(
+        kind="user",
         user_id=user_id,
         email=_str(_claim(payload, CLAIMS.get("email"))),
         workspace_id=tenant,
@@ -223,6 +243,7 @@ async def _require_user(request: Request) -> AuthContext:
         issuer=iss,
         provider=p["provider"],
         permissions=_roles(_claim(payload, CLAIMS.get("permissions"))),
+        tenant_claims=list(dict.fromkeys(c for c in (CLAIMS.get("workspaceId"), CLAIMS.get("organizationId")) if c)),
         claims=payload,
     )
     return ctx
@@ -339,7 +360,9 @@ async def _service_caller(request: Request) -> Optional[AuthContext]:
         if not key:
             return None
         _refuse(request, KEYS_OFF)
-    return AuthContext(service_id=key_id)
+    # The one place a service caller is made: an API key or the gateway's
+    # service token, including one whose sub names an Apso user.
+    return AuthContext(kind="service", service_id=key_id)
 
 
 <% if (it.jwt && it.authRoutes.length > 0) { %>
@@ -390,7 +413,7 @@ def relation_refused(auth: Optional[AuthContext], root: str, path: str) -> Optio
     entity the relation starts from and the target is scoped by the same keys.
     A service caller (valid API key) is not limited.
     """
-    if not RELATION_SCOPES or (auth is not None and auth.service_id):
+    if not RELATION_SCOPES or (auth is not None and auth.kind == "service"):
         return None
     roles = set(auth.roles) if auth is not None else set()
 
@@ -429,7 +452,7 @@ def _skips_scope(auth: Optional[AuthContext], entity: str) -> bool:
     if auth is None:
         return False
     bypass = (RELATION_SCOPES.get(entity) or {}).get("bypassRoles") or []
-    return bool(auth.service_id) or bool(set(auth.roles) & set(bypass))
+    return auth.kind == "service" or bool(set(auth.roles) & set(bypass))
 
 
 def _parents_in_tenant(nested: dict, index: int, value: Any) -> Any:
@@ -465,7 +488,7 @@ def nested_conditions(auth: Optional[AuthContext], entity: str, model: Any) -> l
     for n in nested:
         value = _caller_value(auth, n["source"])
         if value in (None, ""):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tenant in the auth context")
+            raise no_tenant(auth)
         conditions.append(getattr(model, n["field"]).in_(_parents_in_tenant(n, 0, value)))
     return conditions
 
@@ -510,7 +533,7 @@ def tenant_values(auth: Optional[AuthContext], entity: str) -> Optional[dict]:
     skips its scope.
     """
     scoped = RELATION_SCOPES.get(entity) or {}
-    if scoped.get("bypassRoles") is None or (auth is not None and auth.service_id):
+    if scoped.get("bypassRoles") is None or (auth is not None and auth.kind == "service"):
         return None
     if auth is not None and set(auth.roles) & set(scoped["bypassRoles"]):
         return None
@@ -521,10 +544,10 @@ def tenant_values(auth: Optional[AuthContext], entity: str) -> Optional[dict]:
     }
 
 
-def _tenant_conditions(model: Any, values: dict) -> list:
+def _tenant_conditions(auth: Optional[AuthContext], model: Any, values: dict) -> list:
     """SQL conditions that keep rows of `model` to the caller's tenant (compared as text)."""
     if any(v in (None, "") for v in values.values()):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tenant in the auth context")
+        raise no_tenant(auth)
     return [cast(getattr(model, field), String) == str(value) for field, value in values.items()]
 
 
@@ -541,7 +564,7 @@ def relation_conditions(auth: Optional[AuthContext], root: str, name: str, targe
     if values is None:
         return []
     # A target scoped through a parent has no tenant column of its own.
-    return _tenant_conditions(target, values) + nested_conditions(auth, hop[0], target)
+    return _tenant_conditions(auth, target, values) + nested_conditions(auth, hop[0], target)
 
 
 async def check_references(auth: Optional[AuthContext], db: Any, references: dict) -> None:
@@ -563,7 +586,7 @@ async def check_references(auth: Optional[AuthContext], db: Any, references: dic
         found = await db.execute(
             select(func.count())
             .select_from(model)
-            .where(model.id.in_(ids), *_tenant_conditions(model, values), *nested_conditions(auth, entity, model))
+            .where(model.id.in_(ids), *_tenant_conditions(auth, model, values), *nested_conditions(auth, entity, model))
         )
         if found.scalar() != len(ids):
             raise HTTPException(

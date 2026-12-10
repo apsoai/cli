@@ -245,6 +245,11 @@ func (h *<%= it.entityName %>Handler) Update(c *gin.Context) {
 	if !ok {
 		return
 	}
+<% if (it.scope) { %>
+	if clearsTenant(c<% it.scope.fields.forEach((f) => { %>, <%~ JSON.stringify(f.field) %><% }) %><% it.scope.nested.forEach((n) => { %>, <%~ JSON.stringify(n.field) %><% }) %>) {
+		return
+	}
+<% } %>
 
 	var input dto.<%= it.entityName %>Update
 	if err := c.ShouldBindJSON(&input); err != nil {

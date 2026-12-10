@@ -15,6 +15,9 @@ from ..auth import check_references
 <% if (it.scope && it.scope.nested.length) { %>
 from ..auth import check_parents, nested_conditions
 <% } %>
+<% if (it.scope) { %>
+from ..auth import no_tenant
+<% } %>
 from ..models.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>
 from ..schemas.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>Create, <%= it.entityName %>Replace, <%= it.entityName %>Update
 from ..utils.query import QueryBuilder, QueryOptions, PaginatedResult
@@ -52,9 +55,9 @@ class <%= it.entityName %>Service:
         """
         a = self.auth
         if a is None:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tenant in the auth context")
-        # A service caller (valid API key) is not tenant-scoped.
-        if a.service_id:
+            raise no_tenant(a)
+        # A service caller (API key or service token) is not tenant-scoped.
+        if a.kind == "service":
             return {}
 <% if (it.scope.bypassRoles.length > 0) { %>
         if set(a.roles) & set(<%~ JSON.stringify(it.scope.bypassRoles) %>):
@@ -66,8 +69,27 @@ class <%= it.entityName %>Service:
 <% }) %>
         }
         if any(v in (None, "") for v in values.values()):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tenant in the auth context")
+            raise no_tenant(a)
         return values
+
+    def _require_tenant(self, rows: List[dict], create: bool) -> None:
+        """
+        A service caller is not tenant-scoped, so it names the tenant itself: a
+        row stored with no tenant is one no user can reach. On create every row
+        (all of them, before any is written) must give each scopeBy field, and
+        the foreign key of a path through a parent, a value that is not absent,
+        null or empty; on update and replace such a field set to null or empty
+        is refused. 400 otherwise.
+        """
+        if self.auth is None or self.auth.kind != "service":
+            return
+        for field in <%~ JSON.stringify([...it.scope.fields.map((f) => f.field), ...it.scope.nested.map((n) => n.field)]) %>:
+            for row in rows:
+                if (field in row and row[field] in (None, "")) or (create and field not in row):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{field} is required: a service caller names the tenant on create",
+                    )
 
     def _qb(self, op: str) -> QueryBuilder:
         """A query builder limited to the caller's tenant (compared as text)."""
@@ -138,6 +160,7 @@ class <%= it.entityName %>Service:
         """
         payload = data.model_dump(exclude_unset=True)
 <% if (it.scope) { %>
+        self._require_tenant([payload], create=True)
         payload = self._with_tenant(payload)
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, [payload])
@@ -158,6 +181,7 @@ class <%= it.entityName %>Service:
         """
         payloads = [item.model_dump(exclude_unset=True) for item in data]
 <% if (it.scope) { %>
+        self._require_tenant(payloads, create=True)
         payloads = [self._with_tenant(payload) for payload in payloads]
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, payloads)
@@ -192,6 +216,7 @@ class <%= it.entityName %>Service:
             update_data.pop(field, None)
 <% } %>
 <% if (it.scope) { %>
+        self._require_tenant([update_data], create=False)
         # A scoped row cannot move to another tenant.
         for field in self._scope_values("update"):
             update_data.pop(field, None)
@@ -228,6 +253,7 @@ class <%= it.entityName %>Service:
             replace_data.pop(field, None)
 <% } %>
 <% if (it.scope) { %>
+        self._require_tenant([replace_data], create=False)
         for field in self._scope_values("update"):
             replace_data.pop(field, None)
 <% if (it.scope.nested.length) { %>

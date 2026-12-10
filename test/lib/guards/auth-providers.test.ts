@@ -154,7 +154,7 @@ describe("generated wiring", () => {
 
     // A service caller (API key) skips the tenant filter on every scoped controller.
     const plain = await generators.typescript.generateController({ ...opts, entity: entities[2], auth: jwt("jwt") });
-    expect(plain.find((f) => f.path.endsWith(".controller.ts"))!.content).toContain("if (req.auth?.serviceId) return true;");
+    expect(plain.find((f) => f.path.endsWith(".controller.ts"))!.content).toContain("if (req.auth?.kind === 'service') return true;");
   });
 
   test("Go create DTO does not require a scopeBy foreign key the service sets", async () => {

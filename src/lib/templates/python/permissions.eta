@@ -69,7 +69,7 @@ async def require_permission(
 <% } %>
 ) -> None:
     """FastAPI dependency: 403 unless the caller may perform this operation."""
-    if auth.service_id:
+    if auth.kind == "service":
         return
     granted: Set[str] = set()
     loaded = False

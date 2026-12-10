@@ -132,7 +132,7 @@ func PermissionMiddleware(db *gorm.DB, basePath string) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "Forbidden"})
 			return
 		}
-		if a.ServiceID != "" {
+		if a.Kind == "service" {
 			c.Next()
 			return
 		}

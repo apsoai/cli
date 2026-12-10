@@ -3,15 +3,69 @@
 package services
 
 import (
+	"context"
 	"encoding"
 	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
+
+	"app/autogen/middleware"
 )
 
 // ErrForbidden means the caller has no tenant to scope by (.apsorc scopeBy).
-var ErrForbidden = errors.New("no tenant in the auth context")
+// Handlers answer it, as wrapped by noTenant, with 403 and its message.
+var ErrForbidden = errors.New("No tenant in the auth context")
+
+// ErrTenantRequired means a service caller's write leaves a scopeBy field
+// without a value. Handlers answer it, as wrapped by TenantRequired, with 400.
+var ErrTenantRequired = errors.New("a service caller names the tenant on create")
+
+// noTenant is the 403 for a user caller with no tenant, from every place that
+// needs one: it names the claims the signing provider reads the tenant from,
+// or says the provider maps none.
+func noTenant(a *middleware.AuthContext) error {
+	if a == nil {
+		return ErrForbidden
+	}
+	if len(a.TenantClaims) > 0 {
+		quoted := make([]string, len(a.TenantClaims))
+		for i, c := range a.TenantClaims {
+			quoted[i] = strconv.Quote(c)
+		}
+		return fmt.Errorf("%w: the token has no %s claim", ErrForbidden, strings.Join(quoted, " or "))
+	}
+	return fmt.Errorf("%w: auth provider %q maps no tenant claim", ErrForbidden, a.Provider)
+}
+
+// TenantRequired is the 400 for a service caller's write that leaves the
+// scopeBy field (its JSON name) without a value.
+func TenantRequired(field string) error {
+	return fmt.Errorf("%s is required: %w", field, ErrTenantRequired)
+}
+
+// requireTenant checks a service caller's create: a service caller is not
+// tenant-scoped, so it names the tenant itself, and a row stored with no
+// tenant is one no user can reach. Each field (JSON name, struct field) of the
+// model must hold a value that is not absent, null or empty (its zero value).
+// A user caller is not checked: the service sets its tenant.
+func requireTenant(ctx context.Context, model interface{}, fields ...[2]string) error {
+	if a, _ := middleware.FromContext(ctx); a == nil || a.Kind != "service" {
+		return nil
+	}
+	v := reflect.ValueOf(model).Elem()
+	for _, f := range fields {
+		fv := v.FieldByName(f[1])
+		for fv.IsValid() && fv.Kind() == reflect.Ptr && !fv.IsNil() {
+			fv = fv.Elem()
+		}
+		if !fv.IsValid() || fv.Kind() == reflect.Ptr || fv.IsZero() {
+			return TenantRequired(f[0])
+		}
+	}
+	return nil
+}
 
 // hasAnyRole reports whether the caller holds one of the bypass roles.
 func hasAnyRole(roles []string, bypass ...string) bool {

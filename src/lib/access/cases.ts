@@ -240,6 +240,12 @@ export interface AccessContext {
   user?: (caller?: Caller) => Headers;
   /** True when a user token can carry roles. */
   roles?: boolean;
+  /**
+   * With user: the claims the provider reads the tenant from, and its type in
+   * .apsorc, so the cases can check the "no tenant" 403 names them.
+   */
+  tenantClaims?: string[];
+  provider?: string;
   /** Tokens the service must refuse. */
   badTokens?: { label: string; headers: Headers }[];
   /** Connect to the service's MCP endpoint with these headers. Leave out to skip the MCP cases. */
@@ -651,6 +657,18 @@ const messageOf = (text: string | undefined): string => {
   }
 };
 
+/**
+ * The "no tenant" 403 a user caller's request gets: it names the claims the
+ * provider reads the tenant from, or says the provider maps none. Undefined
+ * when the context does not say which provider signs the test users.
+ */
+const noTenantMessage = (ctx: AccessContext): string | undefined => {
+  if (!ctx.tenantClaims || !ctx.provider) return undefined;
+  return ctx.tenantClaims.length > 0
+    ? `No tenant in the auth context: the token has no ${ctx.tenantClaims.map((c) => `"${c}"`).join(" or ")} claim`
+    : `No tenant in the auth context: auth provider "${ctx.provider}" maps no tenant claim`;
+};
+
 /** True for the 400 a PostgREST-only service gives a nestjsx parameter: it names the parameter. */
 const refused = (res: Res, parameter: string) =>
   res.status === 400 && typeof res.json?.message === "string" && res.json.message.includes(`'${parameter}'`) && /PostgREST/.test(res.json.message);
@@ -714,6 +732,19 @@ async function tenantScope(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
   t.assert(`[R6] ${n}: the other tenant's row is unchanged after those attempts`, still.status === 200 && [col, ...Object.keys(entity.payload)].every((k) => JSON.stringify(still.json?.[k]) === JSON.stringify(other[k])), `${still.status} ${still.text.slice(0, 200)}`);
   const all = await call("GET", `${url}?limit=1000`, { headers: key });
   t.assert(`[R10] ${n}: a service caller lists both tenants' rows`, all.status === 200 && [mine, other].every((row) => rowsOf(all.json).some((r) => String(r.id) === String(row.id))), `${all.status} ${all.text.slice(0, 200)}`);
+
+  // R4: the caller's kind comes from the credential alone (206.1 to 206.4).
+  const bothTenants = (res: Res) => res.status === 200 && [mine, other].every((row) => rowsOf(res.json).some((r) => String(r.id) === String(row.id)));
+  const ownTenant = (res: Res) => res.status === 200 && rowsOf(res.json).some((r) => String(r.id) === String(mine.id)) && !rowsOf(res.json).some((r) => String(r.id) === String(other.id));
+  const asUser = await call("GET", `${url}?limit=1000`, { headers: asA });
+  t.assert(`[R4] ${n}: a user token makes a user caller, which lists only its tenant's row (206.1)`, ownTenant(asUser), `${asUser.status} ${asUser.text.slice(0, 200)}`);
+  t.assert(`[R4] ${n}: an API key makes a service caller, which lists both tenants' rows (206.2)`, bothTenants(all), `${all.status} ${all.text.slice(0, 200)}`);
+  const keyAndUser = await call("GET", `${url}?limit=1000`, { headers: { ...asA, ...key } });
+  t.assert(`[R4] ${n}: a request with an API key and a user token is one service caller (206.3)`, bothTenants(keyAndUser), `${keyAndUser.status} ${keyAndUser.text.slice(0, 200)}`);
+  if (ctx.user) {
+    const claimed = await call("GET", `${url}?limit=1000`, { headers: ctx.user({ tenant: a.value, roles: callerRoles(model), extra: { kind: "service", serviceId: "abc", service_id: "abc" } }) });
+    t.assert(`[R4] ${n}: a "kind": "service" or "serviceId" claim does not make a user token a service caller (206.4)`, ownTenant(claimed), `${claimed.status} ${claimed.text.slice(0, 200)}`);
+  }
 
   // R7
   const harmless = await call("GET", `${url}?select=${enc("*")}`, { headers: { ...asA, ...POSTGREST } });
@@ -834,9 +865,62 @@ async function tenantScope(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
   // R9
   if (ctx.user) {
     const noTenant = ctx.user({});
-    t.expect(`[R9] ${n}: a caller with no tenant cannot list`, await call("GET", url, { headers: noTenant }), 403);
+    const list = await call("GET", url, { headers: noTenant });
+    t.expect(`[R9] ${n}: a caller with no tenant cannot list`, list, 403);
     t.expect(`[R9] ${n}: a caller with no tenant cannot read a row`, await call("GET", `${url}/${mine.id}`, { headers: noTenant }), 403, 404);
-    t.expect(`[R9] ${n}: a caller with no tenant cannot create`, await call("POST", url, { headers: noTenant, body: { ...payloadFor(entity, 31), ...parentsOf(entity, a) } }), 403);
+    const create = await call("POST", url, { headers: noTenant, body: { ...payloadFor(entity, 31), ...parentsOf(entity, a) } });
+    t.expect(`[R9] ${n}: a caller with no tenant cannot create`, create, 403);
+    const expected = noTenantMessage(ctx);
+    if (expected) {
+      t.assert(`[R9] ${n}: the 403 for a list with no tenant names the claim the service looked for (206.5)`, messageOf(list.text) === expected, `expected "${expected}", got ${list.status} ${list.text.slice(0, 300)}`);
+      // A row scoped through its parent is refused on create for naming a parent outside the tenant.
+      if (!entity.scope!.parent)
+        t.assert(`[R9] ${n}: the 403 for a create with no tenant names the claim the service looked for (206.5)`, messageOf(create.text) === expected, `expected "${expected}", got ${create.status} ${create.text.slice(0, 300)}`);
+    }
+  }
+
+  // R13: a service caller names the tenant on create, and cannot clear it
+  // (206.8 to 206.11, 206.14 to 206.16). For a row scoped through its parent
+  // the field is the foreign key to that parent.
+  {
+    const count = async () => {
+      const res = await call("GET", `${url}?limit=1000`, { headers: key });
+      return rowsOf(res.json).length;
+    };
+    const named = (i: number): Row => ({ ...payloadFor(entity, i), ...parentsOf(entity, b), [col]: other[col] });
+    const without = (i: number): Row => {
+      const body = named(i);
+      delete body[col];
+      return body;
+    };
+    const required = (res: Res) => res.status === 400 && messageOf(res.text).includes(`${col} is required`);
+    const made = await call("POST", url, { headers: key, body: named(41) });
+    if (t.expect(`[R13] ${n}: a service caller's create that names the other tenant (206.8)`, made, 200, 201)) {
+      t.assert(`[R13] ${n}: the row is stored with the tenant the service caller named (206.8)`, String(made.json?.[col]) === theirValue, `${col}=${made.json?.[col]}`);
+      await call("DELETE", `${url}/${made.json?.id}`, { headers: key });
+    }
+    const before = await count();
+    const missing = await call("POST", url, { headers: key, body: without(42) });
+    t.assert(`[R13] ${n}: a service caller's create with no ${col} is refused with a 400 that names it (206.9, 206.11, 206.16)`, required(missing), `${missing.status} ${missing.text.slice(0, 300)}`);
+    for (const [what, value] of [["null", null], ["empty", ""]] as const) {
+      const res = await call("POST", url, { headers: key, body: { ...named(43), [col]: value } });
+      t.assert(`[R13] ${n}: a service caller's create with ${col} ${what} is refused with a 400 that names it (206.14)`, required(res), `${res.status} ${res.text.slice(0, 300)}`);
+    }
+    // Go serves no bulk create; Python's takes the rows as a list.
+    if (model.language !== "go") {
+      const rows = [named(44), without(45)];
+      const bulk = await call("POST", `${url}/bulk`, { headers: key, body: model.language === "python" ? rows : { bulk: rows } });
+      t.assert(`[R13] ${n}: a service caller's bulk create with one row missing ${col} is refused with a 400 (206.10)`, required(bulk), `${bulk.status} ${bulk.text.slice(0, 300)}`);
+    }
+    const after = await count();
+    t.assert(`[R13] ${n}: none of those refused creates stored a row (206.9, 206.10, 206.14)`, after === before, `${before} rows before, ${after} after`);
+    // A key column names the row in the path; a body cannot change it.
+    if (!entity.keys?.includes(col)) {
+      const cleared = await call("PATCH", `${url}/${mine.id}`, { headers: key, body: { [col]: null } });
+      t.assert(`[R13] ${n}: a service caller's update that sets ${col} to null is refused with a 400 (206.15)`, required(cleared), `${cleared.status} ${cleared.text.slice(0, 300)}`);
+      const kept = await call("GET", `${url}/${mine.id}`, { headers: key });
+      t.assert(`[R13] ${n}: the row keeps its tenant after that update (206.15)`, kept.status === 200 && String(kept.json?.[col]) === mineValue, `${col}=${kept.json?.[col]} (${kept.status})`);
+    }
   }
 
   // R10

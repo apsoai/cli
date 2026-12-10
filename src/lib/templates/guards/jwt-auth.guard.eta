@@ -36,6 +36,7 @@ import {
   Injectable,
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
@@ -57,6 +58,8 @@ export const Public =
  * This is what scopeBy and RBAC consume.
  */
 export interface AuthContext {
+  /** Always 'user': a signed-in user. A service caller is a ServiceCaller (key.guard.ts). */
+  kind: 'user';
   userId?: string;
   email?: string;
   workspaceId?: string;
@@ -67,6 +70,8 @@ export interface AuthContext {
   /** The issuer that signed the caller in, and its provider type in .apsorc. */
   issuer: string;
   provider: string;
+  /** The claims the signing provider reads the tenant from, for the "no tenant" 403. */
+  tenantClaims: string[];
   claims: JWTPayload;
 }
 
@@ -208,6 +213,8 @@ export class AuthGuard implements CanActivate {
       str(claim(payload, CLAIMS.workspaceId)) ??
       str(claim(payload, CLAIMS.organizationId));
     const auth: AuthContext = {
+      // Set here, on the bearer token path only; no claim of the token decides it.
+      kind: 'user',
       userId,
       email: str(claim(payload, CLAIMS.email)),
       workspaceId: tenant,
@@ -216,6 +223,7 @@ export class AuthGuard implements CanActivate {
       permissions: roles(claim(payload, CLAIMS.permissions)),
       issuer: payload.iss as string,
       provider: provider.provider,
+      tenantClaims: [...new Set([CLAIMS.workspaceId, CLAIMS.organizationId].filter((c): c is string => Boolean(c)))],
       claims: payload,
     };
 
@@ -235,6 +243,20 @@ export const MCP_SIGN_IN = {
   resource: MCP_RESOURCE || undefined,
 };
 <% } %>
+
+/**
+ * The 403 for a user caller with no tenant, from every place that needs one:
+ * it names the claims the signing provider reads the tenant from, or says the
+ * provider maps none.
+ */
+export function noTenant(auth?: { tenantClaims?: string[]; provider?: string }): ForbiddenException {
+  const claims = auth?.tenantClaims ?? [];
+  const why =
+    claims.length > 0
+      ? `the token has no ${claims.map((c) => `"${c}"`).join(' or ')} claim`
+      : `auth provider "${auth?.provider}" maps no tenant claim`;
+  return new ForbiddenException(`No tenant in the auth context: ${why}`);
+}
 
 /**
  * Helper function to get AuthContext from request

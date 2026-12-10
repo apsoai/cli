@@ -101,8 +101,8 @@ export class PermissionGuard implements CanActivate {
     }
 
     const request = context.switchToHttp().getRequest();
-    // A service caller (valid API key) is not limited by role.
-    if (request.auth?.serviceId) {
+    // A service caller (API key or service token) is not limited by role.
+    if (request.auth?.kind === 'service') {
       return true;
     }
     const path: string = request.route?.path || request.path;

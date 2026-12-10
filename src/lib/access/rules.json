@@ -34,9 +34,9 @@
     {
       "id": "R4",
       "group": "Who is calling",
-      "rule": "Every accepted request has exactly one kind of caller: a user or a service.",
-      "status": { "typescript": "pending", "python": "pending", "go": "pending" },
-      "issue": "apsoai/cli#206"
+      "rule": "Every authenticated request has exactly one kind of caller: a user or a service. Public routes have no caller.",
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
+      "note": "The kind comes only from the credential that was accepted: an API key or the gateway's service token makes a service caller, a bearer token makes a user caller, and no token claim changes it. A request with both a valid key and a user token is a service caller. Tenant scope, permissions and relation loading read the kind."
     },
     {
       "id": "R5",
@@ -69,7 +69,8 @@
       "id": "R9",
       "group": "Tenant scope",
       "rule": "A user token with no tenant is refused on tenant-scoped entities. The service never looks the tenant up.",
-      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" }
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
+      "note": "The 403 names the claim the signing provider reads the tenant from (\"No tenant in the auth context: the token has no \\\"org_id\\\" claim\"), or says that provider maps no tenant claim."
     },
     {
       "id": "R10",
@@ -93,7 +94,8 @@
       "id": "R13",
       "group": "Service callers",
       "rule": "A caller with a valid API key is a service caller. It may call any route and sends its own tenant filter.",
-      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" }
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
+      "note": "A service caller names the tenant on a generated create: a row with no value in a scopeBy field (or, for a path through a parent, its foreign key) is refused with 400 and nothing is stored, for every row of a bulk create. An update or replace that sets that field to null or empty is refused the same way."
     },
     {
       "id": "R14",

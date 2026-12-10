@@ -10,6 +10,9 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { PARSED_CRUD_REQUEST_KEY } from '@apso/crud';
+<% if (it.hasAuth) { %>
+import { noTenant } from './auth.guard';
+<% } %>
 <% if (it.permissions) { %>
 import { PermissionGuard } from './permission.guard';
 <% } %>
@@ -94,7 +97,7 @@ export class RelationAccess implements NestInterceptor {
     if (!parsed || !root) {
       throw new Error('RelationAccess needs @RelationRoot and must be listed above @Crud');
     }
-    if (request.auth?.serviceId) {
+    if (request.auth?.kind === 'service') {
       return next.handle();
     }
     const joins: { field: string; on?: { field: string; operator: string; value: unknown }[] }[] = parsed.join ?? [];
@@ -111,7 +114,11 @@ export class RelationAccess implements NestInterceptor {
       for (const [field, key] of Object.entries(tenant ?? {})) {
         const value = request[key] ?? request.user?.[key] ?? request.auth?.[key] ?? request.auth?.workspaceId;
         if (value == null || value === '') {
+<% if (it.hasAuth) { %>
+          throw noTenant(request.auth);
+<% } else { %>
           throw new ForbiddenException('No tenant in the auth context');
+<% } %>
         }
         join.on = [...(join.on ?? []), { field, operator: '$eq', value }];
       }

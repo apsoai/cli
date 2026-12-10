@@ -68,8 +68,8 @@ func (s *<%= it.entityName %>Service) scoped(ctx context.Context, q *gorm.DB, op
 	if !ok {
 		return nil, nil, ErrForbidden
 	}
-	// A service caller (valid API key) is not tenant-scoped.
-	if a.ServiceID != "" {
+	// A service caller (API key or service token) is not tenant-scoped.
+	if a.Kind == "service" {
 		return q, nil, nil
 	}
 <% if (it.scope.bypassRoles.length > 0) { %>
@@ -85,7 +85,7 @@ func (s *<%= it.entityName %>Service) scoped(ctx context.Context, q *gorm.DB, op
 	table := models.<%= it.entityName %>{}.TableName()
 	for col, v := range values {
 		if v == "" {
-			return nil, nil, ErrForbidden
+			return nil, nil, noTenant(a)
 		}
 		// Compared as text: token claims are strings, the column may be a number or uuid.
 		q = q.Where(`CAST("`+table+`"."`+col+`" AS TEXT) = ?`, v)
@@ -94,7 +94,7 @@ func (s *<%= it.entityName %>Service) scoped(ctx context.Context, q *gorm.DB, op
 	// A path through a parent (task.workspaceId): the parent must be in the caller's tenant.
 	nested, nestedArgs, hasTenant := middleware.NestedWhere(a, <%~ JSON.stringify(it.entityName) %>, table)
 	if !hasTenant {
-		return nil, nil, ErrForbidden
+		return nil, nil, noTenant(a)
 	}
 	q = q.Where(nested, nestedArgs...)
 <% } %>
@@ -220,6 +220,10 @@ func (s *<%= it.entityName %>Service) Create(ctx context.Context, input *dto.<%=
 	_, <%= it.scope.fields.length > 0 ? 'scopeVals' : '_' %>, scopeErr := s.scoped(ctx, s.db, "create")
 	if scopeErr != nil {
 		return nil, scopeErr
+	}
+	// A service caller names the tenant itself.
+	if err := requireTenant(ctx, &item<% it.scope.fields.forEach((f) => { %>, [2]string{<%~ JSON.stringify(f.field) %>, <%~ JSON.stringify(f.goField) %>}<% }) %><% it.scope.nested.forEach((n) => { %>, [2]string{<%~ JSON.stringify(n.column) %>, <%~ JSON.stringify(n.goField) %>}<% }) %>); err != nil {
+		return nil, err
 	}
 <% it.scope.fields.forEach((f) => { %>
 	if v, ok := scopeVals[<%~ JSON.stringify(f.column) %>]; ok {

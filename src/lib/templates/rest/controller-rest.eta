@@ -52,8 +52,8 @@ const nestedScope = (req: any, fk: string) => {
 // The callers that skip the tenant filter (.apsorc scopeOptions.bypassRoles).
 const BYPASS_ROLES: string[] = [<%~ it.scopeOptions.bypassRoles.map((r) => `'${r}'`).join(', ') %>];
 const skipScope = (req: any) => {
-    // A service caller (valid API key) is not tenant-scoped.
-    if (req.auth?.serviceId) return true;
+    // A service caller (API key or service token) is not tenant-scoped.
+    if (req.auth?.kind === 'service') return true;
     const roles: string[] = req.auth?.roles ?? req.user?.roles ?? [];
     return roles.some((r) => BYPASS_ROLES.includes(r));
 };

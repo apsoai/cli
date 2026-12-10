@@ -787,6 +787,7 @@ export class TypeScriptGenerator extends BaseGenerator {
         path: "guards/relations.interceptor.ts",
         content: await this.renderTemplate("./guards/relations.interceptor.eta", {
           permissions: Boolean(permissions),
+          hasAuth,
           relationScopes: relationScopes(entities, relationshipMap, hasAuth),
         }),
       });

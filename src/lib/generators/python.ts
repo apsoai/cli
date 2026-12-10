@@ -605,6 +605,19 @@ export class PythonGenerator extends BaseGenerator {
     const { name: entityName, fields = [] } = entity;
 
     const table = tableName(entity);
+    // The tenant fields (scopeBy, and the foreign key of a path through a
+    // parent): the service sets them for a user caller and checks them for a
+    // service caller, which answers 400 naming the field, so the create
+    // schema does not require them.
+    const scope = entityScope(
+      entity,
+      Boolean(options.auth),
+      this.config.relationshipMap ?? {}
+    );
+    const tenantFields = new Set([
+      ...(scope?.fields ?? []).map((f) => f.field),
+      ...(scope?.nested ?? []).map((n) => n.field),
+    ]);
     const columns = withArrayTypes(
       getFieldForTemplate(fields, entityName),
       entityName
@@ -614,7 +627,7 @@ export class PythonGenerator extends BaseGenerator {
         ...c,
         schemaTemplate: schemaTemplates[c.type] || c.type,
         // NOT NULL with no default: the create schema requires it.
-        required: spec.notNull && spec.default === undefined,
+        required: spec.notNull && spec.default === undefined && !tenantFields.has(c.name),
       };
     });
     const relationshipsTemplate = getRelationshipForTemplate(
@@ -669,6 +682,7 @@ export class PythonGenerator extends BaseGenerator {
         const keyType = r.referencedEntityPrimaryKeyType;
         return {
           ...r,
+          tenant: tenantFields.has(r.camelCasedId),
           hidden: hidesRelation(entityName, r.name, allEntities, options.auth),
           // A key onto a bigint id is a string of digits in the API document,
           // in a request as in a response. A JSON number is read too.

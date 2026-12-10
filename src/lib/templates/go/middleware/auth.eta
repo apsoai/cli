@@ -16,7 +16,7 @@ package middleware
 //  3. Neither: API keys are off and only signed-in users are accepted. A
 //     service with no sign-in configured then refuses every request.
 //
-// A caller with a valid key is a service caller (AuthContext.ServiceID): it may
+// A caller with a valid key is a service caller (AuthContext.Kind "service"): it may
 // call any route and is not tenant-scoped. A request whose key fails is
 // refused, whatever else it carries.
 <% if (it.jwt) { %>
@@ -64,6 +64,9 @@ import (
 
 // AuthContext is the normalized identity of the caller.
 type AuthContext struct {
+	// "user" for a signed-in user, "service" for an API key or service token.
+	// Set only by the path that accepted the credential, never from a claim.
+	Kind           string                 `json:"kind"`
 	UserID         string                 `json:"userId,omitempty"`
 	Email          string                 `json:"email,omitempty"`
 	ServiceID      string                 `json:"serviceId,omitempty"`
@@ -75,6 +78,8 @@ type AuthContext struct {
 	Provider       string                 `json:"provider,omitempty"`
 	// Permission strings from the token ("invoice:delete"), read by PermissionMiddleware.
 	Permissions    []string               `json:"permissions,omitempty"`
+	// The claims the signing provider reads the tenant from, for the "no tenant" 403.
+	TenantClaims   []string               `json:"tenantClaims,omitempty"`
 	Claims         map[string]interface{} `json:"claims,omitempty"`
 }
 
@@ -269,7 +274,9 @@ func (s *keySource) serviceCaller(c *gin.Context) (caller *AuthContext, refused 
 		refuse(c, keysOff)
 		return nil, true
 	}
-	return &AuthContext{ServiceID: id, Roles: []string{}}, false
+	// The one place a service caller is made: an API key or the gateway's
+	// service token, including one whose sub names an Apso user.
+	return &AuthContext{Kind: "service", ServiceID: id, Roles: []string{}}, false
 }
 
 // The key source is chosen once, however many routes use AuthMiddleware.
@@ -558,7 +565,14 @@ func userAuth(c *gin.Context, serviceOnly bool) {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "This route is for service callers only"})
 		return
 	}
+	tenantClaims := []string{}
+	for _, name := range []string{p.workspace, p.organization} {
+		if name != "" && !contains(tenantClaims, name) {
+			tenantClaims = append(tenantClaims, name)
+		}
+	}
 	setAuth(c, &AuthContext{
+		Kind:           "user",
 		UserID:         userID,
 		Email:          str(claim(claims, p.email)),
 		WorkspaceID:    tenant,
@@ -567,6 +581,7 @@ func userAuth(c *gin.Context, serviceOnly bool) {
 		Issuer:         iss,
 		Provider:       p.name,
 		Permissions:    roles(claim(claims, p.permissions)),
+		TenantClaims:   tenantClaims,
 		Claims:         claims,
 	})
 	c.Next()
@@ -775,7 +790,7 @@ func RelationLoads(ctx context.Context, root, path string) (loads []RelationLoad
 	}
 	skips := func(e relationScope) bool { return skipsScope(a, e) }
 	// Outside the table (or for a service caller) a relation loads as it is.
-	known := len(relationScopes) > 0 && a.ServiceID == ""
+	known := len(relationScopes) > 0 && a.Kind != "service"
 	from := relationScopes[root]
 	parts := strings.Split(path, ".")
 	for i, name := range parts {
@@ -824,7 +839,7 @@ func CheckParents(ctx context.Context, db *gorm.DB, entity string, sent map[stri
 		a = &AuthContext{}
 	}
 	e := relationScopes[entity]
-	if a.ServiceID != "" || skipsScope(a, e) {
+	if a.Kind == "service" || skipsScope(a, e) {
 		return nil
 	}
 	for _, n := range e.Nested {
@@ -865,7 +880,7 @@ func CheckReferences(ctx context.Context, db *gorm.DB, references map[string][]i
 	if a == nil {
 		a = &AuthContext{}
 	}
-	if a.ServiceID != "" {
+	if a.Kind == "service" {
 		return nil
 	}
 	for entity, sent := range references {

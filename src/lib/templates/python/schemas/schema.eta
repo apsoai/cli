@@ -65,7 +65,7 @@ class <%= it.entityName %>Create(BaseModel):
 <% }); -%>
 <% /* Add foreign key fields for ManyToOne relationships */ -%>
 <% it.associations.filter(a => a.type === 'ManyToOne' || (a.type === 'OneToOne' && a.joinTable)).forEach((assoc) => { -%>
-    <%= assoc.camelCasedId %>: <% if (assoc.nullable || assoc.type === 'OneToOne') { %>Optional[<%= assoc.fkIn %>] = None<% } else { %><%= assoc.fkIn %><% } %>
+    <%= assoc.camelCasedId %>: <% if (assoc.nullable || assoc.type === 'OneToOne' || assoc.tenant) { %>Optional[<%= assoc.fkIn %>] = None<% } else { %><%= assoc.fkIn %><% } %>
 <% }); -%>
 
 
