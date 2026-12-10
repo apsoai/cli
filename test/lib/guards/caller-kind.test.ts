@@ -12,8 +12,10 @@
  * labelled [R4], [R9] and [R13]).
  */
 import { describe, expect, test } from "@jest/globals";
+import { execFileSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import * as ts from "typescript";
 import { GoGenerator } from "../../../src/lib/generators/go";
@@ -71,6 +73,23 @@ const serviceOf = async (language: TargetLanguage, name: string) => {
   const entity = entities.find((e) => e.name === name)!;
   const options = { entity, relationships: relationshipMap[name] ?? [], allEntities: entities, apiType: "rest", relationshipMap, auth } as any;
   return (await generator(language).generateService(options))[0].content;
+};
+const schemaOf = async (name: string) => {
+  const entity = entities.find((e) => e.name === name)!;
+  const options = { entity, relationships: relationshipMap[name] ?? [], allEntities: entities, apiType: "rest", auth } as any;
+  return (await new PythonGenerator(config("python")).generateDto(options))[0].content;
+};
+let python = true;
+try {
+  execFileSync("python3", ["-c", "import pydantic, sqlalchemy"], { stdio: "ignore" });
+} catch {
+  python = false;
+}
+/** Runs a Python snippet against a generated schema module, loaded as `schema`. */
+const runSchema = (source: string, check: string) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-schema-"));
+  fs.writeFileSync(path.join(dir, "schema.py"), source);
+  return execFileSync("python3", ["-c", `import sys; sys.path.insert(0, ${JSON.stringify(dir)}); import schema\n${check}`]).toString().trim();
 };
 const controllerOf = async (language: TargetLanguage, name: string) => {
   const entity = entities.find((e) => e.name === name)!;
@@ -392,7 +411,7 @@ describe("a service caller names the tenant on create (R13)", () => {
       status: 400,
       message: "orgId is required: a service caller names the tenant on create",
     });
-    expect(await serviceOf("python", "Note")).toContain('for field in ["orgId"]:');
+    expect(await serviceOf("python", "Note")).toContain('fields = ["orgId"] if service else []');
     expect(await serviceOf("go", "Note")).toContain('[2]string{"orgId", "OrgId"}');
   });
 
@@ -401,6 +420,15 @@ describe("a service caller names the tenant on create (R13)", () => {
     expect(await statusOf(scope, request("POST", "/Projects", { title: "Roadmap", organizationId: null }))).toMatchObject({ status: 400 });
     expect(await statusOf(scope, request("POST", "/Notes", { body: "hello", orgId: "" }))).toMatchObject({ status: 400 });
     expect(await serviceOf("python", "Note")).toContain('if (field in row and row[field] in (None, "")) or (create and field not in row):');
+    // Python: "" for a non-string tenant field reaches the service as null (400), not a 422 for the type.
+    const note = await schemaOf("Note");
+    expect(note).toContain('if k in ["orgId"] and v == ""');
+    expect(await schemaOf("Project")).toContain('if k in ["organizationId"] and v == ""');
+    if (python) {
+      expect(runSchema(note, 'for m in (schema.NoteCreate, schema.NoteReplace, schema.NoteUpdate):\n    n = m(body="hello", orgId="")\n    print(n.orgId, "orgId" in n.model_fields_set)')).toBe(
+        "None True\nNone True\nNone True"
+      );
+    }
   });
 
   test("[206.15] a service caller cannot clear the tenant of a stored row", async () => {
@@ -417,6 +445,8 @@ describe("a service caller names the tenant on create (R13)", () => {
     expect(py).toContain("self._require_tenant([replace_data], create=False)");
     const handler = (await controllerOf("go", "Note"));
     expect(handler).toContain('if clearsTenant(c, "orgId") {');
+    // Go binds JSON keys without regard to case, so the check matches them the same way.
+    expect(fileOf(await guardFiles("go"), "handlers/scope.go")).toContain("if !strings.EqualFold(key, field) {");
   });
 
   test("[206.16] a service caller's create through a parent scope must name the parent", async () => {
@@ -426,7 +456,9 @@ describe("a service caller names the tenant on create (R13)", () => {
       message: "projectId is required: a service caller names the tenant on create",
     });
     expect(await statusOf(scope, request("POST", "/Tasks", { title: "Write spec", projectId: 3 }))).toEqual({ status: 200 });
-    expect(await serviceOf("python", "Task")).toContain('for field in ["projectId"]:');
+    // The parent's key comes from the body for every caller, so Python holds a user caller to it too.
+    expect(await serviceOf("python", "Task")).toContain('fields = ["projectId"] if service else ["projectId"]');
+    expect(await serviceOf("python", "Note")).toContain('fields = ["orgId"] if service else []');
     expect(await serviceOf("go", "Task")).toContain('[2]string{"projectId", "ProjectID"}');
   });
 });

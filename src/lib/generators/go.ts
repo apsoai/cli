@@ -904,6 +904,8 @@ ${modelRefs}
       fields: scope.fields.map((f) => ({ ...f, goField: goField(f.field), column: f.field })),
       nested: goNestedScopes(scope.nested, allEntities).map((n) => ({
         ...n,
+        // The JSON name, for messages; the same .apsorc name as the column.
+        field: n.column,
         goField: goField(n.column),
       })),
     };

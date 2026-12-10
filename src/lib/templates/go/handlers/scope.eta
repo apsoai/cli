@@ -38,7 +38,8 @@ func scopeError(c *gin.Context, err error) bool {
 // clearsTenant answers 400 and reports true when a service caller's update
 // sets one of the scopeBy fields (JSON names) to null or "", which would leave
 // the row with no tenant. The update DTO's pointer fields cannot tell null
-// from absent, so the raw body is read, and put back for the binding.
+// from absent, so the raw body is read, and put back for the binding. Keys
+// match without regard to case, as encoding/json binds them.
 func clearsTenant(c *gin.Context, fields ...string) bool {
 	if a, _ := middleware.FromContext(c.Request.Context()); a == nil || a.Kind != "service" {
 		return false
@@ -53,7 +54,10 @@ func clearsTenant(c *gin.Context, fields ...string) bool {
 		return false
 	}
 	for _, field := range fields {
-		if v, ok := sent[field]; ok {
+		for key, v := range sent {
+			if !strings.EqualFold(key, field) {
+				continue
+			}
 			if s := string(bytes.TrimSpace(v)); s == "null" || s == `""` {
 				return scopeError(c, services.TenantRequired(field))
 			}

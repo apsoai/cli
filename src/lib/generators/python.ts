@@ -690,6 +690,7 @@ export class PythonGenerator extends BaseGenerator {
           fkOut: keyType === "uuid" ? "UUID" : keyType === "bigserial" ? "str" : "int",
         };
       }),
+      tenantFields: [...tenantFields],
       bigintPattern: BIGINT_PATTERN,
       // Text key columns: a row is addressed by its key in the URL path and the
       // router matches the decoded path, so a value with "/" is refused.

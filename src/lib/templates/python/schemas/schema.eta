@@ -43,6 +43,18 @@ BigIntKey = Annotated[str, Field(pattern=<%~ JSON.stringify(it.bigintPattern) %>
 
 
 <% } -%>
+<% if (it.tenantFields.length) { -%>
+def _blank_tenant(value: Any) -> Any:
+    """
+    A tenant field sent as "" read as null, whatever the column's type, so the
+    service answers 400 naming the field instead of a 422 for the type.
+    """
+    if isinstance(value, dict):
+        return {k: None if k in <%~ JSON.stringify(it.tenantFields) %> and v == "" else v for k, v in value.items()}
+    return value
+
+
+<% } -%>
 class <%= it.entityName %>Base(BaseModel):
     """Base schema with common fields for <%= it.entityName %>"""
 <% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).forEach((field) => { -%>
@@ -57,6 +69,13 @@ class <%= it.entityName %>Base(BaseModel):
 
 class <%= it.entityName %>Create(BaseModel):
     """Schema for creating a new <%= it.entityName %>"""
+<% if (it.tenantFields.length) { -%>
+    @model_validator(mode="before")
+    @classmethod
+    def _tenant_not_blank(cls, value: Any) -> Any:
+        return _blank_tenant(value)
+
+<% } -%>
 <% if (it.suppliesId) { -%>
     id: UUID
 <% } -%>
@@ -93,6 +112,13 @@ class <%= it.entityName %>Replace(<%= it.entityName %>Create):
 
 class <%= it.entityName %>Update(BaseModel):
     """Schema for updating an existing <%= it.entityName %>"""
+<% if (it.tenantFields.length) { -%>
+    @model_validator(mode="before")
+    @classmethod
+    def _tenant_not_blank(cls, value: Any) -> Any:
+        return _blank_tenant(value)
+
+<% } -%>
 <% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).forEach((field) => { -%>
 <%~ includeFile(`./schema-col-${field.schemaTemplate || field.type}`, { field, entityName: it.entityName, forUpdate: true }) %>
 <% }); -%>

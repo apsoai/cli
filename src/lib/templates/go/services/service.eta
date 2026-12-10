@@ -222,7 +222,7 @@ func (s *<%= it.entityName %>Service) Create(ctx context.Context, input *dto.<%=
 		return nil, scopeErr
 	}
 	// A service caller names the tenant itself.
-	if err := requireTenant(ctx, &item<% it.scope.fields.forEach((f) => { %>, [2]string{<%~ JSON.stringify(f.field) %>, <%~ JSON.stringify(f.goField) %>}<% }) %><% it.scope.nested.forEach((n) => { %>, [2]string{<%~ JSON.stringify(n.column) %>, <%~ JSON.stringify(n.goField) %>}<% }) %>); err != nil {
+	if err := requireTenant(ctx, &item<% it.scope.fields.forEach((f) => { %>, [2]string{<%~ JSON.stringify(f.field) %>, <%~ JSON.stringify(f.goField) %>}<% }) %><% it.scope.nested.forEach((n) => { %>, [2]string{<%~ JSON.stringify(n.field) %>, <%~ JSON.stringify(n.goField) %>}<% }) %>); err != nil {
 		return nil, err
 	}
 <% it.scope.fields.forEach((f) => { %>
