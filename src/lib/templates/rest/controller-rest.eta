@@ -119,9 +119,9 @@ const skipScope = (req: any) => {
                     <%= assoc.relationshipName %>: { eager: false },
                     <% } %>
                 <% }) %>
-                <% if (it.nestedJoinsFile) {%>
-                    <%~ includeFile(it.nestedJoinsFile) %>
-                <% }%>
+                <% if (it.nestedJoins) { %>
+                    <%~ it.nestedJoins %>
+                <% } %>
             },
         <% } %>
      }
