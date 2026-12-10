@@ -1,4 +1,7 @@
-import { expect, describe, test, beforeAll } from "@jest/globals";
+import { expect, describe, test, beforeAll, afterEach, jest } from "@jest/globals";
+import * as os from "os";
+import * as path from "path";
+import * as ts from "typescript";
 import { parseRelationships } from "../../../src/lib/utils/relationships";
 import { joinColumnErrors } from "../../../src/lib/utils/relationships/parse";
 import { schemaDdl } from "../../../src/lib/ddl";
@@ -1270,5 +1273,64 @@ describe("a composite primary key", () => {
     expect(controller).toContain("Get one RateLimit by id.");
     expect(controller).not.toContain("oneRowRoute");
     expect(controller.replace(/\s+/g, " ")).toContain("params: { id: { field: 'bucket', type: 'string', primary: true, }, },");
+  });
+});
+
+
+const lines = (content: string) => content.split("\n").map((l) => l.trim());
+const parseErrors = (content: string) =>
+  (ts.createSourceFile("c.ts", content, ts.ScriptTarget.Latest, true) as unknown as { parseDiagnostics: unknown[] }).parseDiagnostics;
+
+describe("nested joins built in memory (cli#158)", () => {
+  const user: Entity = { name: "User", fields: [{ name: "email", type: "text" }] };
+  const post: Entity = { name: "Post", fields: [{ name: "title", type: "text" }] };
+  const comment: Entity = { name: "Comment", fields: [{ name: "body", type: "text" }] };
+  const like: Entity = { name: "Like", fields: [{ name: "count", type: "integer" }] };
+  const tag: Entity = { name: "Tag", fields: [{ name: "label", type: "text" }] };
+  const allEntities = [user, post, comment, like, tag];
+  const relationshipMap = parseRelationships([
+    { from: "User", to: "Post", type: "OneToMany" },
+    { from: "Post", to: "Comment", type: "OneToMany" },
+    { from: "Post", to: "Like", type: "OneToMany" },
+  ]);
+  const controllerOf = async (entity: Entity) => {
+    const files = await new TypeScriptGenerator(createConfig(allEntities, relationshipMap)).generateController({
+      entity,
+      relationships: relationshipMap[entity.name] || [],
+      relationshipMap,
+      allEntities,
+      apiType: "rest",
+    } as never);
+    return files.find((f) => f.path.endsWith(".controller.ts"))!.content;
+  };
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test("[158.1] A controller lists every nested join of a two-level relationship", async () => {
+    const controller = await controllerOf(user);
+    expect(lines(controller)).toContain('"posts.comments": { eager: false },');
+    expect(lines(controller)).toContain('"posts.likes": { eager: false },');
+    expect(controller).not.toContain("includeFile");
+    expect(parseErrors(controller)).toEqual([]);
+  });
+
+  test("[158.3] Generation succeeds when the temp directory does not exist", async () => {
+    jest.spyOn(jest.requireActual<typeof os>("os"), "tmpdir").mockReturnValue(path.join(os.tmpdir(), `apso-missing-${Date.now()}`, "nope"));
+    const controller = await controllerOf(user);
+    expect(lines(controller)).toContain('"posts.comments": { eager: false },');
+  });
+
+  test("[158.4] Two renders of the same entity at once both succeed", async () => {
+    const both = await Promise.all([controllerOf(user), controllerOf(user)]);
+    for (const controller of both) expect(lines(controller)).toContain('"posts.comments": { eager: false },');
+  });
+
+  test("[158.5] An entity with no relationships gets no nested join lines", async () => {
+    const controller = await controllerOf(tag);
+    expect(lines(controller).filter((l) => l.endsWith(": { eager: false },"))).toEqual([]);
+    expect(controller).not.toContain("undefined");
+    expect(parseErrors(controller)).toEqual([]);
   });
 });

@@ -830,25 +830,6 @@ export function getNestedRelationships(
   ];
 }
 
-// Streaming function
-export async function streamNestedRelationships(
-  entityName: string,
-  relationshipMap: RelationshipMap,
-  writable: NodeJS.WritableStream,
-  maxDepth?: number
-): Promise<number> {
-  let count = 0;
-  for (const joinPath of generateNestedRelationships(
-    entityName,
-    relationshipMap,
-    maxDepth
-  )) {
-    writable.write(`"${joinPath}": { eager: false },\n`);
-    count++;
-  }
-  return count;
-}
-
 export const getRelationshipsForImport = (
   entityName: string,
   relationships?: Relationship[]
