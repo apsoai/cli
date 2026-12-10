@@ -10,6 +10,7 @@
  * not pull the driver until an actual connection is made.
  */
 
+import { parse } from "pg-connection-string";
 import {
   IntrospectedColumn,
   IntrospectedEnum,
@@ -52,14 +53,20 @@ const CONFDELTYPE_TO_ACTION: Record<string, OnDeleteAction> = {
   d: "SET DEFAULT",
 };
 
-/** Hosts that mean "this machine": loopback, or empty for the default Unix socket. */
-const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", ""]);
+/** "This machine": localhost, any 127.x loopback address, ::1 or a Unix socket path. */
+const isLocalHost = (host: string): boolean =>
+  host === "localhost" ||
+  host === "::1" ||
+  /^127\./.test(host) ||
+  host.startsWith("/");
 
 /**
  * The `ssl` option for a pg client. An `sslmode` or `ssl` in the connection
- * string decides (pg parses it and it overrides this option), so this returns
- * undefined then. Otherwise SSL is off for a loopback or Unix-socket host and
- * on (without certificate checks, as Supabase needs) for every other host.
+ * string, or PGSSLMODE in the environment, decides (pg reads them), so this
+ * returns undefined then. Otherwise SSL is off when the host pg connects to
+ * (parsed with pg's own parser, then PGHOST, then localhost) is loopback or a
+ * Unix socket, and on (without certificate checks, as Supabase needs) for
+ * every other host.
  *
  * @param {string} connectionString - The Postgres connection string.
  * @returns {false | object | undefined} The value for pg's `ssl` option.
@@ -67,19 +74,25 @@ const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", ""]);
 export function sslOption(
   connectionString: string
 ): false | { rejectUnauthorized: false } | undefined {
-  let url: URL;
+  let parsed: ReturnType<typeof parse>;
   try {
-    url = new URL(connectionString);
+    parsed = parse(connectionString);
   } catch {
     return { rejectUnauthorized: false };
   }
-  const query = url.searchParams;
-  if (query.has("sslmode") || query.has("ssl")) return undefined;
-  // pg connects to the host query parameter when there is one.
-  const host = query.get("host") ?? url.hostname.replace(/^\[|]$/g, "");
-  return LOCAL_HOSTS.has(host) || host.startsWith("/")
-    ? false
-    : { rejectUnauthorized: false };
+  if (
+    parsed.ssl !== undefined ||
+    (parsed as Record<string, unknown>).sslmode !== undefined ||
+    process.env.PGSSLMODE
+  ) {
+    return undefined;
+  }
+  // The same fallbacks pg's ConnectionParameters applies to an empty host.
+  const host = (parsed.host || process.env.PGHOST || "localhost").replace(
+    /^\[|]$/g,
+    ""
+  );
+  return isLocalHost(host) ? false : { rejectUnauthorized: false };
 }
 
 /**

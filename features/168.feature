@@ -22,6 +22,7 @@ Feature: Import connects to Postgres without forcing SSL
       | postgresql://postgres:postgres@[::1]:5432/postgres              |
       | postgresql:///postgres                                          |
       | postgresql:///postgres?host=/var/run/postgresql                 |
+      | postgresql://postgres:postgres@127.0.0.2:5432/postgres          |
 
   @api @critical @security
   Scenario: [168.3] Keep SSL for a remote host with no sslmode
@@ -83,6 +84,28 @@ Feature: Import connects to Postgres without forcing SSL
   @api @regression @edge-case
   Scenario: [168.11] A malformed connection string does not crash the SSL choice
     Given the connection string "not a url :s3cr3t@"
+    And the server answers "The server does not support SSL connections"
     When apso import supabase introspects the database
     Then the error says "Failed to introspect database"
+    And the error says "?sslmode=disable"
     And the error does not contain "s3cr3t"
+
+  @api @critical @security
+  Scenario Outline: [168.12] The host pg connects to decides whether SSL is off
+    Given the connection string "<connection>"
+    And the environment sets PGHOST to "<pghost>"
+    When apso import supabase opens its pg client
+    Then the pg client's ssl setting is an object with rejectUnauthorized false
+
+    Examples:
+      | connection                                                                  | pghost            |
+      | postgresql://postgres:s3cr3t@db.internal/postgres?host=                     |                   |
+      | postgresql://u:s3cr3t@localhost/db?host=localhost&host=db.remote.example    |                   |
+      | postgresql:///postgres                                                      | db.remote.example |
+
+  @api @critical @security
+  Scenario: [168.13] PGSSLMODE in the environment wins over the local default
+    Given the connection string "postgresql://postgres:postgres@localhost:5432/postgres"
+    And the environment sets PGSSLMODE to "require"
+    When apso import supabase opens its pg client
+    Then the pg client's ssl setting is not false

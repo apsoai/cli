@@ -56,6 +56,7 @@ describe("PgIntrospector SSL choice", () => {
     "postgresql://postgres:postgres@[::1]:5432/postgres",
     "postgresql:///postgres",
     "postgresql:///postgres?host=/var/run/postgresql",
+    "postgresql://postgres:postgres@127.0.0.2:5432/postgres",
   ])("[168.2] treats %s as local", async (connection) => {
     const { ssl } = await introspectWith(connection);
     expect(ssl).toBe(false);
@@ -114,8 +115,41 @@ describe("PgIntrospector SSL choice", () => {
     expect(ssl).not.toBe(false);
   });
 
+  test.each([
+    ["an empty host parameter", "postgresql://postgres:s3cr3t@db.internal/postgres?host=", {}],
+    [
+      "a repeated host parameter",
+      "postgresql://u:s3cr3t@localhost/db?host=localhost&host=db.remote.example",
+      {},
+    ],
+    ["PGHOST for an empty host", "postgresql:///postgres", { PGHOST: "db.remote.example" }],
+  ])("[168.12] the host pg connects to decides: %s", async (_name, connection, env) => {
+    const saved = { ...process.env };
+    Object.assign(process.env, env);
+    try {
+      const { ssl } = await introspectWith(connection);
+      expect(ssl).toEqual({ rejectUnauthorized: false });
+    } finally {
+      process.env = saved;
+    }
+  });
+
+  test("[168.13] PGSSLMODE in the environment wins over the local default", async () => {
+    const saved = { ...process.env };
+    process.env.PGSSLMODE = "require";
+    try {
+      const { ssl } = await introspectWith(
+        "postgresql://postgres:postgres@localhost:5432/postgres"
+      );
+      expect(ssl).not.toBe(false);
+    } finally {
+      process.env = saved;
+    }
+  });
+
   test("[168.11] a malformed connection string does not crash the SSL choice", async () => {
-    serverAnswers("getaddrinfo ENOTFOUND base");
+    // The SSL hint is the error path that reads the connection string.
+    serverAnswers("The server does not support SSL connections");
     const error = await new PgIntrospector("not a url :s3cr3t@")
       .introspect("public")
       .then(
@@ -123,6 +157,7 @@ describe("PgIntrospector SSL choice", () => {
         (error_: Error) => error_.message
       );
     expect(error).toContain("Failed to introspect database");
+    expect(error).toContain("?sslmode=disable");
     expect(error).not.toContain("s3cr3t");
     expect(configs).toHaveLength(1);
   });
