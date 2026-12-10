@@ -2,16 +2,20 @@
  * Database Import — pg-backed data access for the copy executor.
  *
  * Thin wrappers around `pg` implementing the SourceReader / TargetWriter
- * interfaces from copy-data.ts. `pg` is imported lazily and SSL is enabled by
- * default (Supabase requires it). Integration-level: covered by manual/E2E
+ * interfaces from copy-data.ts. `pg` is imported lazily; SSL is off for local
+ * hosts and on for remote ones (see sslOption in introspect.ts). Integration-level: covered by manual/E2E
  * runs, while the copy logic itself is unit-tested with fakes.
  */
 
 import { SourceReader, TargetWriter } from "./copy-data";
+import { redactConnectionString, sslOption, withSslHint } from "./introspect";
 
 interface PgClient {
   connect(): Promise<void>;
-  query(sql: string, params?: unknown[]): Promise<{ rows: any[]; rowCount: number }>;
+  query(
+    sql: string,
+    params?: unknown[]
+  ): Promise<{ rows: any[]; rowCount: number }>;
   end(): Promise<void>;
 }
 
@@ -20,9 +24,16 @@ async function createClient(connectionString: string): Promise<PgClient> {
   const Client = (pg as any).Client ?? (pg as any).default?.Client;
   const client = new Client({
     connectionString,
-    ssl: { rejectUnauthorized: false },
+    ssl: sslOption(connectionString),
   });
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      redactConnectionString(withSslHint(message, connectionString))
+    );
+  }
   return client as PgClient;
 }
 
@@ -120,7 +131,10 @@ export class PgTargetWriter implements TargetWriter {
     await this.client.query(
       `SELECT setval(
          pg_get_serial_sequence($1, $2),
-         (SELECT COALESCE(MAX("${column}"), 0) FROM ${qualified(this.schema, table)}),
+         (SELECT COALESCE(MAX("${column}"), 0) FROM ${qualified(
+        this.schema,
+        table
+      )}),
          true
        )`,
       [`${this.schema}.${table}`, column]
