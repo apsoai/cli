@@ -1,4 +1,5 @@
 # Apso CLI
+[![Apso MCP server](https://mcprush.com/badge/apso-mcp/card.svg)](https://mcprush.com/to/apso-mcp?ref=badge)
 
 Define a schema. Get a production API. Keep the code.
 
