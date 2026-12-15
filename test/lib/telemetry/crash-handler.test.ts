@@ -4,127 +4,128 @@ import * as path from "path";
 
 /**
  * Test the global error handlers that capture crashes.
- * These tests spawn child processes to verify:
- * - Non-zero exit codes
- * - Error output to stderr
- * - No hanging (timeout ensures termination)
+ * Each test spawns a child that loads src/lib/telemetry/telemetry.ts through
+ * ts-node, so the suite runs without a prior build. Each child writes a
+ * __READY__ sentinel after initTelemetry() so a load failure cannot pass as
+ * a crash exit.
  */
-describe("global error handlers", () => {
-  const timeout = 5000; // 5s max for crash handling
+const repoRoot = path.resolve(__dirname, "../../..");
+const telemetryPath = path.join(repoRoot, "src/lib/telemetry/telemetry.ts");
+const READY = "__READY__";
+const READY_LINE = `require("fs").writeSync(1, "${READY}\\n");`;
+const spawnTimeout = 15_000; // cold ts-node startup under a parallel jest run
+const testTimeout = 20_000;
 
-  test("uncaughtException exits non-zero and prints to stderr", (done) => {
-    const script = `
-      require('${path.join(__dirname, "../../../dist/lib/telemetry/telemetry.js")}').initTelemetry();
+interface ChildResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  readyAt?: number;
+  closedAt: number;
+}
+
+function runChild(script: string, timeoutMs = spawnTimeout): Promise<ChildResult> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      process.execPath,
+      ["-r", require.resolve("ts-node/register/transpile-only"), "-e", script],
+      { cwd: repoRoot, timeout: timeoutMs, env: { ...process.env, APSO_TELEMETRY: "0" } },
+    );
+    let stdout = "";
+    let stderr = "";
+    let readyAt: number | undefined;
+    child.stdout.on("data", (data) => {
+      stdout += data.toString();
+      if (readyAt === undefined && stdout.includes(READY)) readyAt = Date.now();
+    });
+    child.stderr.on("data", (data) => {
+      stderr += data.toString();
+    });
+    child.on("close", (code, signal) => {
+      resolve({ code, signal, stdout, stderr, readyAt, closedAt: Date.now() });
+    });
+  });
+}
+
+function expectCrashExit(result: ChildResult): void {
+  expect(result.stdout).toContain(READY);
+  expect(result.signal).toBeNull();
+  expect(result.code).not.toBe(0);
+}
+
+describe("global error handlers", () => {
+  test("[278.1] uncaughtException exits non-zero and prints to stderr", async () => {
+    const result = await runChild(`
+      require(${JSON.stringify(telemetryPath)}).initTelemetry();
+      ${READY_LINE}
       setTimeout(() => {
         throw new Error('Test uncaught exception');
       }, 100);
-    `;
+    `);
+    expectCrashExit(result);
+    expect(result.stderr).toContain("Test uncaught exception");
+  }, testTimeout);
 
-    const child = spawn(process.execPath, ["-e", script], {
-      timeout,
-      env: { ...process.env, APSO_TELEMETRY: "0" }, // Disable actual telemetry
-    });
-
-    let stderr = "";
-    child.stderr.on("data", (data) => {
-      stderr += data.toString();
-    });
-
-    child.on("close", (code) => {
-      expect(code).not.toBe(0);
-      expect(stderr).toContain("Test uncaught exception");
-      done();
-    });
-  }, timeout + 1000);
-
-  test("unhandledRejection exits non-zero and prints to stderr", (done) => {
-    const script = `
-      require('${path.join(__dirname, "../../../dist/lib/telemetry/telemetry.js")}').initTelemetry();
+  test("[278.2] unhandledRejection exits non-zero and prints to stderr", async () => {
+    const result = await runChild(`
+      require(${JSON.stringify(telemetryPath)}).initTelemetry();
+      ${READY_LINE}
       setTimeout(() => {
         Promise.reject(new Error('Test unhandled rejection'));
       }, 100);
-    `;
+    `);
+    expectCrashExit(result);
+    expect(result.stderr).toContain("Test unhandled rejection");
+  }, testTimeout);
 
-    const child = spawn(process.execPath, ["-e", script], {
-      timeout,
-      env: { ...process.env, APSO_TELEMETRY: "0" },
-    });
+  test("[278.3] a child that fails to load telemetry never prints the ready sentinel", async () => {
+    const missing = path.join(repoRoot, "src/lib/telemetry/missing.ts");
+    const result = await runChild(`
+      require(${JSON.stringify(missing)}).initTelemetry();
+      ${READY_LINE}
+    `);
+    expect(result.code).not.toBe(0);
+    expect(result.stdout).not.toContain(READY);
+  }, testTimeout);
 
-    let stderr = "";
-    child.stderr.on("data", (data) => {
-      stderr += data.toString();
-    });
-
-    child.on("close", (code) => {
-      expect(code).not.toBe(0);
-      expect(stderr).toContain("Test unhandled rejection");
-      done();
-    });
-  }, timeout + 1000);
-
-  test("crash handler does not hang when flush stalls", (done) => {
-    // This test verifies the 2s timeout works - process should exit within 3s
-    const script = `
-      const telemetry = require('${path.join(__dirname, "../../../dist/lib/telemetry/telemetry.js")}');
+  test("[278.4] crash handler does not hang when flush stalls", async () => {
+    // The 2s crash timeout must end the process: measured from __READY__,
+    // not from spawn, because ts-node startup takes over a second.
+    const result = await runChild(`
+      const telemetry = require(${JSON.stringify(telemetryPath)});
       // Mock shutdownTelemetry to stall forever
       telemetry.shutdownTelemetry = () => new Promise(() => {});
       telemetry.initTelemetry();
+      ${READY_LINE}
       setTimeout(() => {
         throw new Error('Test timeout');
       }, 100);
-    `;
+    `);
+    expectCrashExit(result);
+    expect(result.readyAt).toBeDefined();
+    expect(result.closedAt - (result.readyAt as number)).toBeLessThan(3500);
+  }, testTimeout);
 
-    const startTime = Date.now();
-    const child = spawn(process.execPath, ["-e", script], {
-      timeout: 4000,
-      env: { ...process.env, APSO_TELEMETRY: "0" },
-    });
-
-    child.on("close", (code) => {
-      const elapsed = Date.now() - startTime;
-      expect(code).not.toBe(0);
-      expect(elapsed).toBeLessThan(3500); // Should exit within ~2.1s (100ms + 2s timeout + margin)
-      done();
-    });
-  }, 5000);
-
-  test("re-entry guard prevents double handling", (done) => {
-    // Test that if the error handler itself throws (e.g., during telemetry capture),
+  test("[278.5] re-entry guard prevents double handling", async () => {
+    // If the error handler itself throws (e.g., during telemetry capture),
     // the re-entry guard catches it and exits immediately
-    const script = `
-      const telemetry = require('${path.join(__dirname, "../../../dist/lib/telemetry/telemetry.js")}');
-      // Monkey-patch captureException to throw, simulating error during telemetry
-      const original = telemetry.captureException;
+    const result = await runChild(`
+      const telemetry = require(${JSON.stringify(telemetryPath)});
       let callCount = 0;
       telemetry.captureException = function() {
         callCount++;
         if (callCount === 1) {
-          // First call throws, triggering re-entry
           throw new Error('Telemetry error');
         }
       };
       telemetry.initTelemetry();
+      ${READY_LINE}
       setTimeout(() => {
         throw new Error('Initial error');
       }, 100);
-    `;
-
-    const child = spawn(process.execPath, ["-e", script], {
-      timeout,
-      env: { ...process.env, APSO_TELEMETRY: "0" },
-    });
-
-    let stderr = "";
-    child.stderr.on("data", (data) => {
-      stderr += data.toString();
-    });
-
-    child.on("close", (code) => {
-      // Should exit non-zero (1 from re-entry guard or similar)
-      expect(code).not.toBe(0);
-      // Should print something to stderr
-      expect(stderr.length).toBeGreaterThan(0);
-      done();
-    });
-  }, timeout + 1000);
+    `);
+    expectCrashExit(result);
+    expect(result.stderr.length).toBeGreaterThan(0);
+  }, testTimeout);
 });
