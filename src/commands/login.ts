@@ -2,9 +2,12 @@ import { Flags } from "@oclif/core";
 import * as http from "http";
 import * as crypto from "crypto";
 import { exec } from "child_process";
+import inquirer from "inquirer";
 import BaseCommand from "../lib/base-command";
 import { credentials, globalConfig } from "../lib/config";
 import { authApi, workspacesApi } from "../lib/api/services";
+import { Workspace } from "../lib/api/types";
+import { isInteractive } from "../lib/utils/interactive";
 
 /**
  * Open a URL in the default browser
@@ -97,12 +100,147 @@ function createHtmlResponse(success: boolean, message: string): string {
 </html>`;
 }
 
+export interface SelectWorkspaceOptions {
+  log: (message?: string) => void;
+  error: (message: string) => never;
+  requestedWorkspace?: string;
+  strictRequestedWorkspace?: boolean;
+  openOnboardingInBrowser?: boolean;
+  interactive?: boolean;
+  promptWorkspace?: (workspaces: Workspace[]) => Promise<Workspace>;
+  openUrl?: (url: string) => Promise<void>;
+}
+
+/**
+ * Complete workspace selection after authentication.
+ *
+ * Clears any stale active workspace first so a previous session's workspace
+ * is never silently reused. Interactive sessions prompt when multiple
+ * workspaces exist; non-interactive sessions (agents/CI) print the list and
+ * leave the active workspace unset so the caller must explicitly confirm with
+ * the user and run `apso use <slug>`.
+ */
+export async function selectWorkspaceAfterLogin(
+  options: SelectWorkspaceOptions
+): Promise<{ selected?: Workspace; workspaces: Workspace[] }> {
+  const {
+    log,
+    error,
+    requestedWorkspace,
+    strictRequestedWorkspace = false,
+    openOnboardingInBrowser = false,
+    interactive = isInteractive(),
+    promptWorkspace = async (workspaces: Workspace[]) => {
+      const answer = await inquirer.prompt<{ workspace: Workspace }>([
+        {
+          type: "list",
+          name: "workspace",
+          message: "Select your workspace:",
+          choices: workspaces.map((w) => ({
+            name: `${w.name} (${w.slug})`,
+            value: w,
+          })),
+        },
+      ]);
+      return answer.workspace;
+    },
+    openUrl = openBrowser,
+  } = options;
+
+  globalConfig.clearActiveWorkspace();
+
+  let workspaces: Workspace[];
+  try {
+    workspaces = await workspacesApi.list();
+  } catch {
+    if (strictRequestedWorkspace && requestedWorkspace) {
+      error(
+        `Could not verify workspace "${requestedWorkspace}". Run 'apso use' to select a workspace.`
+      );
+    }
+    log("Could not load workspaces. Run 'apso use' to select your workspace.");
+    return { workspaces: [] };
+  }
+
+  // Brand-new users have no workspace yet. Workspaces are created in the web
+  // app (not the CLI), so guide them there explicitly.
+  if (workspaces.length === 0) {
+    const onboardingUrl = `${globalConfig.read().webUrl}/onboarding/workspace`;
+    log("You don't have a workspace yet.");
+    log("Workspaces are created in the Apso web app:");
+    log(`  ${onboardingUrl}`);
+    if (openOnboardingInBrowser) {
+      log("");
+      log("Opening it in your browser...");
+      await openUrl(onboardingUrl).catch(() => {
+        log("(Could not open the browser — visit the URL above.)");
+      });
+    }
+    log("");
+    log("Once your workspace exists, run 'apso use' to select it.");
+    return { workspaces };
+  }
+
+  let selected: Workspace | undefined;
+
+  if (requestedWorkspace) {
+    selected = workspaces.find(
+      (w) =>
+        w.slug === requestedWorkspace ||
+        w.name === requestedWorkspace ||
+        w.id === requestedWorkspace
+    );
+    if (!selected && strictRequestedWorkspace) {
+      const list = workspaces
+        .map((w) => `  - ${w.name} (${w.slug})`)
+        .join("\n");
+      error(
+        `Workspace not found: ${requestedWorkspace}\nAvailable workspaces:\n${list}\nRun 'apso use <slug>' to select one.`
+      );
+    }
+  }
+
+  if (!selected) {
+    if (workspaces.length === 1) {
+      selected = workspaces[0];
+    } else if (interactive) {
+      selected = await promptWorkspace(workspaces);
+    } else {
+      log("Available workspaces:");
+      for (const w of workspaces) {
+        log(`  - ${w.name} (${w.slug})`);
+      }
+      log("");
+      log("No workspace selected (running non-interactively).");
+      log("Ask the user which workspace to use, then run: apso use <slug>");
+      return { workspaces };
+    }
+  }
+
+  globalConfig.write({
+    activeWorkspaceId: String(selected.id),
+    activeWorkspaceSlug: selected.slug,
+    activeWorkspaceName: selected.name,
+  });
+
+  log(`Active workspace: ${selected.name} (${selected.slug})`);
+  log("");
+  log("Next steps:");
+  log("  apso whoami     - View your account + workspace");
+  log("  apso projects   - List services in your workspace");
+  log("  apso use        - Switch workspaces");
+
+  return { selected, workspaces };
+}
+
 export default class Login extends BaseCommand {
   static description = "Authenticate with the Apso platform";
 
   static examples = [
     "$ apso login",
+    "$ apso login --workspace my-workspace",
     "$ apso login --token <api-token>",
+    "$ apso login --token <api-token> --workspace my-workspace",
   ];
 
   static flags = {
@@ -110,6 +248,10 @@ export default class Login extends BaseCommand {
     token: Flags.string({
       char: "t",
       description: "Use an API token directly (for CI/CD)",
+    }),
+    workspace: Flags.string({
+      char: "w",
+      description: "Workspace slug or name to select after login",
     }),
   };
 
@@ -121,27 +263,47 @@ export default class Login extends BaseCommand {
       const creds = credentials.read();
       if (creds) {
         this.log(`Already logged in as ${creds.user.email}`);
-        this.log("Run 'apso logout' first to switch accounts.");
+        const active = globalConfig.read();
+        if (flags.workspace || !active.activeWorkspaceSlug) {
+          this.log("");
+          await selectWorkspaceAfterLogin({
+            log: (msg) => this.log(msg),
+            error: (msg) => this.error(msg),
+            requestedWorkspace: flags.workspace,
+            strictRequestedWorkspace: Boolean(flags.workspace),
+            openOnboardingInBrowser: false,
+          });
+        } else {
+          const name = active.activeWorkspaceName || active.activeWorkspaceSlug;
+          this.log(`Active workspace: ${name} (${active.activeWorkspaceSlug})`);
+          this.log(
+            "Run 'apso use' to switch workspaces, or 'apso logout' to switch accounts."
+          );
+        }
         return;
       }
     }
 
     // Handle direct token login (for CI/CD)
     if (flags.token) {
-      await this.loginWithToken(flags.token);
+      await this.loginWithToken(flags.token, flags.workspace);
       return;
     }
 
     // Browser-based OAuth flow
-    await this.loginWithBrowser();
+    await this.loginWithBrowser(flags.workspace);
   }
 
   /**
    * Login using a direct API token (for CI/CD)
    */
-  private async loginWithToken(token: string): Promise<void> {
+  private async loginWithToken(
+    token: string,
+    requestedWorkspace?: string
+  ): Promise<void> {
     this.log("Validating token...");
 
+    let profile;
     try {
       // Store the token temporarily to make the API call
       credentials.write({
@@ -158,7 +320,7 @@ export default class Login extends BaseCommand {
       });
 
       // Validate by fetching profile
-      const profile = await authApi.getProfile();
+      profile = await authApi.getProfile();
 
       // Update with real user info
       credentials.write({
@@ -175,18 +337,27 @@ export default class Login extends BaseCommand {
           avatarUrl: profile.avatarUrl,
         },
       });
-
-      this.log(`Logged in as ${profile.email}`);
     } catch {
       credentials.clear();
       this.error("Invalid token. Please check your token and try again.");
     }
+
+    this.log(`Logged in as ${profile.email}`);
+    this.log("");
+
+    await selectWorkspaceAfterLogin({
+      log: (msg) => this.log(msg),
+      error: (msg) => this.error(msg),
+      requestedWorkspace,
+      strictRequestedWorkspace: Boolean(requestedWorkspace),
+      openOnboardingInBrowser: false,
+    });
   }
 
   /**
    * Login using browser-based OAuth flow
    */
-  private async loginWithBrowser(): Promise<void> {
+  private async loginWithBrowser(requestedWorkspace?: string): Promise<void> {
     const config = globalConfig.read();
     const state = generateState();
 
@@ -215,13 +386,18 @@ export default class Login extends BaseCommand {
     };
 
     // Create promise to wait for callback
-    const tokenPromise = new Promise<{ code: string; receivedState: string }>((resolve, reject) => {
+    const tokenPromise = new Promise<{
+      code: string;
+      receivedState: string;
+      callbackWorkspace?: string;
+    }>((resolve, reject) => {
       const server = http.createServer((req, res) => {
         const url = new URL(req.url || "/", `http://localhost:${port}`);
 
         if (url.pathname === "/callback") {
           const code = url.searchParams.get("code");
           const receivedState = url.searchParams.get("state");
+          const callbackWorkspace = url.searchParams.get("workspace") || undefined;
           const error = url.searchParams.get("error");
 
           // Close connection header to ensure browser doesn't keep connection open
@@ -248,7 +424,11 @@ export default class Login extends BaseCommand {
           res.writeHead(200, { "Content-Type": "text/html" });
           res.end(createHtmlResponse(true, "You can close this window and return to the terminal."), () => {
             cleanup();
-            resolve({ code, receivedState: receivedState || "" });
+            resolve({
+              code,
+              receivedState: receivedState || "",
+              callbackWorkspace,
+            });
           });
         } else {
           res.writeHead(404);
@@ -287,7 +467,7 @@ export default class Login extends BaseCommand {
     this.log("Waiting for authorization...");
 
     try {
-      const { code, receivedState } = await tokenPromise;
+      const { code, receivedState, callbackWorkspace } = await tokenPromise;
 
       // Verify state to prevent CSRF
       if (receivedState !== state) {
@@ -340,29 +520,13 @@ export default class Login extends BaseCommand {
       this.log(`Successfully logged in as ${tokenResponse.user.email}`);
       this.log("");
 
-      // Brand-new users have no workspace yet. Workspaces are created in the web
-      // app (not the CLI), so guide them there explicitly and offer to open it —
-      // otherwise a first-timer hits a bare "No workspaces found" later with no
-      // idea what to do.
-      const workspaces = await workspacesApi.list().catch(() => []);
-      if (workspaces.length === 0) {
-        const onboardingUrl = `${globalConfig.read().webUrl}/onboarding/workspace`;
-        this.log("You don't have a workspace yet.");
-        this.log("Workspaces are created in the Apso web app:");
-        this.log(`  ${onboardingUrl}`);
-        this.log("");
-        this.log("Opening it in your browser...");
-        await openBrowser(onboardingUrl).catch(() => {
-          this.log("(Could not open the browser — visit the URL above.)");
-        });
-        this.log("");
-        this.log("Once your workspace exists, run 'apso use' to select it.");
-      } else {
-        this.log("Next steps:");
-        this.log("  apso use        - Select your workspace");
-        this.log("  apso whoami     - View your account + workspace");
-        this.log("  apso projects   - List services in a workspace");
-      }
+      await selectWorkspaceAfterLogin({
+        log: (msg) => this.log(msg),
+        error: (msg) => this.error(msg),
+        requestedWorkspace: requestedWorkspace || callbackWorkspace,
+        strictRequestedWorkspace: Boolean(requestedWorkspace),
+        openOnboardingInBrowser: true,
+      });
     } catch (error) {
       if (error instanceof Error) {
         this.error(error.message);
