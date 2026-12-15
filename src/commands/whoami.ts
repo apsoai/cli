@@ -52,7 +52,11 @@ export default class Whoami extends BaseCommand {
         expiresAt: creds.tokens.expiresAt,
       },
       context: {
-        workspace: link?.workspaceSlug || config.defaultWorkspace || undefined,
+        workspace:
+          link?.workspaceSlug ||
+          config.activeWorkspaceSlug ||
+          config.defaultWorkspace ||
+          undefined,
         service: link?.serviceSlug || undefined,
       },
       config: {

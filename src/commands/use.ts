@@ -1,9 +1,10 @@
-import { Args } from "@oclif/core";
+import { Args, Flags } from "@oclif/core";
 import inquirer from "inquirer";
 import BaseCommand from "../lib/base-command";
 import { credentials, globalConfig } from "../lib/config";
 import { workspacesApi, servicesApi } from "../lib/api/services";
 import { Workspace } from "../lib/api/types";
+import { isInteractive, missingFlag } from "../lib/utils/interactive";
 
 /**
  * Select the active workspace for subsequent CLI commands. With no argument it
@@ -13,7 +14,12 @@ import { Workspace } from "../lib/api/types";
 export default class Use extends BaseCommand {
   static description = "Select the active workspace for CLI commands";
 
-  static examples = ["$ apso use", "$ apso use my-workspace"];
+  static examples = [
+    "$ apso use",
+    "$ apso use my-workspace",
+    "$ apso use --list",
+    "$ apso use --list --json",
+  ];
 
   static args = {
     workspace: Args.string({
@@ -22,8 +28,20 @@ export default class Use extends BaseCommand {
     }),
   };
 
+  static flags = {
+    list: Flags.boolean({
+      char: "l",
+      description: "List available workspaces without changing the active workspace",
+      default: false,
+    }),
+    json: Flags.boolean({
+      description: "Output as JSON",
+      default: false,
+    }),
+  };
+
   async run(): Promise<void> {
-    const { args } = await this.parse(Use);
+    const { args, flags } = await this.parse(Use);
 
     if (!credentials.isValid()) {
       this.error("Not logged in. Run 'apso login' first.");
@@ -37,19 +55,54 @@ export default class Use extends BaseCommand {
       );
     }
 
+    if (flags.list) {
+      const activeSlug = globalConfig.read().activeWorkspaceSlug;
+      if (flags.json) {
+        this.log(
+          JSON.stringify(
+            {
+              activeWorkspaceSlug: activeSlug || null,
+              workspaces: workspaces.map((w) => ({
+                id: w.id,
+                slug: w.slug,
+                name: w.name,
+              })),
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+      this.log("");
+      this.log("Available workspaces:");
+      for (const w of workspaces) {
+        const marker = w.slug === activeSlug ? " [active]" : "";
+        this.log(`  - ${w.name} (${w.slug})${marker}`);
+      }
+      this.log("");
+      return;
+    }
+
     let ws: Workspace | undefined;
     if (args.workspace) {
       ws = workspaces.find(
-        (w) => w.slug === args.workspace || w.name === args.workspace
+        (w) =>
+          w.slug === args.workspace ||
+          w.name === args.workspace ||
+          w.id === args.workspace
       );
       if (!ws) {
+        const list = workspaces
+          .map((w) => `  - ${w.name} (${w.slug})`)
+          .join("\n");
         this.error(
-          `Workspace not found: ${args.workspace}\nRun 'apso use' to pick from a list.`
+          `Workspace not found: ${args.workspace}\nAvailable workspaces:\n${list}\nRun 'apso use <slug>' to select one.`
         );
       }
     } else if (workspaces.length === 1) {
       ws = workspaces[0];
-    } else {
+    } else if (isInteractive()) {
       const answer = await inquirer.prompt<{ workspace: Workspace }>([
         {
           type: "list",
@@ -62,6 +115,15 @@ export default class Use extends BaseCommand {
         },
       ]);
       ws = answer.workspace;
+    } else {
+      const list = workspaces
+        .map((w) => `  - ${w.name} (${w.slug})`)
+        .join("\n");
+      this.error(
+        missingFlag(
+          `Multiple workspaces available:\n${list}\nAsk the user which workspace to use, then run 'apso use <slug>'.`
+        )
+      );
     }
 
     globalConfig.write({
@@ -69,6 +131,23 @@ export default class Use extends BaseCommand {
       activeWorkspaceSlug: ws.slug,
       activeWorkspaceName: ws.name,
     });
+
+    if (flags.json) {
+      this.log(
+        JSON.stringify(
+          {
+            activeWorkspace: {
+              id: ws.id,
+              slug: ws.slug,
+              name: ws.name,
+            },
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
 
     this.log("");
     this.log(`  Now using workspace: ${ws.name} (${ws.slug})`);

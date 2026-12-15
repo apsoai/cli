@@ -755,7 +755,7 @@ export default class McpServe extends BaseCommand {
     // ── deploy_api ─────────────────────────────────────────────────
     server.tool(
       "deploy_api",
-      "Deploy the API to production. Handles build, database migration, and infrastructure provisioning on AWS.",
+      "Deploy the API to Apso Cloud. Pushes your code to GitHub, runs database migrations, and deploys your service to Apso Cloud.",
       {
         skip_migrate: z
           .boolean()
@@ -788,7 +788,7 @@ export default class McpServe extends BaseCommand {
           content: [
             {
               type: "text" as const,
-              text: `To deploy, run:\n\n\`\`\`bash\napso ${args.join(" ")}\n\`\`\`\n\nPrerequisites:\n1. Authenticate: \`apso login\`\n2. Link project: \`apso link\`\n3. Test migrations locally: \`apso migrate\`\n\nThe deploy command will:\n1. Validate the schema\n2. Run migration sandbox\n3. Show SQL preview for pending migrations\n4. Build and deploy to AWS (Lambda + RDS + API Gateway)\n\nAfter deployment:\n- \`apso status\` — Check deployment status\n- \`apso logs\` — View build logs\n- \`apso open\` — Open service dashboard`,
+              text: `To deploy, run:\n\n\`\`\`bash\napso ${args.join(" ")}\n\`\`\`\n\nPrerequisites:\n1. Authenticate: \`apso login\`\n2. Select a workspace: \`apso use <workspace-slug>\` (run \`apso use --list\` to list workspaces and confirm with the user)\n3. Link project: \`apso link\`\n4. Test migrations locally: \`apso migrate\`\n\nThe deploy command will:\n1. Validate the schema\n2. Run migration sandbox\n3. Show SQL preview for pending migrations\n4. Push code to GitHub and deploy to Apso Cloud\n\nAfter deployment:\n- \`apso status\` — Check deployment status\n- \`apso logs\` — View build logs\n- \`apso open\` — Open service dashboard`,
             },
           ],
         };

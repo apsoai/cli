@@ -1,6 +1,6 @@
 import { Flags } from "@oclif/core";
 import BaseCommand from "../lib/base-command";
-import { credentials } from "../lib/config";
+import { credentials, globalConfig } from "../lib/config";
 import { authApi } from "../lib/api";
 
 export default class Logout extends BaseCommand {
@@ -34,8 +34,10 @@ export default class Logout extends BaseCommand {
       // we still clear local credentials.
     }
 
-    // Clear local credentials
+    // Clear local credentials and active workspace selection so a subsequent
+    // login never silently reuses the previous account's workspace.
     credentials.clear();
+    globalConfig.clearActiveWorkspace();
 
     this.log(`Logged out from ${email}`);
   }

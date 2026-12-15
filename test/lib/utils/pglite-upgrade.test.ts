@@ -45,16 +45,40 @@ describe("upgradeOrmConfigForPglite", () => {
     expect(read(dir, "src/orm.config.ts")).toBe(custom);
   });
 
-  test("passes the data dir as an option, which typeorm-pglite 0.3.4 needs", () => {
+  test("passes the data dir and uuid_ossp extension as options", () => {
     const dir = project(
       "driver: new PGliteDriver(process.env.PGLITE_DATA_DIR || undefined).driver"
     );
     expect(upgradeOrmConfigForPglite(dir)).toBe(true);
     expect(read(dir, "src/orm.config.ts")).toBe(
-      "driver: new PGliteDriver({ dataDir: process.env.PGLITE_DATA_DIR }).driver"
+      "driver: new PGliteDriver({ dataDir: process.env.PGLITE_DATA_DIR, extensions: { uuid_ossp: require('@electric-sql/pglite/contrib/uuid_ossp').uuid_ossp } }).driver"
     );
+    expect(upgradeOrmConfigForPglite(dir)).toBe(false);
     expect(ORM_CONFIG_V1_PGLITE).toContain(
       "dataDir: process.env.PGLITE_DATA_DIR"
+    );
+    expect(ORM_CONFIG_V1_PGLITE).toContain(
+      "@electric-sql/pglite/contrib/uuid_ossp"
+    );
+  });
+
+  test("adds uuid_ossp extension to existing { dataDir } and bare PGliteDriver() configs", () => {
+    const dirWithObj = project(
+      "driver: new PGliteDriver({ dataDir: process.env.PGLITE_DATA_DIR }).driver"
+    );
+    expect(upgradeOrmConfigForPglite(dirWithObj)).toBe(true);
+    expect(read(dirWithObj, "src/orm.config.ts")).toContain(
+      "@electric-sql/pglite/contrib/uuid_ossp"
+    );
+    expect(upgradeOrmConfigForPglite(dirWithObj)).toBe(false);
+
+    const dirBare = project("driver: new PGliteDriver().driver");
+    expect(upgradeOrmConfigForPglite(dirBare)).toBe(true);
+    expect(read(dirBare, "src/orm.config.ts")).toContain(
+      "dataDir: process.env.PGLITE_DATA_DIR"
+    );
+    expect(read(dirBare, "src/orm.config.ts")).toContain(
+      "@electric-sql/pglite/contrib/uuid_ossp"
     );
   });
 });
