@@ -959,22 +959,17 @@ ${downStatements || "    pass"}
         const update = create.filter((f) => f.name !== "id" || !dto.suppliesId).map((f) => ({ ...f, optional: true }));
         const keyCols = keyColumns(entity, relationships, entities, relationshipMap);
         const ownKey = hasOwnKey(keyCols);
-        const key = keyCols.map((c, i) => ({
-          name: c.name,
-          param: ownKey ? `key_${i}` : "id",
-          type:
-            c.type === "uuid"
-              ? "UUID"
-              : c.type === "bigint"
-              ? ownKey
-                ? "BigInt"
-                : "str"
-              : ownKey
-              ? pyKeyType(c)
-              : "int",
-          // A bigint id is a string of digits, as REST takes it in the path.
-          bigintId: !ownKey && c.type === "bigint",
-        }));
+        const key = keyCols.map((c, i) => {
+          // A bigint id, and a key column that references one (a String on the object type),
+          // is a string of digits, as REST takes it in the path.
+          const asText = c.type === "bigint" && (!ownKey || output.find((f) => f.name === c.name)?.type === "str");
+          return {
+            name: c.name,
+            param: ownKey ? `key_${i}` : "id",
+            type: c.type === "uuid" ? "UUID" : asText ? "str" : c.type === "bigint" ? "BigInt" : ownKey ? pyKeyType(c) : "int",
+            bigintId: asText,
+          };
+        });
         const one = camelCase(entity.name);
         const plural = camelCase(pluralize(entity.name));
         return {

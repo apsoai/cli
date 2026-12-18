@@ -17,6 +17,8 @@ A refusal is a GraphQL error whose extensions.code is UNAUTHENTICATED,
 FORBIDDEN, NOT_FOUND, CONFLICT or BAD_REQUEST, and the field it is on is null.
 Any other error is masked.
 """
+from __future__ import annotations
+
 import asyncio
 import dataclasses
 <% if (it.bigintId) { -%>
@@ -163,7 +165,7 @@ const keyArgs = (e) => e.key.map((k) => e.ownKey
   ? k.param + ': Annotated[' + k.type + ', strawberry.argument(name=' + JSON.stringify(k.name) + ')]'
   : 'id: ' + k.type).join(', ');
 const keyValue = (e) => e.ownKey
-  ? '{' + e.key.map((k) => JSON.stringify(k.name) + ': ' + k.param).join(', ') + '}'
+  ? '{' + e.key.map((k) => JSON.stringify(k.name) + ': ' + (k.bigintId ? 'int(_bigint_id(' + k.param + '))' : k.param)).join(', ') + '}'
   : (e.key[0].bigintId ? '_bigint_id(id)' : 'id');
 const check = (e, op) => e.permissions ? '            await check_operation(auth, db, ' + JSON.stringify(e.route) + ', "' + op + '")\n' : '';
 -%>

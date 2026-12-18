@@ -376,4 +376,81 @@ describe("Python GraphQL API (apsoai/cli#317)", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }, 60_000);
   });
+// Review round 1 (apsoai/cli#317): the findings the fix stage took.
+  describe("review fixes", () => {
+    test("a field named like an imported type keeps its type, because annotations are postponed", async () => {
+      const apsorc = {
+        version: 2,
+        rootFolder: "app",
+        language: "python",
+        apiType: "graphql",
+        entities: [
+          {
+            name: "Holiday",
+            fields: [
+              { name: "date", type: "date", nullable: true },
+              { name: "observed", type: "date" },
+            ],
+          },
+        ],
+        relationships: [],
+      };
+      const files = await indexFiles(apsorc as unknown as ApsorcType);
+      expect(files.get("graphql_api.py")).toMatch(/^from __future__ import annotations$/m);
+
+      if (!hasPythonLibs) return;
+      jest.spyOn(console, "log").mockReturnValue();
+      const dir = pythonProject(apsorc);
+      process.chdir(dir);
+      await Generate.run(["--skip-format"]);
+      writeProject(dir, new Map());
+      const run = spawnSync(PYTHON, ["-c", "from app.autogen.graphql_api import schema; print(schema.as_str())"], { cwd: dir, encoding: "utf8" });
+      expect(run.stderr).toBe("");
+      expect(run.status).toBe(0);
+      expect(run.stdout).toMatch(/type Holiday {[^}]*date: Date\n/);
+      expect(run.stdout).toMatch(/type Holiday {[^}]*observed: Date!\n/);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }, 60_000);
+
+    test("a key column that references a bigserial id is a string argument, checked like a bigint id", async () => {
+      const apsorc = JSON.parse(fs.readFileSync(path.join(__dirname, "../../fixtures/ddl/pygo-keys.apsorc")).toString());
+      const files = await indexFiles(apsorc as ApsorcType);
+      const source = files.get("graphql_api.py")!;
+      // FavoriteType.ledgerId is a String, so the key argument is too.
+      expect(classBody(source, "FavoriteType")).toContain("ledgerId: Optional[str] = None");
+      const byName = resolvers(source);
+      for (const name of ["favorite", "updateFavorite", "deleteFavorite"]) {
+        const signature = byName.get(name)!;
+        expect(signature).toContain('key_0: Annotated[int, strawberry.argument(name="workspaceId")]');
+        expect(signature).toContain('key_1: Annotated[str, strawberry.argument(name="ledgerId")]');
+      }
+      // The service takes the int that REST's Path takes; a value that is not a bigint is BAD_REQUEST.
+      expect(source).toContain('{"workspaceId": key_0, "ledgerId": int(_bigint_id(key_1))}');
+      expect(source).toContain("def _bigint_id(value: str) -> str:");
+    });
+
+    test("the role-check removal of the break-each-rule job applies to the generated permissions.py", async () => {
+      jest.spyOn(console, "log").mockReturnValue();
+      const dir = pythonProject({
+        ...PROJECTS,
+        entities: [...PROJECTS.entities, { name: "Invoice", fields: [{ name: "number", type: "text" }], permissions: { create: ["owner", "admin"] } }],
+        language: "python",
+        apiType: "graphql",
+        auth: JWT_AUTH,
+      });
+      process.chdir(dir);
+      await Generate.run(["--skip-format"]);
+      const script = path.resolve(__dirname, "../../../scripts/access-mutations.mjs");
+      const run = spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", `const m = await import(${JSON.stringify("file://" + script)}); m.mutate(process.argv[1], "python");`, dir],
+        { encoding: "utf8", env: { ...process.env, AUTH_SMOKE_MUTATION: "role-check" } }
+      );
+      expect(run.stderr).toBe("");
+      expect(run.status).toBe(0);
+      const permissions = fs.readFileSync(path.join(dir, "app", "autogen", "permissions.py"), "utf8");
+      expect(permissions).not.toContain("if not await (allowed or _checker(auth, db))(rule):");
+      fs.rmSync(dir, { recursive: true, force: true });
+    }, 60_000);
+  });
 });
