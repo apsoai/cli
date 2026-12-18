@@ -1,4 +1,4 @@
-import { describe, expect, test } from "@jest/globals";
+import { describe, expect, jest, test } from "@jest/globals";
 import * as fs from "fs";
 import * as path from "path";
 import * as ts from "typescript";
@@ -226,11 +226,15 @@ const loadController = (source: string, repo: { findOne: (options: unknown) => P
   const mod = { exports: {} as Record<string, new (service: unknown) => any> };
   // eslint-disable-next-line no-new-func -- runs the transpiled generated controller
   new Function("require", "module", "exports", js)(() => stub, mod, mod.exports);
-  const controller = new (Object.values(mod.exports)[0])({ repo });
+  const spyService = { repo, createOne: jest.fn(() => []) };
+  const controller = new (Object.values(mod.exports)[0])(spyService);
   const created: unknown[] = [];
-  controller.createOneBase = async (_req: unknown, dto: unknown) => created.push(dto);
+  controller.createOneBase = async (_req: unknown, dto: unknown) => {
+    created.push(dto);
+    return spyService.createOne();
+  };
   controller.createManyBase = async (_req: unknown, dto: { bulk: unknown[] }) => created.push(...dto.bulk);
-  return { controller, created };
+  return { controller, created, spyService };
 };
 
 describe("[291.13] a create on an appendOnly entity with a generated uuid key", () => {
@@ -347,4 +351,122 @@ describe("an appendOnly entity in a Go or Python service", () => {
       "AuditEvent.appendOnly is supported for TypeScript services only"
     );
   });
+});
+
+/**
+ * Load the generated guard with package substitutes.
+ * @param {string} source - The generated guard.
+ * @param {unknown} metadata - The entity metadata.
+ * @param {unknown} repo - The repository substitute.
+ * @returns {object} The guard instance.
+ */
+const loadScopeGuard = (source: string, metadata: unknown, repo: unknown) => {
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
+  }).outputText;
+  const stub = new Proxy({}, { get: () => noDecorator });
+  const mod = { exports: {} as Record<string, any> };
+  // eslint-disable-next-line no-new-func -- execute the generated guard
+  new Function("require", "module", "exports", js)(() => stub, mod, mod.exports);
+  return new mod.exports.ScopeGuard({ getAllAndOverride: () => false }, repo, {
+    getMetadata: () => metadata,
+    getRepository: () => repo,
+  });
+};
+
+describe("[291.13] a tenant create passes through ScopeGuard before the controller", () => {
+  const requests = ["uuid", "serial", "bigserial"].flatMap((keyType) =>
+    [false, true].map((bulk) => ({ keyType, bulk }))
+  );
+  test.each(requests)(
+    "[291.13] $keyType key returns 409 for a user create (bulk: $bulk)",
+    async ({ keyType, bulk }) => {
+      const apsorc = withAuditEvent((e) => {
+        e.scopeBy = "workspaceId";
+        e.primaryKeyType = keyType;
+      });
+      const { entities, relationshipMap } = parseApsorcV2(apsorc);
+      const auth = { provider: "jwt", jwt: { issuer: "https://issuer.test" } } as const;
+      const generator = new TypeScriptGenerator({
+        language: "typescript",
+        rootFolder: ".",
+        apiType: "rest",
+        entities,
+        relationshipMap,
+        auth,
+      });
+      const entity = entities.find((e) => e.name === "AuditEvent")!;
+      const [file] = await generator.generateController({
+        entity,
+        relationships: relationshipMap.AuditEvent,
+        allEntities: entities,
+        apiType: "rest",
+        relationshipMap,
+        auth,
+      });
+      const guards = await generator.generateGuards(entities, auth, relationshipMap);
+      const existing = {
+        id: keyType === "uuid" ? "11111111-1111-4111-8111-111111111111" : 1,
+        action: "login",
+        workspaceId: "workspace-a",
+      };
+      const repo = { findOne: jest.fn(async () => ({ ...existing })) };
+      const metadata = { primaryColumns: [{ propertyName: "id", isGenerated: true }], relations: [] };
+      const guard = loadScopeGuard(guards.find((f) => f.path === "guards/scope.guard.ts")!.content, metadata, repo);
+      const body = bulk
+        ? { bulk: [{ action: "new" }, { id: existing.id, action: "logout" }] }
+        : { id: existing.id, action: "logout" };
+      const request = {
+        method: "POST",
+        path: `/AuditEvents${bulk ? "/bulk" : ""}`,
+        body,
+        auth: { workspaceId: "workspace-a", roles: [] },
+      };
+      const context = {
+        getHandler: () => ({}),
+        getClass: () => ({}),
+        switchToHttp: () => ({ getRequest: () => request }),
+      };
+      const { controller, created } = loadController(file.content, repo);
+      const create = async () => {
+        await guard.canActivate(context);
+        return bulk ? controller.createMany({}, body) : controller.create({}, body);
+      };
+      await expect(create()).rejects.toMatchObject({ status: 409 });
+      expect(created).toEqual([]);
+      expect(repo.findOne).toHaveBeenLastCalledWith({ where: { id: existing.id }, withDeleted: true });
+      expect(existing.action).toBe("login");
+    }
+  );
+});
+
+test("[291.13] the generated create spec waits for the service call", async () => {
+  const files = await generateAllFrom("typescript", fixture());
+  const source = files.get("AuditEvent/AuditEvent.controller.spec.ts")!;
+  const ast = ts.createSourceFile("spec.ts", source, ts.ScriptTarget.Latest, true);
+  let callback: ts.Expression | undefined;
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.getText(ast) === "it" &&
+      node.arguments[0]?.getText(ast).includes(" create method")
+    )
+      callback = node.arguments[1];
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  expect(callback).toBeDefined();
+  const js = ts.transpileModule(`const run = ${callback!.getText(ast)};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const { controller, spyService } = loadController(controllerOf(files), { findOne: async () => null });
+  // eslint-disable-next-line no-new-func -- execute the generated test callback
+  await new Function("controller", "spyService", "baseRequest", "AuditEvent", "expect", `${js}; return run();`)(
+    controller,
+    spyService,
+    {},
+    class {},
+    expect
+  );
+  expect(spyService.createOne).toHaveBeenCalledTimes(1);
 });

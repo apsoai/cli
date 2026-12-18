@@ -1336,10 +1336,16 @@ async function appendOnlyCases(ctx: AccessContext, entity: AccessEntity, a: Tena
   // uuid with no default) or the database generates it.
   const body: Row = { ...payloadFor(entity, 73), ...parentsOf(entity, a), id: row.id };
   if (entity.scope) body[entity.scope.field] = row[entity.scope.field];
-  const created = await call("POST", base + entity.route, { headers: key, body });
-  t.expect(`[R0] ${n}: a create that names the key of an existing row answers 409 (appendOnly)`, created, 409);
-  const kept = await call("GET", url, { headers: key });
-  t.assert(`[R0] ${n}: the row is unchanged after a create that names its key (appendOnly)`, same(kept), `${kept.status} ${kept.text.slice(0, 200)}`);
+  for (const [who, headers] of callers) {
+    for (const bulk of [false, true]) {
+      const route = base + entity.route + (bulk ? "/bulk" : "");
+      const created = await call("POST", route, { headers, body: bulk ? { bulk: [body] } : body });
+      const caller = `${bulk ? "bulk POST" : "POST"} with ${who}`;
+      t.expect(`[R0] ${n}: a create that names the key of an existing row answers 409 (${caller}, appendOnly)`, created, 409);
+      const kept = await call("GET", url, { headers: key });
+      t.assert(`[R0] ${n}: the row is unchanged after a create that names its key (${caller}, appendOnly)`, same(kept), `${kept.status} ${kept.text.slice(0, 200)}`);
+    }
+  }
 }
 
 /**

@@ -65,6 +65,8 @@ export interface ScopeConfig {
    * holds: { id: 'id' }, or one entry per column of a composite key.
    */
   key: Record<string, string>;
+  /** Keep generated keys for the appendOnly controller's conflict check. */
+  appendOnly?: boolean;
 }
 
 export interface ScopeField {
@@ -110,6 +112,9 @@ export const ENTITY_SCOPES: Record<string, ScopeConfig> = {
     ],
     bypassRoles: [<%~ entity.bypassRoles.map(role => `'${role}'`).join(', ') %>],
     key: { <%~ entity.keyParams.map((param) => `'${param.name}': '${param.field}'`).join(', ') %> },
+<% if (entity.appendOnly) { %>
+    appendOnly: true,
+<% } %>
   }<%= index < it.scopedEntities.length - 1 ? ',' : '' %>
 <% }) %>
 };
@@ -417,6 +422,7 @@ export class ScopeGuard implements CanActivate {
    * - the body's own id is dropped: the database assigns it on create, and
    *   on update the row is the one the route names. A key the client chooses
    *   is kept on create, and refused when a row already has the whole key.
+   *   For appendOnly creates, the controller checks generated keys before CRUD removes them.
    *   A relation object sent for a key column is read as that column
    * - a to-one relation becomes its foreign key, which is then checked like
    *   any other column
@@ -474,7 +480,8 @@ export class ScopeGuard implements CanActivate {
         for (const column of metadata.primaryColumns) {
           const property = column.propertyName;
           if (column.isGenerated || request.method !== 'POST') {
-            delete item[property];
+            // The appendOnly controller checks generated keys before CRUD removes them.
+            if (request.method !== 'POST' || !scopeConfig.appendOnly) delete item[property];
             continue;
           }
           // A key column that is the tenant column is saved as the caller's tenant.

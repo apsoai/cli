@@ -725,6 +725,7 @@ export class TypeScriptGenerator extends BaseGenerator {
     const scopedEntities = getScopedEntities(entities, relationshipMap).map(
       (scoped) => ({
         ...scoped,
+        appendOnly: isAppendOnly(entities.find((e) => e.name === scoped.name)!),
         // The guard finds the row a route names by the same key the controller uses.
         keyParams: oneRowParams(
           keyFieldsOf(

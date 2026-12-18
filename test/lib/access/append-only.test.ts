@@ -207,8 +207,12 @@ describe("[291.10] the access cases for an appendOnly entity", () => {
 
   test("[291.13] a create that names the key of an existing row answers 409 and leaves the row unchanged", () => {
     const conflict = run.recorded.filter((r) => r.text === CONFLICT);
-    expect(conflict).toEqual([expect.objectContaining({ pass: true, ok: [409] })]);
-    expect(passed(run, /AuditEvent: the row is unchanged after a create that names its key/)).toHaveLength(1);
+    expect(conflict).toHaveLength(4);
+    for (const result of conflict) expect(result).toMatchObject({ pass: true, ok: [409] });
+    for (const method of ["POST", "bulk POST"])
+      for (const who of ["the API key", "a user token"])
+        expect(conflict.filter((r) => r.label.includes(`(${method} with ${who}, appendOnly)`))).toHaveLength(1);
+    expect(passed(run, /AuditEvent: the row is unchanged after a create that names its key/)).toHaveLength(4);
   });
 });
 
@@ -220,8 +224,12 @@ describe("[291.13] the access cases for an appendOnly entity with a generated uu
 
   test("[291.13] a create that names the generated key of an existing row answers 409 and leaves the row unchanged", () => {
     const conflict = run.recorded.filter((r) => r.text === CONFLICT);
-    expect(conflict).toEqual([expect.objectContaining({ pass: true, ok: [409] })]);
-    expect(passed(run, /AuditEvent: a create that names the key of an existing row answers 409/)).toHaveLength(1);
-    expect(passed(run, /AuditEvent: the row is unchanged after a create that names its key/)).toHaveLength(1);
+    expect(conflict).toHaveLength(4);
+    for (const result of conflict) expect(result).toMatchObject({ pass: true, ok: [409] });
+    for (const method of ["POST", "bulk POST"])
+      for (const who of ["the API key", "a user token"])
+        expect(conflict.filter((r) => r.label.includes(`(${method} with ${who}, appendOnly)`))).toHaveLength(1);
+    expect(passed(run, /AuditEvent: a create that names the key of an existing row answers 409/)).toHaveLength(4);
+    expect(passed(run, /AuditEvent: the row is unchanged after a create that names its key/)).toHaveLength(4);
   });
 });
