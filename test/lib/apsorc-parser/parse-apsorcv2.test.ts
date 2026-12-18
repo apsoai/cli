@@ -472,4 +472,47 @@ describe("codegen naming errors (@apso/schema-tools)", () => {
     renamed.entities[0].fields[0].name = "notes_text";
     expect(() => parseApsorcV2(renamed)).not.toThrow();
   });
+
+  const twoEntities = (second: string, table?: string) =>
+    ({
+      version: 2,
+      entities: [
+        { name: "Member", fields: [{ name: "title", type: "text" }] },
+        { name: second, ...(table ? { table } : {}), fields: [{ name: "title", type: "text" }] },
+      ],
+      relationships: [],
+    } as unknown as ApsorcType);
+
+  const namingError = (apsorc: ApsorcType): ApsorcNamingError => {
+    try {
+      parseApsorcV2(apsorc);
+    } catch (error) {
+      return error as ApsorcNamingError;
+    }
+    throw new Error("parseApsorcV2 did not throw");
+  };
+
+  test("[295.2] parseApsorcV2 throws ENTITY_TABLE_COLLISION on Member and member", () => {
+    const error = namingError(twoEntities("member"));
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "ENTITY_TABLE_COLLISION", entity: "member" });
+    expect(error.message).toContain('"Member"');
+    expect(error.message).toContain('"member"');
+    expect(error.message).toMatch(/table "member"/);
+  });
+
+  test("[295.5] Member and TeamMember with table member are reported as a table clash", () => {
+    const error = namingError(twoEntities("TeamMember", "member"));
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "ENTITY_TABLE_COLLISION", entity: "TeamMember" });
+    expect(error.message).toContain('"Member"');
+    expect(error.message).toContain('"TeamMember"');
+    expect(error.message).toMatch(/table "member"/);
+  });
+
+  test("[295.6] Member and member still clash when member sets table member_alt", () => {
+    const error = namingError(twoEntities("member", "member_alt"));
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "ENTITY_TABLE_COLLISION", entity: "member" });
+  });
 });
