@@ -144,6 +144,18 @@ describe("@Scoped guard behaviour", () => {
     await expect(runGuard(guard, { route: "projects", key: { id: "id" } }, request, { project })).rejects.toBeInstanceOf(Forbidden);
   });
 
+  test("[312.14] a key option must map route params onto every key column, once each", async () => {
+    const { scope } = await render(scoped, jwt);
+    const scopedFor: (entity: string, options?: unknown) => unknown = loadGuard(scope).Scoped;
+    expect(() => scopedFor("Project", { key: { projectId: "id" } })).not.toThrow();
+    expect(() => scopedFor("Project")).not.toThrow();
+    const refused = "@Scoped('Project'): the key option must map route params onto the key columns of Project (id)";
+    expect(() => scopedFor("Project", { key: {} })).toThrow(refused);
+    expect(() => scopedFor("Project", { key: { slug: "title" } })).toThrow(refused);
+    expect(() => scopedFor("Project", { key: { projectId: "id", other: "title" } })).toThrow(refused);
+    expect(() => scopedFor("Project", { key: { a: "id", b: "id" } })).toThrow(refused);
+  });
+
   test("[312.18] nested scopes through the same foreign key keep only the parents that pass both", async () => {
     const entities: Entity[] = [
       { name: "Organization", fields: [{ name: "name", type: "text" }] },

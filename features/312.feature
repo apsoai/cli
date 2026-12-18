@@ -111,6 +111,7 @@ Feature: Scope custom TypeScript routes with a @Scoped decorator
     When a member of organization 1 sends GET "/reports/projects/<P1 id>/summary"
     Then the response status is 200
     And the same member gets 403 from GET "/reports/projects/<P2 id>/summary"
+    And @Scoped('Project', { key: {} }) or a key option that maps a column other than id throws when the class is defined
 
   @api @critical @security
   Scenario: [312.15] A decorated custom update or delete is held to the caller's tenant

@@ -168,8 +168,9 @@ export const SCOPED_ENTITY = 'apsoScopedEntity';
  *   into its query; the guard cannot filter a query it does not run.
  * - The route params must name the whole key of the entity, by default the
  *   names its generated routes use (:id). Map other names with
- *   { key: { projectId: 'id' } }. A route with path params that do not name
- *   the whole key is refused with 403.
+ *   { key: { projectId: 'id' } }. A key option that does not map every key
+ *   column exactly once throws when the class is defined. A route with path
+ *   params that do not name the whole key is refused with 403.
  * - A request with the whole key is a request for that row, POST included.
  * - The guard writes the tenant fields into the body, so a DTO validated with
  *   whitelist or forbidNonWhitelisted must allow them.
@@ -190,7 +191,20 @@ export const Scoped = (
       `@Scoped('${entity}'): ${entity} is not a tenant-scoped entity. Tenant-scoped entities: ${scoped.join(', ')}`,
     );
   }
+  const columns = Object.values(ENTITY_SCOPES[route].key);
   const key = options?.key ?? ENTITY_SCOPES[route].key;
+  // The guard checks the row the mapped params name, so the map must name
+  // the whole key, each column once; anything else checks some other row.
+  const mapped = Object.values(key);
+  if (
+    mapped.length !== columns.length ||
+    new Set(mapped).size !== mapped.length ||
+    !columns.every((column) => mapped.includes(column))
+  ) {
+    throw new Error(
+      `@Scoped('${entity}'): the key option must map route params onto the key columns of ${entity} (${columns.join(', ')}), each once`,
+    );
+  }
   return SetMetadata(SCOPED_ENTITY, { route, key } as ScopedRoute);
 };
 
