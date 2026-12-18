@@ -1,5 +1,6 @@
 import { Flags } from "@oclif/core";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import inquirer from "inquirer";
 import {
@@ -12,7 +13,24 @@ import { TargetLanguage, GeneratorConfig } from "../lib/types";
 import BaseCommand from "../lib/base-command";
 import { isInteractive, missingFlag } from "../lib/utils/interactive";
 import { performance } from "perf_hooks";
-import { createFile, removeStaleGeneratedFiles } from "../lib/utils/file-system";
+import {
+  createFile,
+  findStaleGeneratedFiles,
+  listGeneratedDirFiles,
+  removeFileAndEmptyParents,
+  removeStaleGeneratedFiles,
+} from "../lib/utils/file-system";
+import {
+  Drift,
+  LOCK_PATH,
+  checkAgainstLock,
+  checkWithoutLock,
+  formatDriftReport,
+  hashContent,
+  readLock,
+  toProjectPath,
+  writeLock,
+} from "../lib/utils/autogen-lock";
 import { installCoAuthorHook } from "../lib/utils/git-hooks";
 import { tenantClaimWarnings } from "../lib/guards";
 import {
@@ -30,10 +48,17 @@ import {
 import { upgradeOrmConfigForPglite } from "../lib/utils/pglite-upgrade";
 
 export default class Generate extends BaseCommand {
-  static description = "Generate code from .apsorc schema";
+  static description =
+    "Generate code from .apsorc schema.\n\n" +
+    "The command records the hash of each generated file in .apso/autogen.lock. " +
+    "If a file in autogen/ was changed, added or deleted by hand since then, the command stops and writes nothing. " +
+    "Use --force to discard those changes. On a project with no lock, use --adopt to write the generated code and create the lock.";
+
   static examples = [
     `$ apso generate`,
     `$ apso generate --skip-format`,
+    `$ apso generate --force`,
+    `$ apso generate --adopt`,
     `$ apso generate --language typescript`,
     `$ apso generate --language python`,
     `$ apso generate --language go`,
@@ -43,6 +68,16 @@ export default class Generate extends BaseCommand {
     help: Flags.help({ char: "h" }),
     "skip-format": Flags.boolean({
       description: "Skip Biome formatting after generation (TypeScript only)",
+      default: false,
+    }),
+    force: Flags.boolean({
+      description:
+        "Write the generated code even when files in autogen/ were changed by hand or .apso/autogen.lock is not valid; lists each discarded change",
+      default: false,
+    }),
+    adopt: Flags.boolean({
+      description:
+        "On a project with no .apso/autogen.lock, write the generated code over files that differ and create the lock",
       default: false,
     }),
     language: Flags.string({
@@ -57,6 +92,7 @@ export default class Generate extends BaseCommand {
   async run(): Promise<void> {
     const { flags } = await this.parse(Generate);
     const skipFormat = flags["skip-format"];
+    const { force, adopt } = flags;
 
     const totalBuildStart = performance.now();
     const { rootFolder, entities, relationshipMap, apiType, auth, emitEvents, http, coAuthor, query, guards, language: configLanguage } = parseApsorc();
@@ -121,14 +157,11 @@ export default class Generate extends BaseCommand {
 
     let generatedFileCount = 0;
 
-    // Every path this run writes. After generation, anything else under
-    // autogen/ that carries the Apso header belongs to an entity that was
-    // removed or renamed in .apsorc and gets deleted (apsoai/cli#157).
-    const generatedPaths = new Set<string>();
-    const writeGenerated = (filePath: string, content: string) => {
-      const fullPath = path.join(autogenPath, filePath);
-      generatedPaths.add(fullPath);
-      return createFile(fullPath, content);
+    // Every path this run writes and its content. Nothing is written to the
+    // project until the drift check below passes (apsoai/cli#306).
+    const generated = new Map<string, string>();
+    const writeGenerated = (filePath: string, content: string): void => {
+      generated.set(path.join(autogenPath, filePath), content);
     };
 
     const generatorConfig: GeneratorConfig = {
@@ -156,16 +189,14 @@ export default class Generate extends BaseCommand {
     // Generate enums
     const enumFiles = await generator.generateEnums(entities, lowerCaseApiType);
     for (const file of enumFiles) {
-      // eslint-disable-next-line no-await-in-loop
-      await writeGenerated(file.path, file.content);
+      writeGenerated(file.path, file.content);
     }
     generatedFileCount += enumFiles.length;
 
     // Generate shared query utilities
     const queryUtilFiles = await generator.generateQueryUtils(entities, lowerCaseApiType);
     for (const file of queryUtilFiles) {
-      // eslint-disable-next-line no-await-in-loop
-      await writeGenerated(file.path, file.content);
+      writeGenerated(file.path, file.content);
     }
     generatedFileCount += queryUtilFiles.length;
 
@@ -255,11 +286,9 @@ export default class Generate extends BaseCommand {
       // eslint-disable-next-line no-await-in-loop
       const allFiles = await Promise.all(generationTasks);
 
-      // eslint-disable-next-line no-await-in-loop
       for (const files of allFiles) {
         for (const file of files) {
-          // eslint-disable-next-line no-await-in-loop
-          await writeGenerated(file.path, file.content);
+          writeGenerated(file.path, file.content);
           generatedFileCount += 1;
         }
       }
@@ -273,8 +302,7 @@ export default class Generate extends BaseCommand {
     // Generate guards
     const guardFiles = await generator.generateGuards(entities, auth, relationshipMap);
     for (const file of guardFiles) {
-      // eslint-disable-next-line no-await-in-loop
-      await writeGenerated(file.path, file.content);
+      writeGenerated(file.path, file.content);
     }
     generatedFileCount += guardFiles.length;
 
@@ -285,63 +313,114 @@ export default class Generate extends BaseCommand {
       { emitEvents }
     );
     for (const file of domainEventFiles) {
-      // eslint-disable-next-line no-await-in-loop
-      await writeGenerated(file.path, file.content);
+      writeGenerated(file.path, file.content);
     }
 
     // Generate index module
     const indexFiles = await generator.generateIndexModule(entities, lowerCaseApiType, { emitEvents, http, auth, guards });
     for (const file of indexFiles) {
-      // eslint-disable-next-line no-await-in-loop
-      await writeGenerated(file.path, file.content);
+      writeGenerated(file.path, file.content);
     }
     generatedFileCount += indexFiles.length;
 
-    // Skip cleanup when nothing was generated: an empty or missing .apsorc
-    // would otherwise wipe every generated file.
-    if (entities.length > 0) {
-      for (const removed of removeStaleGeneratedFiles(autogenPath, generatedPaths)) {
-        console.log(`[apso] Removed stale ${path.relative(process.cwd(), removed)}`);
-      }
-    }
-
-    // Format generated files (TypeScript only) with Biome — bundled with the
-    // CLI and invoked directly, so it's a fast native pass (~ms) with no npx
-    // download and no dependence on the project having a formatter installed.
-    // Scoped to the autogen directory so we never touch hand-written code
-    // elsewhere in the project tree.
-    if (language === "typescript" && !skipFormat && generatedFileCount > 0) {
-      const formatStart = performance.now();
-      console.log("[apso] Formatting generated files...");
-      try {
-        const biomeBin = require.resolve("@biomejs/biome/bin/biome");
-        // Use the CLI's bundled Biome config: 2-space style (Biome defaults to
-        // tabs) and, critically, unsafeParameterDecoratorsEnabled so Biome can
-        // parse NestJS parameter decorators (@Body(), @ParsedRequest(), ...);
-        // without it Biome aborts with parse errors on the generated controllers.
-        const biomeConfigDir = path.join(__dirname, "..", "lib", "biome");
-        await this.runCommand(
-          "node",
-          [
-            biomeBin,
-            "format",
-            "--write",
-            `--config-path=${biomeConfigDir}`,
-            autogenPath,
-          ],
-          true
-        );
-        const formatTime = performance.now() - formatStart;
-        console.log(`[apso] Finished formatting in ${formatTime.toFixed(2)} ms`);
-      } catch (error: unknown) {
-        // Formatting is best-effort — never fail generation over it.
-        const msg = error instanceof Error ? error.message : String(error);
-        console.warn(`[apso] Skipped formatting (${msg})`);
-      }
-    } else if (skipFormat) {
+    const projectDir = process.cwd();
+    const finalContent = await this.formatGenerated(
+      generated,
+      autogenPath,
+      language === "typescript" && !skipFormat && generatedFileCount > 0
+    );
+    if (skipFormat) {
       console.log("[apso] Skipping formatting (--skip-format flag set)");
     } else if (generatedFileCount === 0) {
       console.log("[apso] Skipping formatting (no files were generated)");
+    }
+
+    // Drift check (apsoai/cli#306): stop before any write in the project when
+    // a file in autogen/ was changed, added or deleted by hand.
+    const toRel = (absolutePath: string) => toProjectPath(projectDir, absolutePath);
+    const autogenRel = toRel(autogenPath);
+    const extensionsDir = toRel(path.join(rootPath, "extensions")) + "/";
+    const generatedRel = new Map<string, string>();
+    for (const [absolutePath, content] of finalContent) generatedRel.set(toRel(absolutePath), content);
+    const onDisk = listGeneratedDirFiles(autogenPath).map((file) => toRel(file));
+
+    const lockRead = readLock(projectDir, autogenRel);
+    if (lockRead.status === "invalid" && !force) {
+      this.logToStderr(
+        `[apso] apso generate stopped. ${LOCK_PATH} is not a valid lock file (for example, it has a merge conflict). Nothing was written.\n` +
+          `[apso] Restore it from git, or run apso generate --force to compare nothing and write a new lock.`
+      );
+      this.error(`${LOCK_PATH} is not a valid lock file. Restore it, or run apso generate --force to replace it.`);
+    }
+    const lock = lockRead.status === "ok" ? lockRead.lock : undefined;
+
+    let discarded: Drift[] = [];
+    let deleteFiles: string[] = [];
+    let staleFiles: string[] = [];
+    if (lock) {
+      const { drift, obsolete } = checkAgainstLock(projectDir, lock, generatedRel, onDisk);
+      if (drift.length > 0 && !force) {
+        this.stopOnDrift(drift, { hasLock: true, extensionsDir, adoptIgnored: adopt });
+      }
+      discarded = drift.filter((item) => item.state === "changed" || item.state === "obsolete");
+      // An empty schema removes no obsolete file, as before the lock.
+      deleteFiles = [
+        ...(entities.length > 0 ? obsolete : []),
+        ...drift.filter((item) => item.state === "added").map((item) => item.path),
+      ];
+    } else {
+      // Skip cleanup when nothing was generated: an empty or missing .apsorc
+      // would otherwise wipe every generated file.
+      staleFiles =
+        entities.length > 0
+          ? findStaleGeneratedFiles(autogenPath, new Set(finalContent.keys())).map((file) =>
+              toRel(file)
+            )
+          : [];
+      const drift = checkWithoutLock(projectDir, generatedRel, staleFiles);
+      if (drift.length > 0 && !force && !adopt) {
+        this.stopOnDrift(drift, { hasLock: false, extensionsDir });
+      }
+      discarded = drift.filter((item) => item.state === "changed");
+    }
+
+    for (const [absolutePath, content] of finalContent) {
+      // eslint-disable-next-line no-await-in-loop
+      await createFile(absolutePath, content);
+    }
+
+    const deleted: string[] = [];
+    if (lock) {
+      for (const file of new Set(deleteFiles)) {
+        removeFileAndEmptyParents(path.join(projectDir, file), autogenPath);
+        deleted.push(file);
+      }
+    } else if (entities.length > 0) {
+      // Files under autogen/ with the Apso header that this run did not write
+      // belong to an entity removed or renamed in .apsorc (apsoai/cli#157).
+      for (const removed of removeStaleGeneratedFiles(autogenPath, new Set(finalContent.keys()))) {
+        deleted.push(toRel(removed));
+      }
+    }
+
+    for (const item of discarded) this.logToStderr(`[apso] Discarded hand edit: ${item.path}`);
+    for (const file of deleted) {
+      if (discarded.some((item) => item.path === file)) continue;
+      console.log(`[apso] Removed ${lock && !lock.files[file] ? "added file" : "stale"} ${file}`);
+    }
+
+    // An empty schema writes no lock, as it removes no file.
+    if (entities.length > 0) {
+      const files: Record<string, string> = {};
+      for (const [file, content] of generatedRel) files[file] = hashContent(content);
+      const afterWrite = listGeneratedDirFiles(autogenPath).map((file) => toRel(file));
+      const present = new Set(afterWrite);
+      // The first lock records the other files under autogen/ (template
+      // seeds such as .gitkeep); a later lock adds no new seed.
+      const seeds = lock
+        ? lock.seeds.filter((file) => present.has(file) && !files[file])
+        : afterWrite.filter((file) => !files[file]);
+      writeLock(projectDir, { cliVersion: this.config.version, files, seeds });
     }
 
     // Generated TS code imports @apso/crud*. Projects from the v1 template
@@ -486,5 +565,70 @@ export default class Generate extends BaseCommand {
     } catch {
       // Never let hook installation fail the generate command.
     }
+  }
+
+  /**
+   * Print the drift report to stderr and fail. The error message has the file
+   * count only: telemetry receives it, so it must hold no path or code.
+   */
+  private stopOnDrift(
+    drift: Drift[],
+    options: { hasLock: boolean; extensionsDir: string; adoptIgnored?: boolean }
+  ): never {
+    this.logToStderr(formatDriftReport(drift, options));
+    const count = drift.length === 1 ? "1 file" : `${drift.length} files`;
+    return this.error(
+      options.hasLock
+        ? `${count} in the generated directory changed by hand since the last generate. Nothing was written; see the list above, or run apso generate --force.`
+        : `${count} in the generated directory differ from the generated code and there is no lock. Nothing was written; see the list above, or run apso generate --adopt.`
+    );
+  }
+
+  /**
+   * Format the generated TypeScript files once with the bundled Biome, in a
+   * temporary directory, and return the final content of every generated
+   * file. The project itself is never formatted. If Biome fails, the
+   * unformatted content is used.
+   */
+  private async formatGenerated(
+    generated: Map<string, string>,
+    autogenPath: string,
+    format: boolean
+  ): Promise<Map<string, string>> {
+    const result = new Map(generated);
+    const tsFiles = [...generated.keys()].filter((file) => file.endsWith(".ts"));
+    if (!format || tsFiles.length === 0) return result;
+    const formatStart = performance.now();
+    console.log("[apso] Formatting generated files...");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-format-"));
+    try {
+      const tempPath = (file: string) => path.join(tempDir, path.relative(autogenPath, file));
+      for (const file of tsFiles) {
+        // eslint-disable-next-line no-await-in-loop
+        await createFile(tempPath(file), generated.get(file) as string);
+      }
+      // Biome is bundled with the CLI and invoked directly, so it's a fast
+      // native pass with no npx download. The bundled config sets the 2-space
+      // style and unsafeParameterDecoratorsEnabled, so Biome can parse NestJS
+      // parameter decorators (@Body(), @ParsedRequest(), ...).
+      const biomeBin = require.resolve("@biomejs/biome/bin/biome");
+      const biomeConfigDir = path.join(__dirname, "..", "lib", "biome");
+      await this.runCommand(
+        "node",
+        [biomeBin, "format", "--write", `--config-path=${biomeConfigDir}`, tempDir],
+        true
+      );
+      for (const file of tsFiles) result.set(file, fs.readFileSync(tempPath(file), "utf8"));
+      const formatTime = performance.now() - formatStart;
+      console.log(`[apso] Finished formatting in ${formatTime.toFixed(2)} ms`);
+    } catch (error: unknown) {
+      // Formatting is best-effort: never fail generation over it.
+      const msg = error instanceof Error ? error.message : JSON.stringify(error);
+      console.warn(`[apso] Skipped formatting (${msg})`);
+      return new Map(generated);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+    return result;
   }
 }

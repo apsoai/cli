@@ -205,14 +205,19 @@ Generate backend code from the `.apsorc` schema file.
 apso generate
 apso generate --language python
 apso generate --skip-format
+apso generate --force
 ```
 
 | Option | Description | Default |
 |--------|-------------|---------|
 | `-l, --language` | Target language (`typescript`, `python`, `go`) | _(from .apsorc or prompted)_ |
 | `--skip-format` | Skip Biome formatting after generation (TypeScript only) | `false` |
+| `--force` | Write the generated code over files in `autogen/` that were changed by hand, or over a lock that is not valid, and list each discarded change | `false` |
+| `--adopt` | On a project with no `.apso/autogen.lock`, write the generated code over files that differ and create the lock | `false` |
 
 Generated files are placed in `src/autogen/`. These files are overwritten on each run. Place custom code in `src/extensions/` to avoid losing changes.
+
+`apso generate` records the sha256 of each generated file in `.apso/autogen.lock`. Commit this file. If a file in `autogen/` was changed, added or deleted by hand since the last run, the command stops before it writes anything and shows each file with a short diff. Put schema changes in `.apsorc` and behavior in `src/extensions/` (`app/extensions/` for Python, `extensions/` for Go), or run with `--force` to discard the changes. On a project that has no lock yet, the first run writes it when every generated file matches; otherwise run with `--adopt`.
 
 For TypeScript, the CLI formats `src/autogen` with its bundled Biome config (double quotes, line width 100, 2-space indent). Running another formatter over that directory rewrites every file on each regeneration. If your project uses Prettier, add `src/autogen` to `.prettierignore`:
 
