@@ -21,7 +21,7 @@ from ..schemas.<%= it.entityName.toLowerCase() %> import (
     <%= it.entityName %>List,
 )
 from ..services.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>Service
-from ..utils.query import parse_query_params, QueryParseError
+from ..utils.query import parse_query_params, postgrest_list_headers, prefers_exact_count, QueryParseError
 <% if (it.mcp.length) { %>
 from ..mcp import LIST_PARAMETERS, mcp_tool
 <% } %>
@@ -71,10 +71,16 @@ async def get_many(
 
     postgrest — bare JSON array response:
     - select=col,alias:col,rel(cols)
-    - col=op.value filters (eq/neq/gt/gte/lt/lte/like/ilike/in/is, not.<op>)
-    - or=(...) / and=(...) logical groups
+    - col=op.value filters (eq/neq/gt/gte/lt/lte/like/ilike/in/is), is.not_null,
+      and not.<op> (not.eq, not.gt, not.gte, not.lt, not.lte, not.in, ...)
+    - in.("a, b",c): a double-quoted value may hold a comma
+    - or=(...) / and=(...) logical groups; a double-quoted value in a group is
+      taken literally, for example or=(name.eq."Doe, Jane",qty.eq.1)
     - order=col.asc|desc[.nullsfirst|nullslast]
     - limit=..&offset=.. (windows the bare array)
+    - every response sets Content-Range (<from>-<to>/<total>, the total is *
+      unless counted); send Prefer: count=exact for the total, which answers
+      206 when the page holds only part of it
     """
     service = <%= it.entityName %>Service(db, getattr(request.state, "auth", None))
     try:
@@ -87,9 +93,12 @@ async def get_many(
 
     if options.dialect == "postgrest":
         # PostgREST always returns a bare JSON array (never the envelope), even
-        # when limit/offset are present.
+        # when limit/offset are present. Prefer: count=exact adds the total to
+        # Content-Range, counted with the same tenant scope and filters.
+        counted = prefers_exact_count(request.headers.getlist("prefer"))
         try:
             rows = await service.get_many_list(options)
+            total = await service.count_many_list(options) if counted else None
         except QueryParseError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -99,7 +108,8 @@ async def get_many(
             r if isinstance(r, dict) else <%= it.entityName %>Schema.model_validate(r)
             for r in rows
         ]
-        return JSONResponse(content=jsonable_encoder(payload))
+        status_code, headers = postgrest_list_headers(options.offset or 0, len(rows), total, counted)
+        return JSONResponse(content=jsonable_encoder(payload), status_code=status_code, headers=headers)
 
     try:
         result = await service.get_many(options)
