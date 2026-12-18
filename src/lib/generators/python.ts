@@ -446,6 +446,22 @@ export class PythonGenerator extends BaseGenerator {
       });
     // A non-owning ManyToMany names the join table its owner declares.
     const associations = relationshipsForTemplate.map((r) => {
+      // A collection names its foreign key, since a second key between the
+      // same tables (apsoai/cli#308) makes SQLAlchemy's join ambiguous.
+      if (r.type === "OneToMany" && byName.get(r.name)) {
+        const { inverseSidePropertyName } = r as { inverseSidePropertyName?: string };
+        const inverse = getRelationshipForTemplate(
+          r.name,
+          (this.config.relationshipMap ?? {})[r.name] || [],
+          allEntities
+        ).find(
+          (o) =>
+            o.type === "ManyToOne" &&
+            o.name === name &&
+            o.relationshipName === inverseSidePropertyName
+        );
+        return inverse ? { ...r, remoteFk: `${r.name}.${inverse.camelCasedId}` } : r;
+      }
       if (r.type === "OneToOne" && r.joinTable)
         return { ...r, fkColumn: relationColumn(r) };
       if (r.type !== "ManyToMany" || !byName.get(r.name)) return r;

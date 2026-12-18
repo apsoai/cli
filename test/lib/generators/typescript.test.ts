@@ -7,6 +7,14 @@ import { joinColumnErrors } from "../../../src/lib/utils/relationships/parse";
 import { schemaDdl } from "../../../src/lib/ddl";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
 import { GeneratorConfig, Entity, Relationship, Field } from "../../../src/lib/types";
+import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { getScopedEntities } from "../../../src/lib/guards";
+import { generateAllFrom } from "../../helpers/generate-all";
+import {
+  createTable,
+  pointerFirst,
+  workspaceApsorc,
+} from "../../helpers/pointer-and-back-reference";
 
 // Helper to create generator config
 function createConfig(entities: Entity[], relationshipMap: { [key: string]: Relationship[] } = {}): GeneratorConfig {
@@ -1332,5 +1340,38 @@ describe("nested joins built in memory (cli#158)", () => {
     expect(lines(controller).filter((l) => l.endsWith(": { eager: false },"))).toEqual([]);
     expect(controller).not.toContain("undefined");
     expect(parseErrors(controller)).toEqual([]);
+  });
+});
+
+// apsoai/cli#308: Workspace ManyToOne User as "owner" is declared before
+// User ManyToOne Workspace. The implied User.workspaces collection is dropped.
+describe("a pointer declared before its back reference (apsoai/cli#308)", () => {
+  test("[308.7] generates the tenant column that scopeBy filters on when the pointer is declared first", async () => {
+    const apsorc = workspaceApsorc(pointerFirst, { scopeBy: "workspaceId" });
+    const files = await generateAllFrom("typescript", apsorc);
+    const user = [...files].find(([p]) => p.endsWith("User.entity.ts"))![1];
+    expect(user).toMatch(/@ManyToOne\(\s*\(\) => Workspace/);
+    expect(user).toMatch(/@JoinColumn\({ name: ["']workspaceId["']/);
+    expect(user).toMatch(/workspaceId!?: number;/);
+    const { entities, relationshipMap } = parseApsorcV2(apsorc);
+    expect(getScopedEntities(entities, relationshipMap)).toEqual([
+      expect.objectContaining({ name: "User", scopes: [expect.objectContaining({ field: "workspaceId" })] }),
+    ]);
+    expect(createTable(schemaDdl({ entities, relationshipMap }), "user")).toContain('"workspaceId" integer NOT NULL');
+  });
+
+  test("[308.11] the pointer whose inverse is dropped becomes one-directional", async () => {
+    const map = parseRelationships(pointerFirst);
+    expect(map.User.filter((r) => r.type === "OneToMany" && r.name === "Workspace")).toEqual([]);
+    expect(map.Workspace.find((r) => r.type === "ManyToOne" && r.referenceName === "owner")).toMatchObject({
+      biDirectional: false,
+    });
+    const ts = await generateAllFrom("typescript", workspaceApsorc(pointerFirst));
+    const entity = (name: string) => [...ts].find(([p]) => p.endsWith(`${name}.entity.ts`))![1];
+    expect(entity("Workspace")).not.toContain("user.workspaces");
+    expect(entity("User")).not.toMatch(/\bworkspaces[!?]?:/);
+    const py = await generateAllFrom("python", workspaceApsorc(pointerFirst));
+    expect(py.get("models/workspace.py")).toBeDefined();
+    expect(py.get("models/workspace.py")).not.toContain('back_populates="workspaces"');
   });
 });

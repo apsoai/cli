@@ -55,7 +55,7 @@ Feature: The CLI refuses two entities that share a table or differ only by lette
   @api @regression @security
   Scenario: [295.7] Every lockfile installs a @apso/schema-tools release that has the rule
     When I read package.json, npm-shrinkwrap.json and bun.lock
-    Then package.json depends on "@apso/schema-tools" at "^0.3.0"
+    Then package.json depends on "@apso/schema-tools" at "^0.3.1"
     And npm-shrinkwrap.json resolves "node_modules/@apso/schema-tools" to a version at or above "0.3.0"
     And bun.lock resolves "@apso/schema-tools" to the same version as npm-shrinkwrap.json
 

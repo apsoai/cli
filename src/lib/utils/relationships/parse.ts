@@ -95,6 +95,7 @@ export const parseManytoOne = (
         biDirectional: true,
         referenceName: relationship.from,
         inverseReferenceName: relationship.to_name || relationship.to,
+        implied: true,
       },
     ],
   };
@@ -438,6 +439,7 @@ export const parseRelationship = (
             biDirectional: true,
             referenceName: relationship.from,
             inverseReferenceName: manySideRefName,
+            implied: true,
           },
         ],
       };
@@ -522,7 +524,57 @@ export const parseRelationships = (
       }
     }
   }
-  return response;
+  return resolveInverseCollisions(response);
+};
+
+const relationshipKey = (relationship: Relationship): string =>
+  `${relationship.name}:${relationship.referenceName || "default"}`;
+
+/**
+ * A declared ManyToOne wins over an implied OneToMany inverse with the same
+ * key (apsoai/cli#308). For example, Workspace ManyToOne User as "owner"
+ * implies User.workspaces with the key "Workspace:Workspace", the key of
+ * User ManyToOne Workspace too. Keeping the collection dropped the
+ * user.workspaceId column. This removes the implied entry and makes the
+ * ManyToOne that implied it one-directional, so that no reader of the map
+ * (templates, join paths) refers to the removed property. It agrees with
+ * relationshipProperties in @apso/schema-tools 0.3.1.
+ *
+ * @param map The merged relationship map. It is changed in place.
+ * @returns The same map.
+ */
+export const resolveInverseCollisions = (
+  map: RelationshipMap
+): RelationshipMap => {
+  for (const entity of Object.keys(map)) {
+    const declared = new Set(
+      map[entity]
+        .filter((r) => r.type === "ManyToOne" && !r.implied)
+        .map((r) => relationshipKey(r))
+    );
+    const dropped = map[entity].filter(
+      (r) =>
+        r.type === "OneToMany" && r.implied && declared.has(relationshipKey(r))
+    );
+    if (dropped.length === 0) continue;
+    map[entity] = map[entity].filter((r) => !dropped.includes(r));
+    for (const inverse of dropped) {
+      // The ManyToOne on the other entity that implied the removed entry.
+      map[inverse.name] = (map[inverse.name] || []).map((r) => {
+        const implier =
+          r.type === "ManyToOne" &&
+          r.name === entity &&
+          r.biDirectional &&
+          r.inverseReferenceName === inverse.referenceName &&
+          (r.referenceName || r.name) === inverse.inverseReferenceName;
+        if (!implier) return r;
+        const oneWay: Relationship = { ...r, biDirectional: false };
+        delete oneWay.inverseReferenceName;
+        return oneWay;
+      });
+    }
+  }
+  return map;
 };
 
 export const getRelationshipName = (relationship: Relationship): string => {
@@ -632,7 +684,14 @@ export const getRelationshipForTemplate = (
     const key = `${name}:${refName}`;
     // Use the relationship with join=true if there are duplicates (this is the owning side)
     const seen = processedRefs.get(key);
-    if (!seen || (relationship.join && !seen.join)) {
+    // A declared ManyToOne replaces an implied OneToMany inverse with the same
+    // key, in its position (apsoai/cli#308). Map keeps the insertion position.
+    const replacesImplied =
+      seen?.implied &&
+      seen.type === "OneToMany" &&
+      relationship.type === "ManyToOne" &&
+      !relationship.implied;
+    if (!seen || replacesImplied || (relationship.join && !seen.join)) {
       // A relationship declared from both sides is one relationship: "primary"
       // set on either declaration makes its foreign key part of the key.
       processedRefs.set(key, {

@@ -363,6 +363,7 @@ describe("test parseApsorcV2", () => {
         InfrastructureStack: [
           {
             biDirectional: true,
+            implied: true,
             inverseReferenceName: "networkStack",
             name: "ApplicationService",
             referenceName: "ApplicationService",
@@ -370,6 +371,7 @@ describe("test parseApsorcV2", () => {
           },
           {
             biDirectional: true,
+            implied: true,
             inverseReferenceName: "databaseStack",
             name: "ApplicationService",
             referenceName: "ApplicationService",
@@ -393,6 +395,7 @@ describe("test parseApsorcV2", () => {
           },
           {
             biDirectional: true,
+            implied: true,
             inverseReferenceName: "owner",
             name: "Application",
             referenceName: "Application",
