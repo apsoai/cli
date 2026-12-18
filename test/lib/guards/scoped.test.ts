@@ -3,6 +3,9 @@ import * as fs from "fs";
 import * as path from "path";
 import * as ts from "typescript";
 import * as vm from "vm";
+import { execFileSync } from "child_process";
+import { And, DataSource, EntitySchema, Equal, In } from "typeorm";
+import { PGliteDriver } from "typeorm-pglite";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
 import { AuthConfig, Entity, GeneratorConfig, RelationshipMap } from "../../../src/lib/types";
 
@@ -116,7 +119,7 @@ const loadGuard = (source: string) => {
     },
     "@nestjs/core": { Reflector: class {} },
     "@nestjs/typeorm": { InjectRepository: decorator },
-    typeorm: { In: (ids: unknown[]) => ({ in: ids }) },
+    typeorm: { And, Equal, In },
     "./auth.guard": { IS_PUBLIC_KEY: "isPublic", Public: decorator },
   };
   const module = { exports: {} as any };
@@ -184,6 +187,63 @@ describe("@Scoped guard behaviour", () => {
     const request: any = { method: "GET", params: {}, auth: { organizationId: "o1", userId: "u1", roles: [] } };
     await runGuard(guard, { route: "tasks", key: { id: "id" } }, request, { dataSource: { getRepository: () => parents } });
     expect(request.apsoScope.projectId).toEqual(["a"]);
-    expect(request.apsoScopeWhere).toEqual({ projectId: { in: ["a"] } });
+    // eslint-disable-next-line new-cap
+    expect(request.apsoScopeWhere).toEqual({ projectId: And(In(["a"]), In(["a"])) });
+  });
+
+  test("[312.18] direct and nested scopes on one column both constrain the query, in either order", async () => {
+    const task = new EntitySchema({
+      name: "ScopedTask",
+      columns: { id: { type: Number, primary: true }, projectId: { type: Number } },
+    });
+    const db = new DataSource({ type: "postgres", driver: new PGliteDriver().driver, entities: [task], synchronize: true });
+    await db.initialize();
+    try {
+      const repo = db.getRepository(task);
+      await repo.insert([{ id: 1, projectId: 1 }, { id: 2, projectId: 2 }]);
+      for (const scopeBy of [["project.organizationId", "projectId"], ["projectId", "project.organizationId"]]) {
+        const entities: Entity[] = [...scoped, { name: "Task", scopeBy, fields: [] }];
+        const map: RelationshipMap = { ...relationshipMap, Task: [{ name: "Project", type: "ManyToOne" }] };
+        const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap: map, apiType: "rest", language: "typescript" };
+        // eslint-disable-next-line no-await-in-loop
+        const files = await new TypeScriptGenerator(config).generateGuards(entities, jwt, map);
+        const guard = loadGuard(files.find((f) => f.path === "guards/scope.guard.ts")!.content);
+        for (const [parents, projectId, expected] of [
+          [[1], "2", []],
+          [[1, 2], "2", [2]],
+          [[], "1", []],
+        ] as [number[], string, number[]][]) {
+          const request: any = { method: "GET", params: {}, auth: { organizationId: "o1", projectId, roles: [] } };
+          const parentRepo = { metadata: { primaryColumns: [{ propertyName: "id" }] }, find: async () => parents.map((id) => ({ id })) };
+          // eslint-disable-next-line no-await-in-loop
+          await runGuard(guard, { route: "tasks", key: { id: "id" } }, request, { dataSource: { getRepository: () => parentRepo } });
+          // eslint-disable-next-line no-await-in-loop
+          const rows = await repo.find({ where: request.apsoScopeWhere });
+          expect(rows.map((row) => row.id)).toEqual(expected);
+        }
+      }
+    } finally {
+      await db.destroy();
+    }
+  });
+
+  test("the body-id mutation still removes the generated guard's key checks", async () => {
+    const { scope } = await render(scoped, jwt);
+    const script = `
+      import assert from 'node:assert/strict';
+      import { createRequire } from 'node:module';
+      import { MUTATIONS } from './scripts/access-mutations.mjs';
+      const { format } = createRequire(import.meta.url)('prettier');
+      let source = '';
+      for await (const chunk of process.stdin) source += chunk;
+      source = format(source, { parser: 'typescript' });
+      for (const [file, find, replace] of MUTATIONS.find((m) => m.id === 'body-id').typescript) {
+        if (!file.endsWith('/scope.guard.ts')) continue;
+        const after = source.replace(find, replace);
+        assert(after !== source, 'body-id mutation must apply: ' + find);
+        source = after;
+      }
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: path.resolve(__dirname, "../../.."), input: scope });
   });
 });

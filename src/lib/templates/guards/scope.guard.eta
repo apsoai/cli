@@ -13,7 +13,7 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, FindOptionsWhere, Repository<% if (it.hasNestedFk) { %>, In<% } %> } from 'typeorm';
+import { And, DataSource, Equal, FindOperator, FindOptionsWhere, Repository<% if (it.hasNestedFk) { %>, In<% } %> } from 'typeorm';
 
 <% /* Import all entities that have scoped relationships (from sibling autogen folders) */ %>
 <% it.scopedEntities.forEach((entity) => { %>
@@ -397,14 +397,16 @@ export class ScopeGuard implements CanActivate {
    * key is one of the parent ids loadNestedScopes found (none matches no row).
    */
   private scopeWhere(request: any, scopeConfig: ScopeConfig): FindOptionsWhere<any> {
-    const where: Record<string, unknown> = {};
+    const where: Record<string, FindOperator<any>> = {};
     for (const scope of scopeConfig.scopes) {
       if (scope.direct) {
         const value = this.getScopeValue(request, scope.contextKey);
         if (!value) {
           throw new ForbiddenException('No tenant in the auth context');
         }
-        where[scope.field] = value;
+        where[scope.field] = hasOwn(where, scope.field)
+          ? And(where[scope.field], Equal(value))
+          : Equal(value);
         continue;
       }
 <% if (it.hasNestedFk) { %>
@@ -412,7 +414,10 @@ export class ScopeGuard implements CanActivate {
       if (!scope.fkField || !Array.isArray(ids)) {
         throw new ForbiddenException('No tenant in the auth context');
       }
-      where[scope.fkField] = In(ids);
+      // Direct and nested scopes can name the same column; both must hold.
+      where[scope.fkField] = hasOwn(where, scope.fkField)
+        ? And(where[scope.fkField], In(ids))
+        : In(ids);
 <% } else { %>
       // A nested scope is enforced only with sign-in.
       throw new ForbiddenException('No tenant in the auth context');
