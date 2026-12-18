@@ -289,9 +289,10 @@ export function changeDdl(
         );
       }
       // A text column with "values" has a CHECK, not an enum type: rows move
-      // to the answered value before the new CHECK is added at the end.
+      // to the answered value before the new CHECK is added at the end. This
+      // runs after any TYPE change above, so a length change keeps the mapping.
       const valueMap = enumMap.get(`${t.name}.${c.name}`);
-      if (!enumName && !retype && valueMap?.size)
+      if (!enumName && valueMap?.size)
         up.push(
           `UPDATE ${q(t.name)} SET ${q(c.name)} = CASE ${q(c.name)} ${[...valueMap]
             .map(([v, to]) => `WHEN ${literal(v)} THEN ${literal(to)}`)

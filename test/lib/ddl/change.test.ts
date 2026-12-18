@@ -142,11 +142,11 @@ describe("downDdl reverses each eval case", () => {
   });
 });
 
-const ticketStatus = (values: string[]) =>
+const ticketStatus = (values: string[], length?: number) =>
   ({
     version: 2,
     rootFolder: "src",
-    entities: [{ name: "Ticket", fields: [{ name: "status", type: "varchar", values }] }],
+    entities: [{ name: "Ticket", fields: [{ name: "status", type: "varchar", values, ...(length ? { length } : {}) }] }],
     relationships: [],
   }) as unknown as ApsorcType;
 
@@ -171,6 +171,20 @@ describe("a removed value of a text field with values", () => {
     await db.exec((reverse as { down: string[] }).down.join(";\n"));
     await db.close();
     await fresh.close();
+  });
+
+  test("the answered mapping also runs when the column length changes in the same migration", async () => {
+    const before = ticketStatus(["open", "pending", "closed"], 20);
+    const after = ticketStatus(["open", "closed"], 50);
+    const plan = planMigration(before, after);
+    for (const x of plan.questions) if (x.id === "enum:Ticket.status:pending") x.answer = "closed";
+    const db = await pglite();
+    await db.exec(schemaDdl(parseApsorcV2(before)).join(";\n"));
+    await db.exec(`INSERT INTO "ticket" ("status") VALUES ('open'), ('pending')`);
+    await db.exec(changeDdl(before, after, plan).up.join(";\n"));
+    const rows = await db.query<{ status: string }>(`SELECT "status" FROM "ticket" ORDER BY "id"`);
+    expect(rows.rows.map((r) => r.status)).toEqual(["open", "closed"]);
+    await db.close();
   });
 });
 
