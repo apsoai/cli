@@ -17,6 +17,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -216,6 +217,19 @@ func decodeInput(in interface{}, numeric []string, out interface{}) error {
 	return json.Unmarshal(b, out)
 }
 
+// unsent names the Go fields whose value is empty. A create skips the
+// "required" rule of an unsent scopeBy column, because the service sets the
+// caller's tenant (decision 15). The other rules still run.
+func unsent(values map[string]interface{}) []string {
+	var names []string
+	for name, v := range values {
+		if reflect.ValueOf(v).IsZero() {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 func asNumber(v interface{}) interface{} {
 	switch t := v.(type) {
 	case string:
@@ -384,7 +398,11 @@ func newSchema(db *gorm.DB) (graphql.Schema, error) {
 				if err := decodeInput(p.Args["input"], <%~ e.createNumeric.length ? '[]string{' + e.createNumeric.map((n) => JSON.stringify(n)).join(', ') + '}' : 'nil' %>, &input); err != nil {
 					return nil, err
 				}
+<% if (e.createScoped.length > 0) { -%>
+				if err := validate.StructExcept(input, unsent(map[string]interface{}{<%~ e.createScoped.map((n) => JSON.stringify(n) + ': input.' + n).join(', ') %>})...); err != nil {
+<% } else { -%>
 				if err := validate.Struct(input); err != nil {
+<% } -%>
 					return nil, err
 				}
 				result, err := <%= svc %>.Create(p.Context, &input)

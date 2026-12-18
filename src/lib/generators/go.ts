@@ -925,8 +925,9 @@ ${modelRefs}
     const columns = this.getGoFieldsForTemplate(entity.fields ?? [], entity);
     const owned = this.goAssociations(entity, relationships, allEntities).filter((a) => a.owns);
     const { ownKey, key, hasId, suppliesId } = this.goKey(entity, relationships, allEntities);
-    // The service sets a scopeBy foreign key from the caller, so a create need not send
-    // it. A scopeBy column keeps its DTO "required" rule, so its input stays non-null.
+    // The service sets a scopeBy column or foreign key from the caller, so a create need
+    // not send it (decision 15). The resolver skips the DTO "required" rule of an unsent
+    // scopeBy column and keeps every other rule.
     const scoped = new Set(entityScope(entity, Boolean(auth))?.fields.map((f) => f.field));
     const createColumns = columns.filter((c: any) => !c.generated);
     const updateColumns = createColumns.filter((c: any) => !c.primary);
@@ -956,7 +957,7 @@ ${modelRefs}
         ...(suppliesId ? [{ name: "id", type: "graphql.NewNonNull(graphql.String)" }] : []),
         ...createColumns.map((c: any) => ({
           name: c.name,
-          type: graphqlNonNull(graphqlColumnType(c), Boolean(c.mustSend)),
+          type: graphqlNonNull(graphqlColumnType(c), Boolean(c.mustSend) && !scoped.has(c.name)),
         })),
         ...owned.map((a) => {
           const name = `${a.camelReferenceName}Id`;
@@ -964,6 +965,10 @@ ${modelRefs}
         }),
       ],
       createNumeric: graphqlNumeric(createColumns),
+      // Go fields of required scopeBy columns that the create validation may skip.
+      createScoped: createColumns
+        .filter((c: any) => c.mustSend && scoped.has(c.name))
+        .map((c: any) => c.pascalName),
       updateFields: [
         ...updateColumns.map((c: any) => ({ name: c.name, type: graphqlColumnType(c) })),
         ...updateKeys.map((a) => ({ name: `${a.camelReferenceName}Id`, type: graphqlKeyType(a) })),

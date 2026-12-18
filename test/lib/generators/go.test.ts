@@ -1705,17 +1705,37 @@ describe("GraphQL for Go (cli#318)", () => {
     ).toEqual([]);
   });
 
-  test("a non-null scopeBy column stays non-null in the create input, as the DTO requires it", async () => {
+  test("a non-null scopeBy column is optional in the create input and skips the required rule only when absent", async () => {
     const files = await graphql({
       version: 2,
       rootFolder: "src",
       entities: [{ name: "Note", scopeBy: "orgId", fields: [{ name: "body", type: "text" }, { name: "orgId", type: "integer" }] }],
       relationships: [],
     });
+    // REST keeps the DTO rule unchanged.
     const createDto = files.get("dto/note.go")!.split("type NoteCreate struct")[1].split("}")[0];
     expect(createDto).toContain(`OrgId *int \`json:"orgId,omitempty" validate:"required"\``);
-    const input = objectType(files.get("gqlapi/schema.go")!, "NoteCreateInput");
-    expect(input).toContain(`"orgId": &graphql.InputObjectFieldConfig{Type: graphql.NewNonNull(`);
+    const schema = files.get("gqlapi/schema.go")!;
+    // Decision 15: the service sets the tenant, so GraphQL does not require it.
+    const input = objectType(schema, "NoteCreateInput");
+    expect(input).toContain(`"orgId": &graphql.InputObjectFieldConfig{Type: graphql.Int}`);
+    // The create resolver skips only an unsent scope column; every other rule still runs.
+    const create = schema.split('mutation["createNote"]')[1].split('mutation["')[0];
+    expect(create).toContain(`validate.StructExcept(input, unsent(map[string]interface{}{"OrgId": input.OrgId})...)`);
+    expect(create).not.toContain("validate.Struct(input)");
+    expect(schema).toContain("func unsent(values map[string]interface{}) []string");
+  });
+
+  test("an entity with no scopeBy column keeps the full create validation", async () => {
+    const files = await graphql({
+      version: 2,
+      rootFolder: "src",
+      entities: [{ name: "Memo", fields: [{ name: "body", type: "text" }] }],
+      relationships: [],
+    });
+    const create = files.get("gqlapi/schema.go")!.split('mutation["createMemo"]')[1].split('mutation["')[0];
+    expect(create).toContain("validate.Struct(input)");
+    expect(create).not.toContain("StructExcept");
   });
 
   test("an entity with nothing to update gets no update mutation", async () => {
