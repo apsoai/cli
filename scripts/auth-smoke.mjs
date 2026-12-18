@@ -709,7 +709,9 @@ async function listScope(base, t, user, support, service) {
   for (const [what, bulk] of [["one row outside the list", [{ title: "In", facilityId: "f1" }, { title: "Out", facilityId: "f3" }]], ["one row with no facilityId", [{ title: "In", facilityId: "f1" }, { title: "None" }]]]) {
     t.expect(label(15, `a bulk create with ${what} is refused`), await call("POST", `${base}${VISITS}/bulk`, { headers: me, body: { bulk } }), 403);
   }
+  t.expect(label(5, "a create naming a facilityId outside the list is refused when the body also carries a bulk array"), await call("POST", base + VISITS, { headers: me, body: { title: "Outside", facilityId: "f3", bulk: [{ title: "In", facilityId: "f1" }] } }), 403);
   t.assert(label(5, "no Visit row was added by a refused create"), (await allVisits()).length === before);
+  t.expect(label(12, "an update moving a row outside the list is refused when the body also carries a bulk array"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: "f3", bulk: [] } }), 403);
   t.expect(label(12, "an update moving a row outside the list is refused"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: "f3" } }), 403);
   t.expect(label(16, "a replace naming no facilityId is refused"), await call("PUT", base + one(v1), { headers: me, body: { title: "Replaced" } }), 403);
   for (const value of [null, ["f1"], {}]) {

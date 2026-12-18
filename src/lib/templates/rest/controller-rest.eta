@@ -148,6 +148,22 @@ const skipScope = (req: any) => {
 <% if (it.crudAuth.length || it.crudAuthNested.length) { %>
 // Every query and write is limited to the caller's tenant (.apsorc scopeBy).
 @CrudAuth({
+<% if (it.crudAuthNested.some((n) => it.crudAuth.some((d) => d.field === n.fkField))) { %>
+    // A direct field is also a nested path's foreign key: both conditions
+    // apply, so neither replaces the other.
+    filter: (req: any) => <% if (it.scopeOptions) { %>skipScope(req) ? {} : <% } %>({
+        $and: [
+            {
+<% it.crudAuth.forEach((s) => { %>
+                <%= s.field %>: scopeFilter(req, '<%= s.contextKey %>'),
+<% }) %>
+            },
+<% it.crudAuthNested.forEach((s) => { %>
+            nestedScope(req, '<%= s.fkField %>'),
+<% }) %>
+        ],
+    }),
+<% } else { %>
     filter: (req: any) => <% if (it.scopeOptions) { %>skipScope(req) ? {} : <% } %>({
 <% it.crudAuth.forEach((s) => { %>
         <%= s.field %>: scopeFilter(req, '<%= s.contextKey %>'),
@@ -156,6 +172,7 @@ const skipScope = (req: any) => {
         ...nestedScope(req, '<%= s.fkField %>'),
 <% }) %>
     }),
+<% } %>
     persist: (req: any) => <% if (it.scopeOptions) { %>skipScope(req) ? {} : <% } %>({
 <% it.crudAuth.forEach((s) => { %>
         ...scopePersist(req, '<%= s.field %>', '<%= s.contextKey %>'),
