@@ -2,10 +2,11 @@ import { expect, describe, test, beforeAll } from "@jest/globals";
 import { BIGINT_PATTERN, PythonGenerator } from "../../../src/lib/generators/python";
 import * as path from "path";
 import { GeneratorConfig, Entity, Relationship } from "../../../src/lib/types";
-import { generateAll } from "../../helpers/generate-all";
+import { generateAll, generateAllFrom } from "../../helpers/generate-all";
 import * as fs from "fs";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
+import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
 
 // Helper to create generator config
 function createConfig(entities: Entity[], relationshipMap: { [key: string]: Relationship[] } = {}): GeneratorConfig {
@@ -966,4 +967,10 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
     expect(router.content).toContain('mcp_tool("update_rate_limit", "Update fields of one RateLimit by its key (bucket, window_start).")');
     expect(router.content).toContain('mcp_tool("delete_rate_limit", "Delete one RateLimit by its key (bucket, window_start). This cannot be undone.")');
   });
+});
+
+// apsoai/cli#308
+test("[308.9] the Python generator writes the back reference's foreign key when the pointer is declared first", async () => {
+  const files = await generateAllFrom("python", workspaceApsorc(pointerFirst));
+  expect(files.get("models/user.py")).toContain("workspaceId: Mapped[int]");
 });

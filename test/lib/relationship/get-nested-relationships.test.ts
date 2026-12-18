@@ -1,7 +1,11 @@
 /* eslint-disable  camelcase */
 import { expect } from "@jest/globals";
 import { Entity, RelationshipMap } from "../../../src/lib/types";
-import { getNestedRelationships } from "../../../src/lib/utils/relationships";
+import {
+  getNestedRelationships,
+  parseRelationships,
+} from "../../../src/lib/utils/relationships";
+import { pointerFirst } from "../../helpers/pointer-and-back-reference";
 
 describe("test getNestedRelationships", () => {
   test("basic test case", () => {
@@ -720,5 +724,21 @@ describe("getNestedRelationships requirements", () => {
 
     expect(paths).toContain("sharedStack.services");
     expect(paths.length).toBe(new Set(paths).size);
+  });
+});
+
+// apsoai/cli#308
+describe("join paths after a dropped inverse (apsoai/cli#308)", () => {
+  test("[308.12] nested join paths do not use the dropped inverse", () => {
+    const map = parseRelationships(pointerFirst);
+    const user = getNestedRelationships("User", map);
+    const workspace = getNestedRelationships("Workspace", map);
+    expect(user).toEqual(expect.arrayContaining(["workspace.owner"]));
+    // A one-level path is not yielded: the controller allows the relation
+    // "workspace" by its ManyToOne entry.
+    expect(map.User).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: "ManyToOne", name: "Workspace" })])
+    );
+    expect([...user, ...workspace].filter((p) => p.includes("workspaces"))).toEqual([]);
   });
 });

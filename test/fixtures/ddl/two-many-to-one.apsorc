@@ -1,0 +1,46 @@
+{
+  "version": 2,
+  "rootFolder": "src",
+  "apiType": "Rest",
+  "entities": [
+    {
+      "name": "Workspace",
+      "fields": [
+        {
+          "name": "name",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "name": "User",
+      "fields": [
+        {
+          "name": "email",
+          "type": "text"
+        }
+      ],
+      "indexes": [
+        {
+          "fields": [
+            "workspaceId"
+          ]
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "from": "Workspace",
+      "to": "User",
+      "type": "ManyToOne",
+      "to_name": "owner",
+      "nullable": true
+    },
+    {
+      "from": "User",
+      "to": "Workspace",
+      "type": "ManyToOne"
+    }
+  ]
+}

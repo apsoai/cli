@@ -6,6 +6,7 @@ import {
   parseManytoOne,
   parseManyToMany,
   parseRelationships,
+  getRelationshipForTemplate,
 } from "../../../src/lib/utils/relationships/parse";
 
 describe("test parseRelationships", () => {
@@ -64,6 +65,7 @@ describe("test parseRelationships", () => {
           biDirectional: true,
           referenceName: "Application",
           inverseReferenceName: "owner",
+          implied: true,
         },
       ],
       WorkspaceUser: [
@@ -210,6 +212,7 @@ describe("test parseRelationships", () => {
           biDirectional: true,
           referenceName: "ApplicationService",
           inverseReferenceName: "networkStack",
+          implied: true,
         },
         {
           type: "OneToMany",
@@ -217,6 +220,7 @@ describe("test parseRelationships", () => {
           biDirectional: true,
           referenceName: "ApplicationService",
           inverseReferenceName: "databaseStack",
+          implied: true,
         },
         {
           type: "ManyToOne",
@@ -331,6 +335,7 @@ describe("test parseManyToOne", () => {
           biDirectional: true,
           referenceName: "ApplicationService",
           inverseReferenceName: "networkStack",
+          implied: true,
         },
       ],
     };
@@ -579,5 +584,47 @@ describe("test parseOneToOne", () => {
     };
     // const result = parseOneToOne(relationship);
     expect(expectedResult).toEqual(expectedResult);
+  });
+});
+
+// apsoai/cli#308: a ManyToOne and an implied OneToMany inverse share a key.
+describe("a declared ManyToOne and an implied inverse (apsoai/cli#308)", () => {
+  test("[308.13] getRelationshipForTemplate keeps the ManyToOne in both orders and merges primary", () => {
+    const implied: Relationship = {
+      name: "Workspace",
+      type: "OneToMany",
+      biDirectional: true,
+      referenceName: "Workspace",
+      inverseReferenceName: "owner",
+      primary: true,
+      implied: true,
+    };
+    const declared: Relationship = {
+      name: "Workspace",
+      type: "ManyToOne",
+      referenceName: "Workspace",
+      index: true,
+    };
+    const impliedFirst = getRelationshipForTemplate("User", [implied, declared]);
+    expect(impliedFirst).toHaveLength(1);
+    expect(impliedFirst[0]).toMatchObject({ type: "ManyToOne", index: true, primary: true });
+    expect(getRelationshipForTemplate("User", [declared, implied])).toEqual(impliedFirst);
+
+    // primary set on the ManyToOne alone is kept too.
+    const primaryOnDeclared = getRelationshipForTemplate("User", [
+      { ...implied, primary: undefined },
+      { ...declared, primary: true },
+    ]);
+    expect(primaryOnDeclared).toEqual([expect.objectContaining({ type: "ManyToOne", index: true, primary: true })]);
+  });
+
+  test("[308.14] keeps the first side when a declared OneToMany shares the key", () => {
+    const map = parseRelationships([
+      { from: "User", to: "Workspace", type: "OneToMany" },
+      { from: "User", to: "Workspace", type: "ManyToOne" },
+    ]);
+    const forUser = getRelationshipForTemplate("User", map.User).filter((r) => r.name === "Workspace");
+    expect(forUser).toHaveLength(1);
+    expect(forUser[0]).toMatchObject({ name: "Workspace", referenceName: "Workspace", type: "OneToMany" });
   });
 });
