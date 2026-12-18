@@ -355,3 +355,61 @@ describe("conformance known-gap list", () => {
     }
   );
 });
+
+// apsoai/cli#323: follow-ups from #301. Each test is named with its scenario ID
+// in features/323.feature.
+describe("bad timestamps and operator modifiers (#323)", () => {
+  test.each([
+    ["updatedAt", "0001-01-01T00:00:00%2B01:00"],
+    ["updatedAt", "9999-12-31T23:59:59-01:00"],
+    ["createdAt", "0001-01-01T00:00:00%2B01:00"],
+    ["createdAt", "9999-12-31T23:59:59-01:00"],
+  ])("[323.1] %s=lt.%s overflows on UTC normalization and is a 400 that names the column", (column, value) => {
+    expect(query).toContain("except (ValueError, OverflowError):");
+    if (!python) return;
+    const r = where(column + "=lt." + value);
+    expect(r.error).toBeDefined();
+    expect(r.error).toContain(column);
+  });
+
+  behavior("[323.2] a date-only value with a trailing Z on a DateTime column is a 400", () => {
+    const r = where("createdAt=lt.2024-01-01Z");
+    expect(r.error).toBeDefined();
+    expect(r.error).toContain("createdAt");
+  });
+
+  behavior("[323.3] the 400 names the full operator token when its modifier holds a period", () => {
+    const r = where("name=" + encodeURIComponent("like(a.b).x"));
+    expect(r.error).toBeDefined();
+    expect(r.error).toContain("'like(a.b)'");
+  });
+
+  behavior("[323.6] the 400 names the full operator token after not. when its modifier holds a period", () => {
+    const r = where("name=" + encodeURIComponent("not.like(a.b).x"));
+    expect(r.error).toBeDefined();
+    expect(r.error).toContain("'like(a.b)'");
+  });
+
+  test.each([
+    ["name=like(a.b", "like(a"],
+    ["name=like(a.b)", "name"],
+  ])("[323.7] a malformed operator modifier %s is a 400 that names %s", (q, name) => {
+    if (!python) return;
+    const eq = q.indexOf("=");
+    const r = where(q.slice(0, eq) + "=" + encodeURIComponent(q.slice(eq + 1)));
+    expect(r.error).toBeDefined();
+    expect(r.error).toContain(name);
+  });
+
+  behavior("[323.4] a full timestamp with a trailing Z on a DateTime column is accepted", () => {
+    const r = where("createdAt=lt.2999-01-01T00:00:00Z");
+    expect(r.error).toBeUndefined();
+    expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2999-01-01T00:00:00+00:00" });
+  });
+
+  behavior("[323.5] an offset timestamp inside the supported range on a column with no time zone is accepted", () => {
+    const r = where("updatedAt=lt.2024-01-01T05:00:00%2B05:00");
+    expect(r.error).toBeUndefined();
+    expect(r.params.updatedAt_1).toEqual({ type: "datetime", iso: "2024-01-01T00:00:00" });
+  });
+});
