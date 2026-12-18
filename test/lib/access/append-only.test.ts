@@ -59,9 +59,10 @@ const reply = (res: http.ServerResponse, status: number, body: unknown, headers:
  * One request to a stand-in for a generated TypeScript service with an
  * appendOnly AuditEvent: list, get and create, rows limited to the caller's
  * tenant, and 404 for PATCH, PUT and DELETE. A create that names an existing
- * key answers 409 when the caller chooses the key; a generated key is not
- * taken from the body, as @apso/crud does under insertOnly. A user's
- * identity is the JSON in x-test-user.
+ * key answers 409, whether the caller chooses the key or the database
+ * generates it (the generated controller checks a generated key before
+ * @apso/crud drops it from the body). A user's identity is the JSON in
+ * x-test-user.
  */
 const answer = (
   state: { rows: Record<string, any>[]; writes: string[]; generatedKey: boolean },
@@ -97,10 +98,9 @@ const answer = (
   }
   if (req.method !== "POST") return send(405, "method not allowed");
   const body = data ? JSON.parse(data) : {};
-  const bodies: Record<string, any>[] = (id === "bulk" ? body.bulk ?? [] : [body]).map((b: Record<string, any>) =>
-    state.generatedKey ? { ...b, id: undefined } : b
-  );
-  if (bodies.some((b) => b.id !== undefined && state.rows.some((r) => r.id === b.id))) return send(409, CONFLICT);
+  const sent: Record<string, any>[] = id === "bulk" ? body.bulk ?? [] : [body];
+  if (sent.some((b) => b.id !== undefined && state.rows.some((r) => r.id === b.id))) return send(409, CONFLICT);
+  const bodies = sent.map((b) => (state.generatedKey ? { ...b, id: undefined } : b));
   const made = bodies.map((b) => ({
     ...b,
     id: b.id ?? randomUUID(),
@@ -212,16 +212,16 @@ describe("[291.10] the access cases for an appendOnly entity", () => {
   });
 });
 
-describe("[291.15] the access cases for an appendOnly entity with a generated key", () => {
+describe("[291.13] the access cases for an appendOnly entity with a generated uuid key", () => {
   let run: Run;
   test("run against a stand-in service", async () => {
     run = await runCases(true);
   }, 60_000);
 
-  test("a create that names the key of an existing row adds a row with a new key, and the row is unchanged", () => {
-    expect(
-      passed(run, /AuditEvent: a create that names the key of an existing row answers 409 or adds a row with a new key/)
-    ).toHaveLength(1);
+  test("[291.13] a create that names the generated key of an existing row answers 409 and leaves the row unchanged", () => {
+    const conflict = run.recorded.filter((r) => r.text === CONFLICT);
+    expect(conflict).toEqual([expect.objectContaining({ pass: true, ok: [409] })]);
+    expect(passed(run, /AuditEvent: a create that names the key of an existing row answers 409/)).toHaveLength(1);
     expect(passed(run, /AuditEvent: the row is unchanged after a create that names its key/)).toHaveLength(1);
   });
 });

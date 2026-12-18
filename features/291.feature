@@ -127,7 +127,7 @@ Feature: appendOnly entities in .apsorc
 
   @api @critical @security
   Scenario: [291.13] Refuse a create that names the key of an existing appendOnly row
-    Given "AuditEvent" sets "appendOnly" to true, "primaryKeyType" to "uuid" and "primaryKeyDefault" to null
+    Given "AuditEvent" sets "appendOnly" to true and "primaryKeyType" to "uuid"
     And an "AuditEvent" row exists with id "11111111-1111-4111-8111-111111111111" and action "login"
     When I POST "/audit-events" with id "11111111-1111-4111-8111-111111111111" and action "logout"
     Then the response status is 409
@@ -146,11 +146,3 @@ Feature: appendOnly entities in .apsorc
       | "cascadeDelete": true     | CASCADE  |
       | "onDelete": "SET NULL"    | SET NULL |
 
-  @api @regression @security
-  Scenario: [291.15] Add a new row when a create names the generated key of an existing appendOnly row
-    Given "AuditEvent" sets "appendOnly" to true and "primaryKeyType" to "uuid"
-    And an "AuditEvent" row exists with action "login"
-    When I POST "/audit-events" with the id of that row and action "logout"
-    Then the response status is 201
-    And the response "id" is not the id of that row
-    And the stored "AuditEvent" row with that id still has action "login"

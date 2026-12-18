@@ -195,6 +195,109 @@ describe("an appendOnly entity in a TypeScript service", () => {
   });
 });
 
+/** A decorator factory that does nothing, for every name a stand-in package exports. */
+function ignore(): void {
+  // A stand-in decorator changes nothing.
+}
+const noDecorator = () => ignore;
+
+/**
+ * Load a generated controller with stand-ins for the packages it imports: each
+ * decorator does nothing, and the Nest exceptions carry their HTTP status.
+ * The service holds the given repository, and the @Crud base routes record
+ * what they would create.
+ *
+ * @param {string} source - The generated controller.
+ * @param {object} repo - The stand-in repository.
+ * @returns {object} The controller and the rows passed to its base routes.
+ */
+const loadController = (source: string, repo: { findOne: (options: unknown) => Promise<unknown> }) => {
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
+  }).outputText;
+  class ConflictException extends Error {
+    status = 409;
+  }
+  class BadRequestException extends Error {
+    status = 400;
+  }
+  const exceptions: Record<string, unknown> = { ConflictException, BadRequestException };
+  const stub = new Proxy({}, { get: (_t, name) => exceptions[String(name)] ?? noDecorator });
+  const mod = { exports: {} as Record<string, new (service: unknown) => any> };
+  // eslint-disable-next-line no-new-func -- runs the transpiled generated controller
+  new Function("require", "module", "exports", js)(() => stub, mod, mod.exports);
+  const controller = new (Object.values(mod.exports)[0])({ repo });
+  const created: unknown[] = [];
+  controller.createOneBase = async (_req: unknown, dto: unknown) => created.push(dto);
+  controller.createManyBase = async (_req: unknown, dto: { bulk: unknown[] }) => created.push(...dto.bulk);
+  return { controller, created };
+};
+
+describe("[291.13] a create on an appendOnly entity with a generated uuid key", () => {
+  const EXISTING = "11111111-1111-4111-8111-111111111111";
+  let source: string;
+  const lookups: unknown[] = [];
+  const repo = {
+    findOne: async (options: any) => {
+      lookups.push(options);
+      if (options.where.id === "not-a-uuid") throw Object.assign(new Error("invalid input syntax for type uuid"), { code: "22P02" });
+      return options.where.id === EXISTING ? { id: EXISTING, action: "login" } : null;
+    },
+  };
+
+  test("the generated controller compiles", async () => {
+    const files = await generateAllFrom("typescript", fixture());
+    source = controllerOf(files);
+    expect(source).toContain("const KEY_FIELDS: string[] = ['id'];");
+    expect(compileErrors(files)).toEqual([]);
+  });
+
+  test("[291.13] a POST that names the id of an existing row answers 409 and creates nothing", async () => {
+    const { controller, created } = loadController(source, repo);
+    await expect(controller.create({}, { id: EXISTING, action: "logout" })).rejects.toMatchObject({ status: 409 });
+    expect(created).toEqual([]);
+    expect(lookups.at(-1)).toEqual({ where: { id: EXISTING }, withDeleted: true });
+  });
+
+  test("[291.13] a bulk POST with one row that names an existing id answers 409 and creates nothing", async () => {
+    const { controller, created } = loadController(source, repo);
+    const bulk = [{ action: "a" }, { id: EXISTING, action: "logout" }];
+    await expect(controller.createMany({}, { bulk })).rejects.toMatchObject({ status: 409 });
+    expect(created).toEqual([]);
+  });
+
+  test("a POST with a new id, with no id, or with an id the column cannot hold is created", async () => {
+    const { controller, created } = loadController(source, repo);
+    const other = "22222222-2222-4222-8222-222222222222";
+    await controller.create({}, { id: other, action: "a" });
+    await controller.create({}, { action: "b" });
+    await controller.create({}, { id: "not-a-uuid", action: "c" });
+    expect(created).toEqual([
+      { id: other, action: "a" },
+      { action: "b" },
+      { id: "not-a-uuid", action: "c" },
+    ]);
+  });
+
+  test("a POST whose id is an object answers 400", async () => {
+    const { controller, created } = loadController(source, repo);
+    await expect(controller.create({}, { id: { $ne: null }, action: "a" })).rejects.toMatchObject({ status: 400 });
+    expect(created).toEqual([]);
+  });
+
+  test("an entity without appendOnly has no key check in its create", async () => {
+    const controller = controllerOf(
+      await generateAllFrom(
+        "typescript",
+        withAuditEvent((e) => {
+          delete e.appendOnly;
+        })
+      )
+    );
+    expect(controller).not.toMatch(/refuseTakenKeys|KEY_FIELDS|ConflictException/);
+  });
+});
+
 /** The generated entity file of an entity. */
 const entityOf = (files: Map<string, string>, name: string) => files.get(`${name}/${name}.entity.ts`)!;
 

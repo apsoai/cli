@@ -1331,15 +1331,13 @@ async function appendOnlyCases(ctx: AccessContext, entity: AccessEntity, a: Tena
   const after = await call("GET", url, { headers: key });
   t.assert(`[R0] ${n}: the row is unchanged after PATCH, PUT and DELETE (appendOnly)`, same(after), `${after.status} ${after.text.slice(0, 200)}`);
   if (entity.keys) return;
-  // A create may only add rows: one that names an existing key never writes
-  // over that row. A key the caller chooses (a uuid with no default) answers
-  // 409; a key the database generates is not taken from the body, so the
-  // create adds a row with a new key.
+  // A create may only add rows: one that names an existing key answers 409
+  // and never writes over that row, whether the caller chooses the key (a
+  // uuid with no default) or the database generates it.
   const body: Row = { ...payloadFor(entity, 73), ...parentsOf(entity, a), id: row.id };
   if (entity.scope) body[entity.scope.field] = row[entity.scope.field];
   const created = await call("POST", base + entity.route, { headers: key, body });
-  if (entity.suppliesId) t.expect(`[R0] ${n}: a create that names the key of an existing row answers 409 (appendOnly)`, created, 409);
-  else t.assert(`[R0] ${n}: a create that names the key of an existing row answers 409 or adds a row with a new key (appendOnly)`, created.status === 409 || ([200, 201].includes(created.status) && created.json?.id !== undefined && String(created.json.id) !== String(row.id)), `${created.status} ${created.text.slice(0, 200)}`);
+  t.expect(`[R0] ${n}: a create that names the key of an existing row answers 409 (appendOnly)`, created, 409);
   const kept = await call("GET", url, { headers: key });
   t.assert(`[R0] ${n}: the row is unchanged after a create that names its key (appendOnly)`, same(kept), `${kept.status} ${kept.text.slice(0, 200)}`);
 }

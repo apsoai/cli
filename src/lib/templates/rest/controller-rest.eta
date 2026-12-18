@@ -1,6 +1,6 @@
 <%~ includeFile('./header.eta') %>
 
-import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %> } from "@nestjs/common";
+import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %><% if (it.appendOnly) { %>, BadRequestException, ConflictException<% } %> } from "@nestjs/common";
 import { Crud, <% if (it.crudAuth.length || it.crudAuthNested.length || it.appendOnly) { %>CrudAuth, <% } %>CrudController, Override, ParsedRequest, CrudRequest, ParsedBody, CreateManyDto<% if (it.keyParams.length > 1) { %>, oneRowRoute<% } %> } from '@apso/crud';
 import { ApiTags, ApiResponse, ApiOperation, ApiBody, ApiExtraModels, ApiUnauthorizedResponse<% if (it.hasAuth) { %>, ApiForbiddenResponse<% } %> } from '@nestjs/swagger';
 <% if (it.mcp.length) { %>
@@ -28,6 +28,11 @@ const writable = (dto) => it.generatedFields.length ? `writable(${dto})` : dto;
 const GENERATED = <%~ JSON.stringify(it.generatedFields) %>;
 const writable = <T>(dto: T): T =>
     Object.fromEntries(Object.entries(dto as object).filter(([key]) => !GENERATED.includes(key))) as T;
+
+<% } %>
+<% if (it.appendOnly) { %>
+// .apsorc appendOnly: the key columns a create body can name.
+const KEY_FIELDS: string[] = [<%~ it.keyParams.map((p) => `'${p.field}'`).join(', ') %>];
 
 <% } %>
 <% if (it.keyParams.length > 1) { %>
@@ -264,22 +269,58 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 <% if (it.mcp.includes('create')) { %>
     @McpTool({ name: 'create_<%= it.mcpName %>', description: 'Create a <%= it.entityName %>.' })
 <% } %>
-    create(
+    <% if (it.appendOnly) { %>async <% } %>create(
         @ParsedRequest() req: CrudRequest,
         @Body() dto: <%= it.entityName %>Create,
     ) {
+<% if (it.appendOnly) { %>
+        await this.refuseTakenKeys([dto]);
+<% } %>
         return this.base.createOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
     }
 
     @Override('createManyBase')
     @ApiOperation({ summary: 'Create multiple<%= it.pluralEntityName %>' })
-    createMany(
+    <% if (it.appendOnly) { %>async <% } %>createMany(
         @ParsedRequest() req: CrudRequest,
         @Body() dto: CreateManyDto<<%= it.entityName %>Create>
     ) {
+<% if (it.appendOnly) { %>
+        await this.refuseTakenKeys(Array.isArray(dto?.bulk) ? dto.bulk : []);
+<% } %>
         return this.base.createManyBase(req, <%~ it.generatedFields.length ? '{ ...dto, bulk: dto.bulk.map((row) => writable(row)) }' : 'dto' %> as unknown as CreateManyDto<<%= it.entityName %>>);
     }
-<% if (!it.appendOnly) { %>
+<% if (it.appendOnly) { %>
+
+    /**
+     * .apsorc appendOnly: a create that names the key of an existing row answers
+     * 409, for every caller. @apso/crud drops a key the database generates (a
+     * default uuid, a serial) from the body and adds a row with a new key, so
+     * the check is made here, before the create.
+     */
+    private async refuseTakenKeys(rows: unknown[]): Promise<void> {
+        for (const row of rows) {
+            const body = (row ?? {}) as Record<string, unknown>;
+            if (!KEY_FIELDS.every((field) => body[field] !== undefined && body[field] !== null)) continue;
+            for (const field of KEY_FIELDS) {
+                if (typeof body[field] === 'object' && !(body[field] instanceof Date)) {
+                    throw new BadRequestException(`'${field}' must be a single value`);
+                }
+            }
+            const where = Object.fromEntries(KEY_FIELDS.map((field) => [field, body[field]]));
+            let found: unknown;
+            try {
+                // repo: the service's TypeORM repository (@apso/crud-typeorm 1.2.0 and later).
+                found = await this.service['repo'].findOne({ where, withDeleted: true });
+            } catch (e: any) {
+                // A value the key column cannot hold ("abc" for a uuid) names no row.
+                if (/^22/.test(String(e?.code ?? e?.driverError?.code ?? ''))) continue;
+                throw e;
+            }
+            if (found) throw new ConflictException('A <%= it.entityName %> with this key already exists');
+        }
+    }
+<% } else { %>
 
     @Override('updateOneBase')
     @ApiOperation({ summary: 'Update a single <%= it.entityName %>' })
