@@ -1,0 +1,324 @@
+import { expect, describe, test, beforeAll, afterAll } from "@jest/globals";
+import { execFileSync, spawnSync } from "child_process";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { PythonGenerator } from "../../../src/lib/generators/python";
+import { Entity } from "../../../src/lib/types";
+
+// apsoai/cli#301: a generated Python service answers PostgREST filters and
+// Content-Range counts the way a TypeScript service does. Each test is named
+// with its scenario ID in features/301.feature. The HTTP scenarios run as #300
+// conformance cases against a running service; here each test checks the
+// generated code, and when python3 can import sqlalchemy and starlette it also
+// runs the rendered query.py on the scenario's query and checks the SQL.
+
+const generator = new PythonGenerator({
+  rootFolder: "/tmp/python-test-output",
+  entities: [],
+  relationshipMap: {},
+  apiType: "rest",
+  language: "python",
+});
+const gadget: Entity = { name: "Gadget", fields: [{ name: "name", type: "text" }] };
+const entityOptions = { entity: gadget, relationships: [], relationshipMap: {}, allEntities: [gadget], apiType: "rest" };
+
+let query = "";
+let router = "";
+let service = "";
+let pkg = "";
+let python: string | undefined;
+
+// A Gadget model like #300's fixture, a tenant column for the scope, and a
+// command line that runs one check against the rendered query.py.
+const DRIVER = String.raw`
+import asyncio, json, sys
+from datetime import date, datetime
+from sqlalchemy import Boolean, Column, Date, DateTime, Integer, JSON, Text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.orm import declarative_base
+from starlette.datastructures import QueryParams
+from app.utils.query import (QueryBuilder, QueryParseError, parse_query_params,
+    postgrest_list_headers, prefers_exact_count)
+
+Base = declarative_base()
+
+class Gadget(Base):
+    __tablename__ = "gadget"
+    id = Column(Integer, primary_key=True)
+    orgId = Column(Integer)
+    name = Column(Text)
+    sku = Column(Text, nullable=True)
+    qty = Column(Integer)
+    active = Column(Boolean)
+    released = Column(Date, nullable=True)
+    meta = Column(JSON, nullable=True)
+    createdAt = Column(DateTime(timezone=True))
+    updatedAt = Column(DateTime())
+
+def plain(v):
+    if isinstance(v, (date, datetime)):
+        return {"type": type(v).__name__, "iso": v.isoformat()}
+    if isinstance(v, (list, tuple)):
+        return [plain(x) for x in v]
+    return v
+
+def sql(stmt):
+    c = stmt.compile(dialect=postgresql.dialect())
+    return {"sql": " ".join(str(c).split()), "params": {k: plain(v) for k, v in c.params.items()}}
+
+class FakeResult:
+    def scalar(self):
+        return 7
+
+class FakeDb:
+    def __init__(self):
+        self.statements = []
+    async def execute(self, stmt):
+        self.statements.append(stmt)
+        return FakeResult()
+
+def main():
+    cmd = json.loads(sys.argv[1])
+    try:
+        if cmd["kind"] == "where":
+            opts = parse_query_params(QueryParams(cmd["qs"]), "postgrest")
+            qb = QueryBuilder(Gadget, None, scope=[Gadget.orgId == 42])
+            qb._postgrest_mode = True
+            out = sql(qb._base_query(opts))
+            out["filters"] = [{"field": f.field, "operator": f.operator, "value": f.value} for f in opts.filters]
+        elif cmd["kind"] == "count":
+            opts = parse_query_params(QueryParams(cmd["qs"]), "postgrest")
+            db = FakeDb()
+            qb = QueryBuilder(Gadget, db, scope=[Gadget.orgId == 42])
+            total = asyncio.run(qb.count_many_list(opts))
+            out = sql(db.statements[0])
+            out["total"] = total
+            qb._postgrest_mode = True
+            out["rows"] = sql(qb._base_query(opts))
+        elif cmd["kind"] == "headers":
+            counted = prefers_exact_count(cmd["prefer"])
+            status, headers = postgrest_list_headers(cmd["offset"], cmd["rows"], cmd["total"] if counted else None, counted)
+            out = {"counted": counted, "status": status, "headers": headers}
+        print(json.dumps(out))
+    except QueryParseError as exc:
+        print(json.dumps({"error": str(exc)}))
+
+main()
+`;
+
+function run(cmd: object): any {
+  const out = execFileSync(python!, ["driver.py", JSON.stringify(cmd)], { cwd: pkg, encoding: "utf8" });
+  return JSON.parse(out);
+}
+const where = (qs: string) => run({ kind: "where", qs });
+// The WHERE clause of a compiled statement, without its ORDER BY.
+const whereOf = (s: string) => s.slice(s.indexOf(" WHERE ")).replace(/ ORDER BY .*$/, "");
+// The behavior half of a test runs only where python3 has the template's libraries.
+const behavior = (name: string, fn: () => void) =>
+  test(name, () => {
+    if (!python) return;
+    fn();
+  });
+
+beforeAll(async () => {
+  const files = await generator.generateQueryUtils([], "rest");
+  query = files.find((f) => f.path === "utils/query.py")!.content;
+  const [routerFile] = await generator.generateController(entityOptions as any);
+  const [serviceFile] = await generator.generateService(entityOptions as any);
+  router = routerFile.content;
+  service = serviceFile.content;
+
+  const probe = spawnSync("python3", ["-c", "import sqlalchemy, starlette"], { encoding: "utf8" });
+  if (probe.status !== 0) return;
+  python = "python3";
+  pkg = fs.mkdtempSync(path.join(os.tmpdir(), "apso-py-postgrest-"));
+  fs.mkdirSync(path.join(pkg, "app", "utils"), { recursive: true });
+  fs.writeFileSync(path.join(pkg, "app", "__init__.py"), "");
+  fs.writeFileSync(path.join(pkg, "app", "utils", "__init__.py"), "");
+  fs.writeFileSync(path.join(pkg, "app", "utils", "query.py"), query);
+  fs.writeFileSync(
+    path.join(pkg, "app", "auth.py"),
+    "def check_relation(*args):\n    return None\n\n\ndef relation_conditions(*args):\n    return []\n"
+  );
+  fs.writeFileSync(path.join(pkg, "driver.py"), DRIVER);
+});
+
+afterAll(() => {
+  if (pkg) fs.rmSync(pkg, { recursive: true, force: true });
+});
+
+describe("Content-Range and Prefer: count=exact", () => {
+  test("[301.1] the router counts when Prefer asks for count=exact and answers 206 for a partial page", () => {
+    expect(router).toContain('request.headers.getlist("prefer")');
+    expect(router).toContain("await service.count_many_list(options)");
+    expect(router).toContain("postgrest_list_headers(");
+    expect(service).toContain("async def count_many_list(self, options: QueryOptions) -> int:");
+    expect(service).toContain('return await self._qb("find").count_many_list(options)');
+    if (!python) return;
+    const r = run({ kind: "headers", prefer: ["return=minimal, Count=Exact"], offset: 0, rows: 2, total: 7 });
+    expect(r.counted).toBe(true);
+    expect(r.status).toBe(206);
+    expect(r.headers["Content-Range"]).toBe("0-1/7");
+    expect(r.headers["Preference-Applied"]).toBe("count=exact");
+  });
+
+  test("[301.2] Content-Range has an unknown total when no count is asked for", () => {
+    expect(query).toContain('"Range-Unit": "items"');
+    expect(query).toContain('"Access-Control-Expose-Headers": "Content-Range, Preference-Applied"');
+    if (!python) return;
+    const r = run({ kind: "headers", prefer: [], offset: 2, rows: 2, total: 7 });
+    expect(r.counted).toBe(false);
+    expect(r.status).toBe(200);
+    expect(r.headers["Content-Range"]).toBe("2-3/*");
+    expect(r.headers["Range-Unit"]).toBe("items");
+    expect(r.headers["Access-Control-Expose-Headers"]).toContain("Content-Range");
+    expect(r.headers).not.toHaveProperty("Preference-Applied");
+  });
+
+  behavior("[301.3] an empty page past the end reports */<total> with 200", () => {
+    const r = run({ kind: "headers", prefer: ["count=exact"], offset: 50, rows: 0, total: 7 });
+    expect(r.status).toBe(200);
+    expect(r.headers["Content-Range"]).toBe("*/7");
+  });
+
+  test("[301.14] the count uses the tenant scope, the filters and the groups of the rows", () => {
+    expect(query).toContain("async def count_many_list(self, options: QueryOptions) -> int:");
+    if (!python) return;
+    const r = run({ kind: "count", qs: "active=is.true&or=" + encodeURIComponent("(qty.lt.5,qty.gt.20)") });
+    expect(r.total).toBe(7);
+    expect(r.sql).toMatch(/^SELECT count\(\*\) AS count_1 FROM gadget WHERE/);
+    expect(whereOf(r.sql)).toBe(whereOf(r.rows.sql));
+    expect(r.sql).toContain("gadget.\"orgId\" = ");
+    expect(r.sql).toContain("gadget.active = ");
+    expect(r.sql).toMatch(/gadget\.qty < .* OR gadget\.qty > /);
+  });
+
+  test("[301.15] a counted empty result is */0", () => {
+    expect(query).toContain("def postgrest_list_headers(");
+    if (!python) return;
+    const r = run({ kind: "headers", prefer: ["count=exact"], offset: 0, rows: 0, total: 0 });
+    expect(r.status).toBe(200);
+    expect(r.headers["Content-Range"]).toBe("*/0");
+  });
+});
+
+describe("filters", () => {
+  test("[301.4] in.() keeps a quoted value that holds a comma as one value", () => {
+    expect(query).toContain("def _parse_in_list(rest: str) -> List[str]:");
+    if (!python) return;
+    const r = where("name=in." + encodeURIComponent('("Delta, comma",Zeta)') + "&order=name.asc");
+    expect(r.filters).toEqual([{ field: "name", operator: "$in", value: ["Delta, comma", "Zeta"] }]);
+    expect(r.sql).toContain("gadget.name IN (__[POSTCOMPILE_name_1])");
+    expect(r.params.name_1).toEqual(["Delta, comma", "Zeta"]);
+    // A list on an integer column still compares typed values.
+    expect(where("qty=in." + encodeURIComponent("(1,5)")).params.qty_1).toEqual([1, 5]);
+    expect(where("released=in." + encodeURIComponent("(2024-01-01,2024-02-01)")).params.released_1).toEqual([
+      { type: "date", iso: "2024-01-01" },
+      { type: "date", iso: "2024-02-01" },
+    ]);
+  });
+
+  test("[301.5] gte on a date column compares a date", () => {
+    expect(query).toContain("date.fromisoformat(");
+    if (!python) return;
+    const r = where("released=gte.2024-01-01");
+    expect(r.sql).toContain("gadget.released >= %(released_1)s");
+    expect(r.params.released_1).toEqual({ type: "date", iso: "2024-01-01" });
+  });
+
+  test("[301.16] a timestamptz column takes an ISO time that ends in Z", () => {
+    expect(query).toContain("datetime.fromisoformat(");
+    if (!python) return;
+    const r = where("createdAt=lt.2999-01-01T00:00:00Z");
+    expect(r.error).toBeUndefined();
+    expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2999-01-01T00:00:00+00:00" });
+    // A column without a time zone gets naive UTC; asyncpg refuses an aware value there.
+    expect(where("updatedAt=lt.2024-01-01T05:00:00%2B05:00").params.updatedAt_1).toEqual({
+      type: "datetime",
+      iso: "2024-01-01T00:00:00",
+    });
+    // A timestamptz value with no offset is taken as UTC.
+    expect(where("createdAt=gt.2024-01-01T00:00:00").params.createdAt_1).toEqual({
+      type: "datetime",
+      iso: "2024-01-01T00:00:00+00:00",
+    });
+  });
+
+  behavior("[301.17] not.is.null on a date column does not parse a date", () => {
+    const r = where("released=not.is.null");
+    expect(r.error).toBeUndefined();
+    expect(r.sql).toContain("gadget.released IS NOT NULL");
+  });
+
+  test("[301.6] a date comparison whose value is not a date is a 400 that names the column", () => {
+    expect(query).toContain("Invalid date '{value}' for '{name}'");
+    if (!python) return;
+    expect(where("released=gte.yesterday").error).toBe("Invalid date 'yesterday' for 'released'");
+    expect(where("released=eq.2024-01-01T10:00:00").error).toContain("released");
+  });
+
+  test("[301.7] is.not_null keeps only rows with a value", () => {
+    expect(query).toContain('if lit == "not_null":');
+    if (!python) return;
+    expect(where("sku=is.not_null").sql).toContain("gadget.sku IS NOT NULL");
+    expect(where("sku=not.is.not_null").sql).toContain("gadget.sku IS NULL");
+  });
+
+  test.each([
+    ["gt", "<="],
+    ["gte", "<"],
+    ["lt", ">="],
+    ["lte", ">"],
+  ])("[301.8] not.%s compares with %s", (op, sql) => {
+    expect(query).toContain('"' + op + '": "$' + ({ gt: "lte", gte: "lt", lt: "gte", lte: "gt" } as any)[op] + '"');
+    if (!python) return;
+    const r = where("qty=not." + op + ".10");
+    expect(r.sql).toContain("gadget.qty " + sql + " %(qty_1)s");
+    expect(r.params.qty_1).toBe(10);
+  });
+
+  behavior("[301.9] a negated condition inside an and group", () => {
+    const r = where("and=" + encodeURIComponent("(qty.not.gte.5,active.is.true)"));
+    expect(r.sql).toMatch(/gadget\.qty < %\(qty_1\)s AND gadget\.active = /);
+    expect(r.params.qty_1).toBe(5);
+  });
+
+  test("[301.10] a quoted value with a comma inside an or group", () => {
+    expect(query).toContain("in_group: bool = False");
+    if (!python) return;
+    const r = where("or=" + encodeURIComponent('(name.eq."Delta, comma",qty.eq.1)'));
+    expect(r.error).toBeUndefined();
+    expect(r.sql).toMatch(/gadget\.name = %\(name_1\)s OR gadget\.qty = %\(qty_1\)s/);
+    expect(r.params.name_1).toBe("Delta, comma");
+    expect(r.params.qty_1).toBe(1);
+  });
+});
+
+describe("unsupported operators", () => {
+  test("[301.11] match is refused with a 400 that names it", () => {
+    expect(query).toContain('"match"');
+    if (!python) return;
+    expect(where("name=" + encodeURIComponent("match.^[AB]")).error).toContain("'match'");
+  });
+
+  test.each([
+    ["name=imatch.^a", "imatch"],
+    ["sku=isdistinct.A-1", "isdistinct"],
+    ["name=fts(english).gears", "fts"],
+    ['meta=cs.{"color":"red"}', "cs"],
+    ['meta=cd.{"color":"red"}', "cd"],
+    ["qty=ov.{1,2}", "ov"],
+    ["qty=sl.(1,2)", "sl"],
+    ["name=like(any).{Alpha*,Beta*}", "like(any)"],
+    ["not.and=(qty.gte.5,qty.lte.20)", "not.and"],
+    ["not.or=(qty.gte.5,qty.lte.20)", "not.or"],
+  ])("[301.12] %s is refused with a 400 that names %s", (q, name) => {
+    expect(query).toContain("Negated groups (not.and, not.or) are not supported");
+    if (!python) return;
+    const eq = q.indexOf("=");
+    const r = where(q.slice(0, eq) + "=" + encodeURIComponent(q.slice(eq + 1)));
+    expect(r.error).toBeDefined();
+    expect(r.error).toContain(name);
+  });
+});
