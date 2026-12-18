@@ -29,6 +29,7 @@ import {
   NestedScopeData,
   relationScopes,
   removedScopeOptionErrors,
+  isAppendOnly,
   scopedReferences,
 } from "../guards";
 import {
@@ -172,6 +173,19 @@ export class GoGenerator extends BaseGenerator {
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
+    // A Go service would still serve update and delete routes for an
+    // appendOnly entity, so generation stops instead of ignoring the flag.
+    for (const e of config.entities ?? []) {
+      try {
+        if (isAppendOnly(e)) {
+          errors.push(`${e.name}.appendOnly is supported for TypeScript services only`);
+          break;
+        }
+      } catch (error) {
+        errors.push((error as Error).message);
+        break;
+      }
+    }
     for (const e of config.entities ?? [])
       for (const f of e.fields ?? [])
         if (f.generated)

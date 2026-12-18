@@ -1,13 +1,13 @@
 <%~ includeFile('./header.eta') %>
 
 import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %> } from "@nestjs/common";
-import { Crud, <% if (it.crudAuth.length || it.crudAuthNested.length) { %>CrudAuth, <% } %>CrudController, Override, ParsedRequest, CrudRequest, ParsedBody, CreateManyDto<% if (it.keyParams.length > 1) { %>, oneRowRoute<% } %> } from '@apso/crud';
+import { Crud, <% if (it.crudAuth.length || it.crudAuthNested.length || it.appendOnly) { %>CrudAuth, <% } %>CrudController, Override, ParsedRequest, CrudRequest, ParsedBody, CreateManyDto<% if (it.keyParams.length > 1) { %>, oneRowRoute<% } %> } from '@apso/crud';
 import { ApiTags, ApiResponse, ApiOperation, ApiBody, ApiExtraModels, ApiUnauthorizedResponse<% if (it.hasAuth) { %>, ApiForbiddenResponse<% } %> } from '@nestjs/swagger';
 <% if (it.mcp.length) { %>
 import { McpTool } from '@apso/mcp';
 <% } %>
 // The row schema is named after the entity (<%= it.entityName %>), the name the responses reference.
-import {<%= it.entityName %>Create, <%= it.entityName %>Update, <%= it.entityName %> as <%= it.entityName %>Row} from './dtos/<%= it.entityName%>.dto'
+import {<%= it.entityName %>Create, <% if (!it.appendOnly) { %><%= it.entityName %>Update, <% } %><%= it.entityName %> as <%= it.entityName %>Row} from './dtos/<%= it.entityName%>.dto'
 // The entity, not the response DTO: the documented filter parameters (one per
 // column, which is also what an MCP list tool accepts) come from its columns.
 import { <%= it.entityName %> } from './<%= it.entityName %>.entity';
@@ -73,9 +73,18 @@ const skipScope = (req: any) => {
     },
     dto: {
         create: <%= it.entityName %>Create,
+<% if (!it.appendOnly) { %>
         update: <%= it.entityName %>Update,
         replace: <%= it.entityName %>Update,
+<% } %>
     },
+<% if (it.appendOnly) { %>
+    // .apsorc appendOnly: rows are added and read, never changed or removed.
+    // These routes are not served, so PATCH, PUT and DELETE answer 404.
+    routes: {
+        exclude: ['updateOneBase', 'replaceOneBase', 'deleteOneBase', 'recoverOneBase'],
+    },
+<% } %>
     validation: false,
 <% if (it.dialects.length === 1 && it.dialects[0] === 'postgrest') { %>
     // List queries are PostgREST syntax only (?status=eq.open&select=id,name&order=id.desc).
@@ -142,10 +151,20 @@ const skipScope = (req: any) => {
         <%= s.field %>: req.<%= s.contextKey %> ?? req.user?.<%= s.contextKey %> ?? req.auth?.<%= s.contextKey %> ?? req.auth?.workspaceId,
 <% }) %>
     }),
+<% if (it.appendOnly) { %>
+    // appendOnly: a create only adds rows, for every caller, a service caller
+    // too. A key the body names that exists answers 409 (needs @apso/crud 1.2.0).
+    insertOnly: () => true,
+<% } else { %>
     // A tenant-scoped create only adds rows: a key the body names that exists
     // answers 409, in the same transaction as the save (needs @apso/crud 1.2.0).
     insertOnly: (req: any) => <% if (it.scopeOptions) { %>!skipScope(req)<% } else { %>true<% } %>,
+<% } %>
 })
+<% } else if (it.appendOnly) { %>
+// .apsorc appendOnly: a create only adds rows, for every caller. A key the
+// body names that exists answers 409 instead of changing that row (needs @apso/crud 1.2.0).
+@CrudAuth({ insertOnly: () => true })
 <% } %>
 
 @Controller('<%= it.pluralEntityName %>')
@@ -260,6 +279,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
     ) {
         return this.base.createManyBase(req, <%~ it.generatedFields.length ? '{ ...dto, bulk: dto.bulk.map((row) => writable(row)) }' : 'dto' %> as unknown as CreateManyDto<<%= it.entityName %>>);
     }
+<% if (!it.appendOnly) { %>
 
     @Override('updateOneBase')
     @ApiOperation({ summary: 'Update a single <%= it.entityName %>' })
@@ -292,5 +312,6 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
     ) {
         return this.base.deleteOneBase(req);
     }
+<% } %>
 }
   

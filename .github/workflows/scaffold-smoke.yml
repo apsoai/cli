@@ -35,6 +35,10 @@ jobs:
           # Multi-FK prod schema that once failed the in-browser build.
           - language: typescript
             fixture: test/fixtures/inventory-multi-fk.apsorc
+          # An appendOnly entity (apsoai/cli#291): compiles with no update
+          # route or DTO, and the smoke DELETE expects 404.
+          - language: typescript
+            fixture: test/fixtures/append-only.apsorc
     name: scaffold-and-compile (${{ matrix.language }}${{ matrix.fixture && ' + fixture' || '' }})
     steps:
       - uses: actions/checkout@v4

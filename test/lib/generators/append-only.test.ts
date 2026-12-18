@@ -1,0 +1,212 @@
+import { describe, expect, test } from "@jest/globals";
+import * as fs from "fs";
+import * as path from "path";
+import * as ts from "typescript";
+import { ApsorcType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { createGenerator } from "../../../src/lib/generators";
+import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
+import { GeneratorConfig, TargetLanguage } from "../../../src/lib/types";
+import { generateAllFrom } from "../../helpers/generate-all";
+
+// apsoai/cli#291: an appendOnly entity serves list, get and create only.
+const FIXTURE = path.join(__dirname, "..", "..", "fixtures", "append-only.apsorc");
+const fixture = (): ApsorcType => JSON.parse(fs.readFileSync(FIXTURE).toString());
+
+/** The fixture with AuditEvent changed. */
+const withAuditEvent = (change: (entity: Record<string, unknown>) => void): ApsorcType => {
+  const apsorc = fixture() as unknown as { entities: Record<string, unknown>[] };
+  change(apsorc.entities.find((e) => e.name === "AuditEvent")!);
+  return apsorc as unknown as ApsorcType;
+};
+
+const controllerOf = (files: Map<string, string>) => files.get("AuditEvent/AuditEvent.controller.ts")!;
+const dtoOf = (files: Map<string, string>) => files.get("AuditEvent/dtos/AuditEvent.dto.ts")!;
+
+/** The object literal passed to @Crud, as text. */
+const crudOptions = (controller: string): string => {
+  const start = controller.indexOf("@Crud(");
+  const end = controller.indexOf("\n})", start);
+  return controller.slice(start, end);
+};
+
+/**
+ * Type-check generated files with the compiler. Packages the generated code
+ * imports are declared as untyped modules, so the check covers the generated
+ * files themselves: their syntax and every name they import from each other.
+ * The jest spec scaffolds are left out, and so is "cannot use a namespace as
+ * a type" (TS2709), which an untyped module gives for each type it exports.
+ */
+const compileErrors = (files: Map<string, string>): string[] => {
+  const root = "/apso-gen/";
+  const sources = new Map<string, string>();
+  const packages = new Set<string>();
+  for (const [file, content] of files) {
+    // index.ts imports the modules, which generateAllFrom does not write.
+    if (!file.endsWith(".ts") || file.endsWith(".spec.ts") || file === "index.ts") continue;
+    sources.set(root + file, content);
+    for (const m of content.matchAll(/from\s+["']([^"'.][^"']*)["']/g)) packages.add(m[1]);
+  }
+  sources.set(
+    root + "externals.d.ts",
+    [...packages].map((p) => `declare module "${p}";`).join("\n") +
+"\ndeclare namespace Reflect { function defineMetadata(...args: any[]): void; function getMetadata(...args: any[]): any; }\n"
+  );
+  const options: ts.CompilerOptions = {
+    noEmit: true,
+    target: ts.ScriptTarget.ES2020,
+    module: ts.ModuleKind.CommonJS,
+    moduleResolution: ts.ModuleResolutionKind.NodeJs,
+    experimentalDecorators: true,
+    strict: false,
+    skipLibCheck: true,
+    types: ["node"],
+    typeRoots: [path.join(__dirname, "..", "..", "..", "node_modules", "@types")],
+  };
+  const host = ts.createCompilerHost(options);
+  const { getSourceFile, fileExists, readFile } = host;
+  host.getSourceFile = (name, version, ...rest) =>
+    sources.has(name) ? ts.createSourceFile(name, sources.get(name)!, version) : getSourceFile(name, version, ...rest);
+  host.fileExists = (name) => sources.has(name) || fileExists(name);
+  host.readFile = (name) => sources.get(name) ?? readFile(name);
+  const { directoryExists } = host;
+  host.directoryExists = (name) => name.startsWith(root) || name === root.slice(0, -1) || (directoryExists?.(name) ?? false);
+  const program = ts.createProgram([...sources.keys()], options, host);
+  return ts
+    .getPreEmitDiagnostics(program)
+    .filter((d) => d.code !== 2709)
+    .map((d) => `${d.file?.fileName ?? ""}: ${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`);
+};
+
+describe("an appendOnly entity in a TypeScript service", () => {
+  test("[291.2] the controller overrides list, get and create, and @Crud excludes the other routes", async () => {
+    const controller = controllerOf(await generateAllFrom("typescript", fixture()));
+    for (const route of ["getManyBase", "getOneBase", "createOneBase", "createManyBase"])
+      expect(controller).toContain(`@Override('${route}')`);
+    expect(crudOptions(controller)).toMatch(
+      /routes: {\s*exclude: \['updateOneBase', 'replaceOneBase', 'deleteOneBase', 'recoverOneBase']/
+    );
+  });
+
+  test("[291.3] no PATCH, PUT or DELETE handler, no update DTO, and the service compiles", async () => {
+    const files = await generateAllFrom("typescript", fixture());
+    const controller = controllerOf(files);
+    for (const text of ["updateOneBase(", "replaceOneBase(", "deleteOneBase(", "AuditEventUpdate"])
+      expect(controller).not.toContain(text);
+    expect(dtoOf(files)).not.toMatch(/class AuditEventUpdate\b/);
+    expect(files.get("AuditEvent/AuditEvent.controller.spec.ts")).not.toMatch(/update|replace|delete/i);
+    expect(compileErrors(files)).toEqual([]);
+  });
+
+  test("[291.4] with mcp: true the controller has list, get and create tools only", async () => {
+    const controller = controllerOf(await generateAllFrom("typescript", fixture()));
+    for (const tool of ["list_audit_events", "get_audit_event", "create_audit_event"])
+      expect(controller).toContain(`name: '${tool}'`);
+    for (const tool of ["update_audit_event", "delete_audit_event"]) expect(controller).not.toContain(tool);
+  });
+
+  test.each([
+    [
+      'has no "appendOnly" key',
+      (e: Record<string, unknown>) => {
+        delete e.appendOnly;
+      },
+    ],
+    [
+      'sets "appendOnly" to false',
+      (e: Record<string, unknown>) => {
+        e.appendOnly = false;
+      },
+    ],
+  ])("[291.7] an entity that %s keeps its update and delete routes", async (_setting, change) => {
+    const files = await generateAllFrom("typescript", withAuditEvent(change));
+    const controller = controllerOf(files);
+    for (const route of ["updateOneBase", "replaceOneBase", "deleteOneBase"])
+      expect(controller).toContain(`@Override('${route}')`);
+    expect(crudOptions(controller)).not.toContain("routes");
+    expect(controller).not.toContain("insertOnly");
+    expect(dtoOf(files)).toMatch(/class AuditEventUpdate\b/);
+    for (const tool of ["update_audit_event", "delete_audit_event"]) expect(controller).toContain(tool);
+    expect(compileErrors(files)).toEqual([]);
+  });
+
+  test("[291.7] no appendOnly key and appendOnly false give the same files", async () => {
+    const without = await generateAllFrom(
+      "typescript",
+      withAuditEvent((e) => {
+        delete e.appendOnly;
+      })
+    );
+    const off = await generateAllFrom(
+      "typescript",
+      withAuditEvent((e) => {
+        e.appendOnly = false;
+      })
+    );
+    expect([...off]).toEqual([...without]);
+  });
+
+  test("[291.13] the controller sets insertOnly for every caller when the entity has no scopeBy", async () => {
+    const controller = controllerOf(await generateAllFrom("typescript", fixture()));
+    expect(controller).toContain("import { Crud, CrudAuth, ");
+    expect(controller).toContain("@CrudAuth({ insertOnly: () => true })");
+  });
+
+  test("[291.13] the controller sets insertOnly for every caller, a service caller too, when the entity has a scopeBy", async () => {
+    const apsorc = withAuditEvent((e) => {
+      e.scopeBy = "workspaceId";
+    });
+    const { entities, relationshipMap } = parseApsorcV2(apsorc);
+    const auth = { provider: "jwt", jwt: { issuer: "https://issuer.test" } } as never;
+    const config: GeneratorConfig = { language: "typescript", rootFolder: ".", apiType: "rest", entities, relationshipMap, auth };
+    const entity = entities.find((e) => e.name === "AuditEvent")!;
+    const [controller] = await new TypeScriptGenerator(config).generateController({
+      entity,
+      relationships: relationshipMap.AuditEvent,
+      allEntities: entities,
+      apiType: "rest",
+      relationshipMap,
+      auth,
+    });
+    expect(controller.content).toContain("insertOnly: () => true,");
+    expect(controller.content).not.toContain("insertOnly: (req: any) =>");
+    expect(controller.content).toContain("skipScope(req)");
+  });
+
+  test.each([["true"], [1]])("[291.5] generate refuses appendOnly %p", (value) => {
+    const { entities, relationshipMap } = parseApsorcV2(
+      withAuditEvent((e) => {
+        e.appendOnly = value;
+      })
+    );
+    const config: GeneratorConfig = { language: "typescript", rootFolder: ".", apiType: "rest", entities, relationshipMap };
+    expect(createGenerator(config).validateConfig(config).errors).toContain(
+      "AuditEvent.appendOnly must be true or false"
+    );
+  });
+
+  test("[291.14] generate refuses a cascading foreign key before it writes a file", () => {
+    const apsorc = fixture() as unknown as { relationships: Record<string, unknown>[] };
+    apsorc.relationships[1].cascadeDelete = true;
+    const { entities, relationshipMap } = parseApsorcV2(apsorc as unknown as ApsorcType);
+    const config: GeneratorConfig = { language: "typescript", rootFolder: ".", apiType: "rest", entities, relationshipMap };
+    expect(createGenerator(config).validateConfig(config).errors).toContain(
+      "AuditEvent.appendOnly: the foreign key to Workspace uses ON DELETE CASCADE, which changes or removes AuditEvent rows. Use RESTRICT or NO ACTION."
+    );
+  });
+});
+
+describe("an appendOnly entity in a Go or Python service", () => {
+  test.each([["go"], ["python"]])("[291.12] %s generation refuses it", (language) => {
+    const { entities, relationshipMap } = parseApsorcV2(fixture());
+    const config: GeneratorConfig = {
+      language: language as TargetLanguage,
+      rootFolder: ".",
+      apiType: "rest",
+      entities,
+      relationshipMap,
+    };
+    expect(createGenerator(config).validateConfig(config).errors).toContain(
+      "AuditEvent.appendOnly is supported for TypeScript services only"
+    );
+  });
+});

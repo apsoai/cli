@@ -22,6 +22,7 @@ import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
 import { kebabCase } from "../utils/casing";
 import { planCrud } from "./crud-plan";
+import { isAppendOnly } from "../guards";
 import { Finding, reviewMigration } from "./review";
 
 export interface Step {
@@ -659,8 +660,11 @@ export const entityRoute = (language: TargetLanguage, name: string): string => {
 /**
  * List every entity, then create, read and delete one row of each: parents
  * before children on the way in, children before parents on the way out.
+ * An appendOnly entity has no DELETE route, so its DELETE must answer 404
+ * and its row stays. Every row a kept row references is kept too, through
+ * each foreign key the check filled, and reported as a skip.
  */
-async function checkEndpoints(
+export async function checkEndpoints(
   base: string,
   language: TargetLanguage,
   entities: Entity[],
@@ -720,9 +724,33 @@ async function checkEndpoints(
       ...expectStatus(await get(`${base}${r}/${row}`), 200),
     });
   }
+  const appendOnly = new Set(
+    entities.filter((e) => isAppendOnly(e)).map((e) => e.name)
+  );
+  // Why each kept parent row is kept, by entity.
+  const kept = new Map<string, string>();
+  const keepParents = (p: (typeof plan.order)[number], why: string) => {
+    for (const parent of p.parents)
+      if (paths.has(parent.entity) && !kept.has(parent.entity))
+        kept.set(parent.entity, why);
+  };
   for (const p of [...plan.order].reverse()) {
     if (!paths.has(p.name)) continue;
     const url = `${route(p.name)}/${paths.get(p.name)}`;
+    const why = kept.get(p.name);
+    if (why) {
+      done({ name: `skip DELETE ${url}`, ok: true, output: why });
+      keepParents(p, `a kept ${p.name} row still references it`);
+      continue;
+    }
+    if (appendOnly.has(p.name)) {
+      done({
+        name: `DELETE ${url}`,
+        ...expectStatus(await request("DELETE", base + url), 404),
+      });
+      keepParents(p, `an appendOnly ${p.name} row still references it`);
+      continue;
+    }
     done({
       name: `DELETE ${url}`,
       ...expectStatus(await request("DELETE", base + url), 200, 204),

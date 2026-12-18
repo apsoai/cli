@@ -155,6 +155,10 @@ claude mcp add --transport http my-api http://localhost:3000/mcp/internal --head
 
 Set `MCP_RESOURCE_URL` to the public URL of `/mcp` when the service runs behind a proxy. Details are in [docs/access-rules.md](docs/access-rules.md#mcp-addresses).
 
+## Append-only entities
+
+Set `"appendOnly": true` on an entity whose rows are added and read but never changed or removed, such as an audit log. The TypeScript API then serves list, get and create only. PATCH, PUT and DELETE answer 404, `"mcp": true` gives read and create tools only, and a create that names an existing key answers 409. `apso generate` fails when the entity sets `permissions.update` or `permissions.delete`, lists update or delete in `mcp`, or has a foreign key with ON DELETE CASCADE, SET NULL or SET DEFAULT. Go and Python generation refuse `appendOnly`.
+
 ## Commands
 
 | Command | Subcommands | Description |
