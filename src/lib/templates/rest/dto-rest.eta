@@ -66,6 +66,12 @@ export class <%= it.entityName %>Create {
     // Set by the server from the caller's tenant (scopeBy).
     @ApiHideProperty()
     @IsOptional()
+<% if ((it.nestedParents || []).length) { -%>
+    // The create route validates its body, and the scope guard sets this
+    // field from the caller's tenant before that. A tenant claim is a string,
+    // so the field is not checked here.
+    @ValidateIf(() => false)
+<% } -%>
 <% } else if (field.nestedBy) { -%>
 <% if (field.required) { -%>
     // Required unless the body sends a new parent in "<%= field.nestedBy %>".
@@ -145,8 +151,9 @@ export class <%= it.entityName %>Create {
 <% }) -%>
 <% ;(it.nestedParents || []).forEach((p) => { -%>
     // A new <%= p.parent %> to insert with this row ("cascadeInsert"). Send it or <%= p.foreignKey %>, not both.
+    // Checked when sent, null too: a null relation would save over <%= p.foreignKey %>.
     @ApiPropertyOptional({ type: () => <%= p.parentCreate %> })
-    @IsOptional()
+    @ValidateIf((o) => o.<%= p.property %> !== undefined)
     @IsObject()
     @ValidateNested()
     @Type(() => <%= p.parentCreate %>)

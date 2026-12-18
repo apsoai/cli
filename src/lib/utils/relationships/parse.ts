@@ -972,15 +972,20 @@ export const cascadeInsertLanguageErrors = (
  * @param {RelationshipMap} relationshipMap - The parsed relationships.
  * @param {string} apiType - The .apsorc "apiType".
  * @param {boolean} http - The top-level "http" default.
+ * @param {string[]} authEntities - The Better Auth entities (authEntityNames),
+ *   whose routes only a service caller reaches.
  * @returns {string[]} The errors, empty when every cascadeInsert can be generated.
  */
 export const cascadeInsertErrors = (
   entities: Entity[],
   relationshipMap: RelationshipMap | undefined,
   apiType?: string,
-  http?: boolean
+  http?: boolean,
+  authEntities: string[] = []
 ): string[] => {
   const byName = new Map(entities.map((e) => [e.name, e]));
+  // The entities whose rows the scope guard limits to the caller's tenant.
+  const scoped = new Set(entities.filter((e) => e.scopeBy).map((e) => e.name));
   const errors = Object.keys(relationshipMap ?? {}).flatMap((entity) =>
     nestedParentsOf(relationshipMap, entity).flatMap((r) => {
       const label = `${entity} ManyToOne ${r.name} sets "cascadeInsert"`;
@@ -997,6 +1002,28 @@ export const cascadeInsertErrors = (
       if (parent?.scopeBy)
         found.push(
           `${label}, but ${r.name} sets "scopeBy". The scope guard does not check a nested ${r.name} or set its tenant field; remove "cascadeInsert".`
+        );
+      if (authEntities.includes(r.name))
+        found.push(
+          `${label}, but ${r.name} is an auth entity, which only a service caller (API key) may write. The key guard checks only the ${entity} route, so a signed-in user could insert a nested ${r.name}; remove "cascadeInsert".`
+        );
+      // The child's scope guard checks the child's own foreign keys, not the
+      // fields of a nested parent, so a parent's key to a tenant-scoped row
+      // would not be checked against the caller's tenant.
+      const scopedKeys = [
+        ...new Set(
+          (relationshipMap?.[r.name] ?? [])
+            .filter(
+              (p) =>
+                (p.type === "ManyToOne" || (p.type === "OneToOne" && p.join)) &&
+                scoped.has(p.name)
+            )
+            .map((p) => p.name)
+        ),
+      ];
+      if (scopedKeys.length > 0)
+        found.push(
+          `${label}, but ${r.name} has a foreign key to ${scopedKeys.join(", ")}, which sets "scopeBy". The scope guard of the ${entity} route does not check that key in a nested ${r.name}; remove "cascadeInsert".`
         );
       if (parent?.permissions)
         found.push(

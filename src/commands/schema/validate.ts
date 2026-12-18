@@ -40,7 +40,13 @@ class ValidationError extends Error {
 export async function accessRuleErrors(
   parsed: Pick<
     ParsedApsorc,
-    "rootFolder" | "apiType" | "entities" | "relationshipMap" | "auth" | "language"
+    | "rootFolder"
+    | "apiType"
+    | "entities"
+    | "relationshipMap"
+    | "auth"
+    | "language"
+    | "http"
   >
 ): Promise<string[]> {
   const { entities, relationshipMap, auth } = parsed;
@@ -51,6 +57,8 @@ export async function accessRuleErrors(
     entities,
     relationshipMap,
     auth,
+    // The top-level "http" default, as apso generate reads it.
+    http: parsed.http,
   };
   const generator = createGenerator(config);
   // What generate checks before it writes anything (for example a GraphQL API type).

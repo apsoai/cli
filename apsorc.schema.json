@@ -57,7 +57,7 @@
             "type": "boolean"
           },
           "cascadeInsert": {
-            "description": "(Optional, opt-in) On a ManyToOne or OneToMany: a create request of the ManyToOne entity may send a new parent as a nested object in place of its foreign key, for example POST /Books with { \"title\": \"Dune\", \"author\": { \"name\": \"Frank Herbert\" } }. Both rows are inserted in one transaction. It inserts a new parent only and never updates a stored parent; a PATCH ignores the nested object. The parent route's guards do not run for the nested parent, so generation refuses a parent that sets 'scopeBy', 'permissions' or 'http': false. TypeScript REST services only.",
+            "description": "(Optional, opt-in) On a ManyToOne or OneToMany: a create request of the ManyToOne entity may send a new parent as a nested object in place of its foreign key, for example POST /Books with { \"title\": \"Dune\", \"author\": { \"name\": \"Frank Herbert\" } }. Both rows are inserted in one transaction. It inserts a new parent only and never updates a stored parent; a PATCH ignores the nested object. The parent route's guards do not run for the nested parent, so generation refuses a parent that sets 'scopeBy', 'permissions' or 'http': false, a Better Auth entity, and a parent with a foreign key to an entity that sets 'scopeBy'. TypeScript REST services only.",
             "type": "boolean",
             "default": false
           },

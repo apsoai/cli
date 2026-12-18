@@ -91,6 +91,7 @@ Feature: Opt-in cascadeInsert relationship key for TypeScript services
       | no authorId and author null               |
       | no authorId and author []                 |
       | authorId of a stored Author and author { "name": "X" } |
+      | authorId of a stored Author and author null            |
 
   @api @regression @edge-case
   Scenario: [309.8] Combine cascadeInsert with an ON DELETE rule in one ManyToOne options object
@@ -141,6 +142,8 @@ Feature: Opt-in cascadeInsert relationship key for TypeScript services
       | "Author" sets "scopeBy"                                       | scopeBy     |
       | "Author" sets "permissions"                                   | permissions |
       | "Author" sets "http": false                                   | http        |
+      | "Author" is a Better Auth entity                              | auth entity |
+      | "Author" ManyToOne "Project" and "Project" sets "scopeBy"     | foreign key to Project |
       | the .apsorc sets "apiType": "graphql"                         | graphql     |
       | the relationship is "Author" ManyToOne "Author" instead       | itself      |
       | "Author" ManyToOne "Book" also sets "cascadeInsert": true     | cycle       |
