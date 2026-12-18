@@ -84,6 +84,22 @@ import {
  * TypeScript/NestJS generator that wraps the existing generation functions.
  * This generator produces TypeORM entities, NestJS controllers, services, and DTOs.
  */
+/**
+ * The auth entities, for the cascadeInsert check. authEntityNames throws on an
+ * auth entity with "mcp"; the guard generation reports that error.
+ *
+ * @param {Entity[]} entities - The .apsorc entities.
+ * @param {AuthConfig} auth - The .apsorc auth block.
+ * @returns {string[]} The auth entity names, or none when the call throws.
+ */
+const authEntitiesOf = (entities: Entity[], auth?: AuthConfig): string[] => {
+  try {
+    return authEntityNames(entities, auth);
+  } catch {
+    return [];
+  }
+};
+
 export class TypeScriptGenerator extends BaseGenerator {
   constructor(config: GeneratorConfig) {
     super(config);
@@ -156,7 +172,8 @@ export class TypeScriptGenerator extends BaseGenerator {
         config.entities ?? [],
         config.relationshipMap,
         config.apiType,
-        config.http
+        config.http,
+        authEntitiesOf(config.entities ?? [], config.auth)
       )
     );
 

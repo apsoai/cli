@@ -165,6 +165,15 @@ const variantA: Scenario[] = [
     },
   ],
   [
+    "[309.7] a POST with the authorId of a stored Author and author null gets 400 and stores no Book",
+    async (api) => {
+      const stored = await api.create("/Authors", { name: "Stored" });
+      const res = await api.post("/Books", { title: "Dune", authorId: stored.id, author: null });
+      need(res.status === 400, `status ${res.status} ${res.body}`);
+      need((await api.count("/Books")) === 0, "a Book row was stored");
+    },
+  ],
+  [
     "[309.6] serial: a nested author with a stored id inserts a new Author and leaves the stored one unchanged",
     async (api) => {
       const a1 = await api.create("/Authors", { name: "Original" });

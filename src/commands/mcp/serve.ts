@@ -16,6 +16,7 @@ import {
 } from "../../lib";
 import {
   ApsorcRelationship,
+  AuthConfig,
   Entity,
   GeneratorConfig,
   TargetLanguage,
@@ -25,6 +26,7 @@ import {
   cascadeInsertLanguageErrors,
   parseRelationships,
 } from "../../lib/utils/relationships";
+import { authEntityNames } from "../../lib/guards";
 import { DiagnosticContext } from "../../lib/doctor/types";
 import {
   runDiagnostics,
@@ -371,6 +373,7 @@ export default class McpServe extends BaseCommand {
             auth,
             query,
             guards,
+            http,
             language: configLanguage,
           } = parseApsorc();
 
@@ -408,6 +411,8 @@ export default class McpServe extends BaseCommand {
             entities,
             relationshipMap,
             auth,
+            // The top-level "http" default, as apso generate reads it.
+            http,
           };
 
           const generator = createGenerator(generatorConfig);
@@ -1129,7 +1134,11 @@ export function validateSchemaObject(schema: Record<string, unknown>): string[] 
                 schema.entities as Entity[],
                 relationshipMap,
                 schema.apiType as string | undefined,
-                schema.http as boolean | undefined
+                schema.http as boolean | undefined,
+                authEntityNames(
+                  schema.entities as Entity[],
+                  schema.auth as AuthConfig | undefined
+                )
               ))
         );
       } catch (error) {
@@ -1226,7 +1235,7 @@ is tracked separately.
 ## Relationship keys
 | Key | Meaning |
 |-----|---------|
-| cascadeInsert | Opt-in, default false. A create of the ManyToOne entity may send a new parent as a nested object in place of its foreign key; both rows are inserted in one transaction. It never updates a stored parent. The parent route's guards do not run for the nested parent, so generation refuses a parent with \`scopeBy\`, \`permissions\` or \`http: false\`. TypeScript only |
+| cascadeInsert | Opt-in, default false. A create of the ManyToOne entity may send a new parent as a nested object in place of its foreign key; both rows are inserted in one transaction. It never updates a stored parent. The parent route's guards do not run for the nested parent, so generation refuses a parent with \`scopeBy\`, \`permissions\` or \`http: false\`, a Better Auth entity, and a parent with a foreign key to a \`scopeBy\` entity. TypeScript only |
 
 ## Mirroring an existing database
 \`apso import\` writes these so the generated service builds the database it was imported from. A new schema rarely needs them.

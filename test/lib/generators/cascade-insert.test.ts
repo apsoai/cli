@@ -5,6 +5,7 @@ import * as path from "path";
 import Generate from "../../../src/commands/generate";
 import { validateSchemaObject } from "../../../src/commands/mcp/serve";
 import { parseApsorcV2, ApsorcType } from "../../../src/lib/apsorc-parser";
+import { localSchemaCheck } from "../../../src/commands/schema/validate";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
 import { PythonGenerator } from "../../../src/lib/generators/python";
 import { GoGenerator } from "../../../src/lib/generators/go";
@@ -33,7 +34,7 @@ const apsorc = (relationships: object[], extra: { author?: object; book?: object
 });
 
 /** Every autogen file `apso generate` writes for these relationships, by path. */
-const generated = async (relationships: object[], extra?: { author?: object; book?: object }) => {
+const generated = async (relationships: object[], extra?: { author?: object; book?: object; rc?: object }) => {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "apso-309-")), ".apsorc");
   fs.writeFileSync(file, JSON.stringify(apsorc(relationships, extra)));
   return generateAll("typescript", file);
@@ -51,6 +52,7 @@ const tsErrors = (rc: ReturnType<typeof apsorc>) => {
     entities,
     relationshipMap,
     http: (rc as { http?: boolean }).http,
+    auth: (rc as { auth?: never }).auth,
   };
   return new TypeScriptGenerator(config).validateConfig(config).errors;
 };
@@ -161,8 +163,41 @@ describe("cascadeInsert on a TypeScript service", () => {
       "@ApiPropertyOptional() @ValidateIf((o) => o.author == null) @IsNotEmpty() @IsNumber() authorId?: number;"
     );
     expect(create).toContain(
-      "@ApiPropertyOptional({ type: () => AuthorCreate }) @IsOptional() @IsObject() @ValidateNested() @Type(() => AuthorCreate) @NotWithForeignKey('authorId') author?: AuthorCreate;"
+      "@ApiPropertyOptional({ type: () => AuthorCreate }) @ValidateIf((o) => o.author !== undefined) @IsObject() @ValidateNested() @Type(() => AuthorCreate) @NotWithForeignKey('authorId') author?: AuthorCreate;"
     );
+  });
+
+  test("[309.7] a null author is validated, so it cannot save over a sent authorId", async () => {
+    const files = await generated([{ ...M2O, nullable: true }]);
+    const dto = files.get("Book/dtos/Book.dto.ts")!;
+    const create = flat(dto.slice(dto.indexOf("export class BookCreate"), dto.indexOf("export class BookUpdate")));
+    // @IsOptional would skip every check of author: null, @IsObject included.
+    expect(create).toContain("@ValidateIf((o) => o.author !== undefined) @IsObject()");
+    expect(create).not.toMatch(/@IsOptional\(\) @IsObject\(\) @ValidateNested\(\)/);
+  });
+
+  test("[309.1] a tenant field the scope guard sets is not type-checked by the create route's ValidationPipe", async () => {
+    const auth = { provider: "jwt", jwt: { issuer: "https://issuer.test" } } as never;
+    const scopedBook = { scopeBy: "organizationId", fields: [{ name: "title", type: "text" }, { name: "organizationId", type: "integer" }] };
+    /** The BookCreate class generated with sign-in configured. */
+    const bookCreate = async (relationship: object) => {
+      const { entities, relationshipMap } = parseApsorcV2(apsorc([relationship], { book: scopedBook }) as unknown as ApsorcType);
+      const config = { language: "typescript" as const, rootFolder: ".", apiType: "rest", entities, relationshipMap, auth };
+      const [dto] = await new TypeScriptGenerator(config).generateDto({
+        entity: entities.find((e) => e.name === "Book")!,
+        relationships: relationshipMap.Book,
+        allEntities: entities,
+        apiType: "rest",
+        auth,
+      });
+      return flat(dto.content.slice(dto.content.indexOf("export class BookCreate"), dto.content.indexOf("export class BookUpdate")));
+    };
+    // The guard writes the caller's tenant claim, a string, before the pipe runs.
+    expect(await bookCreate(M2O)).toMatch(
+      /@ApiHideProperty\(\) @IsOptional\(\) (\/\/[^@]*)?@ValidateIf\(\(\) => false\) @IsNumber\(\) organizationId\?: number;/
+    );
+    // Without cascadeInsert there is no ValidationPipe, and the DTO is as before.
+    expect(await bookCreate({ ...M2O, cascadeInsert: false })).not.toContain("ValidateIf");
   });
 
   test("[309.4] the create route checks the body against BookCreate even without a global ValidationPipe", async () => {
@@ -202,7 +237,7 @@ describe("cascadeInsert on a TypeScript service", () => {
     const dto = files.get("Book/dtos/Book.dto.ts")!;
     const create = flat(dto.slice(dto.indexOf("export class BookCreate"), dto.indexOf("export class BookUpdate")));
     expect(create).toContain("@ApiPropertyOptional() @IsOptional() @IsNumber() authorId?: number;");
-    expect(create).not.toContain("ValidateIf");
+    expect(create).not.toContain("o.author == null");
     expect(create).toContain("author?: AuthorCreate;");
   });
 
@@ -269,6 +304,24 @@ describe("where cascadeInsert is refused", () => {
     ["Author sets permissions", apsorc([M2O], { author: { permissions: { create: ["admin"] } } }), "permissions"],
     ["Author sets http false", apsorc([M2O], { author: { http: false } }), "http"],
     ["the top-level http is false", apsorc([M2O], { rc: { http: false } }), "http"],
+    [
+      "Author is a Better Auth entity",
+      apsorc([M2O], { rc: { auth: { provider: "better-auth", url: "https://app.example.com/api/auth", userEntity: "Author" } } }),
+      "auth entity",
+    ],
+    [
+      "Author has a foreign key to a tenant-scoped Project",
+      apsorc([M2O, { from: "Author", to: "Project", type: "ManyToOne", nullable: true }], {
+        rc: {
+          entities: [
+            author,
+            book,
+            { name: "Project", fields: [{ name: "title", type: "text" }, { name: "workspaceId", type: "integer" }], scopeBy: "workspaceId" },
+          ],
+        },
+      }),
+      "foreign key to Project",
+    ],
     ["the .apsorc sets apiType graphql", apsorc([M2O], { rc: { apiType: "Graphql" } }), "graphql"],
     ["the relationship is Author ManyToOne Author", apsorc([{ from: "Author", to: "Author", type: "ManyToOne", to_name: "mentor", nullable: true, cascadeInsert: true }]), "itself"],
     ["Author ManyToOne Book also sets cascadeInsert", apsorc([M2O, { from: "Author", to: "Book", type: "ManyToOne", to_name: "favorite", nullable: true, cascadeInsert: true }]), "cycle"],
@@ -289,6 +342,15 @@ describe("where cascadeInsert is refused", () => {
     const { error } = await runGenerate(conditions[2][1], "typescript");
     expect(error!.message).toContain("cascadeInsert");
     expect(error!.message).toContain("http");
+  });
+
+  test("[309.12] apso schema validate reads the top-level http false", async () => {
+    // The path apso schema validate and MCP validate_schema (file mode) take.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-309-"));
+    fs.writeFileSync(path.join(dir, ".apsorc"), JSON.stringify(apsorc([M2O], { rc: { http: false } })));
+    process.chdir(dir);
+    const { errors } = await localSchemaCheck();
+    expect(errors.filter((e) => e.includes("cascadeInsert"))).toEqual([expect.stringContaining("http")]);
   });
 
   test("[309.5] MCP validate_schema reports the Python error", () => {
