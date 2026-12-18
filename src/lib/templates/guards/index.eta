@@ -18,6 +18,10 @@ export {
   ScopeConfig,
   ScopeField,
   ENTITY_SCOPES,
+  Scoped,
+  ScopedRoute,
+  SCOPED_ENTITY,
+  ScopeWhere,
 } from './scope.guard';
 <% } else { %>
 export * from './scope.guard';

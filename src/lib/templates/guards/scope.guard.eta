@@ -7,10 +7,13 @@ import {
   CanActivate,
   ExecutionContext,
   ForbiddenException,
+  InternalServerErrorException,
+  SetMetadata,
+  createParamDecorator,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, FindOptionsWhere, Repository<% if (it.hasNestedFk) { %>, In<% } %> } from 'typeorm';
 
 <% /* Import all entities that have scoped relationships (from sibling autogen folders) */ %>
 <% it.scopedEntities.forEach((entity) => { %>
@@ -127,6 +130,88 @@ const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
   Object.entries(ROUTE_ENTITIES).map(([route, name]) => [name, route]),
 );
 
+const hasOwn = (object: object, key: string) =>
+  Object.prototype.hasOwnProperty.call(object, key);
+
+/** What @Scoped stores on a route: the entity's route and the key params. */
+export interface ScopedRoute {
+  route: string;
+  key: Record<string, string>;
+}
+
+export const SCOPED_ENTITY = 'apsoScopedEntity';
+
+/**
+ * Puts a hand-written route under the tenant scope of a generated entity.
+ * The scope guard finds the entity of a generated route from the first path
+ * segment, so a route in src/extensions whose path names no entity is not
+ * checked at all unless it carries this decorator:
+ *
+ *   @Controller('reports/projects')
+ *   @Scoped('Project')
+ *   export class ProjectReportsController {
+ *     @Get()
+ *     list(@ScopeWhere() where: FindOptionsWhere<Project>) {
+ *       return this.projects.find({ where });
+ *     }
+ *   }
+ *
+ * The route then gets the checks of the entity's generated routes: a row it
+ * names by key must be in the caller's tenant, a write takes the caller's
+ * tenant and may not point at another tenant's rows, a caller with no tenant
+ * is refused, and bypass roles and service callers pass. On a class it covers
+ * every handler; a handler's own @Scoped wins over the class's.
+ *
+ * - It applies the tenant scope only. @Permission rules and the relation
+ *   load checks are not applied by it.
+ * - A list, or any lookup not by the route's key, must pass @ScopeWhere()
+ *   into its query; the guard cannot filter a query it does not run.
+ * - The route params must name the whole key of the entity, by default the
+ *   names its generated routes use (:id). Map other names with
+ *   { key: { projectId: 'id' } }. A route with path params that do not name
+ *   the whole key is refused with 403.
+ * - A request with the whole key is a request for that row, POST included.
+ * - The guard writes the tenant fields into the body, so a DTO validated with
+ *   whitelist or forbidNonWhitelisted must allow them.
+ *
+ * An entity name that is not tenant-scoped throws when the controller class
+ * is defined, so the service stops before it listens.
+ */
+export const Scoped = (
+  entity: string,
+  options?: { key?: Record<string, string> },
+) => {
+  const route = hasOwn(ENTITY_ROUTES, entity) ? ENTITY_ROUTES[entity] : undefined;
+  if (route === undefined || !hasOwn(ENTITY_SCOPES, route)) {
+    const scoped = Object.keys(ENTITY_ROUTES).filter((name) =>
+      hasOwn(ENTITY_SCOPES, ENTITY_ROUTES[name]),
+    );
+    throw new Error(
+      `@Scoped('${entity}'): ${entity} is not a tenant-scoped entity. Tenant-scoped entities: ${scoped.join(', ')}`,
+    );
+  }
+  const key = options?.key ?? ENTITY_SCOPES[route].key;
+  return SetMetadata(SCOPED_ENTITY, { route, key } as ScopedRoute);
+};
+
+/**
+ * The caller's tenant as a TypeORM where clause, for a route with @Scoped.
+ * Empty for a service caller or a bypass role. A route without @Scoped (or
+ * one the guard skipped) gets a 500 instead, so its query never runs without
+ * the filter.
+ */
+export const ScopeWhere = createParamDecorator(
+  (_data: unknown, context: ExecutionContext): FindOptionsWhere<any> => {
+    const where = context.switchToHttp().getRequest().apsoScopeWhere;
+    if (!where) {
+      throw new InternalServerErrorException(
+        '@ScopeWhere() is used on a route without @Scoped()',
+      );
+    }
+    return where;
+  },
+);
+
 @Injectable()
 export class ScopeGuard implements CanActivate {
   constructor(
@@ -175,22 +260,36 @@ export class ScopeGuard implements CanActivate {
 
     const request = context.switchToHttp().getRequest();
 
+    // A hand-written route marked @Scoped('<Entity>'); the handler's wins.
+    const scoped = this.reflector.getAllAndOverride<ScopedRoute>(
+      SCOPED_ENTITY,
+      [context.getHandler(), context.getClass()],
+    );
+
     // A service caller (valid API key) is not tenant-scoped.
     if (request.auth?.serviceId) {
+      if (scoped) {
+        request.apsoScopeWhere = {};
+      }
       return true;
     }
 
-    // Get the resource path from the request
-    const path = request.route?.path || request.path;
     const method = request.method;
+    let entityType: string;
+    if (scoped) {
+      entityType = scoped.route;
+    } else {
+      // Get the resource path from the request
+      const path = request.route?.path || request.path;
 
-    // Extract entity type from path (e.g., /Projects/:id -> projects)
-    const entityMatch = path.match(/^\/([^\/]+)/);
-    if (!entityMatch) {
-      return true;
+      // Extract entity type from path (e.g., /Projects/:id -> projects)
+      const entityMatch = path.match(/^\/([^\/]+)/);
+      if (!entityMatch) {
+        return true;
+      }
+
+      entityType = entityMatch[1].toLowerCase();
     }
-
-    const entityType = entityMatch[1].toLowerCase();
 
     // Check if this is a scoped entity
     const scopeConfig = ENTITY_SCOPES[entityType];
@@ -206,19 +305,32 @@ export class ScopeGuard implements CanActivate {
     // Check if user has bypass role
     const userRoles: string[] = request.auth?.roles ?? request.user?.roles ?? request.roles ?? [];
     if (scopeConfig.bypassRoles.some(role => userRoles.includes(role))) {
+      if (scoped) {
+        request.apsoScopeWhere = {};
+      }
       return true;
     }
 
-    // A body must not reach another entity's rows or write over an existing row.
-    if (writes) {
-      await this.checkBody(request, entityType, scopeConfig);
+    // The row the route names, by key column. A list or create route names none.
+    const rowKey = this.rowKey(request, scoped ? scoped.key : scopeConfig.key);
+    if (scoped && !rowKey && Object.keys(request.params ?? {}).length > 0) {
+      // Path params that are not the key: the guard cannot tell which row.
+      throw new ForbiddenException(
+        `The route does not name the key of ${ROUTE_ENTITIES[entityType]}`,
+      );
     }
 
-    // The row the route names, by key column. A list or create route names none.
-    const rowKey = this.rowKey(request, scopeConfig);
+    // Map HTTP method to operation. On a @Scoped route a POST that names a
+    // row (an action such as :id/archive) is a change to that row.
+    const operation =
+      scoped && rowKey && method === 'POST'
+        ? 'update'
+        : this.mapMethodToOperation(method, Boolean(rowKey));
 
-    // Map HTTP method to operation
-    const operation = this.mapMethodToOperation(method, Boolean(rowKey));
+    // A body must not reach another entity's rows or write over an existing row.
+    if (writes) {
+      await this.checkBody(request, entityType, scopeConfig, operation);
+    }
 
 <% if (it.hasNestedFk) { %>
 
@@ -257,16 +369,50 @@ export class ScopeGuard implements CanActivate {
       this.addScopeFilter(request, scopeConfig);
     }
 
+    if (scoped) {
+      request.apsoScopeWhere = this.scopeWhere(request, scopeConfig);
+    }
+
     return true;
+  }
+
+  /**
+   * The caller's tenant as a where clause, for @ScopeWhere(): each direct
+   * scope field equals the caller's value, and each nested scope's foreign
+   * key is one of the parent ids loadNestedScopes found (none matches no row).
+   */
+  private scopeWhere(request: any, scopeConfig: ScopeConfig): FindOptionsWhere<any> {
+    const where: Record<string, unknown> = {};
+    for (const scope of scopeConfig.scopes) {
+      if (scope.direct) {
+        const value = this.getScopeValue(request, scope.contextKey);
+        if (!value) {
+          throw new ForbiddenException('No tenant in the auth context');
+        }
+        where[scope.field] = value;
+        continue;
+      }
+<% if (it.hasNestedFk) { %>
+      const ids = scope.fkField ? request.apsoScope?.[scope.fkField] : undefined;
+      if (!scope.fkField || !Array.isArray(ids)) {
+        throw new ForbiddenException('No tenant in the auth context');
+      }
+      where[scope.fkField] = In(ids);
+<% } else { %>
+      // A nested scope is enforced only with sign-in.
+      throw new ForbiddenException('No tenant in the auth context');
+<% } %>
+    }
+    return where;
   }
 
   /**
    * The key of the row a route names: every key column and its path segment.
    * Undefined when the route carries no key (list, create) or only part of one.
    */
-  private rowKey(request: any, scopeConfig: ScopeConfig): Record<string, string> | undefined {
+  private rowKey(request: any, key: Record<string, string>): Record<string, string> | undefined {
     const params = request.params ?? {};
-    const entries = Object.entries(scopeConfig.key);
+    const entries = Object.entries(key);
     if (entries.some(([param]) => params[param] == null)) {
       return undefined;
     }
@@ -431,6 +577,7 @@ export class ScopeGuard implements CanActivate {
     request: any,
     entityType: string,
     scopeConfig?: ScopeConfig,
+    operation: string = request.method === 'POST' ? 'create' : 'update',
   ): Promise<void> {
     if (Array.isArray(request.body)) {
       throw new BadRequestException('The body must be an object');
@@ -473,7 +620,7 @@ export class ScopeGuard implements CanActivate {
         const chosen: Record<string, any> = {};
         for (const column of metadata.primaryColumns) {
           const property = column.propertyName;
-          if (column.isGenerated || request.method !== 'POST') {
+          if (column.isGenerated || operation !== 'create') {
             delete item[property];
             continue;
           }

@@ -53,6 +53,9 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
  * - @Public() - Skip all guards for a route
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>
  * - @SkipScopeCheck() - Skip only scope checking
+ * - @Scoped('<Entity>') - Give a hand-written route the tenant scope of a
+ *   generated entity (the tenant scope only, not permissions)
+ * - @ScopeWhere() - The caller's tenant as a where clause, on a @Scoped route
 <% } %>
  */
 @Global()

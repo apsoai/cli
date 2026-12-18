@@ -57,6 +57,44 @@ A foreign key in a write body must name a row the caller could read. This holds 
 | Python | `check_references` in `auth.py`, called by each service's create, bulk create, update and replace |
 | Go | `CheckReferences` in `middleware/auth.go`, called by each service's create and update |
 
+## Custom routes
+
+The scope guard finds the entity of a generated route from the first segment of its path (`/Projects/:id` is `Project`). A hand-written controller in `src/extensions/` whose path names no generated route gets no tenant check. An undecorated custom route is checked only when its first path segment is a generated entity route, as `/Invoices/:id/approve` is.
+
+Mark such a route with `@Scoped('<Entity>')` from `autogen/guards`, and pass `@ScopeWhere()` into any query that does not read one row by the route's key:
+
+```ts
+import { Controller, Get, Param } from '@nestjs/common';
+import { DataSource, FindOptionsWhere } from 'typeorm';
+import { Scoped, ScopeWhere } from '../autogen/guards';
+
+@Controller('reports/projects')
+@Scoped('Project')
+export class ProjectReportsController {
+  constructor(private dataSource: DataSource) {}
+
+  @Get()
+  list(@ScopeWhere() where: FindOptionsWhere<any>) {
+    return this.dataSource.getRepository('Project').find({ where });
+  }
+
+  @Get(':projectId/summary')
+  @Scoped('Project', { key: { projectId: 'id' } })
+  summary(@Param('projectId') projectId: string) {
+    return this.dataSource.getRepository('Project').findOne({ where: { id: Number(projectId) } });
+  }
+}
+```
+
+The route then gets the checks of the entity's generated routes. A row it names by key must be in the caller's tenant (R6), a write takes the caller's tenant whatever the body says and may not point at another tenant's rows (R8), a caller with no tenant gets 403 (R9), and the entity's bypass roles and service callers pass (R10). On a class the decorator covers every handler, and a handler's own `@Scoped` wins over the class's.
+
+- The route params must name the whole key of the entity. By default that is the key its generated routes use (`:id`). Map other names with the `key` option, as above. A decorated request with path params that do not name the whole key gets 403 `The route does not name the key of <Entity>` before the handler runs.
+- A decorated request that names the whole key is a request for that row, whatever the method. `POST /reports/projects/:id/archive` is checked as a change to that project.
+- `@ScopeWhere()` gives the caller's tenant as a TypeORM where clause: the scope fields for a direct scope, and the parent ids for a nested one (`project.organizationId`). It is empty for a service caller and a bypass role. On a route without `@Scoped` it answers 500, so a list query never runs unfiltered.
+- The guard writes the tenant fields into the request body. A DTO validated with `whitelist` or `forbidNonWhitelisted` must allow them.
+- `@Scoped` applies the tenant scope only. It does not apply entity permissions (`@Permission` and `permissions` in `.apsorc`, R11) or the relation load checks, and it does not filter a query the handler runs itself.
+- An entity name that is not tenant-scoped, such as a typo, throws when the controller class is defined: `@Scoped('Projct'): Projct is not a tenant-scoped entity`. The service stops before it listens.
+
 ## Query syntax
 
 A TypeScript service accepts the PostgREST query syntax only. Each nestjsx parameter (`fields`, `filter`, `or`, `join`, `sort`, `s`, `per_page`, `page`, `cache`) and the `X-Crud-Dialect: nestjsx` header get a 400. Python and Go services accept both syntaxes for now.
