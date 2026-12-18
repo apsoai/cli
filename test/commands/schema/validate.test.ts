@@ -1,8 +1,8 @@
-import { expect, describe, test, afterEach } from "@jest/globals";
+import { expect, describe, test, afterEach, jest } from "@jest/globals";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { accessRuleErrors, localSchemaCheck } from "../../../src/commands/schema/validate";
+import SchemaValidate, { accessRuleErrors, localSchemaCheck } from "../../../src/commands/schema/validate";
 import { parseApsorcV2, ApsorcType } from "../../../src/lib/apsorc-parser";
 import { TargetLanguage } from "../../../src/lib/types";
 
@@ -174,5 +174,41 @@ describe("localSchemaCheck: what the CLI and the MCP validate_schema tool both r
     expect(check.parsed).toBeUndefined();
     expect(check.errors).toEqual([expect.stringContaining("1 lint error(s)")]);
     expect(check.lintReport).toContain("RELATIONSHIP_MISSING_ENTITY");
+  });
+});
+
+describe("apso schema validate --local on entities that share a table", () => {
+  const cwd = process.cwd();
+  let dir: string;
+  afterEach(() => {
+    process.chdir(cwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  test("[295.1] apso schema validate --local fails on entities Member and member", async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-validate-"));
+    fs.writeFileSync(path.join(dir, ".apsorc"), JSON.stringify({
+      version: 2,
+      rootFolder: "src",
+      apiType: "Rest",
+      entities: [
+        { name: "Member", created_at: true, updated_at: true, fields: [{ name: "title", type: "text" }] },
+        { name: "member", created_at: true, updated_at: true, fields: [{ name: "title", type: "text" }] },
+      ],
+      relationships: [],
+    }));
+    process.chdir(dir);
+    const logged: string[] = [];
+    jest.spyOn(SchemaValidate.prototype, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    jest.spyOn(console, "log").mockReturnValue();
+    jest.spyOn(console, "error").mockReturnValue();
+    await expect(SchemaValidate.run(["--local"])).rejects.toThrow();
+    const output = logged.join("\n");
+    expect(output).toContain("ENTITY_TABLE_COLLISION");
+    expect(output).toContain('"Member"');
+    expect(output).toContain('"member"');
   });
 });

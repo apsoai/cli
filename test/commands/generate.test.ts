@@ -3,6 +3,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import Generate from "../../src/commands/generate";
+import SchemaValidate from "../../src/commands/schema/validate";
+import { ApsorcNamingError } from "../../src/lib/apsorc-parser";
 
 // apsoai/cli#157: entities removed from .apsorc must lose their autogen files.
 const entity = (name: string) => ({
@@ -105,3 +107,44 @@ describe("apso generate with tenant-scoped entities and no tenant claim", () => 
   }, 30_000);
 });
 
+
+describe("apso generate on entities that share a table", () => {
+  test("[295.3] apso generate stops before it writes any file when Member and member clash", async () => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
+    process.chdir(dir);
+    writeApsorc(dir, "typescript", "src", ["Member", "member"]);
+    const listing = listFiles(dir);
+    const bytes = fs.readFileSync(path.join(dir, ".apsorc"));
+    expect(listing).toEqual([".apsorc"]);
+
+    const error = await Generate.run(["--skip-format"]).then(
+      () => null,
+      (error_: unknown) => error_
+    );
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "ENTITY_TABLE_COLLISION" });
+    expect(listFiles(dir)).toEqual(listing);
+    expect(fs.readFileSync(path.join(dir, ".apsorc")).equals(bytes)).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("[295.4] Member and TeamMember validate and generate", async () => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const logged: string[] = [];
+    jest.spyOn(SchemaValidate.prototype, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
+    process.chdir(dir);
+    writeApsorc(dir, "typescript", "src", ["Member", "TeamMember"]);
+
+    await SchemaValidate.run(["--local"]);
+    expect(logged.join("\n")).toContain("Validation passed.");
+
+    await Generate.run(["--skip-format"]);
+    expect(fs.existsSync(path.join(dir, "src", "autogen", "Member", "Member.entity.ts"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, "src", "autogen", "TeamMember", "TeamMember.entity.ts"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }, 30_000);
+});

@@ -9,7 +9,7 @@
       "version": "0.60.0",
       "license": "Apache-2.0",
       "dependencies": {
-        "@apso/schema-tools": "^0.2.3",
+        "@apso/schema-tools": "^0.3.0",
         "@biomejs/biome": "^1.9.4",
         "@electric-sql/pglite": "^0.2.17",
         "@modelcontextprotocol/sdk": "^1.29.0",
@@ -151,9 +151,9 @@
       "license": "MIT"
     },
     "node_modules/@apso/schema-tools": {
-      "version": "0.2.3",
-      "resolved": "https://registry.npmjs.org/@apso/schema-tools/-/schema-tools-0.2.3.tgz",
-      "integrity": "sha512-KID0kcVd2p8mOskklramL7tEGr6Ik5mXy3DaYG80/N19sAB12An0mk0Mfr9hPh++CPP0fAoBEsH42NS9qp0glQ==",
+      "version": "0.3.0",
+      "resolved": "https://registry.npmjs.org/@apso/schema-tools/-/schema-tools-0.3.0.tgz",
+      "integrity": "sha512-+4xp4h0AbP9II6LLT4t1Vk3ExG+q2Haxb4T42WDWS9+yCgpohoYHea3gja1N64Aa2DSwldjHl09ylAd4SF/Rug==",
       "license": "Apache-2.0",
       "dependencies": {
         "pluralize": "^8.0.0"
