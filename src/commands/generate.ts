@@ -18,6 +18,7 @@ import { tenantClaimWarnings } from "../lib/guards";
 import {
   JOSE_DEP,
   PYJWT_DEP,
+  PYTHON_GRAPHQL_DEP,
   addMissingDeps,
   addMissingPythonDep,
   ensureCrudDeps,
@@ -427,6 +428,14 @@ export default class Generate extends BaseCommand {
     )
       console.log(
         `[apso] Added ${PYJWT_DEP} to pyproject.toml (the generated auth module imports it). Reinstall the project's dependencies.`
+      );
+    if (
+      language === "python" &&
+      lowerCaseApiType === "graphql" &&
+      addMissingPythonDep(process.cwd(), PYTHON_GRAPHQL_DEP)
+    )
+      console.log(
+        "[apso] Added strawberry-graphql to pyproject.toml (the generated GraphQL API imports it). Reinstall the project's dependencies."
       );
     if (language === "go")
       console.log(

@@ -1,0 +1,290 @@
+<%~ includeFile('./header.eta', it) %>
+
+"""
+GraphQL API for the entities in .apsorc (apiType "graphql").
+
+It is served at POST /api/graphql, on the generated /api router, so the
+caller is authenticated first (see auth.py): a valid API key, or a signed-in
+user. Each resolver then holds the caller to the same rules as the REST route
+for the same operation: the entity's role permissions (see permissions.py), its
+tenant scope and the checks on the rows a write names (see the services).
+
+Object types carry an entity's columns and foreign key ids, never its
+relations, so no relation can be loaded around the REST join checks. Auth
+entities are not in the schema. GET, GraphiQL and subscriptions are off.
+
+A refusal is a GraphQL error whose extensions.code is UNAUTHENTICATED,
+FORBIDDEN, NOT_FOUND, CONFLICT or BAD_REQUEST, and the field it is on is null.
+Any other error is masked.
+"""
+import asyncio
+import dataclasses
+<% if (it.bigintId) { -%>
+import re
+<% } -%>
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Annotated, Any, AsyncIterator, List, NewType, Optional, Tuple
+from uuid import UUID
+
+import strawberry
+from fastapi import Depends, HTTPException
+from fastapi.routing import APIRoute
+from graphql import GraphQLError
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+from strawberry.extensions import MaskErrors
+from strawberry.fastapi import GraphQLRouter
+from strawberry.scalars import JSON
+from strawberry.schema.config import StrawberryConfig
+from strawberry.types import Info
+
+from app.database import get_db
+from .auth import AuthContext, require_auth
+<% if (it.permissions) { -%>
+from .permissions import check_operation
+<% } -%>
+<% if (it.enums.length) { -%>
+from .models import enums
+<% } -%>
+<% it.entities.forEach((e) => { -%>
+from .schemas.<%= e.module %> import <%= e.name %> as <%= e.name %>Schema, <%= e.name %>Create, <%= e.name %>Update
+from .services.<%= e.module %> import <%= e.name %>Service
+<% }) -%>
+from .utils.query import DEFAULT_LIMIT, MAX_LIMIT, QueryOptions, QueryParseError
+
+<% if (it.bigint) { -%>
+# GraphQL Int is 32 bits; a bigint column holds more.
+BigInt = strawberry.scalar(
+    NewType("BigInt", int),
+    serialize=int,
+    parse_value=int,
+    description="A whole number that may not fit in a 32-bit Int",
+)
+
+<% } -%>
+<% it.enums.forEach((name) => { -%>
+strawberry.enum(enums.<%= name %>)
+<% }) -%>
+<% if (it.enums.length) { -%>
+
+<% } -%>
+_CODES = {
+    400: "BAD_REQUEST",
+    401: "UNAUTHENTICATED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    409: "CONFLICT",
+    422: "BAD_REQUEST",
+}
+
+
+def _error(message: str, code: str) -> GraphQLError:
+    return GraphQLError(message, extensions={"code": code})
+
+
+def _from_http(exc: HTTPException) -> GraphQLError:
+    """The GraphQL error for a refusal the auth, permission or service code raised."""
+    detail = exc.detail
+    if isinstance(detail, dict):
+        detail = detail.get("message", detail)
+    return _error(str(detail), _CODES.get(exc.status_code, "INTERNAL_SERVER_ERROR"))
+
+
+def _not_found(entity: str) -> GraphQLError:
+    return _error(f"{entity} not found", "NOT_FOUND")
+
+
+@asynccontextmanager
+async def _guarded(info: Info) -> AsyncIterator[Tuple[AsyncSession, Optional[AuthContext]]]:
+    """
+    The request's database session and caller, for one resolver. Strawberry
+    runs the root fields of a query at the same time, and one session must not
+    run two operations at once, so each resolver holds the request's lock.
+    A failed resolver's uncommitted changes are rolled back.
+    """
+    context = info.context
+    async with context["lock"]:
+        db = context["db"]
+        try:
+            yield db, context["auth"]
+        except HTTPException as exc:
+            await db.rollback()
+            raise _from_http(exc) from None
+        except (ValidationError, QueryParseError) as exc:
+            await db.rollback()
+            raise _error(str(exc), "BAD_REQUEST") from None
+        except GraphQLError:
+            raise
+        except Exception:
+            await db.rollback()
+            raise
+
+
+def _set(value: Any) -> dict:
+    """The fields an input sets. A field left out is UNSET and is not passed on; a field set to null is passed as None."""
+    if value is None:
+        return {}
+    return {k: v for k, v in vars(value).items() if v is not strawberry.UNSET}
+
+
+def _out(cls: Any, schema: Any, row: Any) -> Any:
+    """A row as a GraphQL object, through the entity's REST response schema."""
+    data = schema.model_validate(row).model_dump()
+    return cls(**{f.name: data.get(f.name) for f in dataclasses.fields(cls)})
+
+
+def _list_options(limit: int, offset: int) -> QueryOptions:
+    if limit < 0 or offset < 0:
+        raise _error("limit and offset must not be negative", "BAD_REQUEST")
+    return QueryOptions(
+        dialect="postgrest",
+        limit=min(limit, MAX_LIMIT),
+        limit_present=True,
+        offset=offset,
+        offset_present=True,
+    )
+<% if (it.bigintId) { -%>
+
+
+_BIGINT = re.compile(<%~ JSON.stringify(it.bigintPattern) %>)
+
+
+def _bigint_id(value: str) -> str:
+    """A bigint id is a string of digits, as REST takes it in the path."""
+    if not _BIGINT.match(value):
+        raise _error("id must be a whole number that fits in a bigint", "BAD_REQUEST")
+    return value
+<% } -%>
+<%
+const field = (f, input) => '    ' + f.name + ': ' + (f.optional ? 'Optional[' + f.type + '] = ' + (input ? 'strawberry.UNSET' : 'None') : f.type);
+const keyArgs = (e) => e.key.map((k) => e.ownKey
+  ? k.param + ': Annotated[' + k.type + ', strawberry.argument(name=' + JSON.stringify(k.name) + ')]'
+  : 'id: ' + k.type).join(', ');
+const keyValue = (e) => e.ownKey
+  ? '{' + e.key.map((k) => JSON.stringify(k.name) + ': ' + k.param).join(', ') + '}'
+  : (e.key[0].bigintId ? '_bigint_id(id)' : 'id');
+const check = (e, op) => e.permissions ? '            await check_operation(auth, db, ' + JSON.stringify(e.route) + ', "' + op + '")\n' : '';
+-%>
+<% it.entities.forEach((e) => { -%>
+
+
+@strawberry.type(name="<%= e.name %>")
+class <%= e.name %>Type:
+<% e.output.forEach((f) => { -%>
+<%~ field(f, false) %>
+<% }) -%>
+<% if (e.create.length) { -%>
+
+
+@strawberry.input(name="<%= e.name %>CreateInput")
+class <%= e.name %>CreateInput:
+<% e.create.forEach((f) => { -%>
+<%~ field(f, true) %>
+<% }) -%>
+<% } -%>
+<% if (e.update.length) { -%>
+
+
+@strawberry.input(name="<%= e.name %>UpdateInput")
+class <%= e.name %>UpdateInput:
+<% e.update.forEach((f) => { -%>
+<%~ field(f, true) %>
+<% }) -%>
+<% } -%>
+<% }) -%>
+
+
+@strawberry.type
+class Query:
+<% it.entities.forEach((e, i) => { -%>
+<% if (i > 0) { -%>
+
+<% } -%>
+    @strawberry.field(name="<%= e.one %>")
+    async def get_<%= e.module %>(self, info: Info, <%~ keyArgs(e) %>) -> Optional[<%= e.name %>Type]:
+        async with _guarded(info) as (db, auth):
+<%~ check(e, 'read') %>            item = await <%= e.name %>Service(db, auth).get_one(<%~ keyValue(e) %>)
+            return _out(<%= e.name %>Type, <%= e.name %>Schema, item) if item else None
+
+    @strawberry.field(name="<%= e.many %>")
+    async def list_<%= e.module %>(self, info: Info, limit: int = DEFAULT_LIMIT, offset: int = 0) -> List[<%= e.name %>Type]:
+        options = _list_options(limit, offset)
+        async with _guarded(info) as (db, auth):
+<%~ check(e, 'read') %>            rows = await <%= e.name %>Service(db, auth).get_many_list(options)
+            return [_out(<%= e.name %>Type, <%= e.name %>Schema, row) for row in rows]
+<% }) -%>
+
+
+@strawberry.type
+class Mutation:
+<% it.entities.forEach((e, i) => { -%>
+<% if (i > 0) { -%>
+
+<% } -%>
+    @strawberry.mutation(name="create<%= e.name %>")
+    async def create_<%= e.module %>(self, info: Info<% if (e.create.length) { %>, input: <%= e.name %>CreateInput<% } %>) -> Optional[<%= e.name %>Type]:
+        async with _guarded(info) as (db, auth):
+<%~ check(e, 'create') %>            service = <%= e.name %>Service(db, auth)
+            payload = <% if (e.create.length) { %>_set(input)<% } else { %>{}<% } %>
+<% if (e.tenant) { -%>
+            # The tenant comes from the caller, whatever the input says.
+            payload = service._with_tenant(payload)
+<% } -%>
+            item = await service.create_one(<%= e.name %>Create.model_validate(payload))
+            return _out(<%= e.name %>Type, <%= e.name %>Schema, item)
+
+    @strawberry.mutation(name="update<%= e.name %>")
+    async def update_<%= e.module %>(self, info: Info, <%~ keyArgs(e) %><% if (e.update.length) { %>, input: <%= e.name %>UpdateInput<% } %>) -> Optional[<%= e.name %>Type]:
+        async with _guarded(info) as (db, auth):
+<%~ check(e, 'update') %>            data = <%= e.name %>Update.model_validate(<% if (e.update.length) { %>_set(input)<% } else { %>{}<% } %>)
+            item = await <%= e.name %>Service(db, auth).update_one(<%~ keyValue(e) %>, data)
+            if not item:
+                raise _not_found("<%= e.name %>")
+            return _out(<%= e.name %>Type, <%= e.name %>Schema, item)
+
+    @strawberry.mutation(name="delete<%= e.name %>")
+    async def delete_<%= e.module %>(self, info: Info, <%~ keyArgs(e) %>) -> Optional[bool]:
+        async with _guarded(info) as (db, auth):
+<%~ check(e, 'delete') %>            if not await <%= e.name %>Service(db, auth).delete_one(<%~ keyValue(e) %>):
+                raise _not_found("<%= e.name %>")
+            return True
+<% }) -%>
+
+
+async def get_context(
+    auth: AuthContext = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """The caller, the request's one database session, and the lock that keeps resolvers off it at the same time."""
+    return {"auth": auth, "db": db, "lock": asyncio.Lock()}
+
+
+def _unexpected(error: GraphQLError) -> bool:
+    """Mask an error no resolver raised on purpose, so no database or code detail reaches the caller."""
+    return error.original_error is not None and not isinstance(error.original_error, GraphQLError)
+
+
+schema = strawberry.Schema(
+    query=Query,
+    mutation=Mutation,
+    # GraphQL names are the REST JSON names (createdAt, organizationId).
+    config=StrawberryConfig(auto_camel_case=False),
+    extensions=[MaskErrors(should_mask_error=_unexpected, error_message="Internal server error")],
+)
+
+graphql_router = GraphQLRouter(
+    schema,
+    context_getter=get_context,
+    graphql_ide=None,
+    allow_queries_via_get=False,
+    subscription_protocols=(),
+)
+# POST only: the auth dependencies need an HTTP request, so the GET and
+# WebSocket routes GraphQLRouter adds are removed.
+graphql_router.routes = [
+    route for route in graphql_router.routes if isinstance(route, APIRoute) and "POST" in route.methods
+]
+
+__all__ = ["graphql_router", "schema"]
