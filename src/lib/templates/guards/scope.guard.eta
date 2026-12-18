@@ -576,6 +576,18 @@ export class ScopeGuard implements CanActivate {
       if (!lookups.has(key)) lookups.set(key, this.verifyResourceAccess(route, { [column]: String(id) }, request, scope));
       return lookups.get(key)!;
     };
+    // Match injectScopeValues when checking a key or a child's new foreign key.
+    const createValue = (item: any, property: string) => {
+      const scope = scopeConfig?.scopes.find((s) => s.direct && s.field === property);
+      const own = scope && scopeValue(request, scope.contextKey);
+      const listed = Array.isArray(own);
+<% if (it.hasAuth) { %>
+      const value = scope && !listed ? own : item[property];
+<% } else { %>
+      const value = listed ? item[property] : item[property] || own;
+<% } %>
+      return value;
+    };
 
     for (const item of this.bodyItems(request.body)) {
       if (scopeConfig) {
@@ -597,21 +609,13 @@ export class ScopeGuard implements CanActivate {
         const chosen: Record<string, any> = {};
         for (const column of metadata.primaryColumns) {
           const property = column.propertyName;
+          // TypeORM can ignore a supplied generated key and insert one outside the list.
+          if (request.method === 'POST' && column.isGenerated && listFields.includes(property)) throw denied();
           if (column.isGenerated || request.method !== 'POST') {
             delete item[property];
             continue;
           }
-          // A key column that is the tenant column is saved as the caller's tenant.
-          const scope = scopeConfig.scopes.find((s) => s.direct && s.field === property);
-          const own = scope && scopeValue(request, scope.contextKey);
-          // A list-scoped key column keeps the body's value, which checkListScopes checked.
-          const listed = Array.isArray(own);
-<% if (it.hasAuth) { %>
-          const value = scope && !listed ? own : item[property];
-<% } else { %>
-          // As injectScopeValues fills it: the caller's value where the body has none.
-          const value = listed ? item[property] : item[property] || own;
-<% } %>
+          const value = createValue(item, property);
           if (value != null) chosen[property] = value;
         }
         // A whole key the client chooses: a create must not write over the row
@@ -663,6 +667,20 @@ export class ScopeGuard implements CanActivate {
         // A shared row cannot take over or let go of scoped rows.
         if (!scopeConfig) throw denied();
         const primary = target.primaryColumns[0].propertyName;
+        const childJoins = (relation.isOneToMany || relation.isOneToOneNotOwner) ? (relation.inverseRelation?.joinColumns ?? []) : [];
+        const childLists = limited(targetScope)
+          ? targetScope.scopes
+              .filter((s) => s.direct && childJoins.some((join) => join.propertyName === s.field))
+              .map((s) => ({ field: s.field, allowed: scopeValue(request, s.contextKey) }))
+              .filter((entry): entry is { field: string; allowed: string[] } => Array.isArray(entry.allowed))
+          : [];
+        const kept: any[] = [];
+        for (const row of Array.isArray(value) ? value : value == null ? [] : [value]) {
+          const id = row !== null && typeof row === 'object' ? row[primary] : row;
+          if (id == null || typeof id === 'object') throw denied();
+          if (!(await readable(targetRoute, primary, id, targetScope))) throw denied();
+          kept.push({ [primary]: id });
+        }
         // An update replaces the relation: a row linked now and left out of the
         // body is let go (TypeORM clears its foreign key or link). Every row
         // linked now must be one the caller could read.
@@ -674,25 +692,20 @@ export class ScopeGuard implements CanActivate {
           const linked = owner ? (owner as any)[key] : null;
           for (const row of Array.isArray(linked) ? linked : linked == null ? [] : [linked]) {
             if (!(await readable(targetRoute, primary, row[primary], targetScope))) throw denied();
+            // Removing this link would write null to a list-scoped foreign key.
+            if (childLists.length > 0 && !kept.some((entry) => String(entry[primary]) === String(row[primary]))) throw denied();
           }
         }
         // A child whose list-scoped field (apsoai/cli#293) is its foreign key
         // to this row takes this row's key as its new value when it is linked
         // here. checkListScopes never sees that value, so it is checked here:
         // the key must be known and in the caller's list for that field.
-        const childJoins = (relation.isOneToMany || relation.isOneToOneNotOwner) ? (relation.inverseRelation?.joinColumns ?? []) : [];
-        const childLists = limited(targetScope)
-          ? targetScope.scopes
-              .filter((s) => s.direct && childJoins.some((join) => join.propertyName === s.field))
-              .map((s) => ({ field: s.field, allowed: scopeValue(request, s.contextKey) }))
-              .filter((entry): entry is { field: string; allowed: string[] } => Array.isArray(entry.allowed))
-          : [];
-        const listed = Array.isArray(value) ? value.length > 0 : value != null;
-        if (childLists.length > 0 && listed) {
-          const ownKey: Record<string, any> | undefined = request.method === 'POST' ? item : this.rowKey(request, scopeConfig);
+        if (childLists.length > 0 && kept.length > 0) {
+          const ownKey = this.rowKey(request, scopeConfig);
           for (const { field, allowed } of childLists) {
             const join = childJoins.find((j) => j.propertyName === field)!;
-            const parentValue = ownKey?.[join.referencedColumn!.propertyName];
+            const property = join.referencedColumn!.propertyName;
+            const parentValue = request.method === 'POST' ? createValue(item, property) : ownKey?.[property];
             if (
               (typeof parentValue !== 'string' && typeof parentValue !== 'number') ||
               !allowed.includes(String(parentValue))
@@ -700,13 +713,6 @@ export class ScopeGuard implements CanActivate {
               throw denied();
             }
           }
-        }
-        const kept: any[] = [];
-        for (const row of Array.isArray(value) ? value : value == null ? [] : [value]) {
-          const id = row !== null && typeof row === 'object' ? row[primary] : row;
-          if (id == null || typeof id === 'object') throw denied();
-          if (!(await readable(targetRoute, primary, id, targetScope))) throw denied();
-          kept.push({ [primary]: id });
         }
         item[key] = Array.isArray(value) ? kept : kept[0] ?? null;
       }

@@ -315,8 +315,8 @@ const listEntities: Entity[] = [
   { name: "Visit", scopeBy: ["organizationId", "facilityId"], fields: [{ name: "title", type: "text" }] },
   { name: "VisitNote", scopeBy: ["organizationId", "facilityId"], fields: [{ name: "title", type: "text" }] },
 ];
-const compiledGuard = async () => {
-  const files = await generators.typescript.generateGuards(listEntities, jwt("jwt"));
+const compiledGuard = async (guardEntities = listEntities) => {
+  const files = await generators.typescript.generateGuards(guardEntities, jwt("jwt"));
   const source = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
   const ts = require("typescript");
   const js = ts.transpileModule(source, {
@@ -459,6 +459,115 @@ describe("a to-many relation onto a list-scoped child (apsoai/cli#293, review ro
     expect(await denied(write("PATCH", { id: "f9" }))).toBe(true);
     expect(await denied(write("PUT", { id: "f9" }))).toBe(true);
     expect(await denied(write("PATCH", { id: "f2" }))).toBe(false);
+  });
+});
+
+const persistenceWorld = async (single = false, generatedScope = false) => {
+  const { DataSource, EntitySchema } = await import("typeorm");
+  const { PGliteDriver } = await import("typeorm-pglite");
+  const relation = single ? "visit" : "visits";
+  const exported = await compiledGuard([
+    { name: "Facility", scopeBy: "id" },
+    { name: "Visit", scopeBy: generatedScope ? "id" : ["organizationId", "facilityId"] },
+  ]);
+  const db = await new DataSource({
+    type: "postgres",
+    driver: new PGliteDriver().driver,
+    synchronize: true,
+    entities: [
+      new EntitySchema<any>({
+        name: "Facility",
+        columns: { id: { type: "text", primary: true } },
+        relations: { [relation]: { type: single ? "one-to-one" : "one-to-many", target: "Visit", inverseSide: "facility" } },
+      }),
+      new EntitySchema<any>({
+        name: "Visit",
+        columns: {
+          id: { type: Number, primary: true, generated: true },
+          organizationId: { type: Number },
+          facilityId: { type: "text", nullable: true },
+        },
+        relations: {
+          facility: { type: single ? "one-to-one" : "many-to-one", target: "Facility", inverseSide: relation, joinColumn: { name: "facilityId" }, nullable: true },
+        },
+      }),
+    ],
+  }).initialize();
+  const facilities = db.getRepository("Facility");
+  const visits = db.getRepository("Visit");
+  const guard = Object.create(exported.ScopeGuard.prototype);
+  Object.assign(guard, { dataSource: db, facilityRepository: facilities, visitRepository: visits, reflector: { getAllAndOverride: () => false } });
+  const check = async (request: any, path: string) => {
+    request.route = { path };
+    await guard.canActivate({ getHandler: () => null, getClass: () => null, switchToHttp: () => ({ getRequest: () => request }) });
+  };
+  return { db, facilities, visits, check, relation, Forbidden: exported.Forbidden };
+};
+
+describe("list-scoped values written by TypeORM (apsoai/cli#293, rescue)", () => {
+  test.each([false, true])("a parent link checks the scalar-scoped key that will be saved (inverse one-to-one: %s)", async (single) => {
+    const { db, facilities, visits, check, relation, Forbidden } = await persistenceWorld(single);
+    try {
+      await facilities.save({ id: "f1" });
+      const visit = await visits.save({ organizationId: 1, facilityId: "f1" });
+      const links = (ids: number[]) => single ? (ids.length > 0 ? { id: ids[0] } : null) : ids.map((id) => ({ id }));
+      const create = (callerId: string, submittedId: string, allowed = ["f1"]) => ({
+        ...listRequest("POST", { id: submittedId, [relation]: links([visit.id]) }, allowed),
+        id: callerId,
+      });
+      // Scope injection will replace f1 with f9 before TypeORM writes the child.
+      await expect(check(create("f9", "f1"), "/Facilities")).rejects.toBeInstanceOf(Forbidden);
+      expect(await facilities.findOneBy({ id: "f9" })).toBeNull();
+      expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f1" });
+
+      const allowed = create("f2", "f9", ["f1", "f2"]);
+      await check(allowed, "/Facilities");
+      await facilities.save(allowed.body);
+      expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f2" });
+    } finally {
+      await db.destroy();
+    }
+  });
+
+  test.each([false, true])("removing a child cannot clear its list-scoped foreign key (inverse one-to-one: %s)", async (single) => {
+    const { db, facilities, visits, check, relation, Forbidden } = await persistenceWorld(single);
+    try {
+      await facilities.save({ id: "f2" });
+      const visit = await visits.save({ organizationId: 1, facilityId: "f2" });
+      const links = (ids: number[]) => single ? (ids.length > 0 ? { id: ids[0] } : null) : ids.map((id) => ({ id }));
+      for (const method of ["PATCH", "PUT"]) {
+        const remove = { ...listRequest(method, { [relation]: links([]) }, ["f2"], { id: "f2" }), id: "f2" };
+        await expect(check(remove, "/Facilities/:id")).rejects.toBeInstanceOf(Forbidden);
+        expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f2" });
+      }
+      const keep = { ...listRequest("PATCH", { [relation]: links([visit.id]) }, ["f2"], { id: "f2" }), id: "f2" };
+      await check(keep, "/Facilities/:id");
+      await facilities.save(keep.body);
+      expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f2" });
+      if (!single) {
+        const second = await visits.save({ organizationId: 1, facilityId: "f2" });
+        const partial = { ...listRequest("PATCH", { visits: [{ id: visit.id }] }, ["f2"], { id: "f2" }), id: "f2" };
+        await expect(check(partial, "/Facilities/:id")).rejects.toBeInstanceOf(Forbidden);
+        expect(await visits.findOneByOrFail({ id: second.id })).toMatchObject({ facilityId: "f2" });
+      }
+    } finally {
+      await db.destroy();
+    }
+  });
+
+  test("a create cannot replace a checked list-scoped primary key with a generated one", async () => {
+    const { db, visits, check, Forbidden } = await persistenceWorld(false, true);
+    try {
+      const create = { ...listRequest("POST", { id: 42, organizationId: 1 }), id: ["42"] };
+      await expect(check(create, "/Visits")).rejects.toBeInstanceOf(Forbidden);
+      const outside = { ...listRequest("POST", { id: 43, organizationId: 1 }), id: ["42"] };
+      await expect(check(outside, "/Visits")).rejects.toBeInstanceOf(Forbidden);
+      const bulk = { ...listRequest("POST", { bulk: [{ id: 43, organizationId: 1 }, { id: 44, organizationId: 1 }] }), id: ["43", "44"] };
+      await expect(check(bulk, "/Visits/bulk")).rejects.toBeInstanceOf(Forbidden);
+      expect(await visits.count()).toBe(0);
+    } finally {
+      await db.destroy();
+    }
   });
 });
 
