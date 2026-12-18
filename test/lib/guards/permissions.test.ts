@@ -270,9 +270,27 @@ describe("TypeScript agent limit (apsoai/cli#285)", () => {
     const auth = (await fileOf(noPermissions, "guards/auth.guard.ts")) ?? "";
     // The auth guard marks a token whose aud names MCP_RESOURCE_URL.
     expect(auth).toContain("mcp?: boolean;");
-    expect(auth).toContain("mcp: Boolean(MCP_RESOURCE) && (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).includes(MCP_RESOURCE)");
+    expect(auth).toContain("mcp: (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).some((aud) => isMcpAudience(aud))");
     const run = loadGuard(await guardOf(noPermissions));
     expect(await run("GET", "/Projects", agent(), TOOL)).toBe(true);
+  });
+
+  test("[285.11] a token for the derived MCP address is an agent's with MCP_RESOURCE_URL unset", async () => {
+    const auth = (await fileOf(noPermissions, "guards/auth.guard.ts")) ?? "";
+    const start = auth.indexOf("function isMcpAudience");
+    const fn = auth.slice(start, auth.indexOf("\n}\n", start) + 2);
+    const js = ts.transpileModule(fn, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+    const isMcpAudience = (resource: string) =>
+      // eslint-disable-next-line no-new-func
+      new Function("MCP_RESOURCE", `${js}; return isMcpAudience;`)(resource) as (aud: unknown) => boolean;
+    // Unset: @apso/mcp derives https://<host>/mcp, so the host is not known here.
+    expect(isMcpAudience("")("https://api.example.com/mcp")).toBe(true);
+    expect(isMcpAudience("")("https://api.example.com/mcp/")).toBe(true);
+    expect(isMcpAudience("")("https://api.example.com")).toBe(false);
+    expect(isMcpAudience("")("https://api.example.com/mcp/internal")).toBe(false);
+    expect(isMcpAudience("")("not a url")).toBe(false);
+    expect(isMcpAudience("")(42)).toBe(false);
+    expect(isMcpAudience("https://api.example.com/mcp")("https://api.example.com/mcp")).toBe(true);
   });
 
   test("[285.2] a token issued for the MCP address is refused on a route that is not a tool", async () => {

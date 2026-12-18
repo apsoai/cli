@@ -78,3 +78,11 @@ Feature: Limit an agent's token to the operations opted in as MCP tools (TypeScr
     And a valid gateway service token for an API key in the "x-apso-service-token" header
     When I GET "/notes" with that token
     Then the response status is 200
+
+  @api @critical @security
+  Scenario: [285.11] Refuse a token issued for the derived MCP address when MCP_RESOURCE_URL is unset
+    Given the service runs with MCP_RESOURCE_URL unset and its auth block sets no audience
+    And a user token for tenant "1" whose aud is "https://<host>/mcp"
+    When I POST "/notes" with that token
+    Then the response status is 403
+    And the error says "This route is not an MCP tool"

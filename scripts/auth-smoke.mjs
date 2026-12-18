@@ -1842,8 +1842,13 @@ cases["better-auth"] = {
     await accessTokenTenant(base, t, issuer, bearer(ana.token));
 
     t.expect("[R2] an access token issued for the MCP URL is accepted", await get(bearer(forMcp)), 200);
-    const mine = await call("POST", base + PROJECTS, { headers: bearer(forMcp), body: { title: "From an MCP client", organizationId: 2 } });
-    t.assert("[R8] it is scoped to the tenant in its claim", String(mine.json?.organizationId) === "1", mine.text.slice(0, 200));
+    // Project opts in only read tools, so the agent's token cannot create one (apsoai/cli#285).
+    const refused = await call("POST", base + PROJECTS, { headers: bearer(forMcp), body: { title: "From an MCP client", organizationId: 2 } });
+    t.assert("[R30] an access token for the MCP URL is refused on POST /projects, which is not a tool", refused.status === 403 && /not an MCP tool/.test(refused.text), `${refused.status} ${refused.text.slice(0, 200)}`);
+    await call("POST", base + PROJECTS, { headers: bearer(ana.token), body: { title: "For the MCP client" } });
+    const mine = await call("GET", base + PROJECTS, { headers: bearer(forMcp) });
+    const listed = rows(mine.json);
+    t.assert("[R8] it is scoped to the tenant in its claim", mine.status === 200 && listed.length > 0 && listed.every((r) => String(r.organizationId) === "1"), mine.text.slice(0, 200));
     t.expect("[R2] an access token issued for another resource is refused", await get(bearer(await issuer.accessToken(ana.cookie, OTHER_RESOURCE))), 401);
     const at = { typ: "at+jwt" };
     t.expect("[R2] an access token without azp is refused (signed with Better Auth's key)", await get(bearer(await issuer.sign({ ...atClaims, azp: undefined }, at))), 401);
