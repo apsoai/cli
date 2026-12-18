@@ -419,6 +419,49 @@ describe("a list-scoped write body (apsoai/cli#293, review round 1)", () => {
   });
 });
 
+describe("a to-many relation onto a list-scoped child (apsoai/cli#293, review round 2)", () => {
+  test("[293.12] a write to a parent cannot move a listed child to a parent key outside the caller's list", async () => {
+    const { guard, scope: visitScope, request, denied } = await listWorld();
+    const exported = await compiledGuard();
+    const visitMeta = { name: "Visit", primaryColumns: [{ propertyName: "id" }] };
+    const facilityMeta = {
+      name: "Facility",
+      primaryColumns: [{ propertyName: "id", isGenerated: true }],
+      findColumnWithPropertyName: () => null,
+      relations: [
+        {
+          propertyName: "visits",
+          isOneToMany: true,
+          joinColumns: [],
+          inverseEntityMetadata: visitMeta,
+          inverseRelation: { joinColumns: [{ propertyName: "facilityId", referencedColumn: { propertyName: "id" } }] },
+        },
+      ],
+    };
+    const facilities = [
+      { id: "f2", organizationId: "1", visits: [] },
+      { id: "f9", organizationId: "1", visits: [] },
+    ];
+    const visits = [{ id: "v1", organizationId: "1", facilityId: "f1" }];
+    const repos: Record<string, any> = { Facility: memoryRepo(facilities), Visit: memoryRepo(visits) };
+    guard.facilityRepository = repos.Facility;
+    guard.visitRepository = repos.Visit;
+    guard.dataSource = {
+      getMetadata: (name: string) => (name === "Facility" ? facilityMeta : { relations: [], primaryColumns: [] }),
+      getRepository: (name: string) => repos[name],
+    };
+    const route = Object.entries(exported.ROUTE_ENTITIES as Record<string, string>).find(([, name]) => name === "Facility")![0];
+    const scope = exported.ENTITY_SCOPES[route];
+    expect(visitScope).toBeDefined();
+    const write = (method: string, params: any = {}) => () =>
+      guard.checkBody(request(method, { name: "x", visits: [{ id: "v1" }] }, ["f1", "f2"], params), route, scope);
+    expect(await denied(write("POST"))).toBe(true);
+    expect(await denied(write("PATCH", { id: "f9" }))).toBe(true);
+    expect(await denied(write("PUT", { id: "f9" }))).toBe(true);
+    expect(await denied(write("PATCH", { id: "f2" }))).toBe(false);
+  });
+});
+
 describe("a direct scope field that is also a nested path's foreign key (apsoai/cli#293, review round 1)", () => {
   test("@CrudAuth applies both conditions instead of letting the nested one replace the list", async () => {
     const nested: Entity[] = [

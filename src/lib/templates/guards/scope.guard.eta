@@ -676,6 +676,31 @@ export class ScopeGuard implements CanActivate {
             if (!(await readable(targetRoute, primary, row[primary], targetScope))) throw denied();
           }
         }
+        // A child whose list-scoped field (apsoai/cli#293) is its foreign key
+        // to this row takes this row's key as its new value when it is linked
+        // here. checkListScopes never sees that value, so it is checked here:
+        // the key must be known and in the caller's list for that field.
+        const childJoins = (relation.isOneToMany || relation.isOneToOneNotOwner) ? (relation.inverseRelation?.joinColumns ?? []) : [];
+        const childLists = limited(targetScope)
+          ? targetScope.scopes
+              .filter((s) => s.direct && childJoins.some((join) => join.propertyName === s.field))
+              .map((s) => ({ field: s.field, allowed: scopeValue(request, s.contextKey) }))
+              .filter((entry): entry is { field: string; allowed: string[] } => Array.isArray(entry.allowed))
+          : [];
+        const listed = Array.isArray(value) ? value.length > 0 : value != null;
+        if (childLists.length > 0 && listed) {
+          const ownKey: Record<string, any> | undefined = request.method === 'POST' ? item : this.rowKey(request, scopeConfig);
+          for (const { field, allowed } of childLists) {
+            const join = childJoins.find((j) => j.propertyName === field)!;
+            const parentValue = ownKey?.[join.referencedColumn!.propertyName];
+            if (
+              (typeof parentValue !== 'string' && typeof parentValue !== 'number') ||
+              !allowed.includes(String(parentValue))
+            ) {
+              throw denied();
+            }
+          }
+        }
         const kept: any[] = [];
         for (const row of Array.isArray(value) ? value : value == null ? [] : [value]) {
           const id = row !== null && typeof row === 'object' ? row[primary] : row;

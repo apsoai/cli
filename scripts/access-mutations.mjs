@@ -155,21 +155,21 @@ export const MUTATIONS = [
     removes: "the $in condition the @CrudAuth filter builds from a list of allowed values",
     rules: ["R30"],
     legs: ["jwt"],
-    typescript: [[TS.controllers, /return value\.length \? \{ \$in: value \} : \{ \$isnull: true, \$notnull: true \};/g, "return undefined;"]],
+    typescript: [[TS.controllers, /return value\.length \? { \$in: value } : { \$isnull: true, \$notnull: true };/g, "return undefined;"]],
   },
   {
     id: "list-scope-writes",
     removes: "the check that a write body names a value in the caller's list",
     rules: ["R30"],
     legs: ["jwt"],
-    typescript: [[TS.scope, /this\.checkListScopes\(request, entityType, scopeConfig, method\);/, ""]],
+    typescript: [[TS.scope, /this\.checkListScopes\(request, entityType, scopeConfig, method, path\);/, ""]],
   },
   {
     id: "list-scope-relation",
     removes: "the $in condition on the rows a same-tenant relation loads for a list of allowed values",
     rules: ["R30"],
     legs: ["jwt"],
-    typescript: [[TS.relations, /join\.on = \[\s*\.\.\.\(join\.on \?\? \[\]\),\s*\{ field, operator: "\$in", value \},?\s*\];/, ""]],
+    typescript: [[TS.relations, /join\.on = \[\s*\.{3}\(join\.on \?{2} \[]\),\s*{ field, operator: "\$in", value },?\s*];/, ""]],
   },
   {
     id: "reference-check",
@@ -186,7 +186,7 @@ export const MUTATIONS = [
     rules: ["R8"],
     legs: ["jwt"],
     typescript: [
-      [TS.scope, /item\[scope\.field\] = value;/, ""],
+      [TS.scope, /item\[scope\.field] = value;/, ""],
       [TS.controllers, /persist: \(req: any\) =>\s*(skipScope\(req\)[^?]*\?\s*\{\}\s*:)?/g, "persist: (req: any) => true ? {} :"],
     ],
     python: [[PY.services, /payload\[field\] = value/g, "pass"], [PY.services, /(update|replace)_data\.pop\(field, None\)/g, "pass"]],
