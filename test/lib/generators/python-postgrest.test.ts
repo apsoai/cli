@@ -322,3 +322,36 @@ describe("unsupported operators", () => {
     expect(r.error).toContain(name);
   });
 });
+
+// [301.13] reads #300's conformance module: its case list, judge and known-gap
+// lists. Until #300 is merged that module does not exist and the test shows as
+// skipped, so the gap stays visible in the jest summary.
+const CONFORMANCE = path.join(__dirname, "../../../src/lib/conformance/postgrest");
+const hasConformance = ["index.ts", "index.js"].some((f) => fs.existsSync(path.join(CONFORMANCE, f)));
+// The #300 cases this change fixes for Python.
+const PYTHON_FIXED = ["filter-in-quoted", "filter-not-gt", "content-range-no-count", "content-range-count-exact"];
+
+describe("conformance known-gap list", () => {
+  (hasConformance ? test : test.skip)(
+    "[301.13] the conformance run fails while a fixed case stays on the Python known-gap list",
+    () => {
+      const conformance = require(CONFORMANCE);
+      const cases: any[] = conformance.CASES;
+      const ids = new Set(cases.map((c) => c.id));
+      for (const id of PYTHON_FIXED) expect(ids.has(id)).toBe(true);
+
+      // Every case fixed here is off the Python list.
+      const listed = conformance.KNOWN_GAPS.python.map((g: { id: string }) => g.id);
+      expect(listed.filter((id: string) => PYTHON_FIXED.includes(id))).toEqual([]);
+
+      // A run where every case passes fails while [301.4]'s case is still listed, and names it.
+      const results = cases.map((c) => ({ id: c.id, status: c.expect.status, headers: { ...c.expect.headers }, body: c.expect.rows }));
+      const stale = conformance.judge("python", cases, results, [{ id: "filter-in-quoted", status: 200 }]);
+      expect(stale.passed).toBe(false);
+      expect(stale.problems.join("\n")).toContain("filter-in-quoted passes for python");
+
+      // With the fixed cases removed, the same run passes.
+      expect(conformance.judge("python", cases, results, []).passed).toBe(true);
+    }
+  );
+});
