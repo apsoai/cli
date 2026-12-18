@@ -412,6 +412,50 @@ describe("Python GraphQL API (apsoai/cli#317)", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }, 60_000);
 
+test("the BigInt scalar refuses a number that is not whole, so 1.9 does not become row 1", async () => {
+      const apsorc = {
+        version: 2,
+        rootFolder: "app",
+        language: "python",
+        apiType: "graphql",
+        entities: [{ name: "Counter", fields: [{ name: "total", type: "bigint" }] }],
+        relationships: [],
+      };
+      const files = await indexFiles(apsorc as unknown as ApsorcType);
+      const source = files.get("graphql_api.py")!;
+      expect(source).toContain("parse_value=_parse_bigint,");
+      expect(source).not.toContain("parse_value=int,");
+
+      if (!hasPythonLibs) return;
+      jest.spyOn(console, "log").mockReturnValue();
+      const dir = pythonProject(apsorc);
+      process.chdir(dir);
+      await Generate.run(["--skip-format"]);
+      writeProject(dir, new Map());
+      const probe = [
+        "from app.autogen.graphql_api import _parse_bigint, schema",
+        "for good, want in [(7, 7), (-3, -3), ('9223372036854775807', 9223372036854775807), (2.0, 2)]:",
+        "    assert _parse_bigint(good) == want, good",
+        "for bad in [1.9, -0.5, '1.9', '1e3', ' 1', '', True, None, float('nan'), float('inf'), [1]]:",
+        "    try:",
+        "        _parse_bigint(bad)",
+        "    except ValueError:",
+        "        continue",
+        "    raise AssertionError(repr(bad))",
+        "for doc, variables in [('mutation { createCounter(input: { total: 1.9 }) { id } }', None),",
+        "                       ('mutation($n: BigInt!) { createCounter(input: { total: $n }) { id } }', {'n': 1.9})]:",
+        "    result = schema.execute_sync(doc, variable_values=variables)",
+        "    assert result.errors and result.data is None, (doc, result)",
+        "print('ok')",
+      ].join("\n");
+      const run = spawnSync(PYTHON, ["-c", probe], { cwd: dir, encoding: "utf8" });
+      expect(run.stdout.trim().split("\n").pop()).toBe("ok");
+      expect(run.status).toBe(0);
+      // Strawberry logs each refused document; both are refused by the scalar.
+      expect(run.stderr.split("BigInt must be a whole number, not 1.9").length - 1).toBeGreaterThanOrEqual(2);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }, 60_000);
+
     test("a key column that references a bigserial id is a string argument, checked like a bigint id", async () => {
       const apsorc = JSON.parse(fs.readFileSync(path.join(__dirname, "../../fixtures/ddl/pygo-keys.apsorc")).toString());
       const files = await indexFiles(apsorc as ApsorcType);

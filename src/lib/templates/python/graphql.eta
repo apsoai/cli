@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-<% if (it.bigintId) { -%>
+<% if (it.bigintId || it.bigint) { -%>
 import re
 <% } -%>
 from contextlib import asynccontextmanager
@@ -57,11 +57,25 @@ from .services.<%= e.module %> import <%= e.name %>Service
 from .utils.query import DEFAULT_LIMIT, MAX_LIMIT, QueryOptions, QueryParseError
 
 <% if (it.bigint) { -%>
+def _parse_bigint(value: Any) -> int:
+    """
+    A BigInt input as an int. A number that is not whole is refused, so an
+    argument of 1.9 never reads, changes or deletes row 1.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value):
+        return int(value)
+    raise ValueError(f"BigInt must be a whole number, not {value!r}")
+
+
 # GraphQL Int is 32 bits; a bigint column holds more.
 BigInt = strawberry.scalar(
     NewType("BigInt", int),
     serialize=int,
-    parse_value=int,
+    parse_value=_parse_bigint,
     description="A whole number that may not fit in a 32-bit Int",
 )
 
