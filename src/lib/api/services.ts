@@ -384,6 +384,8 @@ export interface Environment {
   url?: string;
   lastDeployedAt?: string;
   updatedAt?: string;
+  /** The branch this environment builds from (the row's serviceBranch). */
+  branch?: string;
 }
 
 export interface PromotePreview {
@@ -405,6 +407,7 @@ export const envApi = {
       url: r.deployment_url ?? undefined,
       lastDeployedAt: r.last_deployed_at ?? undefined,
       updatedAt: r.updated_at ?? undefined,
+      branch: r.serviceBranch?.branch_name ?? undefined,
     }));
   },
 
