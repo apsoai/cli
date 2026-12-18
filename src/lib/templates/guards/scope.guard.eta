@@ -322,10 +322,11 @@ export class ScopeGuard implements CanActivate {
 
     // Map HTTP method to operation. On a @Scoped route a POST that names a
     // row (an action such as :id/archive) is a change to that row.
-    const operation =
-      scoped && rowKey && method === 'POST'
-        ? 'update'
-        : this.mapMethodToOperation(method, Boolean(rowKey));
+    // Any other method that names a row (HEAD, which Express sends to the
+    // @Get handler) is a read of that row, never a list.
+    let operation = this.mapMethodToOperation(method, Boolean(rowKey));
+    if (scoped && rowKey && method === 'POST') operation = 'update';
+    if (scoped && rowKey && operation === 'find') operation = 'get';
 
     // A body must not reach another entity's rows or write over an existing row.
     if (writes) {
@@ -753,7 +754,13 @@ export class ScopeGuard implements CanActivate {
         .reverse()
         .reduce<any>((inner, key) => ({ [key]: inner }), scopeValue);
       const parents = await repo.find({ select: { [pk]: true } as any, where });
-      const ids = parents.map((p: any) => p[pk]);
+      const found = parents.map((p: any) => p[pk]);
+      // Two nested paths through the same foreign key (project.userId and
+      // project.organizationId): a parent must pass both, so keep the overlap.
+      const earlier = request.apsoScope?.[scope.fkField];
+      const ids = Array.isArray(earlier)
+        ? found.filter((id: any) => earlier.some((e: any) => String(e) === String(id)))
+        : found;
       request.apsoScope = { ...request.apsoScope, [scope.fkField]: ids };
 
       if (operation === 'create' || operation === 'update') {

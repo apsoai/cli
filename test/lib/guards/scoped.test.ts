@@ -1,6 +1,8 @@
 import { expect, describe, test } from "@jest/globals";
 import * as fs from "fs";
 import * as path from "path";
+import * as ts from "typescript";
+import * as vm from "vm";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
 import { AuthConfig, Entity, GeneratorConfig, RelationshipMap } from "../../../src/lib/types";
 
@@ -88,5 +90,88 @@ describe("@Scoped in the generated TypeScript guards", () => {
     expect(section).toMatch(/tenant scope only/);
     expect(section).toMatch(/@Permission/);
     expect(section).toMatch(/relation/);
+  });
+});
+
+/**
+ * Loads a rendered scope.guard.ts with stand-ins for Nest and TypeORM, so a
+ * test can run the guard's check against a request.
+ */
+class Forbidden extends Error {}
+const noop = () => null;
+const decorator = () => noop;
+const loadGuard = (source: string) => {
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
+  }).outputText;
+  const stubs: Record<string, unknown> = {
+    "@nestjs/common": {
+      BadRequestException: class extends Error {},
+      ConflictException: class extends Error {},
+      ForbiddenException: Forbidden,
+      InternalServerErrorException: class extends Error {},
+      Injectable: decorator,
+      SetMetadata: decorator,
+      createParamDecorator: () => decorator,
+    },
+    "@nestjs/core": { Reflector: class {} },
+    "@nestjs/typeorm": { InjectRepository: decorator },
+    typeorm: { In: (ids: unknown[]) => ({ in: ids }) },
+    "./auth.guard": { IS_PUBLIC_KEY: "isPublic", Public: decorator },
+  };
+  const module = { exports: {} as any };
+  const load = (name: string) => (name in stubs ? stubs[name] : new Proxy({}, { get: () => class {} }));
+  const wrapped = vm.runInThisContext(`(function (require, module, exports) {${js}\n})`);
+  wrapped(load, module, module.exports);
+  return module.exports;
+};
+const runGuard = (exports: any, scoped: unknown, request: any, repos: { project?: any; task?: any; dataSource?: any }) => {
+  const reflector = { getAllAndOverride: (key: string) => (key === exports.SCOPED_ENTITY ? scoped : null) };
+  const guard = new exports.ScopeGuard(reflector, repos.project, repos.task, repos.dataSource);
+  const context = { getHandler: noop, getClass: noop, switchToHttp: () => ({ getRequest: () => request }) };
+  return guard.canActivate(context);
+};
+
+describe("@Scoped guard behaviour", () => {
+  test("[312.2] a HEAD request that names another tenant's row is checked as a read of that row", async () => {
+    const { scope } = await render(scoped, jwt);
+    const guard = loadGuard(scope);
+    const project = {
+      metadata: { findColumnWithPropertyName: noop },
+      findOne: async () => ({ id: "p2", organizationId: "o2" }),
+    };
+    const request = { method: "HEAD", params: { id: "p2" }, auth: { organizationId: "o1", roles: [] } };
+    await expect(runGuard(guard, { route: "projects", key: { id: "id" } }, request, { project })).rejects.toBeInstanceOf(Forbidden);
+  });
+
+  test("[312.18] nested scopes through the same foreign key keep only the parents that pass both", async () => {
+    const entities: Entity[] = [
+      { name: "Organization", fields: [{ name: "name", type: "text" }] },
+      { name: "User", fields: [{ name: "name", type: "text" }] },
+      { name: "Project", scopeBy: "organizationId", fields: [{ name: "title", type: "text" }] },
+      { name: "Task", scopeBy: ["project.userId", "project.organizationId"], fields: [{ name: "title", type: "text" }] },
+    ];
+    const map: RelationshipMap = {
+      Organization: [{ name: "Project", type: "OneToMany" }],
+      User: [{ name: "Project", type: "OneToMany" }],
+      Project: [
+        { name: "Organization", type: "ManyToOne" },
+        { name: "User", type: "ManyToOne" },
+        { name: "Task", type: "OneToMany" },
+      ],
+      Task: [{ name: "Project", type: "ManyToOne" }],
+    };
+    const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap: map, apiType: "rest", language: "typescript" };
+    const files = await new TypeScriptGenerator(config).generateGuards(entities, jwt, map);
+    const guard = loadGuard(files.find((f) => f.path === "guards/scope.guard.ts")!.content);
+    // The caller owns project a; project b is another user's in the same organization.
+    const parents = {
+      metadata: { primaryColumns: [{ propertyName: "id" }] },
+      find: async ({ where }: any) => (where.userId ? [{ id: "a" }] : [{ id: "a" }, { id: "b" }]),
+    };
+    const request: any = { method: "GET", params: {}, auth: { organizationId: "o1", userId: "u1", roles: [] } };
+    await runGuard(guard, { route: "tasks", key: { id: "id" } }, request, { dataSource: { getRepository: () => parents } });
+    expect(request.apsoScope.projectId).toEqual(["a"]);
+    expect(request.apsoScopeWhere).toEqual({ projectId: { in: ["a"] } });
   });
 });
