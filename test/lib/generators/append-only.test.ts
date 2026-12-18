@@ -195,6 +195,41 @@ describe("an appendOnly entity in a TypeScript service", () => {
   });
 });
 
+/** The generated entity file of an entity. */
+const entityOf = (files: Map<string, string>, name: string) => files.get(`${name}/${name}.entity.ts`)!;
+
+/** The fixture with a Profile that owns a OneToOne to AuditEvent, and AuditEvent appendOnly or not. */
+const withProfile = (appendOnly: boolean): ApsorcType => {
+  const apsorc = withAuditEvent((e) => {
+    e.appendOnly = appendOnly;
+  }) as unknown as { entities: unknown[]; relationships: unknown[] };
+  apsorc.entities.push({ name: "Profile", fields: [{ name: "bio", type: "text" }] });
+  apsorc.relationships.push({ from: "Profile", to: "AuditEvent", type: "OneToOne" });
+  return apsorc as unknown as ApsorcType;
+};
+
+describe("a relation to an appendOnly entity from another entity", () => {
+  test("the OneToMany to an appendOnly entity has persistence false, so a parent save cannot move or orphan its rows", async () => {
+    const files = await generateAllFrom("typescript", fixture());
+    expect(entityOf(files, "Workspace")).toMatch(
+      /@OneToMany\(\s*\(\) => AuditEvent,\s*auditEvent => auditEvent\.workspace,[^)]*{ persistence: false }\s*\)\s*auditEvents: AuditEvent\[]/
+    );
+    expect(entityOf(files, "Organization")).not.toContain("persistence");
+    expect(compileErrors(files)).toEqual([]);
+  });
+
+  test("a OneToOne to an appendOnly entity has no cascade, so a save of the owner cannot change its rows", async () => {
+    const files = await generateAllFrom("typescript", withProfile(true));
+    const profile = entityOf(files, "Profile");
+    expect(profile).toMatch(/@OneToOne\(\s*\(type: any\) => AuditEvent,/);
+    expect(profile).not.toContain("cascade:");
+    expect(compileErrors(files)).toEqual([]);
+    expect(entityOf(await generateAllFrom("typescript", withProfile(false)), "Profile")).toContain(
+      'cascade: ["insert", "update"],'
+    );
+  });
+});
+
 describe("an appendOnly entity in a Go or Python service", () => {
   test.each([["go"], ["python"]])("[291.12] %s generation refuses it", (language) => {
     const { entities, relationshipMap } = parseApsorcV2(fixture());

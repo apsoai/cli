@@ -134,7 +134,9 @@ const columnCode = includeFile(`./entities/entity-col-${field.type}`, { field })
 
         @OneToMany(
             () => <%= assoc.name %>,
-            <%= assoc.camelCasedName %> => <%= assoc.camelCasedName %>.<%= assoc.inverseSidePropertyName %>
+            <%= assoc.camelCasedName %> => <%= assoc.camelCasedName %>.<%= assoc.inverseSidePropertyName %><% if (assoc.targetAppendOnly) { %>,
+            // <%= assoc.name %> is appendOnly: a save of this entity never sets or clears the key of its rows.
+            { persistence: false }<% } %>
         )
         <%= assoc.pluralizedRelationshipName %>: <%= assoc.name %>[];
 
@@ -172,8 +174,9 @@ const columnCode = includeFile(`./entities/entity-col-${field.type}`, { field })
              <% if (assoc.biDirectional) { %>(<%= assoc.camelCasedName %>) => <%= assoc.camelCasedName %>.<%= assoc.inverseSidePropertyName %>,<% } %>
             {
                 onDelete: "CASCADE",
-                cascade: ["insert", "update"],
-            })
+<% if (!assoc.targetAppendOnly) { %>                cascade: ["insert", "update"],
+<% } else { %>                // <%= assoc.name %> is appendOnly: no cascade, so a save of this entity never changes its rows.
+<% } %>            })
          <% if (assoc.joinTable) { %>@JoinColumn(<% if (assoc.joinColumnName) { %>{ name: '<%= assoc.joinColumnName %>' }<% } %>)<% } %>
         <%= assoc.relationshipName %>: <%= assoc.name %>;
 

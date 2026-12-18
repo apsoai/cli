@@ -274,6 +274,10 @@ export class TypeScriptGenerator extends BaseGenerator {
         return {
           ...r,
           keyRules: keyRuleOptions(onDeleteOf(r), r),
+          // An appendOnly target gets no cascade and no persistence through
+          // this side, so a save of this entity cannot change its rows.
+          targetAppendOnly:
+            allEntities.find((e) => e.name === r.name)?.appendOnly === true,
           // The entity spells a default the way TypeORM reads it back.
           fkColumnOptions:
             key.options +
