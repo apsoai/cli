@@ -400,9 +400,9 @@ export function resolvePushBranch(
     throw new Error("This service has no staging environment. Run 'apso env add staging'.");
   }
   const branch = staging.branch?.trim() || "staging";
-  // Production deploys push to main, so a production row without a branch is on main.
-  const production = rows.find((r) => r.environment === "production");
-  if (branch === (production?.branch?.trim() || "main")) {
+  // Production deploys push to main; the production row's own branch is production too.
+  const production = rows.find((r) => r.environment === "production")?.branch?.trim();
+  if (branch === "main" || branch === production) {
     throw new Error(
       `The staging environment uses the production branch ${branch}. Pass --branch to choose where to push.`
     );
