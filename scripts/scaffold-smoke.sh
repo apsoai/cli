@@ -14,6 +14,8 @@
 # Exit non-zero on the first failure so CI surfaces a broken scaffold.
 # Run locally: bash scripts/scaffold-smoke.sh [typescript|python|go]
 # Optional: APSORC_FIXTURE=test/fixtures/<file>.apsorc to generate from a fixture.
+#   test/fixtures/cascade-insert.apsorc also runs test/scripts/cascade-insert-http.ts,
+#   which proves each "cascadeInsert" scenario over HTTP (apsoai/cli#309).
 # Optional (go): SMOKE_DATABASE_URL=<empty Postgres> to also run `apso test smoke`.
 set -euo pipefail
 
@@ -96,6 +98,11 @@ case "$LANGUAGE" in
     npx tsc --noEmit --rootDir .
     echo "==> Smoke testing the endpoints on PGlite"
     "$CLI_ROOT/bin/run" test smoke
+    if [ "${APSORC_FIXTURE:-}" = "test/fixtures/cascade-insert.apsorc" ]; then
+      # Fails on a failed or skipped step, then puts the fixture back.
+      echo "==> Proving the cascadeInsert scenarios over HTTP"
+      "$CLI_ROOT/node_modules/.bin/ts-node" "$CLI_ROOT/test/scripts/cascade-insert-http.ts" "$PWD"
+    fi
     echo "==> Generating and verifying a migration for an added field"
     cp .apsorc "$WORKDIR/deployed.apsorc"
     node -e '

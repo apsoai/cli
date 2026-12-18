@@ -49,6 +49,7 @@ import {
   typeormDefault,
 } from "../utils/field";
 import {
+  cascadeInsertErrors,
   getRelationshipForTemplate,
   getRelationshipsForImport,
 } from "../utils/relationships";
@@ -148,6 +149,15 @@ export class TypeScriptGenerator extends BaseGenerator {
         `Invalid API type: '${config.apiType}'. Must be 'rest' or 'graphql'`
       );
     }
+
+    errors.push(
+      ...cascadeInsertErrors(
+        config.entities ?? [],
+        config.relationshipMap,
+        config.apiType,
+        config.http
+      )
+    );
 
     // The GraphQL templates are incomplete, and no access guard runs on
     // GraphQL resolvers, so a GraphQL service would answer without credentials.
@@ -269,7 +279,15 @@ export class TypeScriptGenerator extends BaseGenerator {
         );
         return {
           ...r,
-          keyRules: keyRuleOptions(onDeleteOf(r), r),
+          // One options object: the key's rules, then "cascadeInsert", which
+          // inserts a new parent sent with a create. Never "update": a nested
+          // object never changes a stored parent.
+          keyRules: [
+            keyRuleOptions(onDeleteOf(r), r),
+            r.type === "ManyToOne" && r.cascadeInsert ? 'cascade: ["insert"]' : "",
+          ]
+            .filter(Boolean)
+            .join(", "),
           // The entity spells a default the way TypeORM reads it back.
           fkColumnOptions:
             key.options +
@@ -383,6 +401,10 @@ export class TypeScriptGenerator extends BaseGenerator {
       keyText:
         keyFields.length > 1 ? `its key (${keyFields.join(", ")})` : "id",
       associations: [...new Set(relationshipsForTemplate)],
+      // Relations a create may carry as a new parent ("cascadeInsert").
+      nestedParents: getRelationshipForTemplate(entityName, relationships)
+        .filter((r) => r.type === "ManyToOne" && r.cascadeInsert)
+        .map((r) => r.relationshipName),
       nestedJoins,
       // scopeBy fields @CrudAuth adds to every query once a caller is
       // authenticated. Direct fields match the caller's tenant; nested paths
@@ -545,6 +567,24 @@ export class TypeScriptGenerator extends BaseGenerator {
         serverSet: scopeFields.includes(col.name),
       }));
 
+    // ManyToOne relationships with "cascadeInsert": the create DTO takes a new
+    // parent as a nested object in place of its foreign key.
+    const nestedParents = relationshipsTemplate
+      .filter((r) => r.type === "ManyToOne" && r.cascadeInsert)
+      .map((r) => ({
+        property: r.relationshipName,
+        parent: r.name,
+        parentCreate: `${r.name}Create`,
+        foreignKey: camelCase(r.referenceName || r.name) + "Id",
+        nullable: Boolean(r.nullable),
+      }));
+    const nestedByKey = new Map(
+      nestedParents.map((p) => [p.foreignKey, p.property])
+    );
+    for (const column of dtoColumns)
+      if (nestedByKey.has(column.name))
+        column.nestedBy = nestedByKey.get(column.name);
+
     const createDtoName = `Create${pascalCase(entityName)}Dto`;
     const updateDtoName = `Update${pascalCase(entityName)}Dto`;
 
@@ -560,6 +600,9 @@ export class TypeScriptGenerator extends BaseGenerator {
       updateDtoName,
       apiType: apiType ?? "rest",
       importEnums: typeExistsInEntity(entity, "enum") !== -1,
+      nestedParents,
+      // One import for each parent entity, however many relationships name it.
+      nestedImports: [...new Set(nestedParents.map((p) => p.parent))],
     };
 
     const dtoContent = await this.renderTemplate("./rest/dto-rest", data);

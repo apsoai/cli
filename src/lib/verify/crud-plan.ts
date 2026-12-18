@@ -3,7 +3,7 @@
  * from the .apsorc, in an order where every required parent exists first.
  */
 
-import { randomUUID } from "crypto";
+import { randomBytes, randomUUID } from "crypto";
 import { Entity } from "../types/entity";
 import { Field } from "../types/field";
 import { RelationshipMap } from "../types/relationship";
@@ -102,6 +102,118 @@ export interface CrudPlan {
   /** Parents before children. */
   order: PlannedEntity[];
   skipped: { name: string; reason: string }[];
+}
+
+/** The fields a unique constraint covers: a field's own "unique", or a unique index or constraint. */
+const uniqueFields = (entity: Entity): Set<string> =>
+  new Set([
+    ...(entity.fields || [])
+      .filter((f) => f.unique || (f as { isUnique?: boolean }).isUnique)
+      .map((f) => f.name),
+    ...(entity.indexes || []).filter((i) => i.unique).flatMap((i) => i.fields),
+    ...(entity.uniques || []).flatMap((u) => u.fields),
+  ]);
+
+/** A value for a field that no planned row has, so a second row passes a unique constraint. */
+const distinctValue = (field: Field, planned: unknown): unknown => {
+  const hex = randomBytes(4).toString("hex");
+  if (field.is_email) return `smoke-${hex}@example.com`;
+  switch (field.type as string) {
+    case "text":
+    case "string":
+    case "varchar":
+      return hex.slice(0, Math.max(1, Math.min(8, field.length ?? 8)));
+    case "integer":
+    case "int":
+    case "bigint":
+      return 2 + randomBytes(2).readUInt16BE(0);
+    case "decimal":
+    case "numeric":
+    case "float":
+      return 2.5 + randomBytes(2).readUInt16BE(0);
+    case "uuid":
+      return randomUUID();
+    case "enum":
+      return field.values?.find((v) => v !== planned) ?? planned;
+    default:
+      return planned;
+  }
+};
+
+/** A copy of a planned payload with new values in the fields a unique constraint covers. */
+const distinctPayload = (
+  entity: Entity,
+  payload: Record<string, unknown>
+): Record<string, unknown> => {
+  const unique = uniqueFields(entity);
+  return Object.fromEntries(
+    Object.entries(payload).map(([name, value]) => {
+      const field = (entity.fields || []).find((f) => f.name === name);
+      return [name, field && unique.has(name) ? distinctValue(field, value) : value];
+    })
+  );
+};
+
+export interface NestedInsert {
+  child: string;
+  parent: string;
+  /** The relation property that carries the new parent. */
+  property: string;
+  /** The child's foreign key, which the body leaves out. */
+  foreignKey: string;
+  /** The child's body, with the new parent in `property`. */
+  payload: Record<string, unknown>;
+  /** The child's other required foreign keys, filled from planned rows. */
+  parents: { property: string; entity: string }[];
+  /** The new parent's required foreign keys, filled from planned rows. */
+  parentParents: { property: string; entity: string }[];
+  /** The properties that address a child row. */
+  childKeys: string[];
+  /** A uuid id with no default: the body sends one for the child, or for the parent. */
+  childSuppliesId?: boolean;
+  parentSuppliesId?: boolean;
+}
+
+/**
+ * One extra create for each ManyToOne with "cascadeInsert": the child sent
+ * with a new parent as a nested object and no foreign key. Unique fields get
+ * new values, so the rows the CRUD plan created do not block it.
+ */
+export function planNestedInserts(
+  entities: Entity[],
+  relationships: RelationshipMap,
+  plan: CrudPlan
+): NestedInsert[] {
+  const planned = new Map(plan.order.map((p) => [p.name, p]));
+  return entities.flatMap((entity) => {
+    const child = planned.get(entity.name);
+    if (!child) return [];
+    return getRelationshipForTemplate(entity.name, relationships[entity.name] || [])
+      .filter((r) => r.type === "ManyToOne" && r.cascadeInsert && r.name !== entity.name)
+      .flatMap((r) => {
+        const parent = planned.get(r.name);
+        const parentEntity = entities.find((e) => e.name === r.name);
+        if (!parent || !parentEntity) return [];
+        const foreignKey = getRelationshipIdField(r);
+        return [
+          {
+            child: entity.name,
+            parent: r.name,
+            property: r.relationshipName,
+            foreignKey,
+            payload: {
+              ...distinctPayload(entity, child.payload),
+              [r.relationshipName]: distinctPayload(parentEntity, parent.payload),
+            },
+            parents: child.parents.filter((p) => p.property !== foreignKey),
+            parentParents: parent.parents,
+            childKeys: child.keys,
+            ...(child.suppliesId && { childSuppliesId: true }),
+            ...(parent.suppliesId && { parentSuppliesId: true }),
+          },
+        ];
+      });
+  });
 }
 
 export function planCrud(
