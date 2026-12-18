@@ -421,11 +421,11 @@ export async function apiRequest<T>(
       if (response.status >= 500) {
         // The BFF returns its message in `.error`; the backend uses `.message`.
         const errObj = errorData as unknown as Record<string, unknown>;
+        // A non-string message (an object, an array) is not shown, and converting
+        // one could throw and send the write again from the catch block below.
         const serverMsg =
-          errorData.message ||
-          (typeof errObj.error === "string"
-            ? (errObj.error as string)
-            : undefined) ||
+          (typeof errObj.message === "string" && errObj.message) ||
+          (typeof errObj.error === "string" && errObj.error) ||
           "Server error";
         const serverError = new ApiClientError(
           serverMsg,
@@ -475,10 +475,16 @@ export async function apiRequest<T>(
       }
 
       // Network errors
-      lastError = new ApiClientError(
+      const networkError = new ApiClientError(
         error instanceof Error ? error.message : "Network error",
         0
       );
+      // The connection can drop after the server ran a POST or PATCH; do not send it again.
+      if (!retryOnFailure) {
+        throw networkError;
+      }
+
+      lastError = networkError;
       await sleep(getBackoffDelay(attempt));
     }
   }
