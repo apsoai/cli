@@ -123,3 +123,10 @@ Feature: A declared ManyToOne wins over an implied inverse so the back reference
     When getRelationshipForTemplate runs for "User" on the map from parseRelationships
     Then it returns exactly 1 entry with name "Workspace" and referenceName "Workspace"
     And that entry has type "OneToMany"
+
+  @api @critical @positive
+  Scenario: [308.15] The Python models name the foreign key of each collection
+    Given relationships in this order: "Workspace" ManyToOne "User" with "to_name": "owner" and "nullable": true, then "User" ManyToOne "Workspace"
+    When the Python generator writes the models from the parsed .apsorc
+    Then the "Workspace" model's "users" relationship has foreign_keys="[User.workspaceId]"
+    And SQLAlchemy configure_mappers runs on the models without an error
