@@ -5,9 +5,9 @@
  * Features:
  * - Automatic token refresh
  * - Request/response interceptors
- * - Retry with exponential backoff. Timeouts and 5xx responses are retried only
- *   for GET, PUT and DELETE; a POST or PATCH is sent once so the server never
- *   runs a write twice. 429 and the 401 token refresh are retried for every method.
+ * - Retry with exponential backoff. Timeouts, network errors and 5xx responses
+ *   are retried only for GET, PUT and DELETE; a POST or PATCH is sent once so the
+ *   server never runs a write twice. 429 and the 401 token refresh are retried for every method.
  * - Timeout handling
  */
 
@@ -155,6 +155,22 @@ function sleep(ms: number): Promise<void> {
  * both a flat body ({ code, upgradeUrl, message }) and the BFF's wrapped shape
  * where the backend error is a JSON string in `.error`.
  */
+/**
+ * Pick the error sentence from an error body: `message` when it is a non-empty
+ * string, else the BFF's `error` when it is a non-empty string, else the fallback.
+ * A non-string value (an object, an array) is never converted: converting one can
+ * throw, and the catch block in apiRequest would then send the write again (#320).
+ * @param errorData - The parsed error body.
+ * @param fallback - The sentence to use when the body has no string message.
+ * @returns The error sentence.
+ */
+function pickMessage(errorData: unknown, fallback: string): string {
+  const obj = (errorData ?? {}) as Record<string, unknown>;
+  if (typeof obj.message === "string" && obj.message) return obj.message;
+  if (typeof obj.error === "string" && obj.error) return obj.error;
+  return fallback;
+}
+
 function extractLimitInfo(errorData: unknown): {
   code?: string;
   upgradeUrl?: string;
@@ -420,15 +436,8 @@ export async function apiRequest<T>(
       // Handle server errors with retry
       if (response.status >= 500) {
         // The BFF returns its message in `.error`; the backend uses `.message`.
-        const errObj = errorData as unknown as Record<string, unknown>;
-        const serverMsg =
-          errorData.message ||
-          (typeof errObj.error === "string"
-            ? (errObj.error as string)
-            : undefined) ||
-          "Server error";
         const serverError = new ApiClientError(
-          serverMsg,
+          pickMessage(errorData, "Server error"),
           response.status,
           errorData.details
         );
@@ -445,12 +454,8 @@ export async function apiRequest<T>(
       // Client errors - don't retry
       const limit = extractLimitInfo(errorData);
       // The app's API routes put their sentence in `.error`; the backend uses `.message`.
-      const appError = (errorData as unknown as Record<string, unknown>).error;
       const clientError = new ApiClientError(
-        limit.message ||
-          errorData.message ||
-          (typeof appError === "string" ? appError : undefined) ||
-          "Request failed",
+        limit.message || pickMessage(errorData, "Request failed"),
         response.status,
         errorData.details
       );
@@ -475,10 +480,16 @@ export async function apiRequest<T>(
       }
 
       // Network errors
-      lastError = new ApiClientError(
+      const networkError = new ApiClientError(
         error instanceof Error ? error.message : "Network error",
         0
       );
+      // The connection can drop after the server ran a POST or PATCH; do not send it again.
+      if (!retryOnFailure) {
+        throw networkError;
+      }
+
+      lastError = networkError;
       await sleep(getBackoffDelay(attempt));
     }
   }
