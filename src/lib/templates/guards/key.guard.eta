@@ -158,6 +158,11 @@ export class ApiKeyGuard implements CanActivate {
     if (route && AUTH_ENTITY_ROUTES.has(route.toLowerCase())) {
       // The log line names the signed-in user that was refused.
       this.userCaller(request);
+      // An agent's token gets the same answer PermissionGuard gives it: auth entities are never MCP tools.
+      if (request.auth?.mcp === true) {
+        request.apso = { ...request.apso, denied: 'not an mcp tool' };
+        throw new ForbiddenException('This route is not an MCP tool');
+      }
       request.apso = { ...request.apso, denied: 'auth entity, service callers only' };
       throw new ForbiddenException('This route is for service callers only');
     }

@@ -291,6 +291,19 @@ describe("TypeScript agent limit (apsoai/cli#285)", () => {
     expect(isMcpAudience("")("not a url")).toBe(false);
     expect(isMcpAudience("")(42)).toBe(false);
     expect(isMcpAudience("https://api.example.com/mcp")("https://api.example.com/mcp")).toBe(true);
+    // Set: only that address counts, so a service audience ending in /mcp stays a user's token (R31).
+    expect(isMcpAudience("https://tools.example.com/mcp")("https://api.example.com/mcp")).toBe(false);
+  });
+
+  test("[285.2] an agent token on an auth entity route gets the MCP-tool refusal from the key guard", async () => {
+    const betterAuth: AuthConfig = { provider: "better-auth", url: "https://app.example.com/api/auth" };
+    const list: Entity[] = [{ name: "User", fields: [{ name: "email", type: "text" }] }, ...agentEntities];
+    const files = await generator("typescript").generateGuards(list, betterAuth, {});
+    const key = files.find((f) => f.path === "guards/key.guard.ts")!.content;
+    const agentAt = key.indexOf("if (request.auth?.mcp === true)");
+    expect(agentAt).toBeGreaterThan(-1);
+    expect(key.indexOf(`throw new ForbiddenException('${NOT_A_TOOL}')`, agentAt)).toBeGreaterThan(agentAt);
+    expect(key.indexOf("This route is for service callers only")).toBeGreaterThan(agentAt);
   });
 
   test("[285.2] a token issued for the MCP address is refused on a route that is not a tool", async () => {

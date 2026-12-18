@@ -70,7 +70,7 @@ export interface AuthContext {
   claims: JWTPayload;
   /**
    * True when the token was issued for the MCP address (its aud is
-   * MCP_RESOURCE_URL, or any URL whose path is /mcp). PermissionGuard lets such a caller reach only routes
+   * MCP_RESOURCE_URL, or with that unset any URL whose path is /mcp). PermissionGuard lets such a caller reach only routes
    * marked as MCP tools.
    */
   mcp?: boolean;
@@ -82,13 +82,14 @@ export interface AuthContext {
 const MCP_RESOURCE = process.env.MCP_RESOURCE_URL || '';
 
 /**
- * Whether an aud value names the MCP address. With MCP_RESOURCE_URL unset
- * @apso/mcp builds the address from the request's host, so any URL whose path
- * is /mcp counts; the host is not compared because a caller controls it.
+ * Whether an aud value names the MCP address. When MCP_RESOURCE_URL is set only
+ * that value counts, so a service audience that also ends in /mcp stays a user's.
+ * With it unset @apso/mcp builds the address from the request's host, so any URL
+ * whose path is /mcp counts; the host is not compared because a caller controls it.
  */
 function isMcpAudience(aud: unknown): boolean {
   if (typeof aud !== 'string') return false;
-  if (MCP_RESOURCE && aud === MCP_RESOURCE) return true;
+  if (MCP_RESOURCE) return aud === MCP_RESOURCE;
   try {
     return /^\/mcp\/?$/.test(new URL(aud).pathname);
   } catch {
