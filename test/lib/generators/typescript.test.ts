@@ -1420,6 +1420,27 @@ describe("field shorthands", () => {
     expect(decoratorsOf(create, "code")).toEqual(expect.arrayContaining(['@IsIn(["a", "bb"])', "@MaxLength(2)"]));
   });
 
+test("an entity named like a class-validator rule imports that rule under another name", async () => {
+    const dir = ticketProject(ticketApsorc([{ name: "title", type: "varchar", minLength: 3, maxLength: 80 }], { name: "Length" }));
+    try {
+      const files = await generateAll("typescript", path.join(dir, ".apsorc"));
+      const dto = files.get("Length/dtos/Length.dto.ts")!;
+      expect(dto).toContain("Length as LengthRule,");
+      expect(dto).toContain("@LengthRule(3, 80)");
+      expect(dto).not.toContain("@Length(");
+      // The type checker reports no duplicate name (TS2300, TS2440).
+      const name = "/dto.ts";
+      const host = ts.createCompilerHost({});
+      const getSourceFile = host.getSourceFile;
+      host.getSourceFile = (f, v) => (f === name ? ts.createSourceFile(f, dto, v) : getSourceFile(f, v));
+      const program = ts.createProgram([name], { noResolve: true, experimentalDecorators: true, noLib: true }, host);
+      const codes = program.getSemanticDiagnostics(program.getSourceFile(name)).map((d) => d.code);
+      expect(codes.filter((c) => c === 2300 || c === 2440)).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("[296.13] [296.14] the create, update, replace and bulk bodies go through the shorthand rules pipe", async () => {
     const dir = ticketProject(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }, { name: "note", type: "text" }]));
     try {

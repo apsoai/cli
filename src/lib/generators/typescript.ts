@@ -570,20 +570,33 @@ export class TypeScriptGenerator extends BaseGenerator {
         serverSet: scopeFields.includes(col.name),
       }));
 
+    // The DTO file declares a class named like the entity, so a rule of the
+    // same name (an entity called Length, Min, Max, IsIn...) is imported as <Name>Rule.
+    const ruleName = (name: string) =>
+      name === entityName ? `${name}Rule` : name;
     // Request validators from the field shorthands; an enum field keeps @IsEnum only.
     const validatedColumns = dtoColumns.map((col: any) => ({
       ...col,
       shorthandValidators:
-        col.type === "enum" ? [] : shorthandValidators(col),
+        col.type === "enum"
+          ? []
+          : shorthandValidators(col).map((d) => {
+              const name = d.slice(1, d.indexOf("("));
+              return `@${ruleName(name)}${d.slice(d.indexOf("("))}`;
+            }),
     }));
     // The class-validator names those decorators use, imported only when used.
     const shorthandImports = [
       ...new Set(
-        validatedColumns.flatMap((col: any) =>
-          col.shorthandValidators.map((d: string) => d.slice(1, d.indexOf("(")))
+        dtoColumns.flatMap((col: any) =>
+          col.type === "enum"
+            ? []
+            : shorthandValidators(col).map((d) => d.slice(1, d.indexOf("(")))
         )
       ),
-    ];
+    ].map((name) =>
+      ruleName(name) === name ? name : `${name} as ${ruleName(name)}`
+    );
 
     const createDtoName = `Create${pascalCase(entityName)}Dto`;
     const updateDtoName = `Update${pascalCase(entityName)}Dto`;

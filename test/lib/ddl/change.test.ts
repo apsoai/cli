@@ -142,6 +142,38 @@ describe("downDdl reverses each eval case", () => {
   });
 });
 
+const ticketStatus = (values: string[]) =>
+  ({
+    version: 2,
+    rootFolder: "src",
+    entities: [{ name: "Ticket", fields: [{ name: "status", type: "varchar", values }] }],
+    relationships: [],
+  }) as unknown as ApsorcType;
+
+describe("a removed value of a text field with values", () => {
+  test("the answered mapping moves rows before the new check is added, and the reverse maps back", async () => {
+    const before = ticketStatus(["open", "pending", "closed"]);
+    const after = ticketStatus(["open", "closed"]);
+    const plan = planMigration(before, after);
+    expect(plan.questions.map((x) => x.id)).toEqual(["enum:Ticket.status:pending"]);
+    plan.questions[0].answer = "closed";
+    const db = await pglite();
+    await db.exec(schemaDdl(parseApsorcV2(before)).join(";\n"));
+    await db.exec(`INSERT INTO "ticket" ("status") VALUES ('open'), ('pending')`);
+    await db.exec(changeDdl(before, after, plan).up.join(";\n"));
+    const rows = await db.query<{ status: string }>(`SELECT "status" FROM "ticket" ORDER BY "id"`);
+    expect(rows.rows.map((r) => r.status)).toEqual(["open", "closed"]);
+    const fresh = await pglite();
+    await fresh.exec(schemaDdl(parseApsorcV2(after)).join(";\n"));
+    expect(catalogDiff(await readCatalog(fresh), await readCatalog(db))).toEqual([]);
+    const reverse = downDdl(before, after, plan);
+    expect(reverse).toHaveProperty("down");
+    await db.exec((reverse as { down: string[] }).down.join(";\n"));
+    await db.close();
+    await fresh.close();
+  });
+});
+
 describe("array fields", () => {
   const schema = (fields: Field[]): ApsorcType => ({
     version: 2,

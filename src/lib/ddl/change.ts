@@ -288,6 +288,17 @@ export function changeDdl(
             : `${at} SET DEFAULT ${c.default}`
         );
       }
+      // A text column with "values" has a CHECK, not an enum type: rows move
+      // to the answered value before the new CHECK is added at the end.
+      const valueMap = enumMap.get(`${t.name}.${c.name}`);
+      if (!enumName && !retype && valueMap?.size)
+        up.push(
+          `UPDATE ${q(t.name)} SET ${q(c.name)} = CASE ${q(c.name)} ${[...valueMap]
+            .map(([v, to]) => `WHEN ${literal(v)} THEN ${literal(to)}`)
+            .join(" ")} END WHERE ${q(c.name)} IN (${[...valueMap.keys()]
+            .map((v) => literal(v))
+            .join(", ")})`
+        );
       if (!o.notNull && c.notNull) setNotNull.push(`${at} SET NOT NULL`);
       if (o.notNull && !c.notNull) up.push(`${at} DROP NOT NULL`);
     }

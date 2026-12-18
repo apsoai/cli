@@ -90,6 +90,10 @@ describe("MCP schema tools", () => {
     const result = applySchemaToolToFile(file, "lint_schema", {});
     expect(result.lint.report).toContain("FIELD_SHORTHAND_TYPE");
     expect(result.lint.errorCount).toBeGreaterThan(0);
+    // The message and data agree with the lint report.
+    expect(result.message).toContain("FIELD_SHORTHAND_TYPE");
+    expect(result.message).not.toContain("No schema issues found");
+    expect((result.data as { errorCount: number }).errorCount).toBe(result.lint.errorCount);
     expect(result.saved).toBe(false);
     expect(fs.readFileSync(file, "utf-8")).toBe(before);
   });

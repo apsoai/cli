@@ -37,12 +37,18 @@ export function applySchemaToolToFile(configPath: string, name: string, input: u
   if (saved) fs.writeFileSync(configPath, `${JSON.stringify(result.schema, null, 2)}\n`, "utf-8");
   // The lint result describes the file as it now is.
   const kept = shorthandError ? lintApsorcSchema(apsorc) : lint;
+  // lint_schema from @apso/schema-tools knows only its own rules, so its
+  // message and data are replaced with the CLI lint, field shorthands included.
+  const isLint = name === "lint_schema" && result.ok;
+  const data = isLint ? kept : result.data;
   return {
     ok,
     message: shorthandError
       ? `Not saved: the change adds a field shorthand error.\n${formatLintReport(lint)}`
-      : result.message,
-    ...(result.data === undefined ? {} : { data: result.data }),
+      : isLint
+        ? formatLintReport(kept)
+        : result.message,
+    ...(data === undefined ? {} : { data }),
     configPath,
     saved,
     lint: { errorCount: kept.errorCount, warningCount: kept.warningCount, report: formatLintReport(kept) },
