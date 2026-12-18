@@ -140,6 +140,102 @@ export function goNestedScopes(nested: NestedScopeData[], entities: Entity[]) {
 }
 
 /**
+ * The GraphQL scalar of a Go DTO type. A bigint (int64) is a String, so every digit survives.
+ * @param {string} goType - The Go type of the DTO field
+ * @returns {string} The graphql-go type expression
+ */
+const graphqlScalar = (goType: string): string => {
+  if (["int", "int16", "int32"].includes(goType)) return "graphql.Int";
+  if (["float64", "float32"].includes(goType)) return "graphql.Float";
+  if (goType === "bool") return "graphql.Boolean";
+  if (goType === "map[string]interface{}") return "jsonScalar";
+  // string, uuid, enum, time.Time (RFC 3339) and int64.
+  return "graphql.String";
+};
+
+/** Type names the GraphQL schema itself uses. */
+const graphqlReservedTypes = new Set(["Query", "Mutation", "JSON", "String", "Int", "Float", "Boolean", "ID"]);
+
+/**
+ * The GraphQL type of a column: its scalar, or a list of the element's.
+ * @param {any} c - The column, as getGoFieldsForTemplate gives it
+ * @returns {string} The graphql-go type expression
+ */
+const graphqlColumnType = (c: any): string =>
+  c.type === "array" ? `graphql.NewList(${graphqlScalar(c.arrayItemGoType)})` : graphqlScalar(c.goType);
+
+/**
+ * The GraphQL type of a foreign key id. A key onto a bigint id is a string, as the id is.
+ * @param {any} a - The association, as goAssociations gives it
+ * @returns {string} The graphql-go type expression
+ */
+const graphqlKeyType = (a: any): string =>
+  a.bigInt || a.primaryKeyGoType === "string" ? "graphql.String" : "graphql.Int";
+
+const graphqlNonNull = (type: string, required: boolean): string =>
+  required ? `graphql.NewNonNull(${type})` : type;
+
+/**
+ * The String fields a DTO reads as a number: bigint columns and arrays of bigint.
+ * @param {any[]} columns - The columns, as getGoFieldsForTemplate gives them
+ * @returns {string[]} The field names
+ */
+const graphqlNumeric = (columns: any[]): string[] =>
+  columns
+    .filter((c) => c.type === "bigint" || (c.type === "array" && c.arrayItemGoType === "int64"))
+    .map((c) => c.name);
+
+/**
+ * The GraphQL operation and type names of an entity. When the plural is the
+ * singular (Species), the list query is <camel>List.
+ * @param {string} name - The entity name
+ * @returns {object} The query, mutation and type names
+ */
+export function graphqlNames(name: string) {
+  const one = camelCase(name);
+  const plural = camelCase(pluralize(name));
+  return {
+    queries: [plural === one ? `${one}List` : plural, one],
+    mutations: [`create${name}`, `update${name}`, `delete${name}`],
+    types: [name, `${name}CreateInput`, `${name}UpdateInput`],
+  };
+}
+
+/**
+ * Errors for a GraphQL schema that could not be built: two entities that give
+ * one operation or type name, an entity named like a built-in type, and a
+ * field name GraphQL cannot carry. Entities with http false have no
+ * operations, so they are left out.
+ * @param {Entity[]} entities - The .apsorc entities
+ * @param {boolean} http - The top-level http flag
+ * @returns {string[]} The errors
+ */
+export function graphqlNameErrors(entities: Entity[], http?: boolean): string[] {
+  const errors: string[] = [];
+  const exposed = entities.filter((e) => e.name && (e.http ?? http ?? true));
+  for (const kind of ["queries", "mutations", "types"] as const) {
+    const owner = new Map<string, string>();
+    for (const e of exposed)
+      for (const name of new Set(graphqlNames(e.name)[kind])) {
+        const other = owner.get(name);
+        if (other && other !== e.name)
+          errors.push(
+            `${other} and ${e.name} both give the GraphQL name "${name}". Rename one of them, or set "http": false on one.`
+          );
+        else owner.set(name, e.name);
+      }
+  }
+  for (const e of exposed) {
+    if (graphqlReservedTypes.has(e.name))
+      errors.push(`${e.name}: the GraphQL schema uses the type name "${e.name}" itself. Rename the entity.`);
+    for (const f of e.fields ?? [])
+      if (f.name && !/^[A-Z_a-z]\w*$/.test(f.name))
+        errors.push(`${e.name}.${f.name}: a GraphQL field name has only letters, digits and "_". Rename the field.`);
+  }
+  return errors;
+}
+
+/**
  * Go/Gin generator that produces GORM models, DTOs, Gin handlers,
  * and service layer code.
  */
@@ -238,12 +334,8 @@ export class GoGenerator extends BaseGenerator {
       }
     }
 
-    // Go-specific validation
-    if (config.apiType === "graphql") {
-      warnings.push(
-        "GraphQL support for Go is limited. REST API with Swagger is recommended."
-      );
-    }
+    if (String(config.apiType).toLowerCase() === "graphql")
+      errors.push(...graphqlNameErrors(config.entities, config.http));
 
     return this.createValidationResult(errors, warnings);
   }
@@ -746,7 +838,7 @@ ${downStatements}
 
   async generateIndexModule(
     entities: Entity[],
-    _apiType: string,
+    apiType: string,
     opts?: { emitEvents?: boolean; http?: boolean; auth?: AuthConfig }
   ): Promise<GeneratedFile[]> {
     // Effective HTTP flag per entity (entity override > top-level default >
@@ -760,9 +852,14 @@ ${downStatements}
       http: entity.http ?? opts?.http ?? true,
     }));
 
+    // apiType "graphql" adds POST /graphql for the entities REST serves (cli#318).
+    const graphqlEntities = entities.filter((_e, i) => entitiesData[i].http);
+    const graphql = apiType?.toLowerCase() === "graphql" && graphqlEntities.length > 0;
+
     const content = await this.renderTemplate("./index-module", {
       entities: entitiesData,
       permissions: hasPermissions(entities),
+      graphql,
     });
 
     const modelRefs = entities
@@ -784,6 +881,16 @@ ${modelRefs}
         path: "routes/routes.go",
         content,
       },
+      ...(graphql
+        ? [
+            {
+              path: "gqlapi/schema.go",
+              content: await this.renderTemplate("./graphql/schema", {
+                entities: graphqlEntities.map((e) => this.graphqlEntity(e, entities, opts?.auth)),
+              }),
+            },
+          ]
+        : []),
       {
         path: "models/registry.go",
         content: registryContent,
@@ -797,6 +904,67 @@ ${modelRefs}
         content: await this.renderTemplate("./models/schema", this.schemaData(entities)),
       },
     ];
+  }
+
+  /**
+   * One entity of the GraphQL schema: its names, its route for the access
+   * check, how its key is read, and its fields. The object type has the
+   * columns and the foreign key ids only, never a relation (cli#318), and the
+   * inputs have the fields of the create and update DTOs.
+   * @param {Entity} entity - The entity
+   * @param {Entity[]} allEntities - Every entity in .apsorc
+   * @param {AuthConfig} auth - The auth block, if any
+   * @returns {object} The template data
+   */
+  private graphqlEntity(entity: Entity, allEntities: Entity[], auth?: AuthConfig) {
+    const relationships = (this.config.relationshipMap ?? {})[entity.name] || [];
+    const columns = this.getGoFieldsForTemplate(entity.fields ?? [], entity);
+    const owned = this.goAssociations(entity, relationships, allEntities).filter((a) => a.owns);
+    const { ownKey, key, hasId, suppliesId } = this.goKey(entity, relationships, allEntities);
+    // The service sets a scopeBy column from the caller, so a create need not send it.
+    const scoped = new Set(entityScope(entity, Boolean(auth))?.fields.map((f) => f.field));
+    const createColumns = columns.filter((c: any) => !c.generated);
+    const updateColumns = createColumns.filter((c: any) => !c.primary);
+    const updateKeys = owned.filter((a) => !a.primary);
+    const [list, one] = graphqlNames(entity.name).queries;
+    const primaryKeyType = entity.primaryKeyType || "serial";
+    return {
+      name: entity.name,
+      camelName: camelCase(entity.name),
+      route: kebabCase(pluralize(entity.name)),
+      list,
+      one,
+      ownKey,
+      // The default key is one "id" argument; an own key has one per column.
+      key: ownKey
+        ? key.map((k: any) => ({ name: k.name, parse: k.parse, parseArgs: k.parseArgs }))
+        : [{ name: "id" }],
+      idBits: primaryKeyType === "uuid" ? 0 : primaryKeyType === "bigserial" ? 63 : 32,
+      fields: [
+        ...(hasId ? [{ name: "id", type: "graphql.NewNonNull(graphql.ID)" }] : []),
+        ...columns.map((c: any) => ({ name: c.name, type: graphqlColumnType(c) })),
+        ...(entity.created_at ? [{ name: "createdAt", type: "graphql.String" }] : []),
+        ...(entity.updated_at ? [{ name: "updatedAt", type: "graphql.String" }] : []),
+        ...owned.map((a) => ({ name: `${a.camelReferenceName}Id`, type: graphqlKeyType(a) })),
+      ],
+      createFields: [
+        ...(suppliesId ? [{ name: "id", type: "graphql.NewNonNull(graphql.String)" }] : []),
+        ...createColumns.map((c: any) => ({
+          name: c.name,
+          type: graphqlNonNull(graphqlColumnType(c), Boolean(c.mustSend) && !scoped.has(c.name)),
+        })),
+        ...owned.map((a) => {
+          const name = `${a.camelReferenceName}Id`;
+          return { name, type: graphqlNonNull(graphqlKeyType(a), !a.fkNullable && !scoped.has(name)) };
+        }),
+      ],
+      createNumeric: graphqlNumeric(createColumns),
+      updateFields: [
+        ...updateColumns.map((c: any) => ({ name: c.name, type: graphqlColumnType(c) })),
+        ...updateKeys.map((a) => ({ name: `${a.camelReferenceName}Id`, type: graphqlKeyType(a) })),
+      ],
+      updateNumeric: graphqlNumeric(updateColumns),
+    };
   }
 
   /**

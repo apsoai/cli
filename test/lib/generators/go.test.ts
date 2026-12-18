@@ -1,4 +1,5 @@
 import { expect, describe, test, beforeAll } from "@jest/globals";
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -792,20 +793,6 @@ describe("GoGenerator", () => {
       ).toBe(true);
     });
 
-    test("graphql apiType produces warning for Go", () => {
-      const config: GeneratorConfig = {
-        ...createConfig([
-          { name: "Test", fields: [{ name: "a", type: "text" }] },
-        ]),
-        apiType: "graphql",
-      };
-
-      const result = generator.validateConfig(config);
-      expect(
-        result.warnings.some((w) => w.includes("GraphQL") && w.includes("Go"))
-      ).toBe(true);
-    });
-
     test("empty entities produces error", () => {
       const config = createConfig([]);
       const result = generator.validateConfig(config);
@@ -1459,4 +1446,304 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
 test("[308.9] the Go generator writes the back reference's foreign key when the pointer is declared first", async () => {
   const files = await generateAllFrom("go", workspaceApsorc(pointerFirst));
   expect(files.get("models/user.go")).toContain("gorm:\"column:workspaceId;type:integer");
+});
+
+// The schema scripts/auth-smoke.mjs generates with sign-in (its entities() and
+// relationships() with an auth block).
+const authSmokeSchema = {
+  version: 2,
+  rootFolder: "src",
+  entities: [
+    { name: "Organization", created_at: true, updated_at: true, mcp: ["read"], fields: [{ name: "name", type: "text" }] },
+    { name: "Project", created_at: true, updated_at: true, scopeBy: "organizationId", mcp: ["read"], fields: [{ name: "title", type: "text" }] },
+    { name: "Note", created_at: true, updated_at: true, scopeBy: "orgId", fields: [{ name: "body", type: "text" }, { name: "orgId", type: "integer", nullable: true }] },
+    { name: "Task", created_at: true, updated_at: true, scopeBy: "project.organizationId", fields: [{ name: "title", type: "text" }] },
+    { name: "Step", created_at: true, updated_at: true, scopeBy: "task.project.organizationId", fields: [{ name: "title", type: "text" }] },
+    { name: "Ticket", created_at: true, updated_at: true, scopeBy: "organizationId", scopeOptions: { bypassRoles: ["support"] }, mcp: ["read"], fields: [{ name: "title", type: "text" }] },
+    { name: "Invoice", created_at: true, updated_at: true, permissions: { read: ["owner"], delete: ["owner"] }, mcp: true, fields: [{ name: "total", type: "integer" }] },
+    {
+      name: "RolePermission",
+      created_at: true,
+      updated_at: true,
+      scopeBy: "organizationId",
+      permissions: { create: ["owner"], update: ["owner"], delete: ["owner"] },
+      fields: [{ name: "role", type: "text" }, { name: "permission", type: "text" }],
+    },
+  ],
+  relationships: [
+    { from: "Organization", to: "Project", type: "OneToMany" },
+    { from: "Project", to: "Task", type: "OneToMany" },
+    { from: "Task", to: "Step", type: "OneToMany" },
+    { from: "Organization", to: "Ticket", type: "OneToMany" },
+    { from: "Project", to: "Ticket", type: "OneToMany", nullable: true },
+    { from: "Organization", to: "Invoice", type: "OneToMany" },
+    { from: "Organization", to: "RolePermission", type: "OneToMany" },
+  ],
+} as any;
+
+// sha256 of every file but the two middleware files that apso generate wrote
+// at origin/main (7945ddb) for the REST .apsorc in [318.5].
+const restBaseline: Record<string, string> = {
+  "dto/organization.go": "3162056c566b383bbf17164bd252bad271046720eae0c33aaf0a5e49ae6fc2bb",
+  "dto/project.go": "129d958922036629767890eed5052a6aac118fc545b562fabbbda66c36ce94df",
+  "handlers/organization.go": "4b223222f11c611c34edcfd1f5cb28bc5ad9da0e162b2052d578fbc402cb872c",
+  "handlers/project.go": "3d020cbd1c0a82f4ddb8d5abd64f49107a84284f6193db1789c9c62130a4731d",
+  "handlers/scope.go": "3faed48be237556600a69f40d3b62a6efb7ad0408ecaff5a6f9d93f1292065e1",
+  "models/bigint.go": "d9c1867b6641f1dd52586edc0fe389fc02fdfb81d220cb40715fdef471267cc2",
+  "models/organization.go": "43e634644a82a5223c95387cc3c0164e2b28864b00d0f0adbd6675619cfc2484",
+  "models/project.go": "9a86b9b5debea82bb192f9f766cb8ba1c7b0a989c8312f286b0c1f60923ea9fb",
+  "models/registry.go": "c2562728ad1fe4d0b2aaa3eb32a0a32ba1c1c610b34dd66174615a42b0502f94",
+  "models/schema.go": "ce7a0dce3ce7f0859c533650e29f925572bb75d4c66dc28131cf17ef1ed0b9e5",
+  "routes/routes.go": "dfe8dfc38570fe5fccd3c0421d53ab4635d2ce029e687deb5f86098f2ac5d0b7",
+  "services/organization.go": "dfa360e56f8f62568157adfbb15fa8513818255c74e350e0819d76149043a689",
+  "services/project.go": "5ff224d6b081f7ae2ca67d40fb57d2c4796390e0b9f150f11972655b9a5a9716",
+  "services/scope.go": "6afeccf36751858c43a021693cfaf248332a855c3b50644259697a237de281d2",
+  "utils/query.go": "56da05160c640e81aa1879ac68b802b15a820242c577c9dda34d09b5ed67fe6c",
+  "utils/types.go": "91fe362f5d35bda8cb9a5c49331b32f3ee03314e3b6c5c63c7175d566064111d"
+};
+
+const graphqlNoAuth = (apsorc: any) => generateAllFrom("go", apsorc, { apiType: "graphql" });
+
+// gqlapi/schema.go from a generate run.
+const schemaOf = async (files: Promise<Map<string, string>>) => {
+  const generated = await files;
+  return generated.get("gqlapi/schema.go")!;
+};
+
+// The Go text from a key in a map literal ("deleteProject") to the next entry.
+const entry = (schema: string, map: string, name: string) => {
+  const start = schema.indexOf(`${map}["${name}"] = `);
+  if (start < 0) return "";
+  const rest = schema.slice(start + 1);
+  const next = rest.search(/\n\t*(query|mutation)\["/);
+  return next < 0 ? rest : rest.slice(0, next);
+};
+
+// The field list of one GraphQL object type.
+const objectType = (schema: string, name: string) => {
+  const start = schema.indexOf(`Name: "${name}",\n`);
+  return start < 0 ? "" : schema.slice(start, schema.indexOf("\n\t})", start));
+};
+
+// Writes generated files into a Go module, runs go mod tidy and go build, and returns go.mod after tidy.
+const goBuild = (files: Map<string, string>) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-graphql-"));
+  try {
+    for (const [file, content] of files) {
+      const full = path.join(dir, "autogen", file);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+    fs.writeFileSync(path.join(dir, "go.mod"), "module app\n\ngo 1.23\n");
+    const env = { ...process.env, GOFLAGS: "-mod=mod", GOPROXY: process.env.GOPROXY || "https://proxy.golang.org,direct" };
+    execFileSync("go", ["mod", "tidy"], { cwd: dir, env, stdio: "pipe" });
+    execFileSync("go", ["build", "./..."], { cwd: dir, env, stdio: "pipe" });
+    return fs.readFileSync(path.join(dir, "go.mod"), "utf8");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+// apiType "Graphql" (apsoai/cli#318): a GraphQL endpoint at POST /api/graphql
+// whose resolvers call the generated services and the shared access check.
+describe("GraphQL for Go (cli#318)", () => {
+  const jwtAuth = {
+    provider: "jwt",
+    jwt: { issuer: "https://issuer.apso.test/auth/v1", audience: "authenticated" },
+    claims: { workspaceId: "app_metadata.org_id", roles: "app_metadata.roles" },
+  } as const;
+  const twoEntities = {
+    version: 2,
+    rootFolder: "src",
+    entities: [
+      { name: "Organization", fields: [{ name: "name", type: "text" }] },
+      {
+        name: "Project",
+        scopeBy: "organizationId",
+        permissions: { delete: ["owner"] },
+        fields: [{ name: "title", type: "text" }],
+      },
+    ],
+    relationships: [{ from: "Project", to: "Organization", type: "ManyToOne" }],
+  } as any;
+  const generator = new GoGenerator(createConfig([]));
+  const graphql = (apsorc: any, auth: any = jwtAuth) =>
+    generateAllFrom("go", apsorc, { apiType: "graphql", auth });
+
+  test("[318.1] generates gqlapi/schema.go with a query and mutations for every entity, mounted behind the auth guard", async () => {
+    const files = await graphql(twoEntities);
+    const schema = files.get("gqlapi/schema.go");
+    expect(schema).toBeDefined();
+    for (const name of ["organizations", "organization", "projects", "project"])
+      expect(schema).toContain(`query["${name}"] = `);
+    for (const name of ["createProject", "updateProject", "deleteProject", "createOrganization", "updateOrganization", "deleteOrganization"])
+      expect(schema).toContain(`mutation["${name}"] = `);
+    const routes = files.get("routes/routes.go")!;
+    const mount = routes.indexOf(`r.POST("/graphql", gqlapi.Handler(db))`);
+    expect(mount).toBeGreaterThan(routes.indexOf("r.Use(middleware.AuthMiddleware(db))"));
+    expect(routes.indexOf("r.Use(middleware.AuthMiddleware(db))")).toBeGreaterThan(-1);
+    // After the permission check too, when the schema has permissions.
+    expect(mount).toBeGreaterThan(routes.indexOf("r.Use(middleware.PermissionMiddleware(db, r.BasePath()))"));
+    expect(routes.indexOf("r.Use(middleware.PermissionMiddleware(db, r.BasePath()))")).toBeGreaterThan(-1);
+    expect(routes).toContain(`"app/autogen/gqlapi"`);
+  });
+
+  test("[318.2] resolvers call the existing services and the shared access check", async () => {
+    const files = await graphql(twoEntities);
+    const schema = files.get("gqlapi/schema.go")!;
+    const resolvers = schema.split("Resolve: func(p graphql.ResolveParams)").slice(1);
+    // Five operations for each of the two entities.
+    expect(resolvers).toHaveLength(10);
+    for (const r of resolvers) expect(r).toMatch(/^[^]*?middleware\.Authorize\(p\.Context, db, "[a-z-]+", "(read|create|update|delete)"\)/);
+    const del = entry(schema, "mutation", "deleteProject");
+    expect(del).toContain(`middleware.Authorize(p.Context, db, "projects", "delete")`);
+    expect(del).toContain("projectService.Delete(p.Context");
+    expect(entry(schema, "query", "projects")).toContain(`middleware.Authorize(p.Context, db, "projects", "read")`);
+    expect(entry(schema, "mutation", "createOrganization")).toContain(`middleware.Authorize(p.Context, db, "organizations", "create")`);
+    expect(schema).not.toContain("db.Where");
+    expect(schema).not.toContain("db.Table");
+    // One rule decision: PermissionMiddleware and Authorize (through ruleCheck) both call deniedRule.
+    const permission = files.get("middleware/permission.go")!;
+    const auth = files.get("middleware/auth.go")!;
+    const middlewareBody = permission.slice(permission.indexOf("func PermissionMiddleware("));
+    expect(middlewareBody).toContain("deniedRule(db, a, ");
+    expect(permission).toMatch(/func init\(\) {\n\truleCheck = func\([^)]*\) error {\n\t\tif r := deniedRule\(/);
+    const authorize = auth.slice(auth.indexOf("func Authorize("));
+    expect(authorize).toContain("ruleCheck(db, a, route, op)");
+    expect(auth).toContain("var ruleCheck func(");
+  });
+
+  test("[318.3] GraphQL types carry the columns and foreign key ids and no relation fields", async () => {
+    const schema = await schemaOf(graphql(twoEntities));
+    const project = objectType(schema, "Project");
+    const organization = objectType(schema, "Organization");
+    expect(project).toContain(`"organizationId": `);
+    expect(project).toContain(`"title": `);
+    expect(project).not.toContain(`"organization": `);
+    expect(organization).toContain(`"name": `);
+    expect(organization).not.toContain(`"projects": `);
+  });
+
+  test("[318.4] validateConfig gives no limited-support warning for apiType graphql", () => {
+    const result = generator.validateConfig({
+      ...createConfig([{ name: "Organization", fields: [{ name: "name", type: "text" }] }]),
+      apiType: "graphql",
+    });
+    expect(result.warnings.some((w) => w.includes("GraphQL support for Go is limited"))).toBe(false);
+    expect(result.errors).toEqual([]);
+  });
+
+  test("[318.5] REST output has no GraphQL and matches origin/main except middleware/auth.go and middleware/permission.go", async () => {
+    const files = await generateAllFrom("go", twoEntities, { apiType: "rest", auth: jwtAuth as any });
+    expect([...files.keys()].filter((f) => f.startsWith("gqlapi/"))).toEqual([]);
+    expect(files.get("routes/routes.go")!.toLowerCase()).not.toContain("graphql");
+    // sha256 of each file generate wrote for this .apsorc at origin/main 7945ddb.
+    // A later change that edits the REST output on purpose updates this list.
+    const hashes = Object.fromEntries(
+      [...files]
+        .filter(([f]) => !["middleware/auth.go", "middleware/permission.go"].includes(f))
+        .map(([f, content]) => [f, crypto.createHash("sha256").update(content).digest("hex")])
+    );
+    expect(hashes).toEqual(restBaseline);
+  });
+
+  test("[318.13] an entity with http false has no GraphQL operations", async () => {
+    const schema = await schemaOf(
+      graphql({
+        ...twoEntities,
+        entities: [...twoEntities.entities, { name: "AuditLog", http: false, fields: [{ name: "action", type: "text" }] }],
+      })
+    );
+    expect(schema).not.toContain("auditLogs");
+    expect(schema).not.toContain("createAuditLog");
+    expect(schema).not.toContain("NewAuditLogService");
+  });
+
+  test("[318.14] an entity whose plural is its singular gets distinct operation names", async () => {
+    const schema = await schemaOf(
+      graphqlNoAuth({ version: 2, rootFolder: "src", entities: [{ name: "Species", fields: [{ name: "name", type: "text" }] }], relationships: [] })
+    );
+    expect(schema).toContain(`query["speciesList"] = `);
+    expect(entry(schema, "query", "speciesList")).toContain("speciesService.FindAll(p.Context");
+    expect(schema).toContain(`query["species"] = `);
+    expect(entry(schema, "query", "species")).toContain("speciesService.FindOne(p.Context");
+  });
+
+  test("validateConfig refuses two entities whose GraphQL names collide, and names both", () => {
+    const result = generator.validateConfig({
+      ...createConfig([
+        { name: "Specie", fields: [{ name: "name", type: "text" }] },
+        { name: "Species", fields: [{ name: "name", type: "text" }] },
+      ]),
+      apiType: "graphql",
+    });
+    expect(result.errors).toEqual([expect.stringMatching(/Specie.*Species|Species.*Specie/)]);
+    // REST has no GraphQL names, so the same entities are fine there.
+    expect(
+      generator.validateConfig(
+        createConfig([
+          { name: "Specie", fields: [{ name: "name", type: "text" }] },
+          { name: "Species", fields: [{ name: "name", type: "text" }] },
+        ])
+      ).errors
+    ).toEqual([]);
+  });
+
+  test("an entity with nothing to update gets no update mutation", async () => {
+    const schema = await schemaOf(
+      graphqlNoAuth({ version: 2, rootFolder: "src", entities: [{ name: "Ping", fields: [] }], relationships: [] })
+    );
+    expect(schema).toContain(`mutation["createPing"] = `);
+    expect(schema).not.toContain("updatePing");
+    expect(schema).not.toContain("PingUpdateInput");
+  });
+
+  const goAvailable = (() => {
+    try {
+      execFileSync("go", ["version"], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  const maybe = goAvailable ? test : test.skip;
+
+  maybe(
+    "[318.6] the Go GraphQL service from the auth-smoke schema compiles with go build",
+    async () => {
+      const goMod = goBuild(await graphql(authSmokeSchema));
+      expect(goMod).toMatch(/github\.com\/graphql-go\/graphql v/);
+    },
+    300_000
+  );
+
+  (goAvailable ? test.each : test.skip.each)([
+    ["parity fixture (every field type and relation)", parityFixture],
+    ["keys fixture (bigserial, caller-supplied uuid, composite keys)", keysFixture],
+  ])(
+    "the %s builds with apiType graphql",
+    async (_name, fixture) => {
+      const files = await graphqlNoAuth(JSON.parse(fs.readFileSync(fixture).toString()));
+      expect(files.has("gqlapi/schema.go")).toBe(true);
+      goBuild(files);
+    },
+    300_000
+  );
+
+  maybe(
+    "[318.15] a Go GraphQL service with no auth block and no permissions compiles",
+    async () => {
+      const noAuth = {
+        ...authSmokeSchema,
+        entities: authSmokeSchema.entities
+          .filter((e: any) => e.name !== "RolePermission")
+          .map(({ permissions: _p, ...e }: any) => e),
+        relationships: authSmokeSchema.relationships.filter((r: any) => r.to !== "RolePermission"),
+      };
+      const files = await graphqlNoAuth(noAuth);
+      expect(files.has("middleware/permission.go")).toBe(false);
+      goBuild(files);
+    },
+    300_000
+  );
 });

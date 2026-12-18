@@ -17,9 +17,11 @@ package middleware
 // Grants only add access; they never take away a default. An operation that
 // is not listed is open to any authenticated caller. A service caller (valid
 // API key) is not limited by role. Every interface that calls this API (REST,
-// SDK, MCP) goes through this check.
+// SDK, MCP) goes through this check; GraphQL resolvers reach the same rules
+// through Authorize.
 
 import (
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
@@ -123,6 +125,48 @@ func grantedPermissions(db *gorm.DB, a *AuthContext) map[string]bool {
 	return granted
 }
 
+// deniedRule is the one decision of the permission rules for a signed-in
+// user: the rule that refuses op on the entity at route, or on a relation in
+// relations, or nil when the caller may go ahead. PermissionMiddleware and
+// Authorize (through ruleCheck) both decide here.
+func deniedRule(db *gorm.DB, a *AuthContext, route, op string, relations []string) *permissionRule {
+	// Loaded once per request, and only when a default role does not decide.
+	var granted map[string]bool
+	allowed := func(r permissionRule) bool {
+		for _, have := range a.Roles {
+			for _, want := range r.roles {
+				if have == want {
+					return true
+				}
+			}
+		}
+		if granted == nil {
+			granted = grantedPermissions(db, a)
+		}
+		return granted[r.permission]
+	}
+	if r, ok := entityPermissions[route][op]; ok && !allowed(r) {
+		return &r
+	}
+	for _, relation := range relations {
+		for _, r := range joinPermissions[relation] {
+			if !allowed(r) {
+				return &r
+			}
+		}
+	}
+	return nil
+}
+
+func init() {
+	ruleCheck = func(db *gorm.DB, a *AuthContext, route, op string) error {
+		if r := deniedRule(db, a, route, op, nil); r != nil {
+			return errors.New("Missing permission " + r.permission)
+		}
+		return nil
+	}
+}
+
 // PermissionMiddleware answers 403 unless the caller may perform the
 // operation. basePath is the path of the group the routes are registered on.
 func PermissionMiddleware(db *gorm.DB, basePath string) gin.HandlerFunc {
@@ -136,38 +180,11 @@ func PermissionMiddleware(db *gorm.DB, basePath string) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		// Loaded once per request, and only when a default role does not decide.
-		var granted map[string]bool
-		allowed := func(r permissionRule) bool {
-			for _, have := range a.Roles {
-				for _, want := range r.roles {
-					if have == want {
-						return true
-					}
-				}
-			}
-			if granted == nil {
-				granted = grantedPermissions(db, a)
-			}
-			return granted[r.permission]
-		}
-		deny := func(r permissionRule) {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "Missing permission " + r.permission})
-		}
-
 		rest := strings.TrimPrefix(strings.TrimPrefix(c.FullPath(), basePath), "/")
 		entity := strings.SplitN(rest, "/", 2)[0]
-		if r, ok := entityPermissions[entity][permissionOperations[c.Request.Method]]; ok && !allowed(r) {
-			deny(r)
+		if r := deniedRule(db, a, entity, permissionOperations[c.Request.Method], joinedRelations(c)); r != nil {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "Missing permission " + r.permission})
 			return
-		}
-		for _, relation := range joinedRelations(c) {
-			for _, r := range joinPermissions[relation] {
-				if !allowed(r) {
-					deny(r)
-					return
-				}
-			}
 		}
 		c.Next()
 	}

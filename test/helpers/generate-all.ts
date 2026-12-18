@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import { ApsorcType, parseApsorcV2 } from "../../src/lib/apsorc-parser";
 import { createGenerator } from "../../src/lib/generators";
-import { GeneratedFile, TargetLanguage } from "../../src/lib/types";
+import { AuthConfig, GeneratedFile, TargetLanguage } from "../../src/lib/types";
 
 /** Every autogen file `apso generate` writes for an .apsorc, by path. */
 export async function generateAll(
@@ -18,20 +18,24 @@ export async function generateAll(
  * Every autogen file `apso generate` writes for an .apsorc object, by path.
  * @param {TargetLanguage} language - The generator to run.
  * @param {ApsorcType} apsorc - The .apsorc content.
+ * @param {object} settings - The apiType (lower case, as apso generate passes it) and auth block to generate with. The default is "rest" with no auth.
  * @returns {Promise<Map<string, string>>} The file contents by path.
  */
 export async function generateAllFrom(
   language: TargetLanguage,
-  apsorc: ApsorcType
+  apsorc: ApsorcType,
+  settings: { apiType?: string; auth?: AuthConfig } = {}
 ): Promise<Map<string, string>> {
   const { entities, relationshipMap } = parseApsorcV2(apsorc);
-  const apiType = "rest";
+  const apiType = settings.apiType ?? "rest";
+  const { auth } = settings;
   const generator = createGenerator({
     language,
     rootFolder: ".",
     apiType,
     entities,
     relationshipMap,
+    auth,
   });
   const files: GeneratedFile[] = [
     ...(await generator.generateEnums(entities, apiType)),
@@ -44,6 +48,7 @@ export async function generateAllFrom(
       allEntities: entities,
       apiType,
       relationshipMap,
+      auth,
     };
     // eslint-disable-next-line no-await-in-loop
     for (const generated of await Promise.all([
@@ -55,8 +60,8 @@ export async function generateAllFrom(
       files.push(...generated);
   }
   files.push(
-    ...(await generator.generateGuards(entities)),
-    ...(await generator.generateIndexModule(entities, apiType))
+    ...(await generator.generateGuards(entities, auth, relationshipMap)),
+    ...(await generator.generateIndexModule(entities, apiType, { auth }))
   );
   return new Map(files.map((f) => [f.path, f.content]));
 }

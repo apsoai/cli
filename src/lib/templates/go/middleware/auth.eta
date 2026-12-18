@@ -301,7 +301,7 @@ func AuthMiddleware(_ *gorm.DB) gin.HandlerFunc {
 <% if (it.jwt && it.authRoutes.length > 0) { %>
 		// Auth entities are for service callers only. A user still signs in
 		// first, so a request with no valid credential gets its 401.
-		if parts := strings.Split(c.Request.URL.Path, "/"); len(parts) > 2 && authEntityRoutes[strings.ToLower(parts[2])] {
+		if parts := strings.Split(c.Request.URL.Path, "/"); len(parts) > 2 && serviceOnlyRoute(parts[2]) {
 			userAuth(c, true)
 			return
 		}
@@ -316,6 +316,48 @@ func AuthMiddleware(_ *gorm.DB) gin.HandlerFunc {
 		}
 <% } %>
 	}
+}
+
+// serviceOnlyRoute reports whether route ("sessions") belongs to an auth
+// entity. Those routes answer service callers only.
+func serviceOnlyRoute(route string) bool {
+<% if (it.jwt && it.authRoutes.length > 0) { %>
+	return authEntityRoutes[strings.ToLower(route)]
+<% } else { %>
+	return false
+<% } %>
+}
+
+// ruleCheck decides the .apsorc permission rules for a signed-in user and
+// returns the refusal, or nil. permission.go sets it when the schema has
+// permissions, so Authorize and PermissionMiddleware decide by the same rules.
+var ruleCheck func(db *gorm.DB, a *AuthContext, route, op string) error
+
+// errForbidden is the refusal of an auth entity's route to a signed-in user.
+var errForbidden = errors.New("Forbidden")
+
+// Authorize checks what an entity's REST route checks after AuthMiddleware,
+// for a caller that reaches the entity another way (GraphQL). route is the
+// entity's route ("projects", "role-permissions"), and op is "read",
+// "create", "update" or "delete". A service caller may do anything. A
+// signed-in user is refused an auth entity ("Forbidden") and an operation
+// that its roles, token permissions and grants do not allow ("Missing
+// permission <name>"). Tenant scope stays in the services.
+func Authorize(ctx context.Context, db *gorm.DB, route, op string) error {
+	a, ok := FromContext(ctx)
+	if !ok || a == nil {
+		return errForbidden
+	}
+	if a.ServiceID != "" {
+		return nil
+	}
+	if serviceOnlyRoute(route) {
+		return errForbidden
+	}
+	if ruleCheck != nil {
+		return ruleCheck(db, a, route, op)
+	}
+	return nil
 }
 <% if (it.jwt) { %>
 
