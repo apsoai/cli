@@ -1,6 +1,6 @@
 {
   "name": "@apso/cli",
-  "version": "0.59.8",
+  "version": "0.59.9",
   "mcpName": "io.github.apsoai/apso",
   "description": "Apso CLI",
   "author": "Apso by Mavric - @mavric",
