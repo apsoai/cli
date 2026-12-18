@@ -84,6 +84,11 @@ export interface ApsorcRelationship {
   /* eslint-disable-next-line  camelcase */
   bi_directional?: boolean;
   cascadeDelete?: boolean;
+  /**
+   * Opt-in: a create request of the ManyToOne entity may carry a new parent as
+   * a nested object, inserted in the same transaction. TypeScript REST only.
+   */
+  cascadeInsert?: boolean;
   onDelete?: OnDelete;
   /** The foreign key's ON UPDATE rule. Defaults to NO ACTION. */
   onUpdate?: OnDelete;
@@ -114,6 +119,11 @@ export interface Relationship {
   join?: boolean;
   biDirectional?: boolean;
   cascadeDelete?: boolean;
+  /**
+   * Opt-in: a create request of the ManyToOne entity may carry a new parent as
+   * a nested object, inserted in the same transaction. TypeScript REST only.
+   */
+  cascadeInsert?: boolean;
   onDelete?: OnDelete;
   /** The foreign key's ON UPDATE rule. Defaults to NO ACTION. */
   onUpdate?: OnDelete;

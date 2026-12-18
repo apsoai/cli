@@ -21,7 +21,7 @@ import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
 import { kebabCase } from "../utils/casing";
-import { planCrud } from "./crud-plan";
+import { planCrud, planNestedInserts } from "./crud-plan";
 import { Finding, reviewMigration } from "./review";
 
 export interface Step {
@@ -727,6 +727,7 @@ async function checkEndpoints(
       ...expectStatus(await get(`${base}${r}/${row}`), 200),
     });
   }
+  await checkNestedInserts(base, language, entities, relationships, plan, ids, done);
   for (const p of [...plan.order].reverse()) {
     if (!paths.has(p.name)) continue;
     const url = `${route(p.name)}/${paths.get(p.name)}`;
@@ -734,6 +735,82 @@ async function checkEndpoints(
       name: `DELETE ${url}`,
       ...expectStatus(await request("DELETE", base + url), 200, 204),
     });
+  }
+}
+
+/**
+ * For each ManyToOne with "cascadeInsert": create the child with a new parent
+ * as a nested object and no foreign key, check that the parent row exists and
+ * that the child's foreign key is its id, then delete both rows.
+ */
+async function checkNestedInserts(
+  base: string,
+  language: TargetLanguage,
+  entities: Entity[],
+  relationships: RelationshipMap,
+  plan: ReturnType<typeof planCrud>,
+  ids: Map<string, unknown>,
+  done: (s: Step) => boolean
+): Promise<void> {
+  const route = (name: string) => entityRoute(language, name);
+  for (const n of planNestedInserts(entities, relationships, plan)) {
+    const r = route(n.child);
+    const name = `POST ${r} with a new ${n.parent} in "${n.property}" (cascadeInsert)`;
+    const missing = [...n.parents, ...n.parentParents].find((p) => !ids.has(p.entity));
+    if (missing) {
+      done({
+        name: `skip ${name}`,
+        ok: true,
+        output: `needs a ${missing.entity} row, which failed to create`,
+      });
+      continue;
+    }
+    const nested: Record<string, unknown> = {
+      ...(n.payload[n.property] as Record<string, unknown>),
+    };
+    if (n.parentSuppliesId) nested.id = randomUUID();
+    for (const p of n.parentParents) nested[p.property] = ids.get(p.entity);
+    const body: Record<string, unknown> = { ...n.payload, [n.property]: nested };
+    if (n.childSuppliesId) body.id = randomUUID();
+    for (const p of n.parents) body[p.property] = ids.get(p.entity);
+    const created = await request("POST", base + r, body);
+    const childPath =
+      created.status === 201 ? rowPath(created.body, n.childKeys) : undefined;
+    if (
+      !done({
+        name,
+        ok: childPath !== undefined,
+        output:
+          childPath === undefined
+            ? `${created.status} ${tail(created.body, 500)}`
+            : undefined,
+      })
+    )
+      continue;
+    const childUrl = `${r}/${childPath}`;
+    const stored = await get(base + childUrl);
+    const parentId = idOf(stored.body, n.foreignKey);
+    const parentUrl = `${route(n.parent)}/${encodeURIComponent(String(parentId))}`;
+    const parent = parentId === undefined ? undefined : await get(base + parentUrl);
+    const isNew = parent?.status === 200 && parentId !== ids.get(n.parent);
+    done({
+      name: `GET ${parentUrl} (the new ${n.parent} that ${n.child}.${n.foreignKey} names)`,
+      ok: isNew,
+      output: isNew
+        ? undefined
+        : parentId === undefined
+        ? `${childUrl} has no ${n.foreignKey}: ${stored.status} ${tail(stored.body, 500)}`
+        : `${parent?.status} ${tail(parent?.body ?? "", 500)}`,
+    });
+    done({
+      name: `DELETE ${childUrl}`,
+      ...expectStatus(await request("DELETE", base + childUrl), 200, 204),
+    });
+    if (parentId !== undefined)
+      done({
+        name: `DELETE ${parentUrl}`,
+        ...expectStatus(await request("DELETE", base + parentUrl), 200, 204),
+      });
   }
 }
 
