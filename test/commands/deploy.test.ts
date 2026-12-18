@@ -331,6 +331,14 @@ describe("apso deploy picks the push branch", () => {
     expect(pushes()).toEqual([]);
   });
 
+  test("[284.10] staging deploy refuses main when the production row has no branch", async () => {
+    mocked(envApi.list).mockResolvedValue([row("production"), row("staging", "main")]);
+    await expect(deploy("--env", "staging")).rejects.toThrow(
+      "The staging environment uses the production branch main. Pass --branch to choose where to push."
+    );
+    expect(pushes()).toEqual([]);
+  });
+
   test("[284.11] a platform branch with shell characters reaches git.pushHead unchanged", async () => {
     mocked(envApi.list).mockResolvedValue(stagingRows("x;touch pwned"));
     await deploy("--env", "staging", "--local-git");
