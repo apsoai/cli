@@ -11,7 +11,7 @@ import { ApiKeyGuard<% if (it.mcp) { %>, McpInternalAuthProvider<% } %><% if (it
 <% if (it.hasAuth) { %>
 import { AuthGuard } from './auth.guard';
 <% } %>
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
 import { PermissionGuard } from './permission.guard';
 <% } %>
 
@@ -79,7 +79,7 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
 <% if (it.mcpAuth) { %>
     McpAuthProvider,
 <% } %>
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
     PermissionGuard,
 <% } %>
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>
@@ -91,7 +91,7 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
       provide: APP_GUARD,
       useExisting: ApiKeyGuard,
     },
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
     // Global guards run in this order: roles are checked after the caller is
     // known and before the scope guard loads any rows.
     {
@@ -111,7 +111,7 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
 <% if (it.hasAuth) { %>
     AuthGuard,
 <% } %>
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
     PermissionGuard,
 <% } %>
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>

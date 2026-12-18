@@ -209,6 +209,20 @@
       "rule": "MCP tools have one address per audience. `/mcp/internal` exists whenever an entity has `mcp`, with or without sign-in, and answers service callers only: an API key, or the gateway's service token for a key or an Apso user. A user token is not a credential there. `/mcp` exists only when sign-in is configured and answers signed-in users only: an API key or a service token is not a credential there and does not reach the route a tool calls.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
       "issue": "apsoai/cli#232"
+    },
+    {
+      "id": "R30",
+      "group": "MCP",
+      "rule": "Except on routes marked `@Public()`, a request from an agent reaches only the operations the schema opts in under `mcp` and hand-written routes marked as tools. A token issued for the external MCP address (its `aud` is `MCP_RESOURCE_URL`), or any request `@apso/mcp` dispatches for a tool on `/mcp`, is an agent request; on any other route it is refused with a 403. The user's own permission and tenant checks then run as for any user.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#285"
+    },
+    {
+      "id": "R31",
+      "group": "MCP",
+      "rule": "A service caller (an API key, or the gateway's service token on any route including `/mcp/internal`) and a user token issued for the service's own audience are never agent requests: they reach the same routes they did before R30.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#285"
     }
   ]
 }

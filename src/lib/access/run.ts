@@ -100,6 +100,9 @@ export async function accessTest(
           t: report.checker(language),
           key,
           user: issuer?.user,
+          // A token for the MCP address smokeTest starts the service with
+          // (MCP_RESOURCE_URL), or for the one the env passed below sets.
+          agent: issuer ? (caller) => issuer!.agent(issuer!.env.MCP_RESOURCE_URL ?? `${base}/mcp`, caller) : undefined,
           roles: issuer?.roles,
           badTokens: issuer?.badTokens(),
           mcp: (headers) => connectMcp(base, headers),

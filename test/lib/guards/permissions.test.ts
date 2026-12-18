@@ -1,4 +1,5 @@
 import { expect, describe, test } from "@jest/globals";
+import * as ts from "typescript";
 import { getPermissionConfig } from "../../../src/lib/guards";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { PythonGenerator } from "../../../src/lib/generators/python";
@@ -195,5 +196,157 @@ describe.each(["python", "go"] as const)("%s", (language) => {
     await expect(generator(language).generateGuards([...entities, unscoped], jwt, relationshipMap)).rejects.toThrow(
       "needs a direct scopeBy field"
     );
+  });
+});
+
+// ---------- apsoai/cli#285: an agent reaches only the routes marked as MCP tools ----------
+
+type Meta = Record<string, unknown>;
+type Handler = (() => null) & { meta: Meta };
+const handlerWith = (meta: Meta = {}): Handler => Object.assign(() => null, { meta });
+const metaOf = (target: Handler | undefined, key: string) => target?.meta?.[key];
+// Stand-in for Nest's Reflector: route metadata lives on the handler's `meta`.
+const reflector = {
+  get: (key: string, target: Handler) => metaOf(target, key),
+  getAllAndOverride: (key: string, targets: Handler[]) => targets.map((t) => metaOf(t, key)).find((v) => v !== undefined),
+};
+class ForbiddenException extends Error {}
+const noDecoration = () => null;
+const nestStubs: Record<string, unknown> = {
+  "@nestjs/common": { Injectable: () => noDecoration, SetMetadata: (key: string, value: unknown) => ({ key, value }), ForbiddenException },
+  "@nestjs/core": { Reflector: class {} },
+  "./auth.guard": { IS_PUBLIC_KEY: "isPublic" },
+  "@apso/mcp": { MCP_EXTENSION: "x-apso-mcp" },
+};
+type GuardCall = ((method: string, path: string, request: Record<string, any>, meta?: Meta) => Promise<boolean | string>) & {
+  last?: Record<string, any>;
+};
+const TOOL: Meta = { "swagger/apiExtension": { "x-apso-mcp": {} } };
+
+/**
+ * Run a rendered permission.guard.ts with stand-ins for Nest.
+ * @param {string} source - The rendered guard
+ * @returns {Function} A call that answers true, or the refusal's message, and leaves the request in `last`
+ */
+function loadGuard(source: string) {
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
+  }).outputText;
+  const mod = { exports: {} as any };
+  // eslint-disable-next-line no-new-func
+  new Function("require", "exports", "module", js)((name: string) => nestStubs[name], mod.exports, mod);
+  const guard = new mod.exports.PermissionGuard(reflector);
+  // `last` is the request of the latest call.
+  const call: GuardCall = async (method, path, request, meta = {}) => {
+    const req: Record<string, any> = { method, path, route: { path }, ...request };
+    call.last = req;
+    const ctx = { getHandler: () => handlerWith(meta), getClass: () => handlerWith(), switchToHttp: () => ({ getRequest: () => req }) };
+    try {
+      return await guard.canActivate(ctx);
+    } catch (error) {
+      return (error as Error).message;
+    }
+  };
+  return call;
+}
+
+const agentEntities: Entity[] = [
+  { name: "Project", mcp: ["read"], fields: [{ name: "title", type: "text" }] },
+  { name: "Note", fields: [{ name: "body", type: "text" }] },
+  { name: "Invoice", mcp: true, permissions: { read: ["owner"] }, fields: [{ name: "total", type: "integer" }] },
+];
+const noPermissions = agentEntities.map((e) => ({ ...e, permissions: undefined }));
+const fileOf = async (list: Entity[], file: string) => {
+  const files = await generator("typescript").generateGuards(list, jwt, {});
+  return files.find((f) => f.path === file)?.content;
+};
+const guardOf = async (list: Entity[]) => (await fileOf(list, "guards/permission.guard.ts")) ?? "";
+const agent = (roles: string[] = []) => ({ auth: { userId: "u1", workspaceId: "1", roles, mcp: true } });
+const user = (roles: string[] = []) => ({ auth: { userId: "u1", workspaceId: "1", roles } });
+const NOT_A_TOOL = "This route is not an MCP tool";
+
+describe("TypeScript agent limit (apsoai/cli#285)", () => {
+  test("[285.1] a token issued for the MCP address reaches an operation opted in as a tool", async () => {
+    const auth = (await fileOf(noPermissions, "guards/auth.guard.ts")) ?? "";
+    // The auth guard marks a token whose aud names MCP_RESOURCE_URL.
+    expect(auth).toContain("mcp?: boolean;");
+    expect(auth).toContain("mcp: Boolean(MCP_RESOURCE) && (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).includes(MCP_RESOURCE)");
+    const run = loadGuard(await guardOf(noPermissions));
+    expect(await run("GET", "/Projects", agent(), TOOL)).toBe(true);
+  });
+
+  test("[285.2] a token issued for the MCP address is refused on a route that is not a tool", async () => {
+    const source = await guardOf(noPermissions);
+    // Both ways a request is an agent's: a tool dispatch by @apso/mcp, or its token's audience.
+    expect(source).toContain("const agent = Boolean(request.apso?.mcp) || request.auth?.mcp === true;");
+    expect(source).toContain("this.reflector.get<Record<string, unknown>>('swagger/apiExtension', context.getHandler())?.[MCP_EXTENSION] !== undefined");
+    const run = loadGuard(source);
+    expect(await run("GET", "/Notes", agent())).toBe(NOT_A_TOOL);
+    expect(run.last?.apso).toEqual({ denied: "not an mcp tool" });
+    // A request @apso/mcp dispatched for a tool is an agent's whatever its token.
+    expect(await run("GET", "/Notes", { ...user(), apso: { mcp: { clientId: "c" } } })).toBe(NOT_A_TOOL);
+    // Without MCP sign-in the guard has no agent rule.
+    const plain = await generator("typescript").generateGuards(entities, jwt, relationshipMap);
+    const guard = plain.find((f) => f.path === "guards/permission.guard.ts")!.content;
+    expect(guard).not.toContain("swagger/apiExtension");
+    expect(guard).not.toContain(NOT_A_TOOL);
+  });
+
+  test("[285.3] an agent reaches a hand-written route marked as a tool", async () => {
+    const run = loadGuard(await guardOf(agentEntities));
+    const approve = { ...TOOL, apsoPermission: { permission: "invoice:approve", roles: ["owner"] } };
+    expect(await run("POST", "/Invoices/:id/approve", agent(["owner"]), approve)).toBe(true);
+    expect(await run("POST", "/Invoices/:id/approve", agent(["member"]), approve)).toBe("Missing permission invoice:approve");
+  });
+
+  test("[285.4] an agent on an opted-in operation still needs the permission", async () => {
+    const run = loadGuard(await guardOf(agentEntities));
+    expect(await run("GET", "/Invoices", agent(["member"]), TOOL)).toBe("Missing permission invoice:read");
+    expect(await run("GET", "/Invoices", agent(["owner"]), TOOL)).toBe(true);
+  });
+
+  test("[285.5] a token issued for the service's own audience reaches a route that is not a tool", async () => {
+    const run = loadGuard(await guardOf(agentEntities));
+    expect(await run("GET", "/Notes", user())).toBe(true);
+  });
+
+  test("[285.6] an API key caller is a service caller and never an agent", async () => {
+    const source = await guardOf(agentEntities);
+    expect(source.indexOf("request.auth?.serviceId")).toBeGreaterThan(-1);
+    expect(source.indexOf("request.auth?.serviceId")).toBeLessThan(source.indexOf("const agent ="));
+    const run = loadGuard(source);
+    expect(await run("GET", "/Notes", { auth: { serviceId: "key_1", roles: [] } })).toBe(true);
+  });
+
+  test("[285.7] the permission guard is generated for MCP sign-in with no declared permissions", async () => {
+    const files = await generator("typescript").generateGuards(noPermissions, jwt, {});
+    const guard = files.find((f) => f.path === "guards/permission.guard.ts")?.content;
+    expect(guard).toBeDefined();
+    expect(guard).toMatch(/ENTITY_PERMISSIONS: Record<[^=]+= {};/);
+    expect(guard).not.toContain("DataSource");
+    const mod = files.find((f) => f.path === "guards/guards.module.ts")!.content;
+    expect(mod.indexOf("useExisting: ApiKeyGuard")).toBeGreaterThan(-1);
+    expect(mod.indexOf("useClass: PermissionGuard")).toBeGreaterThan(mod.indexOf("useExisting: ApiKeyGuard"));
+    expect(files.find((f) => f.path === "guards/index.ts")!.content).toContain("PermissionGuard");
+    const interceptor = files.find((f) => f.path === "guards/relations.interceptor.ts");
+    expect(interceptor?.content ?? "").not.toContain("PermissionGuard");
+  });
+
+  test("[285.8] an agent is refused on an operation the entity does not opt in", async () => {
+    const run = loadGuard(await guardOf(agentEntities));
+    expect(await run("POST", "/Projects", agent())).toBe(NOT_A_TOOL);
+  });
+
+  test("[285.9] an agent is refused on a handler of an opted-in operation that carries no tool mark", async () => {
+    // Invoice opts in update, but PUT (replace) and POST /bulk carry no @McpTool.
+    const run = loadGuard(await guardOf(agentEntities));
+    expect(await run("PUT", "/Invoices/:id", agent(["owner"]))).toBe(NOT_A_TOOL);
+    expect(await run("POST", "/Invoices/bulk", agent(["owner"]))).toBe(NOT_A_TOOL);
+  });
+
+  test("[285.10] the gateway's service token is a service caller and never an agent", async () => {
+    // ApiKeyGuard sets serviceId for a verified gateway token, as for a key.
+    const run = loadGuard(await guardOf(agentEntities));
+    expect(await run("GET", "/Notes", { auth: { serviceId: "key_1", roles: [], mcp: false } })).toBe(true);
   });
 });

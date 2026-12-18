@@ -68,6 +68,12 @@ export interface AuthContext {
   issuer: string;
   provider: string;
   claims: JWTPayload;
+  /**
+   * True when the token was issued for the MCP address (its aud is
+   * MCP_RESOURCE_URL). PermissionGuard lets such a caller reach only routes
+   * marked as MCP tools.
+   */
+  mcp?: boolean;
 }
 
 <% if (it.mcpAuth) { %>
@@ -217,6 +223,8 @@ export class AuthGuard implements CanActivate {
       issuer: payload.iss as string,
       provider: provider.provider,
       claims: payload,
+      // An aud list that names the MCP address is an agent's token, whatever else it names.
+      mcp: Boolean(MCP_RESOURCE) && (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).includes(MCP_RESOURCE),
     };
 
     request.auth = auth;

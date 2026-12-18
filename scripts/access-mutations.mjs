@@ -352,6 +352,20 @@ export const MUTATIONS = [
     go: [["autogen/routes/mcp.go", /serve\("", true, "x-api-key", "x-apso-service-token"\)/, 'serve("", true)']],
   },
   {
+    id: "agent-limit",
+    removes: "the refusal of an agent (a token for /mcp) on a route that is not an MCP tool",
+    rules: ["R30"],
+    legs: ["jwt"],
+    typescript: [[TS.permission, /if \(agent && !tool\) {/, "if (false) {"]],
+  },
+  {
+    id: "agent-too-broad",
+    removes: "the agent test, so every user token is treated as an agent's",
+    rules: ["R31"],
+    legs: ["jwt"],
+    typescript: [[TS.permission, /const agent = Boolean\(request\.apso\?\.mcp\) \|\| request\.auth\?\.mcp === true;/, "const agent = true;"]],
+  },
+  {
     id: "mcp-internal-user-token",
     removes: "the removal of the Authorization header on the internal MCP address (a user's token becomes a credential there)",
     rules: ["R29"],

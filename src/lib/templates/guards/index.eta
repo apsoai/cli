@@ -4,7 +4,7 @@ export * from './key.guard';
 <% if (it.hasAuth) { %>
 export * from './auth.guard';
 <% } %>
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
 export { PermissionGuard, ENTITY_PERMISSIONS, Permission } from './permission.guard';
 <% } %>
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>

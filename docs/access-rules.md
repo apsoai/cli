@@ -84,6 +84,7 @@ An entity with `mcp` in `.apsorc` is served as MCP tools. A TypeScript service h
 - A refused request gets 401. On `/mcp` the 401 carries `WWW-Authenticate: Bearer resource_metadata="B/.well-known/oauth-protected-resource/mcp"`, and that document (also served at `B/.well-known/oauth-protected-resource`) names the sign-in provider.
 - On `/mcp/internal` the 401 carries a challenge only when `APSO_INTERNAL_AUTH_ISSUER` is set, which the Apso platform does. Then `B/.well-known/oauth-protected-resource/mcp/internal` names that issuer. Without the variable the document is not served.
 - `MCP_RESOURCE_URL` is the public URL of `/mcp`. The internal address is that value plus `/internal`. With it unset both are built from the request's host.
+- A token issued for `/mcp` (its `aud` is `MCP_RESOURCE_URL`) is an agent's token (R30, R31, [apsoai/cli#285](https://github.com/apsoai/cli/issues/285)). In a TypeScript service it reaches only the routes marked `@McpTool`: the operations `mcp` opts in, and hand-written routes marked themselves. Any other route answers 403 `This route is not an MCP tool`, and the role and tenant checks still run on a tool route. A request `@apso/mcp` dispatches for a tool is held to the same rule. API keys, service tokens and tokens for the service's own audience are not limited. An existing service gets the limit after `apso generate` and a redeploy.
 
 The generated guard holds both checks (`authenticate` and `authenticateInternal` in `guards/key.guard.ts`) and hands them to `@apso/mcp` 0.3.0 or later, which serves the two addresses.
 

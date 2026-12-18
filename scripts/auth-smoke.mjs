@@ -645,6 +645,11 @@ async function jwtCase(name, p, boot) {
     requestLine(t, "a role outside the list is refused by the permission guard", await logged(s, "GET", route("Invoices"), { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:read");
     requestLine(t, "a role outside the list is refused through a select embed by the relation check", await logged(s, "GET", `${ORGS}?${load("invoices")}`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:read");
     requestLine(t, "a role outside a hand-written route's own permission is refused by the permission guard", await logged(s, "POST", `${route("Invoices")}/1/approve`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:approve");
+    // A token issued for the MCP address is an agent's: it reaches a hand-written route marked @McpTool (apsoai/cli#285).
+    // This provider's claims give tenant "1" the owner role.
+    const ownerAgent = bearer(sign({ ...p.claims("1"), aud: `${base}/mcp` }));
+    const approved = await call("POST", `${base}${route("Invoices")}/1/approve`, { headers: ownerAgent });
+    t.assert("[R30] an agent token reaches the hand-written tool route POST /invoices/:id/approve as owner", approved.status === 201 && approved.json?.approved === true, `${approved.status} ${approved.text.slice(0, 200)}`);
   }
   if (name === "jwt") {
     await keyNextToSignIn(base, t, valid("1"), bearer(sign({ ...p.claims("1"), app_metadata: { org_id: "1", roles: ["member"] } })));
@@ -666,12 +671,16 @@ async function jwtCase(name, p, boot) {
 async function schemaCases(p, boot, t, sign) {
   const { base } = await boot({ APSO_API_KEY: KEY });
   const rolesClaim = authTypes.resolveJwtAuth(p.auth).claims.roles;
-  const user = ({ tenant, roles = [] } = {}) => {
+  const claimsFor = ({ tenant, roles = [] } = {}) => {
     const claims = p.claims(tenant);
     // Clerk's role claim (o.rol) is one role, not a list.
     if (roles.length > 0) access.setClaim(claims, rolesClaim, p.auth.provider === "clerk" ? roles[0] : roles);
-    return { authorization: `Bearer ${sign(claims)}` };
+    return claims;
   };
+  const user = (caller) => ({ authorization: `Bearer ${sign(claimsFor(caller))}` });
+  // A token issued for the MCP address (start() sets MCP_RESOURCE_URL to it). These providers take a plain JWT
+  // there; a better-auth leg would sign with typ at+jwt and an azp.
+  const agent = (caller) => ({ authorization: `Bearer ${sign({ ...claimsFor(caller), aud: `${base}/mcp` })}` });
   const { entities: parsed, relationshipMap } = parser.parseApsorcV2({ version: 2, rootFolder: "src", entities: entities(p.auth), relationships: relationships(p.auth) });
   await access.runAccessCases({
     base,
@@ -679,6 +688,7 @@ async function schemaCases(p, boot, t, sign) {
     t,
     key: key(KEY),
     user,
+    agent,
     roles: Boolean(rolesClaim),
     mcp: (headers) => access.connectMcp(base, headers),
     log: console.log,
@@ -1288,6 +1298,8 @@ async function gatewayNextToSignIn(base, t, user) {
   t.expect("[R14] platform mode: x-api-key with no service token is refused even with a valid user token", await call("GET", base + ORGS, { headers: { ...user, ...key(KEY) } }), 401);
   t.expect("[R16] platform mode: a bad service token is refused even with a valid user token", await call("GET", base + ORGS, { headers: { ...user, ...serviceToken({ aud: "svc_other" }) } }), 401);
   t.expect("[R15] platform mode: a valid service token is a service caller", await call("GET", base + PROJECTS, { headers: serviceToken() }), 200);
+  // Note is not an MCP tool; a service caller is never an agent (apsoai/cli#285).
+  t.expect("[R31] a gateway service token reaches a route that is not a tool", await call("GET", base + route("Notes"), { headers: serviceToken() }), 200);
   t.expect("[R1] platform mode: no credential", await call("GET", base + ORGS), 401);
   if (TWO_ADDRESSES) {
     t.assert("[R29] platform mode: /mcp refuses a valid service token", (await mcpList(`${base}/mcp`, serviceToken())).status === 401);
