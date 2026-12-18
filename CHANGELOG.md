@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Field shorthands (apsoai/cli#296).** A field can set `values` (text,
+  varchar or string), `min` and `max` (integer, float, decimal, numeric),
+  `minLength` and `maxLength` (text, varchar or string), and an optional
+  `checkName`. Each field with a shorthand gets one CHECK constraint in the
+  TypeScript entity, the migrations, the Python model and the Go schema sync.
+  TypeScript create and update requests get `@IsIn`, `@Min`, `@Max`,
+  `@Length`, `@MinLength` or `@MaxLength`, so a value outside the rule
+  gets a 400. `apso schema lint`, `apso schema validate`, `apso generate`
+  and the MCP tools report FIELD_SHORTHAND_TYPE, FIELD_SHORTHAND_NAME,
+  FIELD_SHORTHAND_EMPTY_VALUES and FIELD_SHORTHAND_RANGE. `values` on an enum
+  field is unchanged. A `values` list on a text field was ignored before and
+  is now enforced; `values: []` on a text field is an error, and on any other
+  non-enum field it is still ignored.
+
 ### Changed
 - **Domain events (`emitEvents`) realigned to the Apso Distribution Model
   (apsoai/cli#91).** The CLI no longer generates the domain-event engine

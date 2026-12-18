@@ -967,3 +967,22 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
     expect(router.content).toContain('mcp_tool("delete_rate_limit", "Delete one RateLimit by its key (bucket, window_start). This cannot be undone.")');
   });
 });
+
+// apsoai/cli#296
+const model = async (fields: Entity["fields"]) => {
+  const rendered = await renderEmail(fields);
+  return rendered.model;
+};
+
+describe("field shorthands", () => {
+  test("[296.4] the model has a CheckConstraint under the checkName", async () => {
+    expect(await model([{ name: "status", type: "varchar" as any, values: ["open", "closed"], checkName: "ticket_status_ck" } as any])).toContain(
+      `CheckConstraint("\\"status\\" IN ('open', 'closed')", name="ticket_status_ck")`
+    );
+  });
+  test("[296.7] the CheckConstraint keeps the doubled quote", async () => {
+    expect(await model([{ name: "resolution", type: "varchar" as any, values: ["won't fix", "done"] } as any])).toContain(
+      `CheckConstraint("\\"resolution\\" IN ('won''t fix', 'done')"`
+    );
+  });
+});

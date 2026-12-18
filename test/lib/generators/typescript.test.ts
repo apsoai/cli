@@ -1,4 +1,5 @@
 import { expect, describe, test, beforeAll, afterEach, jest } from "@jest/globals";
+import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as ts from "typescript";
@@ -7,6 +8,9 @@ import { joinColumnErrors } from "../../../src/lib/utils/relationships/parse";
 import { schemaDdl } from "../../../src/lib/ddl";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
 import { GeneratorConfig, Entity, Relationship, Field } from "../../../src/lib/types";
+import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { generateAll } from "../../helpers/generate-all";
+import { ticketApsorc, ticketProject } from "../../helpers/ticket-apsorc";
 
 // Helper to create generator config
 function createConfig(entities: Entity[], relationshipMap: { [key: string]: Relationship[] } = {}): GeneratorConfig {
@@ -1332,5 +1336,124 @@ describe("nested joins built in memory (cli#158)", () => {
     expect(lines(controller).filter((l) => l.endsWith(": { eager: false },"))).toEqual([]);
     expect(controller).not.toContain("undefined");
     expect(parseErrors(controller)).toEqual([]);
+  });
+});
+
+// apsoai/cli#296: values, min, max, minLength and maxLength on a field.
+const generate = async (fields: unknown[]) => {
+  const dir = ticketProject(ticketApsorc(fields));
+  try {
+    const files = await generateAll("typescript", path.join(dir, ".apsorc"));
+    const dto = files.get("Ticket/dtos/Ticket.dto.ts")!;
+    const [create, update] = dto.split("export class TicketUpdate");
+    return { entity: files.get("Ticket/Ticket.entity.ts")!, dto, create, update: update.split("export class Ticket ")[0], files };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+// The decorators directly above one property.
+const decoratorsOf = (cls: string, field: string) => {
+  const lines = cls.split("\n");
+  const at = lines.findIndex((l) => new RegExp(`^\\s*${field}\\??:`).test(l));
+  const out: string[] = [];
+  for (let i = at - 1; i >= 0 && lines[i].trim().startsWith("@"); i--) out.unshift(lines[i].trim());
+  return out;
+};
+const checksFor = (entity: string, column: string) =>
+  entity.split("\n").filter((l) => l.startsWith("@Check(") && l.includes(`\\"${column}\\"`));
+
+describe("field shorthands", () => {
+  test("[296.1] values with a checkName makes a named @Check and @IsIn, and keeps the varchar column", async () => {
+    const { entity, create, update, files } = await generate([
+      { name: "status", type: "varchar", values: ["open", "closed"], checkName: "ticket_status_ck" },
+    ]);
+    expect(entity).toContain(`@Check("ticket_status_ck", "\\"status\\" IN ('open', 'closed')")`);
+    expect(decoratorsOf(create, "status")).toContain('@IsIn(["open", "closed"])');
+    expect(decoratorsOf(update, "status")).toContain('@IsIn(["open", "closed"])');
+    expect(entity).toMatch(/type: ["']varchar["']/);
+    expect(entity).not.toContain("TicketStatusEnum");
+    expect([...files.keys()].filter((p) => p.includes("enums")).map((p) => files.get(p)).join("\n")).not.toContain("TicketStatusEnum");
+    expect(schemaDdl(parseApsorcV2(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }]) as never)).join("\n")).not.toContain("ticket_status_enum");
+  });
+
+  test("[296.2] min and max make a @Check and @Min and @Max", async () => {
+    const { entity, create, update } = await generate([{ name: "quantity", type: "integer", min: 0, max: 100 }]);
+    expect(entity).toContain(`@Check("\\"quantity\\" >= 0 AND \\"quantity\\" <= 100")`);
+    for (const cls of [create, update]) expect(decoratorsOf(cls, "quantity")).toEqual(expect.arrayContaining(["@Min(0)", "@Max(100)", "@IsNumber()"]));
+  });
+
+  test.each([
+    [{ minLength: 3, maxLength: 80 }, `char_length(\\"title\\") >= 3 AND char_length(\\"title\\") <= 80`, "@Length(3, 80)"],
+    [{ minLength: 3 }, `char_length(\\"title\\") >= 3`, "@MinLength(3)"],
+    [{ maxLength: 80 }, `char_length(\\"title\\") <= 80`, "@MaxLength(80)"],
+  ])("[296.3] %j makes exactly one @Check and %s", async (settings, expression, decorator) => {
+    const { entity, create, update } = await generate([{ name: "title", type: "varchar", ...settings }]);
+    expect(checksFor(entity, "title")).toEqual([`@Check("${expression}")`]);
+    expect(decoratorsOf(create, "title")).toContain(decorator);
+    expect(decoratorsOf(update, "title")).toContain(decorator);
+  });
+
+  test("[296.5] a shorthand with no checkName makes an unnamed @Check", async () => {
+    const { entity } = await generate([{ name: "quantity", type: "integer", min: 0 }]);
+    expect(entity).toContain(`@Check("\\"quantity\\" >= 0")`);
+  });
+
+  test("[296.7] the entity writes the escaped values expression", async () => {
+    const { entity } = await generate([{ name: "resolution", type: "varchar", values: ["won't fix", "done"] }]);
+    expect(entity).toContain(`@Check("\\"resolution\\" IN ('won''t fix', 'done')")`);
+  });
+
+  test("[296.17] an enum field with values keeps @IsEnum and gets no @IsIn or @Check", async () => {
+    const { entity, dto, create } = await generate([{ name: "priority", type: "enum", values: ["low", "high"] }]);
+    expect(decoratorsOf(create, "priority")).toContain("@IsEnum(enums.TicketPriorityEnum)");
+    expect(dto).not.toContain("@IsIn(");
+    expect(dto).not.toMatch(/\bIsIn\b/);
+    expect(checksFor(entity, "priority")).toEqual([]);
+    expect(schemaDdl(parseApsorcV2(ticketApsorc([{ name: "priority", type: "enum", values: ["low", "high"] }]) as never)).join("\n")).toContain(
+      'CREATE TYPE "public"."ticket_priority_enum"'
+    );
+  });
+
+  test("[296.18] values and maxLength make one @Check, @IsIn and @MaxLength", async () => {
+    const { entity, create } = await generate([{ name: "code", type: "varchar", values: ["a", "bb"], maxLength: 2 }]);
+    expect(checksFor(entity, "code")).toEqual([`@Check("\\"code\\" IN ('a', 'bb') AND char_length(\\"code\\") <= 2")`]);
+    expect(decoratorsOf(create, "code")).toEqual(expect.arrayContaining(['@IsIn(["a", "bb"])', "@MaxLength(2)"]));
+  });
+
+  test("[296.13] [296.14] the create, update, replace and bulk bodies go through the shorthand rules pipe", async () => {
+    const dir = ticketProject(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }, { name: "note", type: "text" }]));
+    try {
+      const files = await generateAll("typescript", path.join(dir, ".apsorc"));
+      const controller = files.get("Ticket/Ticket.controller.ts")!;
+      const dto = files.get("Ticket/dtos/Ticket.dto.ts")!;
+      expect(controller.match(/@Body\(TicketShorthandRulesPipe\)/g)).toHaveLength(3);
+      expect(controller).toContain("@Body(TicketBulkShorthandRulesPipe) dto: CreateManyDto<TicketCreate>");
+      const rules = dto.slice(dto.indexOf("export class TicketShorthandRules"), dto.indexOf("export class TicketBulkShorthandRules"));
+      expect(rules).toContain('@IsIn(["open", "closed"])');
+      expect(rules).not.toContain("note");
+      expect(dto).toContain("export const TicketShorthandRulesPipe = new ValidationPipe({ expectedType: TicketShorthandRules });");
+      expect(dto).toContain("import { ValidationPipe } from '@nestjs/common';");
+      for (const source of [controller, dto])
+        expect(ts.transpileModule(source, { reportDiagnostics: true, compilerOptions: { experimentalDecorators: true } }).diagnostics).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an entity with no shorthand keeps the plain @Body() and no rules class", async () => {
+    const { dto, files } = await generate([{ name: "title", type: "text" }]);
+    expect(files.get("Ticket/Ticket.controller.ts")).not.toContain("ShorthandRules");
+    expect(files.get("Ticket/Ticket.controller.ts")).toContain("@Body() dto: TicketCreate");
+    expect(dto).not.toContain("ShorthandRules");
+    expect(dto).not.toContain("ValidationPipe");
+  });
+
+  test("the DTO imports only the validators a field uses", async () => {
+    const { dto } = await generate([{ name: "quantity", type: "integer", min: 0 }]);
+    const imports = dto.slice(dto.indexOf("import {"), dto.indexOf("} from 'class-validator'"));
+    expect(imports).toContain("Min,");
+    for (const name of ["IsIn", "Max", "Length", "MinLength", "MaxLength"]) expect(imports).not.toMatch(new RegExp(`\\b${name}\\b`));
+    const plain = await generate([{ name: "title", type: "text" }]);
+    expect(plain.dto).not.toMatch(/\b(IsIn|Min|Max|Length|MinLength|MaxLength),/);
   });
 });

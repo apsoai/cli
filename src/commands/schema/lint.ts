@@ -1,7 +1,8 @@
 import { Flags } from "@oclif/core";
 import * as fs from "fs";
 import * as path from "path";
-import { fixSchema, formatLintReport, LintIssue, lintSchema, LintResult } from "@apso/schema-tools";
+import { fixSchema, formatLintReport, LintIssue, LintResult } from "@apso/schema-tools";
+import { lintApsorcSchema } from "../../lib/field-shorthands";
 import BaseCommand from "../../lib/base-command";
 import { createBackup } from "../../lib/config";
 import { ApsorcType, readApsorcFile } from "../../lib/apsorc-parser";
@@ -12,14 +13,14 @@ export function lintApsorc(
   apsorc: ApsorcType,
   fix: boolean
 ): { result: LintResult; fixed: LintIssue[]; backupPath?: string } {
-  if (!fix) return { result: lintSchema(apsorc), fixed: [] };
+  if (!fix) return { result: lintApsorcSchema(apsorc as never), fixed: [] };
   const { schema, applied } = fixSchema(apsorc);
   let backupPath: string | undefined;
   if (applied.length > 0) {
     backupPath = createBackup(configPath, path.dirname(configPath));
     fs.writeFileSync(configPath, `${JSON.stringify(schema, null, 2)}\n`, "utf-8");
   }
-  return { result: lintSchema(schema), fixed: applied, backupPath };
+  return { result: lintApsorcSchema(schema), fixed: applied, backupPath };
 }
 
 export default class SchemaLint extends BaseCommand {

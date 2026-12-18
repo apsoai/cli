@@ -14,6 +14,19 @@ import {
 
 const DATE = "2024-01-01T00:00:00.000Z";
 
+/** A number inside the field's min and max shorthands (apsoai/cli#296). */
+const inRange = (field: Field, n: number) =>
+  Math.min(
+    Math.max(n, field.min ?? Number.NEGATIVE_INFINITY),
+    field.max ?? Number.POSITIVE_INFINITY
+  );
+
+/** "smoke", cut or padded to the field's length shorthands (apsoai/cli#296). */
+const sampleText = (field: Field) => {
+  const max = Math.min(5, field.length ?? 5, field.maxLength ?? 5);
+  return "smoke".slice(0, max).padEnd(field.minLength ?? 0, "x");
+};
+
 /** A value for a required field, or undefined when its type can't be filled. */
 export function sampleValue(field: Field): unknown {
   if (field.is_email) return "smoke@example.com";
@@ -21,15 +34,17 @@ export function sampleValue(field: Field): unknown {
     case "text":
     case "string":
     case "varchar":
-      return "smoke".slice(0, Math.min(5, field.length ?? 5));
+      return Array.isArray(field.values) && field.values.length > 0
+        ? field.values[0]
+        : sampleText(field);
     case "integer":
     case "int":
     case "bigint":
-      return 1;
+      return Math.ceil(inRange(field, 1));
     case "decimal":
     case "numeric":
     case "float":
-      return 1.5;
+      return inRange(field, 1.5);
     case "boolean":
       return true;
     case "date":

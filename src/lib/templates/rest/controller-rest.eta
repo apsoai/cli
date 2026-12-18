@@ -7,7 +7,7 @@ import { ApiTags, ApiResponse, ApiOperation, ApiBody, ApiExtraModels, ApiUnautho
 import { McpTool } from '@apso/mcp';
 <% } %>
 // The row schema is named after the entity (<%= it.entityName %>), the name the responses reference.
-import {<%= it.entityName %>Create, <%= it.entityName %>Update, <%= it.entityName %> as <%= it.entityName %>Row} from './dtos/<%= it.entityName%>.dto'
+import {<%= it.entityName %>Create, <%= it.entityName %>Update, <%= it.entityName %> as <%= it.entityName %>Row<% if (it.shorthandRules) { %>, <%= it.entityName %>ShorthandRulesPipe, <%= it.entityName %>BulkShorthandRulesPipe<% } %>} from './dtos/<%= it.entityName%>.dto'
 // The entity, not the response DTO: the documented filter parameters (one per
 // column, which is also what an MCP list tool accepts) come from its columns.
 import { <%= it.entityName %> } from './<%= it.entityName %>.entity';
@@ -247,7 +247,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 <% } %>
     create(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: <%= it.entityName %>Create,
+        @Body(<% if (it.shorthandRules) { %><%= it.entityName %>ShorthandRulesPipe<% } %>) dto: <%= it.entityName %>Create,
     ) {
         return this.base.createOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
     }
@@ -256,7 +256,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
     @ApiOperation({ summary: 'Create multiple<%= it.pluralEntityName %>' })
     createMany(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: CreateManyDto<<%= it.entityName %>Create>
+        @Body(<% if (it.shorthandRules) { %><%= it.entityName %>BulkShorthandRulesPipe<% } %>) dto: CreateManyDto<<%= it.entityName %>Create>
     ) {
         return this.base.createManyBase(req, <%~ it.generatedFields.length ? '{ ...dto, bulk: dto.bulk.map((row) => writable(row)) }' : 'dto' %> as unknown as CreateManyDto<<%= it.entityName %>>);
     }
@@ -268,7 +268,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 <% } %>
     update(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: <%= it.entityName %>Update,
+        @Body(<% if (it.shorthandRules) { %><%= it.entityName %>ShorthandRulesPipe<% } %>) dto: <%= it.entityName %>Update,
     ) {
         return this.base.updateOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
     }
@@ -277,7 +277,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
     @ApiOperation({ summary: 'Replace a single <%= it.entityName %>' })
     replace(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: <%= it.entityName %>Update,
+        @Body(<% if (it.shorthandRules) { %><%= it.entityName %>ShorthandRulesPipe<% } %>) dto: <%= it.entityName %>Update,
     ) {
         return this.base.replaceOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
     }

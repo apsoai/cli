@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import { z } from "zod";
-import { formatLintReport, lintSchema, runSchemaTool, Schema, schemaTools } from "@apso/schema-tools";
+import { formatLintReport, runSchemaTool, Schema, schemaTools } from "@apso/schema-tools";
+import { lintApsorcSchema, shorthandErrorCount } from "./field-shorthands";
 import { findConfigPath } from "./apsorc-parser";
 
 export interface SchemaToolFileResult {
@@ -25,17 +26,26 @@ export function applySchemaToolToFile(configPath: string, name: string, input: u
   if (apsorc.version !== 2) {
     throw new Error("The schema tools support version 2 .apsorc files only.");
   }
+  const before = shorthandErrorCount(lintApsorcSchema(apsorc));
   const result = runSchemaTool(apsorc, name, input);
-  const saved = result.ok && result.schema !== apsorc;
+  const lint = lintApsorcSchema(result.schema);
+  // @apso/schema-tools does not know the field shorthand rules, so a change
+  // that adds a FIELD_SHORTHAND_* error is refused here and nothing is written.
+  const shorthandError = result.schema !== apsorc && shorthandErrorCount(lint) > before;
+  const ok = result.ok && !shorthandError;
+  const saved = ok && result.schema !== apsorc;
   if (saved) fs.writeFileSync(configPath, `${JSON.stringify(result.schema, null, 2)}\n`, "utf-8");
-  const lint = lintSchema(result.schema);
+  // The lint result describes the file as it now is.
+  const kept = shorthandError ? lintApsorcSchema(apsorc) : lint;
   return {
-    ok: result.ok,
-    message: result.message,
+    ok,
+    message: shorthandError
+      ? `Not saved: the change adds a field shorthand error.\n${formatLintReport(lint)}`
+      : result.message,
     ...(result.data === undefined ? {} : { data: result.data }),
     configPath,
     saved,
-    lint: { errorCount: lint.errorCount, warningCount: lint.warningCount, report: formatLintReport(lint) },
+    lint: { errorCount: kept.errorCount, warningCount: kept.warningCount, report: formatLintReport(kept) },
   };
 }
 

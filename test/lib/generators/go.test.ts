@@ -9,6 +9,7 @@ import { generateAll } from "../../helpers/generate-all";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
 import { snakeCase } from "../../../src/lib/utils/casing";
+import { ticketApsorc } from "../../helpers/ticket-apsorc";
 
 const parityFixture = path.join(
   __dirname,
@@ -1452,4 +1453,18 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
     expect(tool("create_entry").schema.properties.body.properties.ledgerId).toEqual({ type: "string", pattern: "^[0-9]+$" });
     expect(tool("create_profile").schema.properties.body.required).toEqual(["label", "id"]);
   });
+});
+
+// apsoai/cli#296
+test("[296.4] the Go schema sync creates the check constraint under its checkName", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-ticket-"));
+  try {
+    const file = path.join(dir, ".apsorc");
+    fs.writeFileSync(file, JSON.stringify(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"], checkName: "ticket_status_ck" }])));
+    const files = await generateAll("go", file);
+    const all = [...files.values()].join("\n");
+    expect(all).toContain(JSON.stringify(`CONSTRAINT "ticket_status_ck" CHECK ("status" IN ('open', 'closed'))`).slice(1, -1));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

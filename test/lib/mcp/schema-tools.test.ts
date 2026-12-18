@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { applySchemaToolToFile, registerSchemaTools } from "../../../src/lib/mcp-schema-tools";
+import { ticketApsorc } from "../../helpers/ticket-apsorc";
 
 const apsorc = {
   version: 2,
@@ -80,6 +81,27 @@ describe("MCP schema tools", () => {
     expect(result.lint.errorCount).toBe(1);
     expect(result.lint.report).toContain("ENTITY_TABLE_COLLISION");
     expect(result.saved).toBe(false);
+    expect(fs.readFileSync(file, "utf-8")).toBe(before);
+  });
+
+  test("[296.12] lint_schema reports FIELD_SHORTHAND_TYPE for values on an integer field", () => {
+    const file = tempApsorc(ticketApsorc([{ name: "quantity", type: "integer", values: ["1", "2"] }]));
+    const before = fs.readFileSync(file, "utf-8");
+    const result = applySchemaToolToFile(file, "lint_schema", {});
+    expect(result.lint.report).toContain("FIELD_SHORTHAND_TYPE");
+    expect(result.lint.errorCount).toBeGreaterThan(0);
+    expect(result.saved).toBe(false);
+    expect(fs.readFileSync(file, "utf-8")).toBe(before);
+  });
+
+  test("a write that adds a field shorthand error is refused and the file is untouched", () => {
+    const file = tempApsorc(ticketApsorc([{ name: "quantity", type: "integer", min: 0 }]));
+    const before = fs.readFileSync(file, "utf-8");
+    // min stays on the field, which is now text.
+    const result = applySchemaToolToFile(file, "update_field", { entity: "Ticket", field: "quantity", changes: { type: "text" } });
+    expect(result.ok).toBe(false);
+    expect(result.saved).toBe(false);
+    expect(result.message).toContain("FIELD_SHORTHAND_TYPE");
     expect(fs.readFileSync(file, "utf-8")).toBe(before);
   });
 });

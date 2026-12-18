@@ -1,5 +1,8 @@
 <%~ includeFile('./header.eta') %>
 
+<% if (it.shorthandRules && it.shorthandRules.length) { -%>
+import { ValidationPipe } from '@nestjs/common';
+<% } -%>
 import { ApiHideProperty, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
     IsString,
@@ -13,6 +16,9 @@ import {
     IsEnum,
     IsObject,
     ValidateNested,
+<% for (const name of (it.shorthandImports || [])) { -%>
+    <%= name %>,
+<% } -%>
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
@@ -22,6 +28,8 @@ import * as enums from '../../enums';
 <% /* Enum values go in the OpenAPI document, as one named schema per enum. */ %>
 <% const apiOpts = (f) => f.dataType.includes("Enum") ? `{ enum: enums.${f.dataType}, enumName: '${f.dataType}' }` : ''; %>
 <% /* Postgres numeric reads back as a string ("12.50"), so the row schema says so. */ %>
+<% /* The field shorthands' validators (values, min, max, minLength, maxLength), after the type decorator. */ %>
+<% const shorthand = (f) => (f.shorthandValidators || []).map((v) => '    ' + v + '\n').join(''); %>
 <% const rowOpts = (f) => (f.type === 'numeric' || f.type === 'decimal') ? `{ type: String, format: 'decimal', description: 'A decimal, sent as a string ("12.50") to keep its precision.' }` : apiOpts(f); %>
 
 export class <%= it.entityName %>Create {
@@ -95,10 +103,12 @@ export class <%= it.entityName %>Create {
 
 <% } else if (field.type === 'integer' || field.type === 'float' || field.type === 'decimal' || field.type === 'numeric') { -%>
     @IsNumber()
+<%~ shorthand(field) -%>
     <%= field.name %><%= field.required ? '' : '?' %>: number;
 
 <% } else { -%>
     @IsString()
+<%~ shorthand(field) -%>
     <%= field.name %><%= field.required ? '' : '?' %>: <%= field.dataType %>;
 
 <% } -%>
@@ -164,16 +174,45 @@ export class <%= it.entityName %>Update {
 
 <% } else if (field.type === 'integer' || field.type === 'float' || field.type === 'decimal' || field.type === 'numeric') { -%>
     @IsNumber()
+<%~ shorthand(field) -%>
     <%= field.name %>?: number;
 
 <% } else { -%>
     @IsString()
+<%~ shorthand(field) -%>
     <%= field.name %>?: <%= field.dataType %>;
 
 <% } -%>
 <% }) -%>
 }
 
+<% if (it.shorthandRules && it.shorthandRules.length) { -%>
+/**
+ * The field shorthand rules (values, min, max, minLength, maxLength) alone.
+ * The controller checks every create, update and replace body against this
+ * class, so a value outside a rule gets 400 before the database sees it. A
+ * field left out of the body, or null, is not checked here.
+ */
+export class <%= it.entityName %>ShorthandRules {
+<% it.shorthandRules.forEach((field) => { -%>
+    @IsOptional()
+<%~ shorthand(field) -%>
+    <%= field.name %>?: <%= field.dataType %>;
+
+<% }) -%>
+}
+
+/** The same rules for each row of a bulk create. */
+export class <%= it.entityName %>BulkShorthandRules {
+    @ValidateNested({ each: true })
+    @Type(() => <%= it.entityName %>ShorthandRules)
+    bulk: <%= it.entityName %>ShorthandRules[];
+}
+
+export const <%= it.entityName %>ShorthandRulesPipe = new ValidationPipe({ expectedType: <%= it.entityName %>ShorthandRules });
+export const <%= it.entityName %>BulkShorthandRulesPipe = new ValidationPipe({ expectedType: <%= it.entityName %>BulkShorthandRules });
+
+<% } -%>
 export class <%= it.entityName %> {
 <% if (it.addDefaultPKProperty) { %>
     @ApiProperty()
