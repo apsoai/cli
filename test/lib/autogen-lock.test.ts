@@ -1,5 +1,9 @@
 import { expect, describe, test } from "@jest/globals";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import {
+  checkAgainstLock,
   hashContent,
   lineDiff,
   parseLock,
@@ -103,5 +107,30 @@ describe("autogen lock helpers", () => {
     expect(stripLockHeaderLine(text)).toBe(
       "/**\n * Generated with Apso\n */\ncode\n"
     );
+  });
+
+  test("checkAgainstLock reports a hand-made file at a generated path as changed, not added", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-lock-"));
+    try {
+      const partPath = "src/autogen/Part/Part.entity.ts";
+      const samePath = "src/autogen/Part/Part.service.ts";
+      fs.mkdirSync(path.join(dir, "src/autogen/Part"), { recursive: true });
+      fs.writeFileSync(path.join(dir, partPath), "// written by hand\n");
+      fs.writeFileSync(path.join(dir, samePath), "service\n");
+      const lock = { cliVersion: "1.0.0", files: {}, seeds: [] };
+      const generated = new Map([
+        [partPath, "entity\n"],
+        [samePath, "service\n"],
+      ]);
+      const { drift } = checkAgainstLock(dir, lock, generated, [partPath, samePath]);
+      // A file that this run writes must not be deleted by --force after the write.
+      expect(drift.some((item) => item.state === "added")).toBe(false);
+      expect(drift).toHaveLength(1);
+      expect(drift[0].path).toBe(partPath);
+      expect(drift[0].state).toBe("changed");
+      expect((drift[0].diff ?? []).join("\n")).toContain("// written by hand");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

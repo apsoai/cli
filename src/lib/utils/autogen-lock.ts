@@ -315,12 +315,21 @@ export const checkAgainstLock = (
   }
   const seeds = new Set(lock.seeds);
   for (const file of onDisk) {
-    if (!(file in lock.files) && !seeds.has(file))
-      drift.push({
-        path: file,
-        state: "added",
-        reason: "the file is not in " + LOCK_PATH,
-      });
+    if (file in lock.files || seeds.has(file)) continue;
+    // A file at a path that this run writes is overwritten, not deleted, so
+    // --force keeps the generated file. Report it only when its content differs.
+    const content = generated.get(file);
+    if (content !== undefined) {
+      const disk = readDisk(projectDir, file);
+      if (disk && hashContent(disk) !== hashContent(content))
+        drift.push(changedDrift(file, content, disk));
+      continue;
+    }
+    drift.push({
+      path: file,
+      state: "added",
+      reason: "the file is not in " + LOCK_PATH,
+    });
   }
   drift.sort((x, y) => x.path.localeCompare(y.path));
   return { drift, obsolete: obsolete.sort() };
