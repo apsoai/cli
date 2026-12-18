@@ -228,9 +228,13 @@ export function graphqlNameErrors(entities: Entity[], http?: boolean): string[] 
   for (const e of exposed) {
     if (graphqlReservedTypes.has(e.name))
       errors.push(`${e.name}: the GraphQL schema uses the type name "${e.name}" itself. Rename the entity.`);
-    for (const f of e.fields ?? [])
+    for (const f of e.fields ?? []) {
       if (f.name && !/^[A-Z_a-z]\w*$/.test(f.name))
         errors.push(`${e.name}.${f.name}: a GraphQL field name has only letters, digits and "_". Rename the field.`);
+      // The update mutation has one argument per key column and one named "input".
+      if (f.primary && f.name === "input")
+        errors.push(`${e.name}.input: the update mutation uses the argument name "input" itself. Rename the primary key column.`);
+    }
   }
   return errors;
 }
@@ -921,7 +925,8 @@ ${modelRefs}
     const columns = this.getGoFieldsForTemplate(entity.fields ?? [], entity);
     const owned = this.goAssociations(entity, relationships, allEntities).filter((a) => a.owns);
     const { ownKey, key, hasId, suppliesId } = this.goKey(entity, relationships, allEntities);
-    // The service sets a scopeBy column from the caller, so a create need not send it.
+    // The service sets a scopeBy foreign key from the caller, so a create need not send
+    // it. A scopeBy column keeps its DTO "required" rule, so its input stays non-null.
     const scoped = new Set(entityScope(entity, Boolean(auth))?.fields.map((f) => f.field));
     const createColumns = columns.filter((c: any) => !c.generated);
     const updateColumns = createColumns.filter((c: any) => !c.primary);
@@ -951,7 +956,7 @@ ${modelRefs}
         ...(suppliesId ? [{ name: "id", type: "graphql.NewNonNull(graphql.String)" }] : []),
         ...createColumns.map((c: any) => ({
           name: c.name,
-          type: graphqlNonNull(graphqlColumnType(c), Boolean(c.mustSend) && !scoped.has(c.name)),
+          type: graphqlNonNull(graphqlColumnType(c), Boolean(c.mustSend)),
         })),
         ...owned.map((a) => {
           const name = `${a.camelReferenceName}Id`;

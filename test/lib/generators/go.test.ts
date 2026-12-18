@@ -1689,6 +1689,35 @@ describe("GraphQL for Go (cli#318)", () => {
     ).toEqual([]);
   });
 
+  test("validateConfig refuses a primary key column named input, which the update mutation uses", () => {
+    const result = generator.validateConfig({
+      ...createConfig([
+        { name: "Sample", fields: [{ name: "input", type: "text", primary: true }, { name: "value", type: "text" }] },
+      ]),
+      apiType: "graphql",
+    });
+    expect(result.errors).toEqual([expect.stringContaining("Sample.input")]);
+    // REST has no input argument, so the same entity is fine there.
+    expect(
+      generator.validateConfig(
+        createConfig([{ name: "Sample", fields: [{ name: "input", type: "text", primary: true }, { name: "value", type: "text" }] }])
+      ).errors
+    ).toEqual([]);
+  });
+
+  test("a non-null scopeBy column stays non-null in the create input, as the DTO requires it", async () => {
+    const files = await graphql({
+      version: 2,
+      rootFolder: "src",
+      entities: [{ name: "Note", scopeBy: "orgId", fields: [{ name: "body", type: "text" }, { name: "orgId", type: "integer" }] }],
+      relationships: [],
+    });
+    const createDto = files.get("dto/note.go")!.split("type NoteCreate struct")[1].split("}")[0];
+    expect(createDto).toContain(`OrgId *int \`json:"orgId,omitempty" validate:"required"\``);
+    const input = objectType(files.get("gqlapi/schema.go")!, "NoteCreateInput");
+    expect(input).toContain(`"orgId": &graphql.InputObjectFieldConfig{Type: graphql.NewNonNull(`);
+  });
+
   test("an entity with nothing to update gets no update mutation", async () => {
     const schema = await schemaOf(
       graphqlNoAuth({ version: 2, rootFolder: "src", entities: [{ name: "Ping", fields: [] }], relationships: [] })
