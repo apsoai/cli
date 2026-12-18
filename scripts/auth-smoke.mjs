@@ -149,7 +149,7 @@ async function call(method, url, { headers = {}, body } = {}) {
     } catch {
       json = undefined;
     }
-    return { status: res.status, text, json, requestId: res.headers.get("x-request-id") };
+    return { status: res.status, text, json, requestId: res.headers.get("x-request-id"), headers: res.headers };
   } catch (e) {
     return { status: 0, text: String(e), json: undefined, requestId: null };
   }
@@ -290,6 +290,43 @@ function providers(base) {
 const TWO_ADDRESSES = true;
 const INTERNAL = TWO_ADDRESSES ? "/mcp/internal" : "/mcp";
 
+/**
+ * Scoped by a list of allowed values (rule R30, apsoai/cli#293): Visit and
+ * VisitNote are scoped by organizationId and facilityId. The fixture the
+ * TypeScript scaffold adds to main.ts (FACILITY_FIXTURE) sets
+ * request.facilityId to the list in the x-test-facility-ids header, which is
+ * where a scope resolver (apsoai/cli#272 part 2) would put it. Without the
+ * header the facility value is the caller's tenant, as for any other scope
+ * field. The schema-driven cases skip both entities: they cover one scope
+ * field per entity.
+ */
+const LIST_SCOPED_FIELDS = [
+  { name: "title", type: "text", nullable: true },
+  { name: "organizationId", type: "integer" },
+  { name: "facilityId", type: "text" },
+];
+const LIST_SCOPED = [
+  {
+    name: "Visit",
+    created_at: true,
+    updated_at: true,
+    scopeBy: ["organizationId", "facilityId"],
+    scopeOptions: { bypassRoles: ["support"] },
+    fields: LIST_SCOPED_FIELDS,
+    indexes: [{ fields: ["organizationId", "facilityId"] }],
+  },
+  {
+    name: "VisitNote",
+    created_at: true,
+    updated_at: true,
+    scopeBy: ["organizationId", "facilityId"],
+    fields: LIST_SCOPED_FIELDS,
+    indexes: [{ fields: ["organizationId", "facilityId"] }],
+  },
+];
+const LIST_SCOPED_RELATIONSHIPS = [{ from: "Visit", to: "VisitNote", type: "OneToMany" }];
+const LIST_SCOPED_NAMES = new Set(LIST_SCOPED.map((e) => e.name));
+
 // Permissions need sign-in. MCP tools do not where the service has an internal address.
 const entities = (auth) => {
   const full = Boolean(auth);
@@ -317,6 +354,8 @@ const entities = (auth) => {
       ...mcp(true),
       fields: [{ name: "total", type: "integer" }],
     },
+    // A direct scopeBy field whose caller value is a list (R30): TypeScript only.
+    ...(language === "typescript" ? LIST_SCOPED : []),
     // Runtime grants: an owner gives a role a permission in its own tenant.
     ...(full
       ? [{
@@ -331,6 +370,7 @@ const entities = (auth) => {
   ];
 };
 const relationships = (auth) => [
+  ...(language === "typescript" ? LIST_SCOPED_RELATIONSHIPS : []),
   { from: "Organization", to: "Project", type: "OneToMany" },
   { from: "Project", to: "Task", type: "OneToMany" },
   { from: "Task", to: "Step", type: "OneToMany" },
@@ -355,10 +395,27 @@ const NESTJSX = language !== "typescript";
 const VIA = NESTJSX ? "a join" : "a select embed";
 const load = (relation) => (NESTJSX ? `join=${relation}` : `select=*,${relation}(*)`);
 
+/**
+ * Test fixture for rule R30, written into the scaffolded project only: it sets
+ * request.facilityId to the JSON list in the x-test-facility-ids header before
+ * any guard runs, and leaves it unset without the header, so [] is a real empty list.
+ */
+const FACILITY_FIXTURE = `  app.use((req: any, _res: any, next: () => void) => {
+    const ids = req.headers['x-test-facility-ids'];
+    if (typeof ids === 'string') req.facilityId = JSON.parse(ids);
+    next();
+  });
+`;
+
 function scaffold(dir) {
   sh(CLI, ["init", "--name", "authapp", "--language", language, "--skip-platform"], { cwd: dir });
   const project = path.join(dir, "authapp");
   if (language === "typescript") {
+    const mainPath = path.join(project, "src", "main.ts");
+    const main = fs.readFileSync(mainPath, "utf8");
+    const configure = "  await configureNestApp(app);";
+    if (!main.includes(configure)) throw new Error("main.ts: configureNestApp not found");
+    fs.writeFileSync(mainPath, main.replace(configure, () => FACILITY_FIXTURE + configure));
     // Register the hand-written controller that generate() writes for each leg.
     const modulePath = path.join(project, "src", "app.module.rest.ts");
     const mod = fs.readFileSync(modulePath, "utf8");
@@ -563,6 +620,128 @@ async function bypassScope(base, t, as1, as2, asSupport) {
   t.expect("[R10] delete ticket", await call("DELETE", `${base}${TICKETS}/${tid}`, { headers: as1 }), 200, 204);
 }
 
+/**
+ * A direct scopeBy field whose caller value is a list (rule R30,
+ * apsoai/cli#293), one case per scenario in features/293.feature. The caller
+ * is a member of one organization whose allowed facilityId list is [f1, f2],
+ * sent in the x-test-facility-ids header the main.ts fixture reads. Rows are
+ * seeded and read back by a service caller, which no scope limits.
+ */
+async function listScope(base, t, user, support, service) {
+  const VISITS = route("Visits");
+  const NOTES = route("VisitNotes");
+  const label = (k, text) => `[R30] [293.${k}] ${text}`;
+  const seed = async (url, body) => {
+    const res = await call("POST", base + url, { headers: service, body });
+    return t.expect(`[R30] a service caller seeds ${url} ${JSON.stringify(body)}`, res, 200, 201) ? res.json : undefined;
+  };
+  const org1 = await seed(ORGS, { name: "Clinic one" });
+  const org2 = await seed(ORGS, { name: "Clinic two" });
+  if (!org1 || !org2) return;
+  const [o1, o2] = [String(org1.id), String(org2.id)];
+  const facilities = (list) => ({ "x-test-facility-ids": JSON.stringify(list) });
+  const me = { ...user(o1), ...facilities(["f1", "f2"]) };
+  const visit = (organizationId, facilityId) => seed(VISITS, { title: `Visit ${facilityId}`, organizationId: Number(organizationId), facilityId });
+  const v1 = await visit(o1, "f1");
+  const v2 = await visit(o1, "f2");
+  const v3 = await visit(o1, "f3");
+  const v4 = await visit(o2, "f1");
+  if (!v1 || !v2 || !v3 || !v4) return;
+  const note = (facilityId, visitId) => ({ title: `Note ${facilityId}`, organizationId: Number(o1), facilityId, visitId });
+  const n1 = await seed(NOTES, note("f1", v1.id));
+  const n3 = await seed(NOTES, note("f3", v1.id));
+  if (!n1 || !n3) return;
+
+  const idsOf = (list) => list.map((r) => String(r.id)).sort();
+  const exactly = (res, expected) => res.status === 200 && JSON.stringify(idsOf(rows(res.json))) === JSON.stringify(idsOf(expected));
+  const has = (res, row) => res.status === 200 && rows(res.json).some((r) => String(r.id) === String(row.id));
+  const total = (res) => res.headers?.get("content-range")?.split("/")[1];
+  const shown = (res) => `${res.status} Content-Range ${res.headers?.get("content-range")} ${res.text.slice(0, 200)}`;
+  const get = (url, headers = me) => call("GET", base + url, { headers });
+  const counted = (url, headers = me) => call("GET", base + url, { headers: { ...headers, prefer: "count=exact" } });
+  const one = (row) => `${VISITS}/${row.id}`;
+  // The row as stored, read by the service caller.
+  const stored = async (row) => (await get(one(row), service)).json;
+  const unchanged = async (row) => {
+    const now = await stored(row);
+    return Boolean(now) && now.facilityId === row.facilityId && String(now.organizationId) === String(row.organizationId) && now.title === row.title;
+  };
+  const allVisits = async () => rows((await get(`${VISITS}?limit=100`, service)).json);
+
+  // Reads.
+  const listed = await counted(VISITS);
+  t.assert(label(1, "a list returns only rows whose facilityId is in the caller's list, and counts only them"), exactly(listed, [v1, v2]) && total(listed) === "2", shown(listed));
+  t.expect(label(3, "a get of a row whose facilityId is outside the list is refused"), await get(one(v3)), 403);
+  for (const [query, expected] of [["facilityId=eq.f3", []], ["or=(facilityId.eq.f3,facilityId.eq.f1)", [v1]], ["facilityId=in.(f1,f2,f3)", [v1, v2]]]) {
+    const res = await get(`${VISITS}?${query}`);
+    t.assert(label(7, `?${query} returns only rows in the list`), exactly(res, expected), shown(res));
+  }
+  const empty = { ...user(o1), ...facilities([]) };
+  const nothing = await counted(VISITS, empty);
+  t.assert(label(8, "an empty list lists no rows and counts none"), exactly(nothing, []) && total(nothing) === "0", shown(nothing));
+  t.expect(label(8, "an empty list: a get is refused"), await get(one(v1), empty), 403);
+  t.expect(label(8, "an empty list: a create is refused"), await call("POST", base + VISITS, { headers: empty, body: { title: "Empty", facilityId: "f1" } }), 403);
+  t.expect(label(8, "an empty list: an update is refused"), await call("PATCH", base + one(v1), { headers: empty, body: { title: "Empty" } }), 403);
+  t.expect(label(8, "an empty list: a delete is refused"), await call("DELETE", base + one(v1), { headers: empty }), 403);
+  t.expect(label(9, "a row in the list but in another organization is refused"), await get(one(v4)), 403);
+  t.assert(label(9, "a row in the list but in another organization is not listed"), listed.status === 200 && !has(listed, v4), shown(listed));
+  const embedded = await get(`${VISITS}?select=*,visitNotes(*)&id=eq.${v1.id}`);
+  const loaded = rows(embedded.json).find((r) => String(r.id) === String(v1.id));
+  t.assert(label(13, "an embed onto an entity scoped by the same list loads only rows in the list"), embedded.status === 200 && Boolean(loaded) && JSON.stringify(idsOf(loaded.visitNotes ?? [])) === JSON.stringify(idsOf([n1])), shown(embedded));
+
+  // A single scope value behaves as before: no header, Project scoped by organizationId alone.
+  const plain = user(o1);
+  const project = await call("POST", base + PROJECTS, { headers: plain, body: { title: "Single value", organizationId: Number(o2) } });
+  t.assert(label(10, "a create with one scope value stores the caller's value"), project.status === 201 && String(project.json?.organizationId) === o1, shown(project));
+  const projects = await get(PROJECTS, plain);
+  t.assert(label(10, "a list with one scope value returns the caller's rows only"), projects.status === 200 && rows(projects.json).length > 0 && rows(projects.json).every((r) => String(r.organizationId) === o1), shown(projects));
+  if (project.json?.id) await call("DELETE", `${base}${PROJECTS}/${project.json.id}`, { headers: plain });
+  for (const [caller, headers] of [["a user with the support role", { ...support(o1), ...facilities(["f1", "f2"]) }], ["a service caller", service]]) {
+    const res = await get(VISITS, headers);
+    t.assert(label(11, `${caller} is not limited by the list`), has(res, v3), shown(res));
+  }
+
+  // Writes refused, and nothing changes.
+  const before = (await allVisits()).length;
+  const notes = async () => rows((await get(`${NOTES}?limit=100`, service)).json).length;
+  t.expect(label(5, "a create naming a facilityId outside the list is refused"), await call("POST", base + VISITS, { headers: me, body: { title: "Outside", facilityId: "f3" } }), 403);
+  t.expect(label(6, "a create naming no facilityId is refused"), await call("POST", base + VISITS, { headers: me, body: { title: "None" } }), 403);
+  for (const [what, bulk] of [["one row outside the list", [{ title: "In", facilityId: "f1" }, { title: "Out", facilityId: "f3" }]], ["one row with no facilityId", [{ title: "In", facilityId: "f1" }, { title: "None" }]]]) {
+    t.expect(label(15, `a bulk create with ${what} is refused`), await call("POST", `${base}${VISITS}/bulk`, { headers: me, body: { bulk } }), 403);
+  }
+  t.assert(label(5, "no Visit row was added by a refused create"), (await allVisits()).length === before);
+  t.expect(label(12, "an update moving a row outside the list is refused"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: "f3" } }), 403);
+  t.expect(label(16, "a replace naming no facilityId is refused"), await call("PUT", base + one(v1), { headers: me, body: { title: "Replaced" } }), 403);
+  for (const value of [null, ["f1"], {}]) {
+    t.expect(label(17, `an update with facilityId ${JSON.stringify(value)} is refused`), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: value } }), 403);
+  }
+  t.assert(label(12, "the refused updates left the row unchanged"), await unchanged(v1));
+  for (const [method, body] of [["PATCH", { title: "Taken" }], ["PUT", { title: "Taken", facilityId: "f1" }], ["DELETE", undefined]]) {
+    t.expect(label(4, `${method} of a row outside the list is refused`), await call(method, base + one(v3), { headers: me, body }), 403);
+  }
+  t.assert(label(4, "the refused writes left the row outside the list unchanged"), await unchanged(v3));
+  const notesBefore = await notes();
+  t.expect(label(18, "a foreign key to a row outside the list is refused"), await call("POST", base + NOTES, { headers: me, body: note("f1", v3.id) }), 403);
+  t.assert(label(18, "the refused create added no note"), (await notes()) === notesBefore);
+  t.expect(label(18, "a foreign key to a row inside the list is allowed"), await call("POST", base + NOTES, { headers: me, body: note("f1", v1.id) }), 201);
+
+  // Writes allowed.
+  const created = await call("POST", base + VISITS, { headers: me, body: { title: "Mine", facilityId: "f2", organizationId: Number(o2) } });
+  if (t.expect(label(2, "a create naming a facilityId in the list is allowed"), created, 201)) {
+    const row = await stored(created.json);
+    t.assert(label(2, "the row stores the body's facilityId and the caller's organizationId"), row?.facilityId === "f2" && String(row?.organizationId) === o1, JSON.stringify(row));
+  }
+  // v1's notes go first: a row a note points at cannot be deleted.
+  for (const row of rows((await get(`${NOTES}?limit=100`, service)).json)) await call("DELETE", `${base}${NOTES}/${row.id}`, { headers: service });
+  t.expect(label(14, "a get of a row in the list is allowed"), await get(one(v1)), 200);
+  t.expect(label(14, "an update naming no facilityId is allowed"), await call("PATCH", base + one(v1), { headers: me, body: { title: "Checked" } }), 200);
+  const checked = await stored(v1);
+  t.assert(label(14, "the update kept the row's facilityId and organizationId"), checked?.facilityId === "f1" && String(checked?.organizationId) === o1 && checked?.title === "Checked", JSON.stringify(checked));
+  t.expect(label(14, "an update to another facilityId in the list is allowed"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: "f2" } }), 200);
+  t.assert(label(14, "the row moved to that facilityId"), (await stored(v1))?.facilityId === "f2");
+  t.expect(label(14, "a delete of a row in the list is allowed"), await call("DELETE", base + one(v1), { headers: me }), 200, 204);
+}
+
 /** scopeBy "project.organizationId": a Task belongs to its project's tenant. */
 async function nestedScope(base, t, as1, as2, pid) {
   const TASKS = route("Tasks");
@@ -626,6 +805,7 @@ async function jwtCase(name, p, boot) {
   // Only the Supabase-shaped case maps a roles array we can set per token.
   const support = name === "jwt" ? (org) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles: ["support"] } })) : undefined;
   await crudAndScope(base, t, valid, valid, bearer(sign(p.claims(undefined))), support);
+  if (name === "jwt" && language === "typescript") await listScope(base, t, valid, support, key(KEY));
   if (name === "jwt") {
     const as = (roles, org = "1", extra = {}) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }));
     await rolePermissions(base, t, as(["owner"]), as(["member"]), as(["member"], "2"), as(["member"], "1", { permissions: ["invoice:delete", "invoice:approve"] }), (permissions) => as(["member"], "1", { permissions }));
@@ -672,7 +852,12 @@ async function schemaCases(p, boot, t, sign) {
     if (roles.length > 0) access.setClaim(claims, rolesClaim, p.auth.provider === "clerk" ? roles[0] : roles);
     return { authorization: `Bearer ${sign(claims)}` };
   };
-  const { entities: parsed, relationshipMap } = parser.parseApsorcV2({ version: 2, rootFolder: "src", entities: entities(p.auth), relationships: relationships(p.auth) });
+  const { entities: parsed, relationshipMap } = parser.parseApsorcV2({
+    version: 2,
+    rootFolder: "src",
+    entities: entities(p.auth).filter((e) => !LIST_SCOPED_NAMES.has(e.name)),
+    relationships: relationships(p.auth).filter((r) => !LIST_SCOPED_NAMES.has(r.from)),
+  });
   await access.runAccessCases({
     base,
     model: access.buildModel(parsed, relationshipMap, language, p.auth),

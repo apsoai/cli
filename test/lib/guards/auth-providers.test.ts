@@ -130,7 +130,9 @@ describe("generated wiring", () => {
     const withAuth = await generators.typescript.generateController({ ...opts, auth: jwt("jwt") });
     const ctrl = withAuth.find((f) => f.path.endsWith(".controller.ts"))!.content;
     expect(ctrl).toContain("@CrudAuth");
-    expect(ctrl).toContain("organizationId: req.organizationId");
+    expect(ctrl).toContain("organizationId: scopeFilter(req, 'organizationId'),");
+    expect(ctrl).toContain("...scopePersist(req, 'organizationId', 'organizationId'),");
+    expect(ctrl).toContain("import { scopeValue } from '../guards/scope.guard';");
     const without = await generators.typescript.generateController(opts);
     expect(without.find((f) => f.path.endsWith(".controller.ts"))!.content).not.toContain("@CrudAuth");
   });
@@ -178,11 +180,11 @@ describe("generated wiring", () => {
     const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
     // Scoped or not, every entity is listed: a shared entity's body can name scoped rows.
     for (const entity of entities) expect(guard).toContain(`: '${entity.name}',`);
-    expect(guard).toContain("item[scope.field] = scopeValue;");
+    expect(guard).toContain("item[scope.field] = value;");
     expect(guard).toContain("delete item[property];");
     // A create is refused only when a row has the whole key, with the tenant
     // column of that key read from the caller.
-    expect(guard).toContain("const value = scope ? own : item[property];");
+    expect(guard).toContain("const value = scope && !listed ? own : item[property];");
     expect(guard).toContain("Object.keys(chosen).length === metadata.primaryColumns.length");
     expect(guard).toContain("throw new ConflictException(");
     // A relation object for a key column is read as the column before the key is
@@ -231,6 +233,62 @@ describe("generated wiring", () => {
     expect(index.content).toContain("dependencies=[Depends(require_auth)]");
     const [noAuth] = await generators.python.generateIndexModule(entities, "rest", {});
     expect(noAuth.content).toContain("dependencies=[Depends(require_auth)]");
+  });
+});
+
+// The generated scopeValue, compiled on its own, so its reading of the request can be checked here.
+const scopeValueOf = async (auth?: AuthConfig) => {
+  const files = await generators.typescript.generateGuards(entities, auth);
+  const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+  const start = guard.indexOf("export function scopeValue(");
+  const end = guard.indexOf("\n}\n", start) + 3;
+  const ts = require("typescript");
+  const js = ts.transpileModule(guard.slice(start, end).replace("export ", ""), { compilerOptions: { target: "es2020" } }).outputText;
+  // eslint-disable-next-line no-new-func
+  return new Function(`${js}; return scopeValue;`)() as (request: any, key: string) => string | string[] | undefined;
+};
+
+describe("a scopeBy value that is a list (apsoai/cli#293)", () => {
+  test("scopeValue returns the first list or value, and reads a list holding anything but plain values as []", async () => {
+    const scopeValue = await scopeValueOf(jwt("jwt"));
+    expect(scopeValue({ facilityId: ["f1", 2] }, "facilityId")).toEqual(["f1", "2"]);
+    expect(scopeValue({ facilityId: [], auth: { workspaceId: "1" } }, "facilityId")).toEqual([]);
+    expect(scopeValue({ facilityId: ["f1", null] }, "facilityId")).toEqual([]);
+    expect(scopeValue({ facilityId: ["f1", { id: "f2" }] }, "facilityId")).toEqual([]);
+    expect(scopeValue({ facilityId: [["f1"]] }, "facilityId")).toEqual([]);
+    expect(scopeValue({ facilityId: "", user: { facilityId: ["f1"] } }, "facilityId")).toEqual(["f1"]);
+    // No list: the value as before, down to the caller's tenant.
+    expect(scopeValue({ auth: { workspaceId: "7" } }, "facilityId")).toBe("7");
+    expect(scopeValue({ organizationId: null, auth: { organizationId: "3", workspaceId: "7" } }, "organizationId")).toBe("3");
+    expect(scopeValue({}, "facilityId")).toBeUndefined();
+    // Without sign-in there is no auth context to fall back to.
+    expect((await scopeValueOf())({ auth: { workspaceId: "7" } }, "facilityId")).toBeUndefined();
+  });
+
+  test("ScopeGuard checks a listed value before the body checks, and a nested path refuses a list", async () => {
+    const nested: Entity[] = [...entities, { name: "Task", scopeBy: "project.organizationId", fields: [{ name: "title", type: "text" }] }];
+    const files = await generators.typescript.generateGuards(nested, jwt("jwt"), { Task: [{ name: "Project", type: "ManyToOne" }] });
+    const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+    const listCheck = guard.indexOf("this.checkListScopes(request, entityType, scopeConfig, method);");
+    expect(listCheck).toBeGreaterThan(-1);
+    expect(listCheck).toBeLessThan(guard.indexOf("await this.checkBody(request, entityType, scopeConfig);"));
+    expect(guard).not.toContain("getScopeValue");
+    expect(guard).toContain("if (method === 'PATCH') continue;");
+    expect(guard).toContain("if (column == null || !expectedValue.includes(String(column))) {");
+    expect(guard).toMatch(/if \(Array\.isArray\(value\)\) {\s*throw new ForbiddenException\('You do not have access to this resource'\);/);
+  });
+
+  test("RelationAccess reads the scope guard's value, and needs no scope guard when nothing is scoped", async () => {
+    const relationshipMap = { Organization: [{ name: "Project", type: "OneToMany" as const }], Project: [{ name: "Organization", type: "ManyToOne" as const }] };
+    const scoped = await generators.typescript.generateGuards(entities, jwt("jwt"), relationshipMap);
+    const interceptor = scoped.find((f) => f.path === "guards/relations.interceptor.ts")!.content;
+    expect(interceptor).toContain("import { scopeValue } from './scope.guard';");
+    expect(interceptor).toContain("{ field, operator: '$in', value }");
+    const shared = entities.map(({ scopeBy: _scopeBy, ...entity }) => entity);
+    const plain = await generators.typescript.generateGuards(shared, { ...jwt("jwt") }, relationshipMap);
+    const unscoped = plain.find((f) => f.path === "guards/relations.interceptor.ts");
+    if (unscoped) expect(unscoped.content).not.toContain("from './scope.guard'");
+    expect(plain.some((f) => f.path === "guards/scope.guard.ts")).toBe(false);
   });
 });
 

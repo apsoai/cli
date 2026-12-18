@@ -15,6 +15,9 @@ import {<%= it.svcName %>} from './<%= it.entityName %>.service';
 <% if (it.relationAccess) { %>
 import { RelationAccess, RelationRoot } from '../guards/relations.interceptor';
 <% } %>
+<% if (it.crudAuth.length) { %>
+import { scopeValue } from '../guards/scope.guard';
+<% } %>
 <% if (Object.keys(it.roleDocs).length) { %>
 import { DescribeRoles } from '../guards/permission.guard';
 <% } %>
@@ -38,6 +41,22 @@ if (typeof oneRowRoute !== 'function') {
     throw new Error('<%= it.entityName %> has a composite primary key, which needs @apso/crud 1.2.0 or later. Run npm install.');
 }
 
+<% } %>
+<% if (it.crudAuth.length) { %>
+// A direct scopeBy field matches the caller's value. When that value is a list
+// (apsoai/cli#293), the field matches any value in it, and an empty list
+// matches no rows.
+const scopeFilter = (req: any, key: string) => {
+    const value = scopeValue(req, key);
+    if (!Array.isArray(value)) return value;
+    return value.length ? { $in: value } : { $isnull: true, $notnull: true };
+};
+// A direct scopeBy field is saved as the caller's value. A listed field is
+// left out, so the value the body names is saved: ScopeGuard checked it.
+const scopePersist = (req: any, field: string, key: string) => {
+    const value = scopeValue(req, key);
+    return Array.isArray(value) ? {} : { [field]: value };
+};
 <% } %>
 <% if (it.crudAuthNested.length) { %>
 // A nested scopeBy path (task.workspaceId) limits rows to the parents ScopeGuard
@@ -131,7 +150,7 @@ const skipScope = (req: any) => {
 @CrudAuth({
     filter: (req: any) => <% if (it.scopeOptions) { %>skipScope(req) ? {} : <% } %>({
 <% it.crudAuth.forEach((s) => { %>
-        <%= s.field %>: req.<%= s.contextKey %> ?? req.user?.<%= s.contextKey %> ?? req.auth?.<%= s.contextKey %> ?? req.auth?.workspaceId,
+        <%= s.field %>: scopeFilter(req, '<%= s.contextKey %>'),
 <% }) %>
 <% it.crudAuthNested.forEach((s) => { %>
         ...nestedScope(req, '<%= s.fkField %>'),
@@ -139,7 +158,7 @@ const skipScope = (req: any) => {
     }),
     persist: (req: any) => <% if (it.scopeOptions) { %>skipScope(req) ? {} : <% } %>({
 <% it.crudAuth.forEach((s) => { %>
-        <%= s.field %>: req.<%= s.contextKey %> ?? req.user?.<%= s.contextKey %> ?? req.auth?.<%= s.contextKey %> ?? req.auth?.workspaceId,
+        ...scopePersist(req, '<%= s.field %>', '<%= s.contextKey %>'),
 <% }) %>
     }),
     // A tenant-scoped create only adds rows: a key the body names that exists

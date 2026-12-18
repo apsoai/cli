@@ -10,6 +10,12 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { PARSED_CRUD_REQUEST_KEY } from '@apso/crud';
+<% if (it.scopeGuard) { %>
+import { scopeValue } from './scope.guard';
+<% } else { %>
+// No entity is tenant-scoped, so no relation carries a tenant condition.
+const scopeValue = (_request: any, _key: string): string | string[] | undefined => undefined;
+<% } %>
 <% if (it.permissions) { %>
 import { PermissionGuard } from './permission.guard';
 <% } %>
@@ -109,11 +115,19 @@ export class RelationAccess implements NestInterceptor {
       // The join itself carries the tenant condition, so it also holds for a
       // filter or sort on the related entity's fields.
       for (const [field, key] of Object.entries(tenant ?? {})) {
-        const value = request[key] ?? request.user?.[key] ?? request.auth?.[key] ?? request.auth?.workspaceId;
-        if (value == null || value === '') {
+        const value = scopeValue(request, key);
+        if (value === undefined) {
           throw new ForbiddenException('No tenant in the auth context');
         }
-        join.on = [...(join.on ?? []), { field, operator: '$eq', value }];
+        if (!Array.isArray(value)) {
+          join.on = [...(join.on ?? []), { field, operator: '$eq', value }];
+        } else if (value.length) {
+          // A list of allowed values (apsoai/cli#293): the rows must hold one of them.
+          join.on = [...(join.on ?? []), { field, operator: '$in', value }];
+        } else {
+          // An empty list: the relation loads no rows, and the parent is still returned.
+          join.on = [...(join.on ?? []), { field, operator: '$isnull', value: true }, { field, operator: '$notnull', value: true }];
+        }
       }
     }
 <% if (it.permissions) { %>

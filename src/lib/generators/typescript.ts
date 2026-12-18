@@ -767,6 +767,8 @@ export class TypeScriptGenerator extends BaseGenerator {
         content: await this.renderTemplate("./guards/relations.interceptor.eta", {
           permissions: Boolean(permissions),
           relationScopes: relationScopes(entities, relationshipMap, hasAuth),
+          // The tenant conditions read the caller's values from the scope guard.
+          scopeGuard: hasScopes,
         }),
       });
     }
