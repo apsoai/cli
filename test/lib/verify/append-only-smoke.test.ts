@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "@jest/globals";
+import { beforeAll, describe, expect, test } from "@jest/globals";
 import * as fs from "fs";
 import * as http from "http";
 import { AddressInfo } from "net";
@@ -108,7 +108,6 @@ const schema = (entities: unknown[], relationships: unknown[]): ApsorcType =>
 
 describe("[291.16] an appendOnly entity that another appendOnly row references", () => {
   let run: Run;
-  afterAll(() => undefined);
   beforeAll(async () => {
     run = await smoke(
       schema(

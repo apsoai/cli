@@ -694,11 +694,11 @@ export function keptRows(
         if (!created.has(target) || target === name) continue;
         const current = kept.get(target);
         // The appendOnly reason outranks the reason of a kept row.
-        if (current === undefined || (holds && !current.startsWith("an appendOnly "))) {
-          if (current !== why) {
-            kept.set(target, why);
-            changed = true;
-          }
+        const outranked =
+          current === undefined || (holds && !current.startsWith("an appendOnly "));
+        if (outranked && current !== why) {
+          kept.set(target, why);
+          changed = true;
         }
       }
     }

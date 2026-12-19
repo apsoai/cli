@@ -557,7 +557,7 @@ const runGeneratedSpec = (files: Map<string, string>, spec: string) => {
   };
   const result = spawnSync(
     process.execPath,
-    [require.resolve("jest/bin/jest", { paths: [repo] }), "--ci", "--config", JSON.stringify(config)],
+    [path.join(repo, "node_modules", "jest", "bin", "jest.js"), "--ci", "--config", JSON.stringify(config)],
     { cwd: dir, encoding: "utf8", env: { ...process.env, JEST_WORKER_ID: "" } }
   );
   fs.rmSync(dir, { recursive: true, force: true });
@@ -569,7 +569,7 @@ test("[291.3] the generated AuditEvent.controller.spec.ts passes with jest", asy
   const run = runGeneratedSpec(files, "AuditEvent/AuditEvent.controller.spec.ts");
   expect(run.output).toMatch(/Tests:\s+3 passed, 3 total/);
   expect(run.status).toBe(0);
-}, 120000);
+}, 120_000);
 
 /** Workspace with a OneToMany and a OneToOne to AuditEvent, appendOnly or not. */
 const withWorkspaceRelations = (appendOnly: boolean): ApsorcType =>
@@ -598,7 +598,7 @@ describe("[291.18] a relation that targets an appendOnly entity", () => {
   test("[291.18] the OneToMany has persistence false and the OneToOne has no cascade", async () => {
     const files = await generateAllFrom("typescript", withWorkspaceRelations(true));
     const workspace = entityOf(files, "Workspace");
-    expect(relationOf(workspace, "OneToMany")).toMatch(/\(\) => AuditEvent,[\s\S]*{ persistence: false }/);
+    expect(relationOf(workspace, "OneToMany")).toMatch(/\(\) => AuditEvent,[\S\s]*{ persistence: false }/);
     expect(relationOf(workspace, "OneToOne")).toMatch(/AuditEvent/);
     expect(relationOf(workspace, "OneToOne")).not.toContain("cascade:");
     expect(compileErrors(files)).toEqual([]);
