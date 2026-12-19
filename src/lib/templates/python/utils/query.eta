@@ -111,9 +111,12 @@ def _parse_datetime(value: str, aware: bool) -> datetime:
     value for a `timestamp` column.
     """
     text = value.strip()
-    # Only a value with a time part takes Z as UTC, so a date-only 2024-01-01Z
-    # is refused by fromisoformat instead of passing as naive midnight.
-    if text[-1:] in ("Z", "z") and any(c in text for c in "Tt "):
+    # A value longer than a date needs a time part (T, t or a space) at index
+    # 10, so a date-only 2024-01-01Z or 2024-01-01+05:00 is refused instead of
+    # passing as a naive time.
+    if len(text) > 10 and text[10] not in ("T", "t", " "):
+        raise ValueError(f"expected a time part in {value!r}")
+    if text[-1:] in ("Z", "z"):
         text = text[:-1] + "+00:00"
     parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
@@ -599,9 +602,10 @@ def _pg_op_end(spec: str) -> int:
     """The index of the `.` that ends the operator token in `spec`, or -1.
 
     A modifier in parentheses may hold a period (like(a.b)), so when the text
-    before the first `.` holds `(` the split is on the first `.` after the
-    first `)`. Nested parentheses are not supported. With no `)` the split
-    stays on the first `.`; with no `.` after the `)` there is none (-1).
+    before the first `.` holds `(` the operator ends at the first `)` after
+    it, and a `.` must follow that `)` directly. Nested parentheses are not
+    supported. With no `)` the split stays on the first `.`. Any other
+    character, or none, after the `)` gives -1.
     """
     dot = spec.find(".")
     if dot == -1:
@@ -612,7 +616,7 @@ def _pg_op_end(spec: str) -> int:
     close = spec.find(")", paren + 1)
     if close == -1:
         return dot
-    return spec.find(".", close + 1)
+    return close + 1 if spec[close + 1:close + 2] == "." else -1
 
 
 def _parse_pg_condition(field_name: str, spec: str, in_group: bool = False) -> ParsedFilter:

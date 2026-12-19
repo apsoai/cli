@@ -31,6 +31,15 @@ jobs:
         registry-url: 'https://npm.pkg.github.com'
         scope: '@mavric'
       
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    # The Python template tests run the rendered query.py; without these
+    # libraries they skip their behavior checks.
+    - run: pip install sqlalchemy starlette
+
     - run: npm ci
     - run: npm run build
     - run: npm run test
