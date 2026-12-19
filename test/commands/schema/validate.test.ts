@@ -212,3 +212,50 @@ describe("apso schema validate --local on entities that share a table", () => {
     expect(output).toContain('"member"');
   });
 });
+
+// apsoai/cli#328: the Background of features/328.feature.
+const booking = (expression: string, name = "booking_dates") => ({
+  version: 2,
+  rootFolder: "src",
+  apiType: "Rest",
+  entities: [
+    { name: "Room", created_at: true, updated_at: true, fields: [{ name: "name", type: "text" }] },
+    {
+      name: "Booking",
+      created_at: true,
+      updated_at: true,
+      fields: [
+        { name: "start_date", type: "date" },
+        { name: "end_date", type: "date" },
+      ],
+      checks: [{ name, expression }],
+    },
+  ],
+  relationships: [{ from: "Booking", to: "Room", type: "ManyToOne" }],
+});
+
+describe("apso schema validate --local on check expressions", () => {
+  const cwd = process.cwd();
+  let dir: string;
+  afterEach(() => {
+    process.chdir(cwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  test("[328.3] apso schema validate --local fails when a check expression names a column the entity does not have", async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-validate-"));
+    fs.writeFileSync(path.join(dir, ".apsorc"), JSON.stringify(booking("finish_date >= start_date")));
+    process.chdir(dir);
+    const logged: string[] = [];
+    jest.spyOn(SchemaValidate.prototype, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    jest.spyOn(console, "log").mockReturnValue();
+    jest.spyOn(console, "error").mockReturnValue();
+    await expect(SchemaValidate.run(["--local"])).rejects.toThrow();
+    const output = logged.join("\n");
+    expect(output).toContain("CHECK_UNKNOWN_COLUMN");
+    expect(output).toContain("finish_date");
+  });
+});
