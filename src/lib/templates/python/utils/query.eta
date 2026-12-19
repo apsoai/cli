@@ -111,14 +111,21 @@ def _parse_datetime(value: str, aware: bool) -> datetime:
     value for a `timestamp` column.
     """
     text = value.strip()
+    # A value longer than a date needs a time part (T, t or a space) at index
+    # 10, so a date-only 2024-01-01Z or 2024-01-01+05:00 is refused instead of
+    # passing as a naive time.
+    if len(text) > 10 and text[10] not in ("T", "t", " "):
+        raise ValueError(f"expected a time part in {value!r}")
     if text[-1:] in ("Z", "z"):
         text = text[:-1] + "+00:00"
     parsed = datetime.fromisoformat(text)
-    if aware:
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-    if parsed.tzinfo is not None:
-        return parsed.astimezone(timezone.utc).replace(tzinfo=None)
-    return parsed
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc) if aware else parsed
+    # Normalize to UTC here for both column kinds, so a value that overflows
+    # (0001-01-01T00:00:00+01:00) raises OverflowError in the parser, not later
+    # in asyncpg.
+    utc = parsed.astimezone(timezone.utc)
+    return utc if aware else utc.replace(tzinfo=None)
 
 
 def _coerce_value(col: Any, value: str) -> Any:
@@ -137,7 +144,7 @@ def _coerce_value(col: Any, value: str) -> Any:
             if isinstance(col_type, DateTime):
                 return _parse_datetime(str(value), bool(getattr(col_type, "timezone", False)))
             return date.fromisoformat(str(value).strip())
-        except ValueError:
+        except (ValueError, OverflowError):
             name = getattr(col, "key", None) or "?"
             raise QueryParseError(f"Invalid date '{value}' for '{name}'")
 
@@ -591,6 +598,27 @@ def _parse_in_list(rest: str) -> List[str]:
     return out
 
 
+def _pg_op_end(spec: str) -> int:
+    """The index of the `.` that ends the operator token in `spec`, or -1.
+
+    A modifier in parentheses may hold a period (like(a.b)), so when the text
+    before the first `.` holds `(` the operator ends at the first `)` after
+    it, and a `.` must follow that `)` directly. Nested parentheses are not
+    supported. With no `)` the split stays on the first `.`. Any other
+    character, or none, after the `)` gives -1.
+    """
+    dot = spec.find(".")
+    if dot == -1:
+        return -1
+    paren = spec.find("(", 0, dot)
+    if paren == -1:
+        return dot
+    close = spec.find(")", paren + 1)
+    if close == -1:
+        return dot
+    return close + 1 if spec[close + 1:close + 2] == "." else -1
+
+
 def _parse_pg_condition(field_name: str, spec: str, in_group: bool = False) -> ParsedFilter:
     """Parse `op.value` (or `not.op.value`) for a column into a ParsedFilter.
 
@@ -598,7 +626,7 @@ def _parse_pg_condition(field_name: str, spec: str, in_group: bool = False) -> P
     has its quotes stripped and is taken literally, which is how PostgREST
     passes reserved characters there.
     """
-    dot = spec.find(".")
+    dot = _pg_op_end(spec)
     if dot == -1:
         raise QueryParseError(
             f"Invalid filter for '{field_name}': expected op.value"
@@ -609,7 +637,7 @@ def _parse_pg_condition(field_name: str, spec: str, in_group: bool = False) -> P
 
     if op == "not":
         negated = True
-        dot2 = rest.find(".")
+        dot2 = _pg_op_end(rest)
         if dot2 == -1:
             raise QueryParseError(f"Invalid 'not' filter for '{field_name}'")
         op = rest[:dot2]
