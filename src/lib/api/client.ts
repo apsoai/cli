@@ -151,11 +151,6 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Pull an entitlement/limit code + upgrade URL out of an error body. Handles
- * both a flat body ({ code, upgradeUrl, message }) and the BFF's wrapped shape
- * where the backend error is a JSON string in `.error`.
- */
-/**
  * Pick the error sentence from an error body: `message` when it is a non-empty
  * string, else the BFF's `error` when it is a non-empty string, else the fallback.
  * A non-string value (an object, an array) is never converted: converting one can
@@ -171,6 +166,11 @@ function pickMessage(errorData: unknown, fallback: string): string {
   return fallback;
 }
 
+/**
+ * Pull an entitlement/limit code + upgrade URL out of an error body. Handles
+ * both a flat body ({ code, upgradeUrl, message }) and the BFF's wrapped shape
+ * where the backend error is a JSON string in `.error`.
+ */
 function extractLimitInfo(errorData: unknown): {
   code?: string;
   upgradeUrl?: string;
