@@ -30,6 +30,7 @@ Feature: appendOnly entities in .apsorc
     And "AuditEvent/AuditEvent.controller.ts" does not contain "AuditEventUpdate"
     And "AuditEvent/dtos/AuditEvent.dto.ts" has no class "AuditEventUpdate"
     And the generated TypeScript service compiles with tsc
+    And the generated "AuditEvent.controller.spec.ts" passes with jest
 
   @api @critical @security
   Scenario: [291.4] Expose no update or delete MCP tool for an appendOnly entity with mcp set to true
@@ -97,7 +98,7 @@ Feature: appendOnly entities in .apsorc
     Given "AuditEvent" sets "appendOnly" to true, "scopeBy" to "workspaceId" and "mcp" to true
     When buildModel runs for the schema
     Then the "AuditEvent" access entity has "appendOnly" true and no "update" or "delete" tool
-    And the access cases expect 404 for PATCH, PUT and DELETE on "/audit-events/{id}" with the API key and with a user token
+    And the access cases expect 404 for PATCH, PUT and DELETE on "/AuditEvents/{id}" with the API key and with a user token
     And the access cases expect the "AuditEvent" row to be unchanged after those requests
     And the access cases expect the MCP tool list to have no "update_audit_event" or "delete_audit_event"
     And no access case expects 200 or 403 for an update, replace or delete of an "AuditEvent" row
@@ -107,7 +108,7 @@ Feature: appendOnly entities in .apsorc
     Given "AuditEvent" sets "appendOnly" to true and has a ManyToOne to "Workspace"
     And "Workspace" has a ManyToOne to "Organization"
     When "apso test smoke" runs against the generated TypeScript service
-    Then the step "DELETE /audit-events/{id}" passes when the status is 404
+    Then the step "DELETE /AuditEvents/{id}" passes when the status is 404
     And the delete of the "Workspace" row is reported as a skip with "an appendOnly AuditEvent row still references it"
     And the delete of the "Organization" row is reported as a skip with "a kept Workspace row still references it"
     And the command exits 0
@@ -129,7 +130,7 @@ Feature: appendOnly entities in .apsorc
   Scenario: [291.13] Refuse a create that names the key of an existing appendOnly row
     Given "AuditEvent" sets "appendOnly" to true and "primaryKeyType" to "uuid"
     And an "AuditEvent" row exists with id "11111111-1111-4111-8111-111111111111" and action "login"
-    When I POST "/audit-events" with id "11111111-1111-4111-8111-111111111111" and action "logout"
+    When I POST "/AuditEvents" with the API key and id "11111111-1111-4111-8111-111111111111" and action "logout"
     Then the response status is 409
     And the stored "AuditEvent" row still has action "login"
     And the generated controller sets insertOnly to true for every caller, including a service caller
@@ -146,3 +147,56 @@ Feature: appendOnly entities in .apsorc
       | "cascadeDelete": true     | CASCADE  |
       | "onDelete": "SET NULL"    | SET NULL |
 
+  @api @critical @security
+  Scenario Outline: [291.15] Refuse a signed-in user's create that names an existing generated key of a scoped appendOnly row
+    Given an auth block with provider "better-auth"
+    And "AuditEvent" sets "appendOnly" to true, "scopeBy" to "workspaceId" and "primaryKeyType" to "uuid"
+    And an "AuditEvent" row in workspace 1 exists with id "11111111-1111-4111-8111-111111111111" and action "login"
+    And I am signed in as a user of workspace 1 with no bypass role
+    When I POST "<path>" with the body <body>
+    Then the response status is 409
+    And the "AuditEvent" table still has 1 row
+    And the stored "AuditEvent" row still has action "login"
+
+    Examples:
+      | path              | body                                                                                     |
+      | /AuditEvents      | {"id": "11111111-1111-4111-8111-111111111111", "action": "logout"}                       |
+      | /AuditEvents/bulk | {"bulk": [{"id": "11111111-1111-4111-8111-111111111111", "action": "logout"}]}           |
+
+  @api @regression @edge-case
+  Scenario: [291.16] Check DELETE on an appendOnly entity that another appendOnly row references
+    Given "AuditBatch" sets "appendOnly" to true and has a ManyToOne to "Organization"
+    And "AuditEvent" sets "appendOnly" to true and has a ManyToOne to "AuditBatch"
+    When "apso test smoke" runs against the generated TypeScript service
+    Then the step "DELETE /AuditEvents/{id}" passes when the status is 404
+    And the step "DELETE /AuditBatches/{id}" passes when the status is 404
+    And the delete of the "Organization" row is reported as a skip with "an appendOnly AuditBatch row still references it"
+    And the command exits 0
+
+  @api @regression @edge-case
+  Scenario: [291.17] Keep the row that a foreignKeys entry of an appendOnly entity references
+    Given "AuditEvent" sets "appendOnly" to true and has a ManyToOne to "Workspace"
+    And "AuditEvent" has a "foreignKeys" entry on column "workspaceId" to "Organization"
+    And the service database is empty, so the first "Workspace" row and the first "Organization" row both get id 1
+    When "apso test smoke" runs against the generated TypeScript service
+    Then the smoke check sends no DELETE to "/Organizations/{id}"
+    And the delete of the "Organization" row is reported as a skip with "an appendOnly AuditEvent row still references it"
+    And the command exits 0
+
+  @api @critical @security
+  Scenario: [291.18] Generate no cascade and no persistence on a relation that targets an appendOnly entity
+    Given "AuditEvent" sets "appendOnly" to true
+    And "Workspace" has a OneToMany to "AuditEvent"
+    And "Workspace" has a OneToOne to "AuditEvent"
+    When I run "apso generate -l typescript"
+    Then the "@OneToMany" to "AuditEvent" in "Workspace/Workspace.entity.ts" has the option "persistence: false"
+    And the "@OneToOne" to "AuditEvent" in "Workspace/Workspace.entity.ts" has no "cascade" option
+    And the relations of an entity that is not appendOnly are unchanged
+
+  @api @critical @negative
+  Scenario: [291.19] Fail generation when a foreignKeys entry of an appendOnly entity changes its rows on a parent delete
+    Given "AuditEvent" sets "appendOnly" to true
+    And "AuditEvent" has a "foreignKeys" entry on column "workspaceId" to "Organization" with "onDelete" "CASCADE"
+    When I run "apso generate -l typescript"
+    Then the command fails with "AuditEvent.appendOnly: the foreign key to Organization uses ON DELETE CASCADE, which changes or removes AuditEvent rows. Use RESTRICT or NO ACTION."
+    And no file is written to "src/autogen"

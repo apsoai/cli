@@ -1,5 +1,7 @@
 import { describe, expect, jest, test } from "@jest/globals";
+import { spawnSync } from "child_process";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import * as ts from "typescript";
 import { ApsorcType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
@@ -374,19 +376,19 @@ const loadScopeGuard = (source: string, metadata: unknown, repo: unknown) => {
   });
 };
 
-describe("[291.13] a tenant create passes through ScopeGuard before the controller", () => {
+describe("[291.15] a signed-in user's create passes through ScopeGuard before the controller", () => {
   const requests = ["uuid", "serial", "bigserial"].flatMap((keyType) =>
     [false, true].map((bulk) => ({ keyType, bulk }))
   );
   test.each(requests)(
-    "[291.13] $keyType key returns 409 for a user create (bulk: $bulk)",
+    "[291.15] $keyType key returns 409 for a signed-in user's create (bulk: $bulk)",
     async ({ keyType, bulk }) => {
       const apsorc = withAuditEvent((e) => {
         e.scopeBy = "workspaceId";
         e.primaryKeyType = keyType;
       });
       const { entities, relationshipMap } = parseApsorcV2(apsorc);
-      const auth = { provider: "jwt", jwt: { issuer: "https://issuer.test" } } as const;
+      const auth = { provider: "better-auth", url: "https://app.example.com/api/auth" } as const;
       const generator = new TypeScriptGenerator({
         language: "typescript",
         rootFolder: ".",
@@ -469,4 +471,154 @@ test("[291.13] the generated create spec waits for the service call", async () =
     expect
   );
   expect(spyService.createOne).toHaveBeenCalledTimes(1);
+});
+
+/** Every generated file under a new folder, so a child process can run them. */
+const writeFiles = (files: Map<string, string>): string => {
+  // The real path: jest matches tests by it (/private/var on macOS).
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "apso-append-only-spec-")));
+  for (const [file, content] of files) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), content);
+  }
+  return dir;
+};
+
+/**
+ * Stand-ins for the packages a generated controller spec imports. A decorator
+ * does nothing, except @Crud, which adds each base route it does not exclude
+ * as @apso/crud does: the route calls the same method of the service. The
+ * testing module builds the controller with the last provider of the service.
+ */
+const PACKAGE_STANDIN = `
+const noop = () => undefined;
+function Standin() { if (new.target) return; return noop; }
+class ConflictException extends Error { constructor(m) { super(m); this.status = 409; } }
+class BadRequestException extends Error { constructor(m) { super(m); this.status = 400; } }
+const BASES = { getManyBase: "getMany", getOneBase: "getOne", createOneBase: "createOne",
+  createManyBase: "createMany", updateOneBase: "updateOne", replaceOneBase: "replaceOne",
+  deleteOneBase: "deleteOne", recoverOneBase: "recoverOne" };
+const Crud = (options) => (target) => {
+  const exclude = (options && options.routes && options.routes.exclude) || [];
+  for (const [base, method] of Object.entries(BASES))
+    if (!exclude.includes(base))
+      target.prototype[base] = function (req, dto) { return this.service[method](req, dto); };
+};
+const Test = {
+  createTestingModule: ({ controllers, providers }) => ({
+    compile: async () => {
+      const instances = new Map();
+      let service;
+      for (const p of providers) {
+        const token = typeof p === "function" ? p : p.provide;
+        service = typeof p === "function" ? new p() : p.useFactory();
+        instances.set(token, service);
+      }
+      for (const c of controllers) instances.set(c, new c(service));
+      return { get: (token) => instances.get(token) };
+    },
+  }),
+};
+const named = { Crud, Test, ConflictException, BadRequestException };
+module.exports = new Proxy({}, {
+  get: (_t, name) => (name === "__esModule" ? true : name in named ? named[name] : Standin),
+});
+`;
+
+/**
+ * Run one generated spec file with jest in a child process.
+ * @param {Map<string, string>} files - The generated files.
+ * @param {string} spec - The path of the spec among them.
+ * @returns {object} The exit status and the output of jest.
+ */
+const runGeneratedSpec = (files: Map<string, string>, spec: string) => {
+  const dir = writeFiles(files);
+  const standin = path.join(dir, "package-standin.js");
+  fs.writeFileSync(standin, PACKAGE_STANDIN);
+  const repo = path.join(__dirname, "..", "..", "..");
+  const config = {
+    rootDir: dir,
+    testMatch: [path.join(dir, spec)],
+    transform: {
+      "^.+\\.ts$": [
+        require.resolve("ts-jest", { paths: [repo] }),
+        {
+          isolatedModules: true,
+          tsconfig: { experimentalDecorators: true, target: "ES2020", module: "commonjs", esModuleInterop: true },
+        },
+      ],
+    },
+    // Every package the generated code imports resolves to the stand-in.
+    moduleNameMapper: Object.fromEntries(
+      [...files.values()]
+        .flatMap((content) => [...content.matchAll(/from\s+["']([^"'.][^"']*)["']/g)].map((m) => m[1]))
+        .map((name) => [`^${name.replace(/[$()*+./?[\\\]^{|}-]/g, "\\$&")}$`, standin])
+    ),
+  };
+  const result = spawnSync(
+    process.execPath,
+    [require.resolve("jest/bin/jest", { paths: [repo] }), "--ci", "--config", JSON.stringify(config)],
+    { cwd: dir, encoding: "utf8", env: { ...process.env, JEST_WORKER_ID: "" } }
+  );
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { status: result.status, output: `${result.stdout}${result.stderr}` };
+};
+
+test("[291.3] the generated AuditEvent.controller.spec.ts passes with jest", async () => {
+  const files = await generateAllFrom("typescript", fixture());
+  const run = runGeneratedSpec(files, "AuditEvent/AuditEvent.controller.spec.ts");
+  expect(run.output).toMatch(/Tests:\s+3 passed, 3 total/);
+  expect(run.status).toBe(0);
+}, 120000);
+
+/** Workspace with a OneToMany and a OneToOne to AuditEvent, appendOnly or not. */
+const withWorkspaceRelations = (appendOnly: boolean): ApsorcType =>
+  ({
+    version: 2,
+    rootFolder: "src",
+    language: "typescript",
+    apiType: "Rest",
+    entities: [
+      { name: "Workspace", created_at: true, fields: [{ name: "name", type: "text" }] },
+      { name: "AuditEvent", created_at: true, appendOnly, fields: [{ name: "action", type: "text" }] },
+    ],
+    relationships: [
+      { from: "Workspace", to: "AuditEvent", type: "OneToMany" },
+      { from: "Workspace", to: "AuditEvent", type: "OneToOne", to_name: "lastEvent" },
+    ],
+  } as unknown as ApsorcType);
+
+/** The decorator call of the relation of a kind in an entity file, up to its property. */
+const relationOf = (entity: string, kind: string): string => {
+  const start = entity.indexOf(`@${kind}(`);
+  return start < 0 ? "" : entity.slice(start, entity.indexOf(";", start));
+};
+
+describe("[291.18] a relation that targets an appendOnly entity", () => {
+  test("[291.18] the OneToMany has persistence false and the OneToOne has no cascade", async () => {
+    const files = await generateAllFrom("typescript", withWorkspaceRelations(true));
+    const workspace = entityOf(files, "Workspace");
+    expect(relationOf(workspace, "OneToMany")).toMatch(/\(\) => AuditEvent,[\s\S]*{ persistence: false }/);
+    expect(relationOf(workspace, "OneToOne")).toMatch(/AuditEvent/);
+    expect(relationOf(workspace, "OneToOne")).not.toContain("cascade:");
+    expect(compileErrors(files)).toEqual([]);
+  });
+
+  test("[291.18] the relations to an entity that is not appendOnly are unchanged", async () => {
+    const workspace = entityOf(await generateAllFrom("typescript", withWorkspaceRelations(false)), "Workspace");
+    expect(relationOf(workspace, "OneToMany")).not.toContain("persistence");
+    expect(relationOf(workspace, "OneToOne")).toContain('cascade: ["insert", "update"],');
+  });
+});
+
+test("[291.19] generate refuses a foreignKeys entry with ON DELETE CASCADE", () => {
+  const { entities, relationshipMap } = parseApsorcV2(
+    withAuditEvent((e) => {
+      e.foreignKeys = [{ name: "audit_event_org_fk", column: "workspaceId", to: "Organization", onDelete: "CASCADE" }];
+    })
+  );
+  const config: GeneratorConfig = { language: "typescript", rootFolder: ".", apiType: "rest", entities, relationshipMap };
+  expect(createGenerator(config).validateConfig(config).errors).toContain(
+    "AuditEvent.appendOnly: the foreign key to Organization uses ON DELETE CASCADE, which changes or removes AuditEvent rows. Use RESTRICT or NO ACTION."
+  );
 });

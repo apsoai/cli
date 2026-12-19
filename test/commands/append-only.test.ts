@@ -85,6 +85,20 @@ describe("apso generate on an appendOnly entity", () => {
     );
   });
 
+  test("[291.19] a foreignKeys entry with ON DELETE CASCADE fails and writes nothing", async () => {
+    jest.spyOn(console, "log").mockReturnValue();
+    project((apsorc) => {
+      auditEvent(apsorc).foreignKeys = [
+        { name: "audit_event_org_fk", column: "workspaceId", to: "Organization", onDelete: "CASCADE" },
+      ];
+    });
+    const error = await failure(Generate.run(["--skip-format"]));
+    expect(error?.message).toContain(
+      "AuditEvent.appendOnly: the foreign key to Organization uses ON DELETE CASCADE, which changes or removes AuditEvent rows. Use RESTRICT or NO ACTION."
+    );
+    expect(fs.existsSync(path.join(dir, "src", "autogen"))).toBe(false);
+  });
+
   test.each([["go"], ["python"]])("[291.12] %s generation fails with exit 1", async (language) => {
     jest.spyOn(console, "log").mockReturnValue();
     project((apsorc) => {
