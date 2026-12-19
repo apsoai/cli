@@ -109,7 +109,7 @@ describe("autogen lock helpers", () => {
     );
   });
 
-  test("checkAgainstLock reports a hand-made file at a generated path as changed, not added", () => {
+  test("[306.3] reports every untracked file as added, including new generated paths", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-lock-"));
     try {
       const partPath = "src/autogen/Part/Part.entity.ts";
@@ -123,14 +123,21 @@ describe("autogen lock helpers", () => {
         [samePath, "service\n"],
       ]);
       const { drift } = checkAgainstLock(dir, lock, generated, [partPath, samePath]);
-      // A file that this run writes must not be deleted by --force after the write.
-      expect(drift.some((item) => item.state === "added")).toBe(false);
-      expect(drift).toHaveLength(1);
-      expect(drift[0].path).toBe(partPath);
-      expect(drift[0].state).toBe("changed");
-      expect((drift[0].diff ?? []).join("\n")).toContain("// written by hand");
+      expect(drift).toEqual([
+        { path: partPath, state: "added", reason: "the file is not in .apso/autogen.lock" },
+        { path: samePath, state: "added", reason: "the file is not in .apso/autogen.lock" },
+      ]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("[306.3] reports a deleted locked file even when its entity is obsolete", () => {
+    const file = "src/autogen/Widget/Widget.entity.ts";
+    const lock = { cliVersion: "1.0.0", files: { [file]: HASH }, seeds: [] };
+    expect(checkAgainstLock("unused", lock, new Map(), [])).toEqual({
+      drift: [{ path: file, state: "deleted", reason: "the file is missing" }],
+      obsolete: [],
+    });
   });
 });

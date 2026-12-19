@@ -301,13 +301,11 @@ export const checkAgainstLock = (
     const disk = present.has(file) ? readDisk(projectDir, file) : null;
     if (!generated.has(file) && disk) obsolete.push(file);
     if (!disk) {
-      // A file that this run no longer writes and that is gone loses nothing.
-      if (generated.has(file))
-        drift.push({
-          path: file,
-          state: "deleted",
-          reason: "the file is missing",
-        });
+      drift.push({
+        path: file,
+        state: "deleted",
+        reason: "the file is missing",
+      });
       continue;
     }
     if (hashContent(disk) !== hash)
@@ -316,15 +314,6 @@ export const checkAgainstLock = (
   const seeds = new Set(lock.seeds);
   for (const file of onDisk) {
     if (file in lock.files || seeds.has(file)) continue;
-    // A file at a path that this run writes is overwritten, not deleted, so
-    // --force keeps the generated file. Report it only when its content differs.
-    const content = generated.get(file);
-    if (content !== undefined) {
-      const disk = readDisk(projectDir, file);
-      if (disk && hashContent(disk) !== hashContent(content))
-        drift.push(changedDrift(file, content, disk));
-      continue;
-    }
     drift.push({
       path: file,
       state: "added",

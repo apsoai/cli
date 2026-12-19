@@ -362,11 +362,16 @@ export default class Generate extends BaseCommand {
       if (drift.length > 0 && !force) {
         this.stopOnDrift(drift, { hasLock: true, extensionsDir, adoptIgnored: adopt });
       }
-      discarded = drift.filter((item) => item.state === "changed" || item.state === "obsolete");
+      discarded = drift.filter((item) =>
+        item.state === "changed" || item.state === "obsolete" ||
+        (item.state === "added" && generatedRel.has(item.path))
+      );
       // An empty schema removes no obsolete file, as before the lock.
       deleteFiles = [
         ...(entities.length > 0 ? obsolete : []),
-        ...drift.filter((item) => item.state === "added").map((item) => item.path),
+        ...drift
+          .filter((item) => item.state === "added" && !generatedRel.has(item.path))
+          .map((item) => item.path),
       ];
     } else {
       // Skip cleanup when nothing was generated: an empty or missing .apsorc

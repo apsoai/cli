@@ -280,6 +280,53 @@ describe("apso generate lock file and drift check (#306)", () => {
     expect(readLock(dir).files[WIDGET_SERVICE]).toBe(sha(content));
   }, 30_000);
 
+  test("[306.3] stops on an added file at a new generated path, even when its content matches", async () => {
+    quiet();
+    const dir = await lockedProject();
+    const lock = readLock(dir);
+    delete lock.files[WIDGET_SERVICE];
+    fs.writeFileSync(path.join(dir, LOCK), JSON.stringify(lock));
+    const before = snapshot(dir);
+    const stderr = captureStderr();
+
+    expect(await runGenerate(["--skip-format"])).not.toBeNull();
+    expect(stderr.join("\n")).toMatch(/added\s+src\/autogen(?:\/Widget){2}\.service\.ts/);
+    expect(snapshot(dir)).toEqual(before);
+  }, 30_000);
+
+  test("[306.4] --force preserves generated replacements and deletes added files", async () => {
+    quiet();
+    const dir = await lockedProject();
+    const lock = readLock(dir);
+    delete lock.files[WIDGET_SERVICE];
+    fs.writeFileSync(path.join(dir, LOCK), JSON.stringify(lock));
+    appendLine(dir, WIDGET_SERVICE, "// hand edit");
+    const extra = "src/autogen/Widget/extra.ts";
+    fs.writeFileSync(path.join(dir, extra), "// added file\n");
+    const stderr = captureStderr();
+
+    expect(await runGenerate(["--skip-format", "--force"])).toBeNull();
+    const content = fs.readFileSync(path.join(dir, WIDGET_SERVICE), "utf8");
+    expect(content).not.toContain("// hand edit");
+    expect(readLock(dir).files[WIDGET_SERVICE]).toBe(sha(content));
+    expect(stderr.join("\n")).toContain("Discarded hand edit: " + WIDGET_SERVICE);
+    expect(fs.existsSync(path.join(dir, extra))).toBe(false);
+    expect((console.log as jest.Mock).mock.calls.flat().join("\n")).toContain("Removed added file " + extra);
+  }, 30_000);
+
+  test("[306.3] stops on a deleted file when its entity was removed from the schema", async () => {
+    quiet();
+    const dir = await lockedProject();
+    fs.unlinkSync(path.join(dir, WIDGET_SERVICE));
+    writeApsorc(dir, "typescript", "src", ["Gadget"]);
+    const before = snapshot(dir);
+    const stderr = captureStderr();
+
+    expect(await runGenerate(["--skip-format"])).not.toBeNull();
+    expect(stderr.join("\n")).toMatch(/deleted\s+src\/autogen(?:\/Widget){2}\.service\.ts/);
+    expect(snapshot(dir)).toEqual(before);
+  }, 30_000);
+
   test("[306.5] reports differing files and writes no lock on a project that has no lock", async () => {
     quiet();
     const dir = await lockedProject();
