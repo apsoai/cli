@@ -50,7 +50,7 @@ export default class Open extends BaseCommand {
     if (flags.endpoint) {
       // Open the live API endpoint
       const service = await servicesApi.get(
-        link.workspaceSlug,
+        link.workspaceId,
         link.serviceSlug
       );
       const env = asEnv(flags.env);
