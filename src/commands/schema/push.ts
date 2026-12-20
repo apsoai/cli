@@ -5,6 +5,7 @@ import { credentials, projectLink } from "../../lib/config";
 import { schemaApi } from "../../lib/api/services";
 import { parseApsorc, readApsorcFile } from "../../lib/apsorc-parser";
 import { computeSchemaHash } from "../../lib/utils/schema-convert";
+import { isInteractive, missingFlag } from "../../lib/utils/interactive";
 
 export default class SchemaPush extends BaseCommand {
   static description = "Push local schema to the platform";
@@ -82,6 +83,13 @@ export default class SchemaPush extends BaseCommand {
 
     // Confirm
     if (!flags.yes) {
+      if (!isInteractive()) {
+        this.error(
+          missingFlag(
+            "Push these changes to the platform? Pass --yes to proceed."
+          )
+        );
+      }
       const { confirm } = await inquirer.prompt<{ confirm: boolean }>([
         {
           type: "confirm",
