@@ -33,10 +33,10 @@ from uuid import UUID
 import strawberry
 from fastapi import Depends, HTTPException
 from fastapi.routing import APIRoute
-from graphql import GraphQLError
+from graphql import FieldNode, FragmentSpreadNode, GraphQLError, InlineFragmentNode, KnownFragmentNamesRule, ValidationRule, validate
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
-from strawberry.extensions import MaskErrors
+from strawberry.extensions import AddValidationRules, MaskErrors, MaxAliasesLimiter, QueryDepthLimiter
 from strawberry.fastapi import GraphQLRouter
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
@@ -282,12 +282,59 @@ def _unexpected(error: GraphQLError) -> bool:
     return error.original_error is not None and not isinstance(error.original_error, GraphQLError)
 
 
+class RequestDepthLimiter(QueryDepthLimiter):
+    def on_validate(self):
+        # Strawberry's depth rule indexes fragment names before standard validation.
+        context = self.execution_context
+        errors = validate(context.schema._schema, context.graphql_document, rules=[KnownFragmentNamesRule])
+        if errors:
+            context.pre_execution_errors = errors
+        yield
+
+
+MAX_ROOT_FIELDS = <%= it.limits.rootFields %>
+
+
+class RootFieldsLimit(ValidationRule):
+    def enter_operation_definition(self, node, *_args):
+        # Count occurrences before GraphQL merges repeated response names.
+        counts = {}
+
+        def count(selection_set, active=frozenset()):
+            total = 0
+            for selection in selection_set.selections:
+                if isinstance(selection, FieldNode):
+                    total += 1
+                elif isinstance(selection, InlineFragmentNode):
+                    total += count(selection.selection_set, active)
+                elif isinstance(selection, FragmentSpreadNode):
+                    name = selection.name.value
+                    if name in active:
+                        continue
+                    fragment = self.context.get_fragment(name)
+                    if fragment is not None:
+                        if name not in counts:
+                            counts[name] = count(fragment.selection_set, active | {name})
+                        total += counts[name]
+                if total > MAX_ROOT_FIELDS:
+                    break
+            return total
+
+        if count(node.selection_set) > MAX_ROOT_FIELDS:
+            self.report_error(GraphQLError(f"Root fields exceed the limit of {MAX_ROOT_FIELDS}", nodes=[node]))
+
+
 schema = strawberry.Schema(
     query=Query,
     mutation=Mutation,
     # GraphQL names are the REST JSON names (createdAt, organizationId).
     config=StrawberryConfig(auto_camel_case=False),
-    extensions=[MaskErrors(should_mask_error=_unexpected, error_message="Internal server error")],
+    extensions=[
+        lambda **_kwargs: RequestDepthLimiter(max_depth=<%= it.limits.depth %>),
+        lambda **_kwargs: MaxAliasesLimiter(max_alias_count=<%= it.limits.aliases %>),
+        lambda **_kwargs: AddValidationRules([RootFieldsLimit]),
+        lambda **_kwargs: MaskErrors(should_mask_error=_unexpected, error_message="Internal server error"),
+    ],
 )
 
 graphql_router = GraphQLRouter(

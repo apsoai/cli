@@ -289,10 +289,10 @@ export const JOSE_DEP: Record<string, string> = { jose: "^5.10.0" };
 /**
  * GraphQL library the generated Python GraphQL API (app/autogen/graphql_api.py)
  * imports when .apsorc sets "apiType": "graphql". The fastapi extra brings the
- * GraphQLRouter it mounts on the generated /api router. 0.243.0 is the first
- * release with every GraphQLRouter option the module sets.
+ * GraphQLRouter it mounts on the generated /api router. The minimum version
+ * includes the fragment-aware alias limiter fix.
  */
-export const PYTHON_GRAPHQL_DEP = "strawberry-graphql[fastapi]>=0.243.0,<1";
+export const PYTHON_GRAPHQL_DEP = "strawberry-graphql[fastapi]>=0.315.7,<1";
 
 /** JWT verification library the generated Python auth module imports. */
 export const PYJWT_DEP = "PyJWT[crypto]>=2.8.0";
