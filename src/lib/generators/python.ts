@@ -1098,9 +1098,9 @@ ${downStatements || "    pass"}
     // Fails on a grants entity that would be an escalation path.
     const permissions = getPermissionConfig(entities, relationshipMap, auth);
     if (permissions && !auth)
-      throw new Error(
+      throw Object.assign(new Error(
         "permissions in .apsorc need an auth block: roles come from the signed-in caller"
-      );
+      ), { userError: true });
     // The API key check is part of every service; auth adds user sign-in.
     // One entry per trusted issuer; undefined when there is no sign-in.
     const jwt = resolveJwtProviders(auth);

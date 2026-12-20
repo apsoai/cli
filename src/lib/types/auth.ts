@@ -299,14 +299,14 @@ export function resolveJwtAuth(auth: AuthProviderConfig): ResolvedJwtAuth {
   const betterAuth = auth.provider === "better-auth";
   const url = betterAuth ? auth.url?.trim().replace(/\/+$/, "") : undefined;
   if (betterAuth && !/^https?:\/\/[^/]/.test(url ?? ""))
-    throw new Error(
+    throw Object.assign(new Error(
       'auth.url is required for the "better-auth" provider: Better Auth\'s base URL starting with http:// or https://, for example "https://app.example.com/api/auth". The service no longer looks sessions up in its database. It verifies the JWTs Better Auth issues, so turn on Better Auth\'s JWT plugin and send its token in the Authorization: Bearer header.'
-    );
+    ), { userError: true });
   const issuer = auth.jwt?.issuer?.trim() || url;
   if (!issuer)
-    throw new Error(
+    throw Object.assign(new Error(
       `auth.jwt.issuer is required for the "${auth.provider}" provider`
-    );
+    ), { userError: true });
   const configured = auth.jwt?.algorithms ?? [];
   // EdDSA is Better Auth's default key type, so it is always accepted there.
   const algorithms = betterAuth
@@ -344,9 +344,9 @@ export function resolveJwtAuth(auth: AuthProviderConfig): ResolvedJwtAuth {
  */
 export function assertSignInProvider(auth?: { provider?: string }): void {
   if (auth?.provider === "api-key")
-    throw new Error(
+    throw Object.assign(new Error(
       'auth.provider "api-key" was removed. The API key check is now built into every generated service: remove the auth block (or set it to your user sign-in provider), set APSO_API_KEY in the service\'s environment, and send the key in the x-api-key header. The ApiKey entity is no longer read.'
-    );
+    ), { userError: true });
   if (auth?.provider === "custom-db-session")
     throw new Error(
       'auth.provider "custom-db-session" was removed. Generated services no longer look sessions up in the database; they verify JWTs. Use "jwt" with the issuer that signs your users\' tokens (auth.jwt.issuer, and auth.jwt.jwksUri for its public keys), or "better-auth" with auth.url if the sessions come from Better Auth.'
