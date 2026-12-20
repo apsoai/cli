@@ -53,6 +53,8 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "stable"
+          # No root go.sum in this repo, so the default cache can only fail.
+          cache: false
 
       - name: Setup Python
         if: matrix.language == 'python'

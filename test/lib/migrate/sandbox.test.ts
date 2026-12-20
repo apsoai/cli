@@ -9,6 +9,8 @@ import {
 } from "../../../src/lib/migrate/sandbox";
 import { readSnapshot } from "../../../src/lib/migrate/snapshot";
 import { EntityGeneratorInput } from "../../../src/lib/migrate/entity-generator";
+import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
 
 // These are integration tests that run PGlite in-process.
 // They require @electric-sql/pglite and typeorm-pglite to be installed.
@@ -34,6 +36,14 @@ describeIfPGlite("migration sandbox (integration)", () => {
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // apsoai/cli#308
+  test("[308.8] the migration sandbox creates the back reference's foreign key column", async () => {
+    const { entities, relationshipMap } = parseApsorcV2(workspaceApsorc(pointerFirst));
+    const result = await runMigrationSandbox({ entities, relationshipMap } as EntityGeneratorInput, tmpDir);
+    expect(result.success).toBe(true);
+    expect(result.upSql.join("\n")).toContain("workspaceId");
   });
 
   test("first run: creates migration for new entity", async () => {

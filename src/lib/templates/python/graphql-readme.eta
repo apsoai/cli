@@ -1,0 +1,13 @@
+# Generated GraphQL API
+
+POST /api/graphql requires the same credentials as the REST API.
+The generated schema applies these defaults before resolver execution.
+
+- Maximum depth: <%= it.limits.depth %>
+- Maximum aliases: <%= it.limits.aliases %>
+- Maximum root fields: <%= it.limits.rootFields %>
+
+PythonGenerator defines these defaults and supplies them to graphql.eta and this document.
+Requests above a limit receive a GraphQL errors response.
+Values at the limit are accepted.
+Root field counts include repeated fields, aliases, named fragments and inline fragments in queries and mutations.

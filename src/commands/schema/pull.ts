@@ -6,6 +6,7 @@ import { credentials, projectLink, createBackup } from "../../lib/config";
 import { schemaApi } from "../../lib/api/services";
 import { findConfigPath } from "../../lib/apsorc-parser";
 import { computeSchemaHash } from "../../lib/utils/schema-convert";
+import { isInteractive, missingFlag } from "../../lib/utils/interactive";
 
 export default class SchemaPull extends BaseCommand {
   static description = "Pull remote schema to local .apsorc";
@@ -63,6 +64,13 @@ export default class SchemaPull extends BaseCommand {
 
     // Confirm
     if (!flags.yes) {
+      if (!isInteractive()) {
+        this.error(
+          missingFlag(
+            "Overwrite local .apsorc with remote schema? Pass --yes to proceed."
+          )
+        );
+      }
       const { confirm } = await inquirer.prompt<{ confirm: boolean }>([
         {
           type: "confirm",

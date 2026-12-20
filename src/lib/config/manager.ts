@@ -156,6 +156,19 @@ export const globalConfig = {
   },
 
   /**
+   * Clear the active workspace selection from global configuration.
+   */
+  clearActiveWorkspace(): void {
+    ensureGlobalConfigDir();
+    const existing = this.read();
+    const updated: GlobalConfigFile = { ...existing };
+    delete updated.activeWorkspaceId;
+    delete updated.activeWorkspaceSlug;
+    delete updated.activeWorkspaceName;
+    writeJsonFile(getGlobalConfigPath(), updated);
+  },
+
+  /**
    * Reset configuration to defaults
    */
   reset(): void {

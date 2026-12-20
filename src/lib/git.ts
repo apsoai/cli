@@ -7,7 +7,7 @@
  * deploy time.
  */
 
-import { execSync } from "child_process";
+import { execFileSync, execSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -142,7 +142,12 @@ export const APSO_COMMIT_TRAILER = "Generated with Apso (https://apso.ai)";
 
 /** Push the current HEAD to origin/<branch>, setting upstream. */
 export function pushHead(cwd: string, branch: string): void {
-  run(`git push -u origin HEAD:${branch}`, cwd);
+  // execFileSync, not a shell: the branch can come from the platform.
+  execFileSync("git", ["push", "-u", "origin", `HEAD:${branch}`], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
 }
 
 export function httpsUrlFor(repoFullName: string): string {

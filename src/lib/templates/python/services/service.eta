@@ -145,6 +145,13 @@ class <%= it.entityName %>Service:
         """
         return await self._qb("find").get_many_list(options)
 
+    async def count_many_list(self, options: QueryOptions) -> int:
+        """
+        Count the <%= it.pluralEntityName %> a PostgREST list matches (Prefer: count=exact),
+        within the caller's tenant scope.
+        """
+        return await self._qb("find").count_many_list(options)
+
     async def get_one(
         self,
         id: Any,

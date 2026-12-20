@@ -96,6 +96,10 @@ const ormConfig = {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         driver: new (require('typeorm-pglite').PGliteDriver)({
           dataDir: process.env.PGLITE_DATA_DIR,
+          // TypeORM installs uuid-ossp for any entity with a generated uuid
+          // column, and a uuid primary key defaults to uuid_generate_v4().
+          // eslint-disable-next-line @typescript-eslint/no-var-requires
+          extensions: { uuid_ossp: require('@electric-sql/pglite/contrib/uuid_ossp').uuid_ossp },
         }).driver,
       }
     : {
@@ -148,10 +152,13 @@ export function upgradeOrmConfigForPglite(projectDir: string): boolean {
   }
   // typeorm-pglite 0.3.4 takes an options object; given the data dir as a
   // string it runs in memory, so each command starts from an empty database.
-  // { dataDir } works with 0.3.2 too.
+  // Also load PGlite's uuid_ossp extension so TypeORM's uuid_generate_v4()
+  // primary keys work during schema:sync, migrations, and smoke tests.
+  if (current.includes("uuid_ossp")) return false;
   const fixed = current.replace(
-    /new PGliteDriver\(\s*process\.env\.PGLITE_DATA_DIR(?:\s*\|\|\s*undefined)?\s*\)/g,
-    "new PGliteDriver({ dataDir: process.env.PGLITE_DATA_DIR })"
+    /new\s+(PGliteDriver|\(\s*require\(["']typeorm-pglite["']\)\.PGliteDriver\s*\))\(\s*(?:(?:process\.env\.PGLITE_DATA_DIR(?:\s*\|\|\s*undefined)?)|(?:{\s*dataDir:\s*process\.env\.PGLITE_DATA_DIR\s*,?\s*}))?\s*\)/g,
+    (_match, ctor: string) =>
+      `new ${ctor}({ dataDir: process.env.PGLITE_DATA_DIR, extensions: { uuid_ossp: require('@electric-sql/pglite/contrib/uuid_ossp').uuid_ossp } })`
   );
   if (fixed === current) return false;
   fs.writeFileSync(file, fixed);

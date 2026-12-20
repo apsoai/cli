@@ -15,10 +15,10 @@ A signed-in user may perform a guarded operation when any of these holds:
 Grants only add access; they never take away a default. An operation that is
 not listed is open to any authenticated caller. A service caller (valid API
 key) is not limited by role. Every interface that calls this API (REST, SDK,
-MCP) goes through this check.
+MCP, GraphQL) goes through this check.
 """
 import re
-from typing import Dict, List, Set
+from typing import Any, Awaitable, Callable, Dict, List, NoReturn, Optional, Set
 
 from fastapi import Depends, HTTPException, Request, status
 <% if (it.permissions.grants) { %>
@@ -61,16 +61,11 @@ def _joined(request: Request) -> List[str]:
     return [n.strip() for n in names if n.strip()]
 
 
-async def require_permission(
-    request: Request,
-    auth: AuthContext = Depends(require_auth),
-<% if (it.permissions.grants) { %>
-    db: AsyncSession = Depends(get_db),
-<% } %>
-) -> None:
-    """FastAPI dependency: 403 unless the caller may perform this operation."""
-    if auth.kind == "service":
-        return
+def _checker(auth: AuthContext, db: Any) -> Callable[[dict], Awaitable[bool]]:
+    """
+    allowed(rule): whether the caller holds the rule's permission, by role,
+    token or grant. The token's permissions and the grants are loaded once.
+    """
     granted: Set[str] = set()
     loaded = False
 
@@ -99,12 +94,51 @@ async def require_permission(
             loaded = True
         return rule["permission"] in granted
 
-    def deny(rule: dict) -> None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Missing permission {rule['permission']}",
-        )
+    return allowed
 
+
+def _deny(rule: dict) -> NoReturn:
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=f"Missing permission {rule['permission']}",
+    )
+
+
+async def check_operation(
+    auth: Optional[AuthContext],
+    db: Any,
+    route: str,
+    operation: str,
+    allowed: Optional[Callable[[dict], Awaitable[bool]]] = None,
+) -> None:
+    """
+    403 unless the caller may perform `operation` (read, create, update,
+    delete) on the entity at `route` (invoices). A service caller may perform
+    any. REST checks it in require_permission; the GraphQL resolvers call it
+    for their entity and operation. `db` reads the grants<% if (!it.permissions.grants) { %> and can be None here<% } %>.
+    """
+    if auth is not None and auth.kind == "service":
+        return
+    rule = ENTITY_PERMISSIONS.get(route, {}).get(operation)
+    if rule is None:
+        return
+    if auth is None:
+        _deny(rule)
+    if not await (allowed or _checker(auth, db))(rule):
+        _deny(rule)
+
+
+async def require_permission(
+    request: Request,
+    auth: AuthContext = Depends(require_auth),
+<% if (it.permissions.grants) { %>
+    db: AsyncSession = Depends(get_db),
+<% } %>
+) -> None:
+    """FastAPI dependency: 403 unless the caller may perform this operation."""
+    if auth.kind == "service":
+        return
+    allowed = _checker(auth, <% if (it.permissions.grants) { %>db<% } else { %>None<% } %>)
     route = request.scope.get("route")
     path = getattr(route, "path", None) or request.url.path
     # /api/invoices/{id}, or /invoices/{id} where the route keeps its router's own path.
@@ -112,10 +146,8 @@ async def require_permission(
     if segments[:1] == ["api"]:
         segments = segments[1:]
     entity = segments[0].lower() if segments else ""
-    rule = ENTITY_PERMISSIONS.get(entity, {}).get(OPERATIONS.get(request.method, ""))
-    if rule and not await allowed(rule):
-        deny(rule)
+    await check_operation(auth, <% if (it.permissions.grants) { %>db<% } else { %>None<% } %>, entity, OPERATIONS.get(request.method, ""), allowed)
     for relation in _joined(request):
         for joined in JOIN_PERMISSIONS.get(relation, []):
             if not await allowed(joined):
-                deny(joined)
+                _deny(joined)

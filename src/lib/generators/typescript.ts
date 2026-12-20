@@ -52,12 +52,9 @@ import {
   getRelationshipForTemplate,
   getRelationshipsForImport,
 } from "../utils/relationships";
-import { streamNestedRelationships } from "../utils/relationships/parse";
+import { getNestedRelationships } from "../utils/relationships/parse";
 import { snakeCase, camelCase, pascalCase } from "../utils/casing";
 import pluralize from "pluralize";
-import * as fs from "fs";
-import * as os from "os";
-import { promisify } from "util";
 import {
   authEntityNames,
   authEntityRoutes,
@@ -80,7 +77,6 @@ import {
   resolveJwtProviders,
 } from "../types/auth";
 
-const unlinkAsync = promisify(fs.unlink);
 
 /**
  * TypeScript/NestJS generator that wraps the existing generation functions.
@@ -329,20 +325,10 @@ export class TypeScriptGenerator extends BaseGenerator {
       ])
     );
 
-    // Handle nested relationships for joins
-    const tmpDir = os.tmpdir();
-    const nestedJoinsFile = path.join(
-      tmpDir,
-      `apso-nested-joins-${entityName}-${Date.now()}.eta`
-    );
-    const nestedJoinsStream = fs.createWriteStream(nestedJoinsFile, {
-      encoding: "utf8",
-    });
-    await streamNestedRelationships(entityName, joinMap, nestedJoinsStream);
-    nestedJoinsStream.end();
-    await new Promise<void>((resolve) => {
-      nestedJoinsStream.on("finish", () => resolve());
-    });
+    // Nested join allowlist lines, built in memory (apsoai/cli#158).
+    const nestedJoins = getNestedRelationships(entityName, joinMap)
+      .map((p) => `"${p}": { eager: false },\n`)
+      .join("");
 
     const svcName = `${entityName}Service`;
     const ctrlName = `${entityName}Controller`;
@@ -397,7 +383,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       keyText:
         keyFields.length > 1 ? `its key (${keyFields.join(", ")})` : "id",
       associations: [...new Set(relationshipsForTemplate)],
-      nestedJoinsFile,
+      nestedJoins,
       // scopeBy fields @CrudAuth adds to every query once a caller is
       // authenticated. Direct fields match the caller's tenant; nested paths
       // (task.workspaceId) match the foreign key (taskId) against the parent
@@ -425,13 +411,6 @@ export class TypeScriptGenerator extends BaseGenerator {
       "./rest/controller-rest-spec",
       data
     );
-
-    // Clean up temp file
-    try {
-      await unlinkAsync(nestedJoinsFile);
-    } catch {
-      // Ignore cleanup errors
-    }
 
     return [
       {

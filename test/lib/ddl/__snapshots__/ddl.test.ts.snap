@@ -232,6 +232,16 @@ exports[`schemaDdl split-field runs on Postgres and matches its snapshot 1`] = `
 ]
 `;
 
+exports[`schemaDdl two-many-to-one runs on Postgres and matches its snapshot 1`] = `
+[
+  "CREATE TABLE "user" ("id" SERIAL NOT NULL, "email" text NOT NULL, "workspaceId" integer NOT NULL, CONSTRAINT "PK_cace4a159ff9f2512dd42373760" PRIMARY KEY ("id"))",
+  "CREATE TABLE "workspace" ("id" SERIAL NOT NULL, "name" text NOT NULL, "ownerId" integer, CONSTRAINT "PK_ca86b6f9b3be5fe26d307d09b49" PRIMARY KEY ("id"))",
+  "CREATE INDEX "IDX_644a803e68bebd3eedff879ac9" ON "user" ("workspaceId")",
+  "ALTER TABLE "workspace" ADD CONSTRAINT "FK_51f2194e4a415202512807d2f63" FOREIGN KEY ("ownerId") REFERENCES "user"("id") ON DELETE NO ACTION ON UPDATE NO ACTION",
+  "ALTER TABLE "user" ADD CONSTRAINT "FK_644a803e68bebd3eedff879ac96" FOREIGN KEY ("workspaceId") REFERENCES "workspace"("id") ON DELETE NO ACTION ON UPDATE NO ACTION",
+]
+`;
+
 exports[`schemaDdl type-change runs on Postgres and matches its snapshot 1`] = `
 [
   "CREATE TYPE "public"."contact_status_enum" AS ENUM('lead', 'active', 'archived')",

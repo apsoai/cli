@@ -4,6 +4,7 @@ import BaseCommand from "../lib/base-command";
 import { credentials, projectLink, globalConfig } from "../lib/config";
 import { workspacesApi, servicesApi } from "../lib/api/services";
 import { Workspace } from "../lib/api/types";
+import { isInteractive, missingFlag } from "../lib/utils/interactive";
 
 export default class Projects extends BaseCommand {
   static description = "List projects (services) in a workspace";
@@ -61,6 +62,16 @@ export default class Projects extends BaseCommand {
             "No workspaces found. Create a workspace at https://app.apso.cloud first."
           );
         }
+        if (!isInteractive()) {
+          const list = workspaces
+            .map((ws) => `  - ${ws.name} (${ws.slug})`)
+            .join("\n");
+          this.error(
+            missingFlag(
+              `No active workspace selected. Available workspaces:\n${list}\nPass --workspace <slug> or set one with 'apso use <slug>'.`
+            )
+          );
+        }
         const response = await inquirer.prompt<{ workspace: Workspace }>([
           {
             type: "list",
@@ -81,6 +92,11 @@ export default class Projects extends BaseCommand {
     const servicesResponse = await servicesApi.list(workspaceId);
     const services = servicesResponse.data;
 
+    if (flags.json) {
+      this.log(JSON.stringify(services, null, 2));
+      return;
+    }
+
     if (services.length === 0) {
       this.log(`No services found in workspace "${workspaceSlug}".`);
       return;
@@ -89,11 +105,6 @@ export default class Projects extends BaseCommand {
     // Get currently-linked service for highlighting
     const link = projectLink.read();
     const linkedServiceId = link?.serviceId;
-
-    if (flags.json) {
-      this.log(JSON.stringify(services, null, 2));
-      return;
-    }
 
     // Table output
     this.log(`Services in workspace "${workspaceSlug}":\n`);

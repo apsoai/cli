@@ -203,4 +203,191 @@ describe.each(["python", "go"])("apso migrate for %s", (language) => {
     expect(result.ok).toBe(false);
     expect(result.steps[result.steps.length - 1]).toMatchObject({ name: "drift", ok: false });
   }, 60_000);
+
+  const uuidProject = (before: Record<string, unknown>, after: Record<string, unknown>) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `apso-${language}-uuid-`));
+    const baselinePath = path.join(dir, "baseline.apsorc");
+    const planPath = path.join(dir, ".apso", "migration-plan.json");
+    fs.writeFileSync(baselinePath, JSON.stringify(before));
+    fs.writeFileSync(path.join(dir, ".apsorc"), JSON.stringify({ ...after, language }));
+    const written = writePlannedMigration(dir, before as any, "SchemaUpdate", planPath);
+    expect(written.ok).toBe(true);
+    expect(written.file).toBeDefined();
+    return { dir, baselinePath, written };
+  };
+
+  test("[350.3] verifies adding a uuid-keyed entity with ManyToOne to a serial entity", async () => {
+    const workspace = {
+      name: "Workspace",
+      fields: [{ name: "name", type: "text" }],
+    };
+    const before = {
+      version: 2,
+      rootFolder: "src",
+      apiType: "Rest",
+      entities: [workspace],
+      relationships: [],
+    };
+    const after = {
+      ...before,
+      entities: [
+        workspace,
+        {
+          name: "Project",
+          primaryKeyType: "uuid",
+          fields: [{ name: "name", type: "text" }],
+        },
+      ],
+      relationships: [{ from: "Project", to: "Workspace", type: "ManyToOne" }],
+    };
+    const { dir, baselinePath, written } = uuidProject(before, after);
+    try {
+      const result = await verifyMigration(dir, baselinePath, written.file!, cliBin);
+      expect(result.ok).toBe(true);
+      expect(result.steps).toEqual(
+        ["baseline", "migrate", "drift", "down", "down drift"].map((name) =>
+          expect.objectContaining({ name, ok: true })
+        )
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("[350.4] rejects a uuid-keyed migration that causes schema drift", async () => {
+    const workspace = {
+      name: "Workspace",
+      fields: [{ name: "name", type: "text" }],
+    };
+    const before = {
+      version: 2,
+      rootFolder: "src",
+      apiType: "Rest",
+      entities: [workspace],
+      relationships: [],
+    };
+    const after = {
+      ...before,
+      entities: [
+        workspace,
+        {
+          name: "Project",
+          primaryKeyType: "uuid",
+          fields: [{ name: "name", type: "text" }],
+        },
+      ],
+      relationships: [],
+    };
+    const { dir, baselinePath, written } = uuidProject(before, after);
+    try {
+      const file = path.join(dir, written.file!);
+      const original = fs.readFileSync(file, "utf8");
+      const updated = original.replace(/\\?"name\\?"\s+text\s+NOT NULL,\s*/, "");
+      expect(updated).not.toBe(original);
+      fs.writeFileSync(file, updated);
+
+      const result = await verifyMigration(dir, baselinePath, written.file!, cliBin);
+      expect(result.ok).toBe(false);
+      expect(result.steps).toContainEqual(expect.objectContaining({ name: "migrate", ok: true }));
+      expect(result.steps[result.steps.length - 1]).toMatchObject({ name: "drift", ok: false });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("[350.5] verifies a migration when the baseline has a uuid-keyed entity", async () => {
+    const before = {
+      version: 2,
+      rootFolder: "src",
+      apiType: "Rest",
+      entities: [
+        {
+          name: "Workspace",
+          primaryKeyType: "uuid",
+          fields: [{ name: "name", type: "text" }],
+        },
+      ],
+      relationships: [],
+    };
+    const after = {
+      ...before,
+      entities: [
+        {
+          name: "Workspace",
+          primaryKeyType: "uuid",
+          fields: [
+            { name: "name", type: "text" },
+            { name: "slug", type: "text", nullable: true },
+          ],
+        },
+      ],
+    };
+    const { dir, baselinePath, written } = uuidProject(before, after);
+    try {
+      const result = await verifyMigration(dir, baselinePath, written.file!, cliBin);
+      expect(result.ok).toBe(true);
+      expect(result.steps).toEqual(
+        ["baseline", "migrate", "drift", "down", "down drift"].map((name) =>
+          expect.objectContaining({ name, ok: true })
+        )
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("[350.6] runs seed and check scripts on a uuid-keyed baseline", async () => {
+    const before = {
+      version: 2,
+      rootFolder: "src",
+      apiType: "Rest",
+      entities: [
+        {
+          name: "Workspace",
+          primaryKeyType: "uuid",
+          fields: [{ name: "name", type: "text" }],
+        },
+      ],
+      relationships: [],
+    };
+    const after = {
+      ...before,
+      entities: [
+        {
+          name: "Workspace",
+          primaryKeyType: "uuid",
+          fields: [
+            { name: "name", type: "text" },
+            { name: "slug", type: "text", nullable: true },
+          ],
+        },
+      ],
+    };
+    const { dir, baselinePath, written } = uuidProject(before, after);
+    try {
+      const seedFile = path.join(dir, "seed.sql");
+      const checkFile = path.join(dir, "checks.sql");
+      fs.writeFileSync(seedFile, `INSERT INTO "workspace" ("name") VALUES ('Acme');\n`);
+      fs.writeFileSync(
+        checkFile,
+        [
+          `SELECT bool_and("id" IS NOT NULL) AS ok, 'workspace id generated' AS label FROM "workspace";`,
+          `SELECT uuid_generate_v4() IS NOT NULL AS ok, 'uuid_generate_v4 callable' AS label;`,
+        ].join("\n")
+      );
+
+      const result = await verifyMigration(dir, baselinePath, written.file!, cliBin, {
+        seedFile,
+        checkFile,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.steps).toEqual(
+        ["baseline", "seed", "migrate", "count", "data", "check", "drift", "down", "down drift"].map(
+          (name) => expect.objectContaining({ name, ok: true })
+        )
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

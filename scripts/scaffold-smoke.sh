@@ -17,6 +17,21 @@
 # Optional (go): SMOKE_DATABASE_URL=<empty Postgres> to also run `apso test smoke`.
 set -euo pipefail
 
+# One dropped HTTP/2 stream from proxy.golang.org or sum.golang.org fails a
+# bare `go mod tidy` (apsoai/cli#132), so retry it: 3 attempts, 10s then 20s.
+go_mod_tidy_with_retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    if go mod tidy; then return 0; fi
+    if [ "$attempt" -lt 3 ]; then
+      echo "go mod tidy failed (attempt $attempt/3), retrying in $((attempt * 10))s"
+      sleep $((attempt * 10))
+    fi
+  done
+  echo "FAIL: go mod tidy failed after 3 attempts"
+  return 1
+}
+
 LANGUAGE="${1:-typescript}"
 CLI_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
@@ -98,7 +113,7 @@ case "$LANGUAGE" in
     ;;
   go)
     echo "==> Resolving scaffolded project dependencies"
-    go mod tidy
+    go_mod_tidy_with_retry
     # cmd/main.go imports the swag-generated app/docs package; the template
     # README's setup runs swag init before the first build, so mirror that.
     echo "==> Generating Swagger docs (app/docs package)"

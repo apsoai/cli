@@ -5,7 +5,9 @@
  * Features:
  * - Automatic token refresh
  * - Request/response interceptors
- * - Retry with exponential backoff
+ * - Retry with exponential backoff. Timeouts, network errors and 5xx responses
+ *   are retried only for GET, PUT and DELETE; a POST or PATCH is sent once so the
+ *   server never runs a write twice. 429 and the 401 token refresh are retried for every method.
  * - Timeout handling
  */
 
@@ -30,6 +32,27 @@ const MAX_RETRIES = 3;
  * Base delay for exponential backoff in milliseconds
  */
 const BACKOFF_BASE_DELAY = 1000;
+
+/**
+ * Idempotent methods that may be resent after a timeout or a 5xx response.
+ * POST and PATCH are left out: the server may have applied the write even
+ * though the response was lost (#125).
+ */
+const RETRYABLE_METHODS = new Set(["GET", "PUT", "DELETE"]);
+
+/**
+ * True for an aborted fetch. Checks the name rather than `instanceof Error`,
+ * because the DOMException fetch throws can come from another realm.
+ * @param error - the value a failed fetch rejected with
+ * @returns whether the request was aborted
+ */
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
 
 /**
  * Refusals the user resolves in the web app, and where: "service" is the
@@ -125,6 +148,22 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+/**
+ * Pick the error sentence from an error body: `message` when it is a non-empty
+ * string, else the BFF's `error` when it is a non-empty string, else the fallback.
+ * A non-string value (an object, an array) is never converted: converting one can
+ * throw, and the catch block in apiRequest would then send the write again (#320).
+ * @param errorData - The parsed error body.
+ * @param fallback - The sentence to use when the body has no string message.
+ * @returns The error sentence.
+ */
+function pickMessage(errorData: unknown, fallback: string): string {
+  const obj = (errorData ?? {}) as Record<string, unknown>;
+  if (typeof obj.message === "string" && obj.message) return obj.message;
+  if (typeof obj.error === "string" && obj.error) return obj.error;
+  return fallback;
 }
 
 /**
@@ -265,6 +304,7 @@ export async function apiRequest<T>(
 
   const config = globalConfig.read();
   const url = buildUrl(config.apiUrl, path, params);
+  const retryOnFailure = RETRYABLE_METHODS.has(method);
 
   // Build request headers
   const requestHeaders: Record<string, string> = {
@@ -323,14 +363,17 @@ export async function apiRequest<T>(
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeout);
 
-      const response = await fetch(url, {
-        method,
-        headers: requestHeaders,
-        body: body ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
-      });
-
-      clearTimeout(timeoutId);
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method,
+          headers: requestHeaders,
+          body: body ? JSON.stringify(body) : undefined,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
 
       // Handle response
       if (response.ok) {
@@ -346,21 +389,32 @@ export async function apiRequest<T>(
       }
 
       // Parse error response
+      const fallbackError: ApiError = {
+        statusCode: response.status,
+        message: response.statusText,
+      };
       let errorData: ApiError;
       try {
-        errorData = await response.json();
+        const parsed: unknown = await response.json();
+        // A JSON null or scalar body is no error object; reading .message on it would throw.
+        errorData =
+          parsed && typeof parsed === "object"
+            ? (parsed as ApiError)
+            : fallbackError;
       } catch {
-        errorData = {
-          statusCode: response.status,
-          message: response.statusText,
-        };
+        errorData = fallbackError;
       }
 
       // Handle 401 - try refresh once
       if (response.status === 401 && attempt === 0 && !skipAuth) {
         const refreshed = await refreshAccessToken();
         if (refreshed) {
-          // Retry with new token
+          // Retry with the new token
+          const token = credentials.read()?.tokens.accessToken;
+          requestHeaders.Authorization = token
+            ? `Bearer ${token}`
+            : requestHeaders.Authorization;
+
           continue;
         }
         throw new ApiClientError(
@@ -382,18 +436,17 @@ export async function apiRequest<T>(
       // Handle server errors with retry
       if (response.status >= 500) {
         // The BFF returns its message in `.error`; the backend uses `.message`.
-        const errObj = errorData as unknown as Record<string, unknown>;
-        const serverMsg =
-          errorData.message ||
-          (typeof errObj.error === "string"
-            ? (errObj.error as string)
-            : undefined) ||
-          "Server error";
-        lastError = new ApiClientError(
-          serverMsg,
+        const serverError = new ApiClientError(
+          pickMessage(errorData, "Server error"),
           response.status,
           errorData.details
         );
+        // A POST or PATCH may already have run on the server; do not send it again.
+        if (!retryOnFailure) {
+          throw serverError;
+        }
+
+        lastError = serverError;
         await sleep(getBackoffDelay(attempt));
         continue;
       }
@@ -401,12 +454,8 @@ export async function apiRequest<T>(
       // Client errors - don't retry
       const limit = extractLimitInfo(errorData);
       // The app's API routes put their sentence in `.error`; the backend uses `.message`.
-      const appError = (errorData as unknown as Record<string, unknown>).error;
       const clientError = new ApiClientError(
-        limit.message ||
-          errorData.message ||
-          (typeof appError === "string" ? appError : undefined) ||
-          "Request failed",
+        limit.message || pickMessage(errorData, "Request failed"),
         response.status,
         errorData.details
       );
@@ -419,16 +468,28 @@ export async function apiRequest<T>(
       }
 
       // Handle abort/timeout
-      if (error instanceof Error && error.name === "AbortError") {
-        lastError = new ApiClientError("Request timeout", 408);
+      if (isAbortError(error)) {
+        const timeoutError = new ApiClientError("Request timeout", 408);
+        // A timed-out POST or PATCH may still complete on the server; do not send it again.
+        if (!retryOnFailure) {
+          throw timeoutError;
+        }
+
+        lastError = timeoutError;
         continue;
       }
 
       // Network errors
-      lastError = new ApiClientError(
+      const networkError = new ApiClientError(
         error instanceof Error ? error.message : "Network error",
         0
       );
+      // The connection can drop after the server ran a POST or PATCH; do not send it again.
+      if (!retryOnFailure) {
+        throw networkError;
+      }
+
+      lastError = networkError;
       await sleep(getBackoffDelay(attempt));
     }
   }
