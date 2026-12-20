@@ -1,7 +1,7 @@
 import { Args } from "@oclif/core";
 import BaseCommand from "../lib/base-command";
 import { credentials, projectLink } from "../lib/config";
-import { buildApi } from "../lib/api/services";
+import { buildApi, NOT_DEPLOYED_MESSAGE } from "../lib/api/services";
 
 export default class Logs extends BaseCommand {
   static description = "View build logs for the linked service";
@@ -34,16 +34,13 @@ export default class Logs extends BaseCommand {
       this.error("Project not linked. Run 'apso link' first.");
     }
 
-    let build;
+    const build = args.buildId
+      ? await buildApi.getStatus(args.buildId)
+      : await buildApi.getLatest(link.workspaceSlug, link.serviceSlug);
 
-    if (args.buildId) {
-      build = await buildApi.getStatus(args.buildId);
-    } else {
-      build = await buildApi.getLatest(link.workspaceSlug, link.serviceSlug);
-      if (!build) {
-        this.log("No builds found. Run 'apso deploy' to trigger one.");
-        return;
-      }
+    if (!build || build.status === "undeployed") {
+      this.log(NOT_DEPLOYED_MESSAGE);
+      return;
     }
 
     this.log(`Build: ${build.id}`);
