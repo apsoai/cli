@@ -439,7 +439,10 @@ export default class Generate extends BaseCommand {
       );
     if (language === "go")
       console.log(
-        "[apso] The generated auth middleware imports github.com/golang-jwt/jwt/v5 and github.com/MicahParks/keyfunc/v3. Run go mod tidy before building."
+        "[apso] Before building, run:\n" +
+          "[apso]   go mod tidy\n" +
+          "[apso]   go run github.com/swaggo/swag/cmd/swag@latest init -g cmd/main.go -o docs (or: swag init -g cmd/main.go -o docs)\n" +
+          "[apso] The generated auth middleware imports github.com/golang-jwt/jwt/v5 and github.com/MicahParks/keyfunc/v3, and cmd/main.go imports app/docs."
       );
     if (language === "python") {
       const main = path.join(process.cwd(), "app", "main.py");
