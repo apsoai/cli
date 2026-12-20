@@ -289,10 +289,10 @@ export const JOSE_DEP: Record<string, string> = { jose: "^5.10.0" };
 /**
  * GraphQL library the generated Python GraphQL API (app/autogen/graphql_api.py)
  * imports when .apsorc sets "apiType": "graphql". The fastapi extra brings the
- * GraphQLRouter it mounts on the generated /api router. 0.243.0 is the first
- * release with every GraphQLRouter option the module sets.
+ * GraphQLRouter it mounts on the generated /api router. The minimum version
+ * includes the fragment-aware alias limiter fix.
  */
-export const PYTHON_GRAPHQL_DEP = "strawberry-graphql[fastapi]>=0.243.0,<1";
+export const PYTHON_GRAPHQL_DEP = "strawberry-graphql[fastapi]>=0.315.7,<1";
 
 /** JWT verification library the generated Python auth module imports. */
 export const PYJWT_DEP = "PyJWT[crypto]>=2.8.0";
@@ -319,10 +319,24 @@ export function addMissingPythonDep(
     /^dependencies\s*=\s*\[(.*)][^\S\n]*$/m.exec(text) ??
     /^dependencies\s*=\s*\[([\S\s]*?)^]/m.exec(text);
   if (!list) return false;
-  const declared = [...list[1].matchAll(/["']([^"']+)["']/g)].map((m) =>
-    m[1].split(/[ !<=>[~]/)[0].toLowerCase()
+  const declared = [...list[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1]);
+  const existing = declared.filter((dependency) =>
+    dependency.split(/[ !<=>[~]/)[0].toLowerCase().replace(/[._-]+/g, "-") === name
   );
-  if (declared.includes(name)) return false;
+  if (requirement === PYTHON_GRAPHQL_DEP) {
+    for (const dependency of existing) {
+      const constraints = dependency.replace(/^[^!;<=>@~]+/, "");
+      // shortcut: accept explicit final 0.x bounds, use a PEP 508 parser for other requirement forms.
+      const bound = /(?:^|,)\s*(?:>=|==)\s*0\.(\d+)\.(\d+)\s*(?=,|$)/.exec(constraints);
+      if (/[;@]/.test(dependency) || !bound ||
+        !(Number(bound[1]) > 315 || (Number(bound[1]) === 315 && Number(bound[2]) >= 7))) {
+        throw new Error(
+          `Set the Strawberry requirement to ${PYTHON_GRAPHQL_DEP} in pyproject.toml and reinstall dependencies before generation.`
+        );
+      }
+    }
+  }
+  if (existing.length > 0) return false;
   const body = list[1].replace(/\s*$/, "");
   const sep = body.trim() === "" || body.trim().endsWith(",") ? "" : ",";
   const updated =

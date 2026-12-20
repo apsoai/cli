@@ -320,11 +320,49 @@ describe("Python GraphQL API (apsoai/cli#317)", () => {
     const first = logs.splice(0);
     await Generate.run(["--skip-format"]);
     const pyproject = fs.readFileSync(path.join(dir, "pyproject.toml"), "utf8");
-    expect(PYTHON_GRAPHQL_DEP).toBe("strawberry-graphql[fastapi]>=0.243.0,<1");
-    expect(pyproject.split('"strawberry-graphql[fastapi]>=0.243.0,<1"').length - 1).toBe(1);
+    expect(PYTHON_GRAPHQL_DEP).toBe("strawberry-graphql[fastapi]>=0.315.7,<1");
+    expect(pyproject.split('"strawberry-graphql[fastapi]>=0.315.7,<1"').length - 1).toBe(1);
     expect(first.join("\n")).toContain("Added strawberry-graphql");
     expect(logs.join("\n")).not.toContain("Added strawberry-graphql");
     fs.rmSync(dir, { recursive: true, force: true });
+  }, 60_000);
+
+  test.each([
+    "strawberry-graphql[fastapi]==0.315.6",
+    "strawberry-graphql[fastapi]>=0.300,<1",
+    "strawberry_graphql[fastapi]",
+    "strawberry-graphql[fastapi] @ https://example.com/strawberry.whl",
+  ])("[359.8] generation refuses an unverified Strawberry requirement %s", async (requirement) => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = pythonProject({ ...PROJECTS, language: "python", apiType: "graphql", auth: JWT_AUTH });
+    try {
+      const file = path.join(dir, "pyproject.toml");
+      fs.writeFileSync(file, `[project]\nname = "test"\ndependencies = ["${requirement}"]\n`);
+      process.chdir(dir);
+      await expect(Generate.run(["--skip-format"])).rejects.toThrow(
+        "Set the Strawberry requirement to strawberry-graphql[fastapi]>=0.315.7,<1"
+      );
+      expect(fs.readFileSync(file, "utf8")).toContain(requirement);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test.each([
+    "strawberry-graphql[fastapi]==0.315.7",
+    "strawberry-graphql[fastapi]>=0.316.0,<1",
+  ])("[359.8] generation preserves a patched Strawberry requirement %s", async (requirement) => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = pythonProject({ ...PROJECTS, language: "python", apiType: "graphql", auth: JWT_AUTH });
+    try {
+      const file = path.join(dir, "pyproject.toml");
+      fs.writeFileSync(file, `[project]\nname = "test"\ndependencies = ["${requirement}"]\n`);
+      process.chdir(dir);
+      await Generate.run(["--skip-format"]);
+      expect(fs.readFileSync(file, "utf8")).toContain(requirement);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }, 60_000);
 
   describe("[317.12] REST generation output is unchanged", () => {
@@ -497,4 +535,53 @@ test("the BigInt scalar refuses a number that is not whole, so 1.9 does not beco
       fs.rmSync(dir, { recursive: true, force: true });
     }, 60_000);
   });
+});
+
+describe("GraphQL request limits", () => {
+  const runtimeTest = hasPythonLibs ? test : test.skip;
+  runtimeTest.each([
+    [1, "normal"], [2, "depth-excess"], [3, "aliases-excess"],
+    [4, "roots-excess"], [5, "depth-boundary"], [6, "aliases-boundary"],
+    [7, "roots-boundary"], [9, "mutation-fragments"],
+  ])("[359.%s] %s", async (_id, probe) => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = pythonProject({
+      version: 2, rootFolder: "app", language: "python", apiType: "graphql", auth: JWT_AUTH,
+      entities: [{ name: "Project", fields: [{ name: "title", type: "text" }] }],
+      relationships: [],
+    });
+    try {
+      process.chdir(dir);
+      await Generate.run(["--skip-format"]);
+      writeProject(dir, new Map());
+      const script = fs.readFileSync(path.join(__dirname, "../../fixtures/python/graphql-limits.py"), "utf8");
+      const run = spawnSync(PYTHON, ["-c", script, String(probe)], { cwd: dir, encoding: "utf8" });
+      if (run.status !== 0) throw new Error(run.stderr);
+      expect({ status: run.status, stdout: run.stdout, stderr: run.stderr }).toEqual({
+        status: 0, stdout: expect.stringContaining("limit probe passed"), stderr: expect.any(String),
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("[359.8] generated documentation matches schema defaults and patched dependency", async () => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = pythonProject({ ...PROJECTS, language: "python", apiType: "graphql", auth: JWT_AUTH });
+    try {
+      process.chdir(dir);
+      await Generate.run(["--skip-format"]);
+      const readme = fs.readFileSync(path.join(dir, "app/autogen/README.md"), "utf8");
+      const source = fs.readFileSync(path.join(dir, "app/autogen/graphql_api.py"), "utf8");
+      for (const [name, value] of [["depth", 10], ["aliases", 50], ["root fields", 50]]) {
+        expect(readme).toContain(`${name}: ${value}`);
+      }
+      expect(source).toContain("max_depth=10");
+      expect(source).toContain("max_alias_count=50");
+      expect(source).toContain("MAX_ROOT_FIELDS = 50");
+      expect(fs.readFileSync(path.join(dir, "pyproject.toml"), "utf8")).toContain("strawberry-graphql[fastapi]>=0.315.7,<1");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

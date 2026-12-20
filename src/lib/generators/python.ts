@@ -881,6 +881,7 @@ ${downStatements || "    pass"}
     opts?: { auth?: AuthConfig }
   ): Promise<GeneratedFile[]> {
     const graphql = apiType === "graphql";
+    const limits = { depth: 10, aliases: 50, rootFields: 50 };
     const content = await this.renderTemplate("./index-module", {
       entities,
       permissions: hasPermissions(entities),
@@ -898,8 +899,12 @@ ${downStatements || "    pass"}
               path: "graphql_api.py",
               content: await this.renderTemplate(
                 "./graphql",
-                this.graphqlData(entities, opts?.auth ?? this.config.auth)
+                { ...this.graphqlData(entities, opts?.auth ?? this.config.auth), limits }
               ),
+            },
+            {
+              path: "README.md",
+              content: await this.renderTemplate("./graphql-readme", { limits }),
             },
           ]
         : []),
