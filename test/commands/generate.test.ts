@@ -194,3 +194,29 @@ describe("apso generate on a check expression with a missing column", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe("apso generate Go next-step instructions", () => {
+  test("[352.5] lists go mod tidy and swag init in apso generate output for Go", async () => {
+    const logged: string[] = [];
+    const logSpy = jest.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-go-"));
+    try {
+      process.chdir(dir);
+      writeApsorc(dir, "go", ".", ["Widget"]);
+
+      await Generate.run(["--skip-format"]);
+
+      const stdout = logged.join("\n");
+      expect(stdout).toContain("go mod tidy");
+      expect(stdout).toContain(
+        "go run github.com/swaggo/swag/cmd/swag@latest init -g cmd/main.go -o docs"
+      );
+      expect(stdout).toContain("swag init -g cmd/main.go -o docs");
+    } finally {
+      logSpy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
