@@ -2,6 +2,7 @@ import { Flags } from "@oclif/core";
 import inquirer from "inquirer";
 import BaseCommand from "../lib/base-command";
 import { projectLink } from "../lib/config";
+import { isInteractive, missingFlag } from "../lib/utils/interactive";
 
 export default class Unlink extends BaseCommand {
   static description = "Remove the link between this project and the platform";
@@ -33,6 +34,9 @@ export default class Unlink extends BaseCommand {
     );
 
     if (!flags.yes) {
+      if (!isInteractive()) {
+        this.error(missingFlag("Remove project link? Pass --yes to proceed."));
+      }
       const { confirm } = await inquirer.prompt<{ confirm: boolean }>([
         {
           type: "confirm",
