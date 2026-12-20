@@ -454,13 +454,35 @@ describe("a list of providers", () => {
   const a: AuthConfig = { provider: "jwt", jwt: { issuer: "https://staff.example.com" }, claims: { workspaceId: "org" } };
   const b: AuthConfig = { provider: "auth0", jwt: { issuer: "https://customers.example.com/", audience: "api" }, claims: { workspaceId: "tenant.id" } };
 
-  test("a single object and a one-item list are the same thing", () => {
+  test("[206.21] a single object and a one-item list keep the same generated output", async () => {
     expect(authProviders(a)).toEqual([a]);
     expect(authProviders([a])).toEqual([a]);
     expect(authProviders()).toEqual([]);
+    for (const language of ["typescript", "python", "go"] as TargetLanguage[]) {
+      expect(await generators[language].generateGuards(entities, a)).toEqual(await generators[language].generateGuards(entities, [a]));
+    }
   });
 
-  test("lists that cannot be generated fail with the reason", () => {
+  test("[206.23] two removed session providers fail with their replacement", () => {
+    expect(() => authProviders([{ provider: "custom-db-session" }, { provider: "custom-db-session" }] as any))
+      .toThrow(/custom-db-session.*removed.*Use "jwt"/);
+  });
+
+  test("[206.27] two Better Auth JWT presets with distinct issuers remain valid", async () => {
+    const providers: AuthConfig = [
+      { provider: "better-auth", url: "https://staff.apso.test/api/auth" },
+      { provider: "better-auth", url: "https://customers.apso.test/api/auth" },
+    ];
+    expect(authProviders(providers)).toHaveLength(2);
+    for (const language of ["typescript", "python", "go"] as TargetLanguage[]) {
+      const files = await generators[language].generateGuards(entities, providers);
+      const guard = files.find((f) => /auth\.(guard\.ts|py|go)$/.test(f.path))!.content;
+      expect(guard).toContain("https://staff.apso.test/api/auth");
+      expect(guard).toContain("https://customers.apso.test/api/auth");
+    }
+  });
+
+  test("[206.22] duplicate issuers fail with the reason", () => {
     expect(() => authProviders([])).toThrow(/empty list/);
     expect(() => authProviders([a, a])).toThrow(/issuer "https:\/\/staff.example.com" twice/);
     expect(() => authProviders([a, { provider: "api-key" } as any])).toThrow(/was removed/);
@@ -485,7 +507,7 @@ describe("tenant-scoped entities and a provider with no tenant claim", () => {
   const issuer = "https://issuer.example.com/";
   const plain: AuthConfig = { provider: "jwt", jwt: { issuer } };
 
-  test("warns once per provider, naming the entities and the fix", () => {
+  test("[206.26] warns once per provider, naming the entities and the fix", () => {
     expect(tenantClaimWarnings(entities, plain)).toEqual([
       `auth provider "jwt" (${issuer}) has no tenant claim, but Project is tenant-scoped. Tokens from this provider will get 403 "No tenant in the auth context" on that entity. Set auth.claims.organizationId to the claim that holds the tenant.`,
     ]);

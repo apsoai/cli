@@ -480,3 +480,64 @@ describe("the access rule list", () => {
     expect(entry("service-create-tenant")).toContain('rules: ["R13"]');
   });
 });
+
+describe("provider list caller context", () => {
+  const providers: AuthConfig = [
+    { provider: "jwt", jwt: { issuer: "https://staff.apso.test", audience: "staff" }, claims: { workspaceId: "org" } },
+    { provider: "auth0", jwt: { issuer: "https://customers.apso.test", audience: "customers" }, claims: { workspaceId: "tenant_id" } },
+  ];
+
+  const makeGuard = async () => {
+    const files = await generator("typescript").generateGuards([{ ...entities[1], mcp: true }], providers, relationshipMap);
+    const code = fileOf(files, "guards/auth.guard.ts");
+    const verifier = {
+      ...jose,
+      createRemoteJWKSet: (url: URL) => url.href,
+      jwtVerify: async (encoded: string, key: string, options: any) => {
+        const payload = jose.decodeJwt(encoded);
+        if (key !== payload.key || !options.audience.includes(payload.aud)) throw new Error("Invalid token");
+        return { payload };
+      },
+    };
+    const exports = load(code, { jose: verifier });
+    return { guard: new exports.AuthGuard(reflector), exports };
+  };
+
+  test("[206.18] each issuer records its own provider, tenant and user kind", async () => {
+    const { guard } = await makeGuard();
+    for (const [issuer, audience, claim, provider] of [
+      ["https://staff.apso.test", "staff", "org", "jwt"],
+      ["https://customers.apso.test", "customers", "tenant_id", "auth0"],
+    ]) {
+      const req = { headers: { authorization: `Bearer ${token({ iss: issuer, aud: audience, sub: "u1", [claim]: "1", key: `${issuer}/.well-known/jwks.json` })}` } };
+      await guard.authenticate(req);
+      expect((req as any).auth).toMatchObject({ issuer, provider, kind: "user", workspaceId: "1" });
+    }
+  });
+
+  test("[206.19] an unlisted issuer is refused", async () => {
+    const { guard } = await makeGuard();
+    await expect(guard.authenticate({ headers: { authorization: `Bearer ${token({ iss: "https://other.apso.test", sub: "u1" })}` } })).rejects.toMatchObject({ status: 401 });
+  });
+
+  test("[206.20] the verifier receives only the selected issuer key and audience", async () => {
+    const { guard } = await makeGuard();
+    for (const changes of [{ key: "https://customers.apso.test/.well-known/jwks.json" }, { aud: "customers" }]) {
+      const claims = { iss: "https://staff.apso.test", sub: "u1", aud: "staff", key: "https://staff.apso.test/.well-known/jwks.json", ...changes };
+      await expect(guard.authenticate({ headers: { authorization: `Bearer ${token(claims)}` } })).rejects.toMatchObject({ status: 401 });
+    }
+  });
+
+  test("[206.24] MCP configuration exposes both authorization servers", async () => {
+    const { exports } = await makeGuard();
+    expect(exports.MCP_SIGN_IN.authorizationServers).toEqual(["https://staff.apso.test", "https://customers.apso.test"]);
+  });
+
+  test("[206.25] user tenant scope remains a mandatory controller filter", async () => {
+    const files = await generator("typescript").generateController({
+      entity: entities[1], relationships: relationshipMap.Project, allEntities: entities, apiType: "rest", relationshipMap, auth: providers,
+    });
+    expect(files[0].content).toContain("filter: (req: any) => skipScope(req) ? {} : ({");
+    expect(files[0].content).toContain("organizationId: req.organizationId");
+  });
+});

@@ -122,3 +122,75 @@ Feature: Caller kind and tenant messages in the generated guard
   Scenario: [206.17] Public routes carry no caller and stay open
     When a request with no credential sends GET "/health"
     Then the response status is 200
+
+  @api @smoke @positive
+  Scenario: [206.18] Two issuers use their own tenant claim mappings
+    Given issuer A maps tenant claim "org" and audience "staff"
+    And issuer B maps tenant claim "tenant_id" and audience "customers"
+    When a tenant 1 user calls GET "/projects" with a valid token from each issuer
+    Then each response status is 200
+    And each response contains only tenant 1 rows
+    And each caller context records its configured provider and verified issuer
+    And each caller context has kind "user"
+
+  @api @critical @negative @security
+  Scenario: [206.19] An unlisted issuer cannot authenticate
+    Given the service trusts only issuer A and issuer B
+    When a token from issuer C calls GET "/projects"
+    Then the response status is 401
+
+  @api @critical @negative @security
+  Scenario: [206.20] Each issuer uses only its own key and audience
+    Given issuer A and issuer B have different keys and audiences
+    When an issuer A token signed with issuer B's key calls GET "/projects"
+    Then the response status is 401
+    And an issuer A token with issuer B's audience receives status 401
+
+  @api @regression @positive
+  Scenario: [206.21] The single provider form keeps its output
+    Given the existing single provider fixtures for TypeScript, Python and Go
+    When I generate each fixture without the provider list form
+    Then the output matches the existing single provider output
+    And its valid user token remains accepted
+
+  @api @critical @negative
+  Scenario: [206.22] Duplicate issuers fail generation
+    Given an auth list contains two providers with issuer "https://issuer.apso.test"
+    When I run "apso generate"
+    Then generation fails
+    And the error names the duplicate issuer
+
+  @api @critical @negative
+  Scenario: [206.23] Removed session providers fail generation
+    Given an auth list contains two "custom-db-session" providers
+    When I run "apso generate"
+    Then generation fails
+    And the error names the removed provider
+    And the error names "jwt" and "better-auth" as replacements
+
+  @api @regression @positive
+  Scenario: [206.24] MCP discovery lists both authorization servers
+    Given a service trusts issuer A and issuer B
+    When I request its MCP protected resource metadata
+    Then authorization_servers contains issuer A and issuer B
+
+  @api @critical @negative @security
+  Scenario: [206.25] User queries cannot widen the tenant scope
+    Given a valid tenant 1 user token
+    When the user requests tenant 2 rows through "filter", "or" and "s"
+    Then every accepted response contains only tenant 1 rows
+    And unsupported query syntax receives status 400
+
+  @api @regression @negative
+  Scenario: [206.26] A missing tenant mapping produces a clear warning
+    Given a scoped entity "Project" and an Auth0 provider with no tenant claim
+    When I run "apso generate"
+    Then the output names the provider and the missing tenant mapping
+
+
+  @api @regression @positive
+  Scenario: [206.27] Distinct Better Auth JWT issuers remain valid
+    Given an auth list contains Better Auth issuers "https://staff.apso.test/api/auth" and "https://customers.apso.test/api/auth"
+    When I generate the service in TypeScript, Python and Go
+    Then generation succeeds for each language
+    And each generated guard contains both issuers
