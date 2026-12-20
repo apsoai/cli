@@ -86,3 +86,45 @@ Feature: Limit an agent's token to the operations opted in as MCP tools (TypeScr
     When I POST "/notes" with that token
     Then the response status is 403
     And the error says "This route is not an MCP tool"
+
+  @api @critical @edge-case @security
+  Scenario: [285.12] Preserve a configured ordinary audience with the MCP path suffix
+    Given MCP_RESOURCE_URL is unset
+    And the ordinary audience is "https://identity.example.com/mcp"
+    And a valid user token has that audience
+    When I GET "/notes" with that token
+    Then the response status is 200
+
+  @api @critical @edge-case @security
+  Scenario: [285.13] Refuse a user dispatch to an unmarked operation
+    Given a user request has req.apso.mcp set by the MCP dispatcher
+    When the dispatcher calls GET "/notes"
+    Then the response status is 403
+
+  @api @critical @edge-case @security
+  Scenario: [285.14] Preserve service access on an internal MCP dispatch
+    Given a verified service request has req.apso.mcp set by the MCP dispatcher
+    When the dispatcher calls GET "/notes"
+    Then the response status is 200
+
+  @api @critical @edge-case @security
+  Scenario: [285.15] Preserve permission refusal in the access cases
+    Given an MCP read tool requires explicit permission grants
+    And the synthetic agent has no grant
+    When the access cases call that tool
+    Then the tool response status is 403
+    And the access case accepts the permission refusal
+
+  @api @critical @edge-case @security
+  Scenario: [285.16] Detect a new ordinary user refusal in the access cases
+    Given a Note route requires no read permission
+    And its ordinary user request returns 401
+    When the R31 access case checks that response
+    Then the access case fails
+
+  @api @critical @edge-case @security
+  Scenario: [285.17] Reject failed verification reads in the denied create case
+    Given an agent create request returns the expected MCP refusal
+    And the API key verification read returns 500
+    When the R30 access case checks the stored rows
+    Then the access case fails

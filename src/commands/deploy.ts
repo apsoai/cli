@@ -2,6 +2,7 @@ import { Flags } from "@oclif/core";
 import BaseCommand from "../lib/base-command";
 import { credentials, projectLink } from "../lib/config";
 import { servicesApi, buildApi, githubApi, envApi } from "../lib/api/services";
+import type { Environment, ServiceEnv } from "../lib/api/services";
 import { asEnv, envFlag } from "../lib/environments";
 import { withUpgradeRetry } from "../lib/upgrade";
 import * as git from "../lib/git";
@@ -46,8 +47,8 @@ export default class Deploy extends BaseCommand {
       description: "GitHub repo (owner/name) to connect when none is linked yet",
     }),
     branch: Flags.string({
-      description: "Branch to push to",
-      default: "main",
+      description:
+        'Branch to push to (default: main for production; the staging environment\'s branch, or "staging", for --env staging)',
     }),
     "local-git": Flags.boolean({
       description:
@@ -70,6 +71,16 @@ export default class Deploy extends BaseCommand {
 
     // Fetch service
     const service = await servicesApi.get(link.workspaceId, link.serviceSlug);
+
+    // Pick the push branch now that the environment is known, before any push.
+    const rows =
+      env === "staging" && !flags.branch?.trim() ? await envApi.list(service.id) : [];
+    let branch: string;
+    try {
+      branch = resolvePushBranch(env, flags.branch, rows);
+    } catch (error: unknown) {
+      this.error(error instanceof Error ? error.message : String(error));
+    }
 
     // Run migration sandbox (unless skipped)
     let migrationCount = 0;
@@ -120,7 +131,7 @@ export default class Deploy extends BaseCommand {
       await this.syncCodeToGithub(
         service,
         flags.repo,
-        flags.branch,
+        branch,
         flags["local-git"]
       );
     }
@@ -128,7 +139,7 @@ export default class Deploy extends BaseCommand {
     // Determine source
     if (service.githubRepo || flags.repo) {
       this.log(
-        `Deploying "${service.name}" (${env}) from ${service.githubRepo || flags.repo}#${flags.branch}...`
+        `Deploying "${service.name}" (${env}) from ${service.githubRepo || flags.repo}#${branch}...`
       );
     } else {
       this.log(`Deploying "${service.name}" (${env}) via Apso Platform...`);
@@ -365,6 +376,38 @@ export default class Deploy extends BaseCommand {
     }
     return repo;
   }
+}
+
+/**
+ * The branch a deploy pushes to. An explicit --branch wins; production uses
+ * main; staging uses the branch its deployment row builds from, or "staging".
+ * Staging never silently lands on the production branch.
+ *
+ * @param {ServiceEnv} env - The target environment.
+ * @param {string | undefined} explicit - The --branch flag, if given.
+ * @param {Environment[]} rows - The service's deployment rows (needed for staging only).
+ * @returns {string} The branch to push to.
+ */
+export function resolvePushBranch(
+  env: ServiceEnv,
+  explicit: string | undefined,
+  rows: Environment[]
+): string {
+  if (explicit?.trim()) return explicit;
+  if (env === "production") return "main";
+  const staging = rows.find((r) => r.environment === "staging");
+  if (!staging) {
+    throw new Error("This service has no staging environment. Run 'apso env add staging'.");
+  }
+  const branch = staging.branch?.trim() || "staging";
+  // Production deploys push to main; the production row's own branch is production too.
+  const production = rows.find((r) => r.environment === "production")?.branch?.trim();
+  if (branch === "main" || branch === production) {
+    throw new Error(
+      `The staging environment uses the production branch ${branch}. Pass --branch to choose where to push.`
+    );
+  }
+  return branch;
 }
 
 type SignInCommand = Pick<BaseCommand, "log" | "error"> & {

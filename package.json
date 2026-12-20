@@ -1,6 +1,6 @@
 {
   "name": "@apso/cli",
-  "version": "0.59.8",
+  "version": "1.4.6",
   "mcpName": "io.github.apsoai/apso",
   "description": "Apso CLI",
   "author": "Apso by Mavric - @mavric",
@@ -24,7 +24,7 @@
     "/oclif.manifest.json"
   ],
   "dependencies": {
-    "@apso/schema-tools": "^0.2.3",
+    "@apso/schema-tools": "^0.4.3",
     "@biomejs/biome": "^1.9.4",
     "@electric-sql/pglite": "^0.2.17",
     "@modelcontextprotocol/sdk": "^1.29.0",
@@ -143,7 +143,7 @@
     "version": "oclif readme && git add README.md"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22"
   },
   "bugs": "https://github.com/apsoai/cli/issues",
   "keywords": [

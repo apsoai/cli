@@ -363,6 +363,7 @@ describe("test parseApsorcV2", () => {
         InfrastructureStack: [
           {
             biDirectional: true,
+            implied: true,
             inverseReferenceName: "networkStack",
             name: "ApplicationService",
             referenceName: "ApplicationService",
@@ -370,6 +371,7 @@ describe("test parseApsorcV2", () => {
           },
           {
             biDirectional: true,
+            implied: true,
             inverseReferenceName: "databaseStack",
             name: "ApplicationService",
             referenceName: "ApplicationService",
@@ -393,6 +395,7 @@ describe("test parseApsorcV2", () => {
           },
           {
             biDirectional: true,
+            implied: true,
             inverseReferenceName: "owner",
             name: "Application",
             referenceName: "Application",
@@ -471,5 +474,95 @@ describe("codegen naming errors (@apso/schema-tools)", () => {
     const renamed = JSON.parse(JSON.stringify(notes));
     renamed.entities[0].fields[0].name = "notes_text";
     expect(() => parseApsorcV2(renamed)).not.toThrow();
+  });
+
+  const twoEntities = (second: string, table?: string) =>
+    ({
+      version: 2,
+      entities: [
+        { name: "Member", fields: [{ name: "title", type: "text" }] },
+        { name: second, ...(table ? { table } : {}), fields: [{ name: "title", type: "text" }] },
+      ],
+      relationships: [],
+    } as unknown as ApsorcType);
+
+  const namingError = (apsorc: ApsorcType): ApsorcNamingError => {
+    try {
+      parseApsorcV2(apsorc);
+    } catch (error) {
+      return error as ApsorcNamingError;
+    }
+    throw new Error("parseApsorcV2 did not throw");
+  };
+
+  test("[295.2] parseApsorcV2 throws ENTITY_TABLE_COLLISION on Member and member", () => {
+    const error = namingError(twoEntities("member"));
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "ENTITY_TABLE_COLLISION", entity: "member" });
+    expect(error.message).toContain('"Member"');
+    expect(error.message).toContain('"member"');
+    expect(error.message).toMatch(/table "member"/);
+  });
+
+  test("[295.5] Member and TeamMember with table member are reported as a table clash", () => {
+    const error = namingError(twoEntities("TeamMember", "member"));
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "ENTITY_TABLE_COLLISION", entity: "TeamMember" });
+    expect(error.message).toContain('"Member"');
+    expect(error.message).toContain('"TeamMember"');
+    expect(error.message).toMatch(/table "member"/);
+  });
+
+  test("[295.6] Member and member still clash when member sets table member_alt", () => {
+    const error = namingError(twoEntities("member", "member_alt"));
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "ENTITY_TABLE_COLLISION", entity: "member" });
+  });
+});
+
+// apsoai/cli#328: the Background of features/328.feature.
+const booking = (expression: string, name = "booking_dates") => ({
+  version: 2,
+  rootFolder: "src",
+  apiType: "Rest",
+  entities: [
+    { name: "Room", created_at: true, updated_at: true, fields: [{ name: "name", type: "text" }] },
+    {
+      name: "Booking",
+      created_at: true,
+      updated_at: true,
+      fields: [
+        { name: "start_date", type: "date" },
+        { name: "end_date", type: "date" },
+      ],
+      checks: [{ name, expression }],
+    },
+  ],
+  relationships: [{ from: "Booking", to: "Room", type: "ManyToOne" }],
+});
+
+const parseBooking = (expression: string, name?: string) =>
+  parseApsorcV2(booking(expression, name) as unknown as ApsorcType);
+
+describe("check expressions (@apso/schema-tools CHECK_UNKNOWN_COLUMN)", () => {
+
+  test("[328.1] parseApsorcV2 accepts a check expression whose columns all exist", () => {
+    expect(() => parseBooking("end_date IS NULL OR end_date >= start_date")).not.toThrow();
+  });
+
+  test("[328.4] parseApsorcV2 throws on a check expression with a missing column", () => {
+    let error: unknown;
+    try {
+      parseBooking("finish_date >= start_date");
+    } catch (error_) {
+      error = error_;
+    }
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "CHECK_UNKNOWN_COLUMN", entity: "Booking", field: "finish_date" });
+    expect((error as Error).message).toContain("apso schema lint");
+  });
+
+  test("[328.6] parseApsorcV2 accepts a quoted relationship key column in a check expression", () => {
+    expect(() => parseBooking('"roomId" IS NOT NULL AND end_date >= start_date', "booking_room")).not.toThrow();
   });
 });

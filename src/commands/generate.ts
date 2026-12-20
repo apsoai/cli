@@ -18,6 +18,7 @@ import { tenantClaimWarnings } from "../lib/guards";
 import {
   JOSE_DEP,
   PYJWT_DEP,
+  PYTHON_GRAPHQL_DEP,
   addMissingDeps,
   addMissingPythonDep,
   ensureCrudDeps,
@@ -428,9 +429,20 @@ export default class Generate extends BaseCommand {
       console.log(
         `[apso] Added ${PYJWT_DEP} to pyproject.toml (the generated auth module imports it). Reinstall the project's dependencies.`
       );
+    if (
+      language === "python" &&
+      lowerCaseApiType === "graphql" &&
+      addMissingPythonDep(process.cwd(), PYTHON_GRAPHQL_DEP)
+    )
+      console.log(
+        "[apso] Added strawberry-graphql to pyproject.toml (the generated GraphQL API imports it). Reinstall the project's dependencies."
+      );
     if (language === "go")
       console.log(
-        "[apso] The generated auth middleware imports github.com/golang-jwt/jwt/v5 and github.com/MicahParks/keyfunc/v3. Run go mod tidy before building."
+        "[apso] Before building, run:\n" +
+          "[apso]   go mod tidy\n" +
+          "[apso]   go run github.com/swaggo/swag/cmd/swag@latest init -g cmd/main.go -o docs (or: swag init -g cmd/main.go -o docs)\n" +
+          "[apso] The generated auth middleware imports github.com/golang-jwt/jwt/v5 and github.com/MicahParks/keyfunc/v3, and cmd/main.go imports app/docs."
       );
     if (language === "python") {
       const main = path.join(process.cwd(), "app", "main.py");

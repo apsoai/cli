@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, TypeVar
+from datetime import date, datetime, timezone
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, TypeVar, Union
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, Numeric, and_, asc, desc, func, not_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,7 +38,9 @@ class QueryParseError(Exception):
 class ParsedFilter:
     field: str
     operator: str
-    value: str
+    # A PostgREST in.() list is parsed into its values, so a quoted value that
+    # holds a comma stays one value. Every other filter carries one string.
+    value: Union[str, List[str]]
 
 
 @dataclass
@@ -100,12 +103,43 @@ class PaginatedResult:
 # Operator registry
 # ---------------------------------------------------------------------------
 
+def _parse_datetime(value: str, aware: bool) -> datetime:
+    """An ISO time for a DateTime column. A trailing Z means UTC.
+
+    A timezone-aware column (timestamptz) takes a value with no offset as UTC;
+    a column with no time zone gets naive UTC, since asyncpg refuses an aware
+    value for a `timestamp` column.
+    """
+    text = value.strip()
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if aware:
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
 def _coerce_value(col: Any, value: str) -> Any:
-    """Coerce a string query param value to match the column's SQL type."""
+    """Coerce a string query param value to match the column's SQL type.
+
+    A value that a Date or DateTime column cannot hold raises QueryParseError,
+    which the router answers with a 400 that names the column.
+    """
     try:
         col_type = col.property.columns[0].type
     except (AttributeError, IndexError):
         return value
+
+    if isinstance(col_type, (DateTime, Date)):
+        try:
+            if isinstance(col_type, DateTime):
+                return _parse_datetime(str(value), bool(getattr(col_type, "timezone", False)))
+            return date.fromisoformat(str(value).strip())
+        except ValueError:
+            name = getattr(col, "key", None) or "?"
+            raise QueryParseError(f"Invalid date '{value}' for '{name}'")
 
     if isinstance(col_type, Boolean):
         return value.lower() in ("true", "1", "yes")
@@ -127,41 +161,52 @@ def _coerce_list(col: Any, values: List[str]) -> List[Any]:
     return [_coerce_value(col, v) for v in values]
 
 
-def _apply_operator(model: Any, field_name: str, op: str, value: str) -> Any:
-    """Return a SQLAlchemy filter expression for the given operator."""
+def _apply_operator(model: Any, field_name: str, op: str, value: Union[str, List[str]]) -> Any:
+    """Return a SQLAlchemy filter expression for the given operator.
+
+    The value is coerced to the column's type only inside an operator that
+    compares it, so $isnull/$notnull (empty value) never parse a date. A list
+    value (PostgREST in.()) is used as it is and coerced item by item; a string
+    list value (nestjsx) is split on commas first.
+    """
     col = getattr(model, field_name, None)
     if col is None:
         return None
 
-    typed_value = _coerce_value(col, value)
     lower_col = func.lower(col)
 
+    def typed() -> Any:
+        return _coerce_value(col, value)
+
+    def items() -> List[str]:
+        return list(value) if isinstance(value, list) else _split_value(value)
+
     operators: Dict[str, Any] = {
-        "$eq": lambda: col == typed_value,
-        "$ne": lambda: col != typed_value,
-        "$gt": lambda: col > typed_value,
-        "$gte": lambda: col >= typed_value,
-        "$lt": lambda: col < typed_value,
-        "$lte": lambda: col <= typed_value,
+        "$eq": lambda: col == typed(),
+        "$ne": lambda: col != typed(),
+        "$gt": lambda: col > typed(),
+        "$gte": lambda: col >= typed(),
+        "$lt": lambda: col < typed(),
+        "$lte": lambda: col <= typed(),
         "$starts": lambda: col.like(f"{value}%"),
         "$ends": lambda: col.like(f"%{value}"),
         "$cont": lambda: col.like(f"%{value}%"),
         "$excl": lambda: ~col.like(f"%{value}%"),
         "$like": lambda: col.like(value),
         "$ilike": lambda: col.ilike(value),
-        "$in": lambda: col.in_(_coerce_list(col, _split_value(value))),
-        "$notin": lambda: ~col.in_(_coerce_list(col, _split_value(value))),
+        "$in": lambda: col.in_(_coerce_list(col, items())),
+        "$notin": lambda: ~col.in_(_coerce_list(col, items())),
         "$isnull": lambda: col.is_(None),
         "$notnull": lambda: col.isnot(None),
-        "$between": lambda: col.between(*_coerce_list(col, _split_value(value)[:2])),
+        "$between": lambda: col.between(*_coerce_list(col, items()[:2])),
         "$eqL": lambda: lower_col == value.lower(),
         "$neL": lambda: lower_col != value.lower(),
         "$startsL": lambda: lower_col.like(f"{value.lower()}%"),
         "$endsL": lambda: lower_col.like(f"%{value.lower()}"),
         "$contL": lambda: lower_col.like(f"%{value.lower()}%"),
         "$exclL": lambda: ~lower_col.like(f"%{value.lower()}%"),
-        "$inL": lambda: lower_col.in_([v.lower() for v in _split_value(value)]),
-        "$notinL": lambda: ~lower_col.in_([v.lower() for v in _split_value(value)]),
+        "$inL": lambda: lower_col.in_([v.lower() for v in items()]),
+        "$notinL": lambda: ~lower_col.in_([v.lower() for v in items()]),
     }
 
     fn = operators.get(op)
@@ -392,13 +437,19 @@ _PG_OP_MAP: Dict[str, str] = {
     "in": "$in",
 }
 
-# not.<op> -> the negated operator, where a direct negation exists.
+# not.<op> -> the negated operator, where a direct negation exists. Same map
+# as NOT_MAP in @apso/postgrest-request.
 _PG_NOT_MAP: Dict[str, str] = {
     "eq": "$ne",
     "neq": "$eq",
     "in": "$notin",
     "like": "$excl",
     "ilike": "$exclL",
+    # NOT (a > b) and a <= b agree on every row, NULLs included (both drop them).
+    "gt": "$lte",
+    "gte": "$lt",
+    "lt": "$gte",
+    "lte": "$gt",
 }
 
 # Operators recognized by PostgREST but deliberately deferred here.
@@ -409,12 +460,22 @@ _PG_DEFERRED_OPS = frozenset([
 
 
 def _split_top_level(s: str) -> List[str]:
-    """Split on commas that are NOT inside parentheses (nested embeds/groups)."""
+    """Split on commas that are NOT inside parentheses or double quotes.
+
+    A double-quoted value may hold commas and parentheses (PostgREST reserved
+    characters): or=(name.eq."Doe, Jane",age.gt.3).
+    """
     out: List[str] = []
     depth = 0
     cur = ""
+    quoted = False
     for ch in s:
-        if ch == "(":
+        if ch == '"':
+            quoted = not quoted
+            cur += ch
+        elif quoted:
+            cur += ch
+        elif ch == "(":
             depth += 1
             cur += ch
         elif ch == ")":
@@ -506,14 +567,14 @@ def _parse_pg_order(order_raw: Optional[str], opts: QueryOptions) -> None:
         opts.sorts.append(ParsedSort(field=field_name, direction=direction, nulls=nulls))
 
 
-def _parse_in_list(rest: str) -> str:
-    """Normalize `in.(1,2,3)` / `in.("a,b",c)` to a comma-joined value string
-    consumed by the shared $in operator (which re-splits on comma)."""
+def _parse_in_list(rest: str) -> List[str]:
+    """`in.(1,2,3)` / `in.("a,b",c)` -> the list of values. A double quote
+    toggles quoting and is dropped, so a quoted value keeps its commas."""
     inner = rest.strip()
     if inner.startswith("(") and inner.endswith(")"):
         inner = inner[1:-1]
     if inner == "":
-        return ""
+        return []
     out: List[str] = []
     cur = ""
     quoted = False
@@ -527,11 +588,16 @@ def _parse_in_list(rest: str) -> str:
             continue
         cur += ch
     out.append(cur.strip())
-    return ",".join(out)
+    return out
 
 
-def _parse_pg_condition(field_name: str, spec: str) -> ParsedFilter:
-    """Parse `op.value` (or `not.op.value`) for a column into a ParsedFilter."""
+def _parse_pg_condition(field_name: str, spec: str, in_group: bool = False) -> ParsedFilter:
+    """Parse `op.value` (or `not.op.value`) for a column into a ParsedFilter.
+
+    Inside an or=()/and=() group (`in_group`) a value wrapped in double quotes
+    has its quotes stripped and is taken literally, which is how PostgREST
+    passes reserved characters there.
+    """
     dot = spec.find(".")
     if dot == -1:
         raise QueryParseError(
@@ -549,11 +615,22 @@ def _parse_pg_condition(field_name: str, spec: str) -> ParsedFilter:
         op = rest[:dot2]
         rest = rest[dot2 + 1:]
 
+    # An operator with a modifier (fts(english), like(any), eq(all)) is refused
+    # whole, so like(any) can never run as like.
+    if "(" in op:
+        raise QueryParseError(
+            f"PostgREST operator '{op}' is not supported for '{field_name}'."
+        )
+
     if op in _PG_DEFERRED_OPS:
         raise QueryParseError(
             f"PostgREST operator '{op}' is not supported yet "
             f"(deferred: cs/cd/ov/fts and range operators)."
         )
+
+    # ponytail: no \" escape inside the quotes, as in the TypeScript parser.
+    if in_group and op != "in" and len(rest) >= 2 and rest.startswith('"') and rest.endswith('"'):
+        rest = rest[1:-1]
 
     # is.null / is.true / is.false (is.unknown => null)
     if op == "is":
@@ -562,6 +639,12 @@ def _parse_pg_condition(field_name: str, spec: str) -> ParsedFilter:
             return ParsedFilter(
                 field=field_name,
                 operator="$notnull" if negated else "$isnull",
+                value="",
+            )
+        if lit == "not_null":
+            return ParsedFilter(
+                field=field_name,
+                operator="$isnull" if negated else "$notnull",
                 value="",
             )
         if lit in ("true", "false"):
@@ -617,7 +700,7 @@ def _parse_pg_logical(raw: str, operator: str) -> QueryGroup:
                     f"Invalid condition in {label}= group: {part}"
                 )
             conditions.append(
-                _parse_pg_condition(part[:dot], part[dot + 1:])
+                _parse_pg_condition(part[:dot], part[dot + 1:], in_group=True)
             )
     return QueryGroup(operator=operator, conditions=conditions)
 
@@ -641,6 +724,11 @@ def parse_postgrest_params(params: Any) -> QueryOptions:
     for key in _iter_keys(params):
         if key in _POSTGREST_RESERVED:
             continue
+        if key in ("not.and", "not.or"):
+            raise QueryParseError(
+                f"Negated groups (not.and, not.or) are not supported: '{key}'. "
+                "Negate each condition instead, for example or=(a.not.eq.1,b.not.eq.2)."
+            )
         for v in _values_for_key(params, key):
             # Embedded filters (`rel.col=op.value`) are deferred: the Python
             # join path uses selectinload (separate SELECT) and cannot push a
@@ -680,6 +768,45 @@ def _values_for_key(params: Any, key: str) -> List[Any]:
         return list(params.getlist(key))
     val = _first_value(params, key)
     return [] if val is None else [val]
+
+
+# ---------------------------------------------------------------------------
+# PostgREST response headers (mirrors sendContentRange in @apso/crud)
+# ---------------------------------------------------------------------------
+
+def prefers_exact_count(prefer_headers: Sequence[str]) -> bool:
+    """True when any Prefer header holds the token count=exact.
+
+    Pass every Prefer header (request.headers.getlist("prefer")); each may
+    hold several comma-separated preferences. Tokens compare case-insensitively.
+    """
+    for header in prefer_headers or []:
+        for token in str(header).split(","):
+            if token.strip().lower() == "count=exact":
+                return True
+    return False
+
+
+def postgrest_list_headers(
+    offset: int, rows: int, total: Optional[int], counted: bool
+) -> Tuple[int, Dict[str, str]]:
+    """The status and headers of a PostgREST list response.
+
+    Content-Range is <from>-<to>/<total>: the span is `*` for an empty page and
+    the total is `*` when no count was asked for. With a count the answer is
+    206 when the page holds some but not all of the total, otherwise 200.
+    """
+    span = f"{offset}-{offset + rows - 1}" if rows > 0 else "*"
+    headers: Dict[str, str] = {
+        "Content-Range": f"{span}/{total if total is not None else '*'}",
+        "Range-Unit": "items",
+        # A browser on another origin can only read headers the server exposes.
+        "Access-Control-Expose-Headers": "Content-Range, Preference-Applied",
+    }
+    if counted:
+        headers["Preference-Applied"] = "count=exact"
+    status_code = 206 if total is not None and 0 < rows < total else 200
+    return status_code, headers
 
 
 # ---------------------------------------------------------------------------
@@ -892,6 +1019,20 @@ class QueryBuilder:
             result = await self.db.execute(query)
             items = self._rows(result, options)
             return self._apply_field_aliases(items, options)
+        finally:
+            self._postgrest_mode = False
+
+    async def count_many_list(self, options: QueryOptions) -> int:
+        """
+        PostgREST dialect: the number of rows a list request matches, for
+        `Prefer: count=exact`. It uses the rows' where clauses (the tenant
+        scope, the column filters and the groups) and ignores limit/offset.
+        An unknown column is a QueryParseError -> 400, as for the rows.
+        """
+        self._postgrest_mode = True
+        try:
+            result = await self.db.execute(self._count_query(options))
+            return result.scalar() or 0
         finally:
             self._postgrest_mode = False
 

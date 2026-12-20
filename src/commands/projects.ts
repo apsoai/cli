@@ -92,6 +92,11 @@ export default class Projects extends BaseCommand {
     const servicesResponse = await servicesApi.list(workspaceId);
     const services = servicesResponse.data;
 
+    if (flags.json) {
+      this.log(JSON.stringify(services, null, 2));
+      return;
+    }
+
     if (services.length === 0) {
       this.log(`No services found in workspace "${workspaceSlug}".`);
       return;
@@ -100,11 +105,6 @@ export default class Projects extends BaseCommand {
     // Get currently-linked service for highlighting
     const link = projectLink.read();
     const linkedServiceId = link?.serviceId;
-
-    if (flags.json) {
-      this.log(JSON.stringify(services, null, 2));
-      return;
-    }
 
     // Table output
     this.log(`Services in workspace "${workspaceSlug}":\n`);

@@ -1298,23 +1298,25 @@ async function agentCases(ctx: AccessContext, a: Tenant): Promise<void> {
     const url = base + entity.route;
     const n = entity.name;
     const row = a.rows[n];
-    if (entity.tools.list) t.expect(`[R30] ${n}: an agent token lists through an opted-in operation`, await call("GET", url, { headers: agent }), 200);
+    const readStatus = entity.permissions?.read?.length === 0 ? 403 : 200;
+    if (entity.tools.list) t.expect(`[R30] ${n}: an agent token lists through an opted-in operation`, await call("GET", url, { headers: agent }), readStatus);
     if (Object.keys(entity.tools).length === 0) {
       const res = await call("GET", url, { headers: agent });
       t.assert(`[R30] ${n}: an agent token is refused on a route that is not a tool`, refusedAsAgent(res), `${res.status} ${res.text.slice(0, 200)}`);
       const plain = await call("GET", url, { headers: asA });
-      t.assert(`[R31] ${n}: a token for the service's own audience is not refused as an agent`, plain.status !== 0 && plain.status < 500 && !refusedAsAgent(plain), `${plain.status} ${plain.text.slice(0, 200)}`);
+      t.assert(`[R31] ${n}: a token for the service's own audience is not refused as an agent`, plain.status === readStatus && !refusedAsAgent(plain), `${plain.status} ${plain.text.slice(0, 200)}`);
       t.expect(`[R31] ${n}: an API key caller is not an agent`, await call("GET", url, { headers: key }), 200);
     }
     if (!entity.tools.create) {
       const count = async () => {
-        const list = await call("GET", `${url}?limit=1000`, { headers: key });
-        return rowsOf(list.json).length;
+        const list = await call("GET", `${url}?limit=1000`, { headers: { ...key, prefer: "count=exact" } });
+        if (list.status !== 200) return;
+        return typeof list.json?.total === "number" ? list.json.total : rangeTotal(list);
       };
       const before = await count();
       const res = await call("POST", url, { headers: agent, body: { ...payloadFor(entity, 61), ...parentsOf(entity, a) } });
       const after = await count();
-      t.assert(`[R30] ${n}: an agent token cannot create through an operation the schema does not opt in, and no row is stored`, refusedAsAgent(res) && after === before, `${res.status} ${res.text.slice(0, 200)}; rows ${before} -> ${after}`);
+      t.assert(`[R30] ${n}: an agent token cannot create through an operation the schema does not opt in, and no row is stored`, refusedAsAgent(res) && before !== undefined && after !== undefined && after === before, `${res.status} ${res.text.slice(0, 200)}; rows ${before} -> ${after}`);
     }
     // PUT (replace) carries no tool mark even where update is a tool.
     if (entity.tools.update && row) {

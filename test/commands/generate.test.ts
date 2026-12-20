@@ -3,6 +3,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import Generate from "../../src/commands/generate";
+import SchemaValidate from "../../src/commands/schema/validate";
+import { ApsorcNamingError } from "../../src/lib/apsorc-parser";
 
 // apsoai/cli#157: entities removed from .apsorc must lose their autogen files.
 const entity = (name: string) => ({
@@ -105,3 +107,116 @@ describe("apso generate with tenant-scoped entities and no tenant claim", () => 
   }, 30_000);
 });
 
+
+describe("apso generate on entities that share a table", () => {
+  test("[295.3] apso generate stops before it writes any file when Member and member clash", async () => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
+    process.chdir(dir);
+    writeApsorc(dir, "typescript", "src", ["Member", "member"]);
+    const listing = listFiles(dir);
+    const bytes = fs.readFileSync(path.join(dir, ".apsorc"));
+    expect(listing).toEqual([".apsorc"]);
+
+    const error = await Generate.run(["--skip-format"]).then(
+      () => null,
+      (error_: unknown) => error_
+    );
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "ENTITY_TABLE_COLLISION" });
+    expect(listFiles(dir)).toEqual(listing);
+    expect(fs.readFileSync(path.join(dir, ".apsorc")).equals(bytes)).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("[295.4] Member and TeamMember validate and generate", async () => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const logged: string[] = [];
+    jest.spyOn(SchemaValidate.prototype, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
+    process.chdir(dir);
+    writeApsorc(dir, "typescript", "src", ["Member", "TeamMember"]);
+
+    await SchemaValidate.run(["--local"]);
+    expect(logged.join("\n")).toContain("Validation passed.");
+
+    await Generate.run(["--skip-format"]);
+    expect(fs.existsSync(path.join(dir, "src", "autogen", "Member", "Member.entity.ts"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, "src", "autogen", "TeamMember", "TeamMember.entity.ts"))).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }, 30_000);
+});
+
+// apsoai/cli#328: the Background of features/328.feature.
+const booking = (expression: string, name = "booking_dates") => ({
+  version: 2,
+  rootFolder: "src",
+  apiType: "Rest",
+  entities: [
+    { name: "Room", created_at: true, updated_at: true, fields: [{ name: "name", type: "text" }] },
+    {
+      name: "Booking",
+      created_at: true,
+      updated_at: true,
+      fields: [
+        { name: "start_date", type: "date" },
+        { name: "end_date", type: "date" },
+      ],
+      checks: [{ name, expression }],
+    },
+  ],
+  relationships: [{ from: "Booking", to: "Room", type: "ManyToOne" }],
+});
+
+describe("apso generate on a check expression with a missing column", () => {
+  test("[328.9] apso generate stops before it writes any file when a check expression names a missing column", async () => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
+    process.chdir(dir);
+    fs.writeFileSync(
+      path.join(dir, ".apsorc"),
+      JSON.stringify({ ...booking("finish_date >= start_date"), language: "typescript" })
+    );
+    const listing = listFiles(dir);
+    const bytes = fs.readFileSync(path.join(dir, ".apsorc"));
+    expect(listing).toEqual([".apsorc"]);
+
+    const error = await Generate.run(["--skip-format"]).then(
+      () => null,
+      (error_: unknown) => error_
+    );
+    expect(error).toBeInstanceOf(ApsorcNamingError);
+    expect(error).toMatchObject({ code: "CHECK_UNKNOWN_COLUMN" });
+    expect(listFiles(dir)).toEqual(listing);
+    expect(fs.readFileSync(path.join(dir, ".apsorc")).equals(bytes)).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("apso generate Go next-step instructions", () => {
+  test("[352.5] lists go mod tidy and swag init in apso generate output for Go", async () => {
+    const logged: string[] = [];
+    const logSpy = jest.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-go-"));
+    try {
+      process.chdir(dir);
+      writeApsorc(dir, "go", ".", ["Widget"]);
+
+      await Generate.run(["--skip-format"]);
+
+      const stdout = logged.join("\n");
+      expect(stdout).toContain("go mod tidy");
+      expect(stdout).toContain(
+        "go run github.com/swaggo/swag/cmd/swag@latest init -g cmd/main.go -o docs"
+      );
+      expect(stdout).toContain("swag init -g cmd/main.go -o docs");
+    } finally {
+      logSpy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

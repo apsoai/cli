@@ -85,11 +85,12 @@ const MCP_RESOURCE = process.env.MCP_RESOURCE_URL || '';
  * Whether an aud value names the MCP address. When MCP_RESOURCE_URL is set only
  * that value counts, so a service audience that also ends in /mcp stays a user's.
  * With it unset @apso/mcp builds the address from the request's host, so any URL
- * whose path is /mcp counts; the host is not compared because a caller controls it.
+ * whose path is /mcp counts, except the verified provider's ordinary audience.
  */
-function isMcpAudience(aud: unknown): boolean {
+function isMcpAudience(aud: unknown, ordinaryAudience?: string): boolean {
   if (typeof aud !== 'string') return false;
   if (MCP_RESOURCE) return aud === MCP_RESOURCE;
+  if (aud === ordinaryAudience) return false;
   try {
     return /^\/mcp\/?$/.test(new URL(aud).pathname);
   } catch {
@@ -98,7 +99,7 @@ function isMcpAudience(aud: unknown): boolean {
 }
 <% } else { %>
 const MCP_RESOURCE = '';
-const isMcpAudience = (_aud: unknown): boolean => false;
+const isMcpAudience = (_aud: unknown, _ordinaryAudience?: string): boolean => false;
 <% } %>
 
 /** One trusted issuer: its own keys, audience and claim names. */
@@ -241,7 +242,7 @@ export class AuthGuard implements CanActivate {
       provider: provider.provider,
       claims: payload,
       // An aud list that names the MCP address is an agent's token, whatever else it names.
-      mcp: (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).some((aud) => isMcpAudience(aud)),
+      mcp: (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).some((aud) => isMcpAudience(aud, provider.audience)),
     };
 
     request.auth = auth;

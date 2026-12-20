@@ -271,7 +271,7 @@ export const MUTATIONS = [
     rules: ["R11"],
     legs: ["jwt"],
     typescript: [[TS.permission, /if \(rule && !\(await this\.allowed\(request, rule\)\)\) \{/, "if (false) {"]],
-    python: [[PY.permission, /if rule and not await allowed\(rule\):/, "if False:"]],
+    python: [[PY.permission, /if not await \(allowed or _checker\(auth, db\)\)\(rule\):/, "if False:"]],
     go: [[GO.permission, /; ok && !allowed\(r\) \{/, "; ok && false {"]],
   },
   {

@@ -59,7 +59,8 @@ class <%= it.name %>(Base):
 <% it.associations.forEach((assoc) => { %>
 <% if (assoc.type === 'OneToMany') { %>
     <%= assoc.pluralizedRelationshipName %>: Mapped[List["<%= assoc.name %>"]] = relationship(
-        "<%= assoc.name %>",
+        "<%= assoc.name %>",<% if (assoc.remoteFk) { %>
+        foreign_keys="[<%= assoc.remoteFk %>]",<% } %>
         back_populates="<%= assoc.inverseSidePropertyName %>",
         # The foreign key's ON DELETE decides, not the ORM (it would null it).
         passive_deletes="all",

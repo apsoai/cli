@@ -12,7 +12,7 @@ import { describePreview } from "../../../src/commands/promote";
 
 const rows = [
   { id: 1, workspaceServiceId: 7, environment_type: "production", deployment_status: "active", build_status: "Ready", deployment_url: "https://p.example" },
-  { id: 2, workspaceServiceId: 7, environment_type: "staging", deployment_status: "deploying", build_status: "TriggeringCodeBuild", deployment_url: "https://s.example" },
+  { id: 2, workspaceServiceId: 7, environment_type: "staging", deployment_status: "deploying", build_status: "TriggeringCodeBuild", deployment_url: "https://s.example", serviceBranch: { branch_name: "stage-orders" } },
 ];
 
 beforeEach(() => {
@@ -45,6 +45,7 @@ test("env list maps the platform rows", async () => {
     ["production", "https://p.example"],
     ["staging", "https://s.example"],
   ]);
+  expect(envs.map((e) => e.branch)).toEqual([undefined, "stage-orders"]);
 });
 
 test("promote preview names commits, migrations and missing variables", () => {

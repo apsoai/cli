@@ -270,7 +270,7 @@ describe("TypeScript agent limit (apsoai/cli#285)", () => {
     const auth = (await fileOf(noPermissions, "guards/auth.guard.ts")) ?? "";
     // The auth guard marks a token whose aud names MCP_RESOURCE_URL.
     expect(auth).toContain("mcp?: boolean;");
-    expect(auth).toContain("mcp: (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).some((aud) => isMcpAudience(aud))");
+    expect(auth).toContain("mcp: (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).some((aud) => isMcpAudience(aud, provider.audience))");
     const run = loadGuard(await guardOf(noPermissions));
     expect(await run("GET", "/Projects", agent(), TOOL)).toBe(true);
   });
@@ -293,6 +293,30 @@ describe("TypeScript agent limit (apsoai/cli#285)", () => {
     expect(isMcpAudience("https://api.example.com/mcp")("https://api.example.com/mcp")).toBe(true);
     // Set: only that address counts, so a service audience ending in /mcp stays a user's token (R31).
     expect(isMcpAudience("https://tools.example.com/mcp")("https://api.example.com/mcp")).toBe(false);
+  });
+
+  test("[285.12] a configured ordinary MCP suffix audience stays ordinary", async () => {
+    const source = (await fileOf(noPermissions, "guards/auth.guard.ts")) ?? "";
+    const start = source.indexOf("function isMcpAudience");
+    const fn = source.slice(start, source.indexOf("\n}\n", start) + 2);
+    const js = ts.transpileModule(fn, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+    // eslint-disable-next-line no-new-func
+    const classify = new Function("MCP_RESOURCE", `${js}; return isMcpAudience;`)("");
+    expect(classify("https://identity.example.com/mcp", "https://identity.example.com/mcp")).toBe(false);
+    expect(classify("https://api.example.com/mcp", "https://identity.example.com/mcp")).toBe(true);
+    // eslint-disable-next-line no-new-func
+    const explicit = new Function("MCP_RESOURCE", `${js}; return isMcpAudience;`)("https://api.example.com/mcp");
+    expect(["ordinary", "https://api.example.com/mcp"].some((aud) => explicit(aud, "ordinary"))).toBe(true);
+  });
+
+  test("[285.13] a user dispatch cannot reach an unmarked operation", async () => {
+    const run = loadGuard(await guardOf(noPermissions));
+    expect(await run("GET", "/Notes", { ...user(), apso: { mcp: true } })).toBe(NOT_A_TOOL);
+  });
+
+  test("[285.14] a service dispatch retains access to an unmarked operation", async () => {
+    const run = loadGuard(await guardOf(noPermissions));
+    expect(await run("GET", "/Notes", { auth: { serviceId: "key_1" }, apso: { mcp: true } })).toBe(true);
   });
 
   test("[285.2] an agent token on an auth entity route gets the MCP-tool refusal from the key guard", async () => {
