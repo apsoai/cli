@@ -327,6 +327,44 @@ describe("Python GraphQL API (apsoai/cli#317)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }, 60_000);
 
+  test.each([
+    "strawberry-graphql[fastapi]==0.315.6",
+    "strawberry-graphql[fastapi]>=0.300,<1",
+    "strawberry_graphql[fastapi]",
+    "strawberry-graphql[fastapi] @ https://example.com/strawberry.whl",
+  ])("[359.8] generation refuses an unverified Strawberry requirement %s", async (requirement) => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = pythonProject({ ...PROJECTS, language: "python", apiType: "graphql", auth: JWT_AUTH });
+    try {
+      const file = path.join(dir, "pyproject.toml");
+      fs.writeFileSync(file, `[project]\nname = "test"\ndependencies = ["${requirement}"]\n`);
+      process.chdir(dir);
+      await expect(Generate.run(["--skip-format"])).rejects.toThrow(
+        "Set the Strawberry requirement to strawberry-graphql[fastapi]>=0.315.7,<1"
+      );
+      expect(fs.readFileSync(file, "utf8")).toContain(requirement);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test.each([
+    "strawberry-graphql[fastapi]==0.315.7",
+    "strawberry-graphql[fastapi]>=0.316.0,<1",
+  ])("[359.8] generation preserves a patched Strawberry requirement %s", async (requirement) => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = pythonProject({ ...PROJECTS, language: "python", apiType: "graphql", auth: JWT_AUTH });
+    try {
+      const file = path.join(dir, "pyproject.toml");
+      fs.writeFileSync(file, `[project]\nname = "test"\ndependencies = ["${requirement}"]\n`);
+      process.chdir(dir);
+      await Generate.run(["--skip-format"]);
+      expect(fs.readFileSync(file, "utf8")).toContain(requirement);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   describe("[317.12] REST generation output is unchanged", () => {
 
     test.each(["pygo-parity.apsorc", "pygo-keys.apsorc"])("%s", async (fixture) => {

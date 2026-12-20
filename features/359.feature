@@ -60,6 +60,7 @@ Feature: Limit generated Python GraphQL requests
     Then "app/autogen/README.md" names depth 10, aliases 50 and root fields 50
     And its defaults match the generated schema configuration
     And the generated dependency requires a patched Strawberry alias limiter
+    And generation refuses an existing Strawberry requirement without a verified patched lower bound
 
   @api @critical @negative @security
   Scenario: [359.9] Apply root limits through fragments and mutations
