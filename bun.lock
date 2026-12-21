@@ -21,6 +21,7 @@
         "inquirer": "^8.2.7",
         "ora": "^5.4.1",
         "pg": "^8.21.0",
+        "pg-connection-string": "^2.14.0",
         "pluralize": "^8.0.0",
         "posthog-node": "^5.21.2",
         "rc": "^1.2.8",
