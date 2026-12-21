@@ -1,6 +1,12 @@
 import BaseCommand from "../lib/base-command";
 import { credentials, projectLink } from "../lib/config";
-import { servicesApi, buildApi, githubApi, envApi } from "../lib/api/services";
+import {
+  servicesApi,
+  buildApi,
+  githubApi,
+  envApi,
+  NOT_DEPLOYED_MESSAGE,
+} from "../lib/api/services";
 import { asEnv, envFlag } from "../lib/environments";
 
 export default class Status extends BaseCommand {
@@ -71,7 +77,9 @@ export default class Status extends BaseCommand {
       link.serviceSlug
     );
 
-    if (latestBuild) {
+    if (!latestBuild || latestBuild.status === "undeployed") {
+      this.log(`\n${NOT_DEPLOYED_MESSAGE}`);
+    } else {
       this.log("");
       this.log("Latest build:");
       this.log(`  ID: ${latestBuild.id}`);
@@ -85,8 +93,6 @@ export default class Status extends BaseCommand {
       if (latestBuild.error) {
         this.log(`  Error: ${latestBuild.error}`);
       }
-    } else {
-      this.log("\nNo builds found. Run 'apso deploy' to trigger one.");
     }
   }
 }

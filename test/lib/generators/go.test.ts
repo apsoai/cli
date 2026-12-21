@@ -5,10 +5,11 @@ import * as path from "path";
 import { execFileSync } from "child_process";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { GeneratorConfig, Entity, Relationship } from "../../../src/lib/types";
-import { generateAll } from "../../helpers/generate-all";
+import { generateAll, generateAllFrom } from "../../helpers/generate-all";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
 import { snakeCase } from "../../../src/lib/utils/casing";
+import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
 import { ticketApsorc } from "../../helpers/ticket-apsorc";
 
 const parityFixture = path.join(
@@ -1453,6 +1454,12 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
     expect(tool("create_entry").schema.properties.body.properties.ledgerId).toEqual({ type: "string", pattern: "^[0-9]+$" });
     expect(tool("create_profile").schema.properties.body.required).toEqual(["label", "id"]);
   });
+});
+
+// apsoai/cli#308
+test("[308.9] the Go generator writes the back reference's foreign key when the pointer is declared first", async () => {
+  const files = await generateAllFrom("go", workspaceApsorc(pointerFirst));
+  expect(files.get("models/user.go")).toContain("gorm:\"column:workspaceId;type:integer");
 });
 
 // apsoai/cli#296

@@ -354,11 +354,14 @@ async function buildStatusFromService(serviceId: string): Promise<BuildStatus> {
   return toBuildStatus(String(raw.id), raw.build_status, raw.updated_at ?? raw.created_at);
 }
 
-/** Maps a platform build_status (service record or environment row) to the CLI's four states. */
+export const NOT_DEPLOYED_MESSAGE =
+  "Service is not deployed yet. Run 'apso deploy' to deploy it.";
+
+/** Maps a platform build_status (service record or environment row) to the CLI's five states. */
 export function toBuildStatus(serviceId: string, buildStatus: unknown, updatedAt?: string): BuildStatus {
   const b = String(buildStatus ?? "").toLowerCase();
   const status: BuildStatus["status"] =
-    b === "ready" ? "success" : b === "failed" || b === "error" ? "failed" : b === "new" || b === "" ? "pending" : "building";
+    b === "ready" ? "success" : b === "failed" || b === "error" ? "failed" : b === "new" || b === "" ? "undeployed" : "building";
   return {
     id: serviceId,
     serviceId,

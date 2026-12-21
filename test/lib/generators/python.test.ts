@@ -2,10 +2,13 @@ import { expect, describe, test, beforeAll } from "@jest/globals";
 import { BIGINT_PATTERN, PythonGenerator } from "../../../src/lib/generators/python";
 import * as path from "path";
 import { GeneratorConfig, Entity, Relationship } from "../../../src/lib/types";
-import { generateAll } from "../../helpers/generate-all";
+import { generateAll, generateAllFrom } from "../../helpers/generate-all";
 import * as fs from "fs";
+import * as os from "os";
+import { spawnSync } from "child_process";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
+import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
 
 // Helper to create generator config
 function createConfig(entities: Entity[], relationshipMap: { [key: string]: Relationship[] } = {}): GeneratorConfig {
@@ -966,6 +969,48 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
     expect(router.content).toContain('mcp_tool("update_rate_limit", "Update fields of one RateLimit by its key (bucket, window_start).")');
     expect(router.content).toContain('mcp_tool("delete_rate_limit", "Delete one RateLimit by its key (bucket, window_start). This cannot be undone.")');
   });
+});
+
+// apsoai/cli#308
+test("[308.9] the Python generator writes the back reference's foreign key when the pointer is declared first", async () => {
+  const files = await generateAllFrom("python", workspaceApsorc(pointerFirst));
+  expect(files.get("models/user.py")).toContain("workspaceId: Mapped[int]");
+});
+
+// apsoai/cli#308: user.workspaceId and workspace.ownerId both join the two
+// tables, so SQLAlchemy needs the collection's foreign key named.
+test("[308.15] the Python models name the foreign key of each collection", async () => {
+  const files = await generateAllFrom("python", workspaceApsorc(pointerFirst));
+  expect(files.get("models/workspace.py")).toContain(
+    [
+      '    users: Mapped[List["User"]] = relationship(',
+      '        "User",',
+      '        foreign_keys="[User.workspaceId]",',
+    ].join("\n")
+  );
+  // The mapper check runs only where python3 can import sqlalchemy.
+  if (spawnSync("python3", ["-c", "import sqlalchemy"]).status !== 0) return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-py-308-"));
+  try {
+    const models = path.join(dir, "app", "models");
+    fs.mkdirSync(models, { recursive: true });
+    fs.writeFileSync(path.join(dir, "app", "__init__.py"), "");
+    fs.writeFileSync(
+      path.join(dir, "app", "database.py"),
+      "from sqlalchemy.orm import DeclarativeBase\n\n\nclass Base(DeclarativeBase):\n    pass\n"
+    );
+    for (const [p, content] of files)
+      if (p.startsWith("models/")) fs.writeFileSync(path.join(dir, "app", p), content);
+    const res = spawnSync(
+      "python3",
+      ["-c", "import app.models\nfrom sqlalchemy.orm import configure_mappers\nconfigure_mappers()"],
+      { cwd: dir, encoding: "utf8" }
+    );
+    expect(res.stderr).toBe("");
+    expect(res.status).toBe(0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // apsoai/cli#296

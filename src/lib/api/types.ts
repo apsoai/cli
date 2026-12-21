@@ -152,7 +152,7 @@ export interface GitHubConnection {
 export interface BuildStatus {
   id: string;
   serviceId: string;
-  status: "pending" | "building" | "success" | "failed";
+  status: "undeployed" | "pending" | "building" | "success" | "failed";
   startedAt: string;
   completedAt?: string;
   logs?: string;
