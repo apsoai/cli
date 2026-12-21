@@ -485,8 +485,8 @@ export class ScopeGuard implements CanActivate {
   private checkListScopes(request: any, entityType: string, scopeConfig: ScopeConfig, method: string, path: string): void {
     const lists = scopeConfig.scopes
       .filter((scope) => scope.direct)
-      .map((scope) => ({ field: scope.field, generated: scope.generated, allowed: scopeValue(request, scope.contextKey, scope.kind) }))
-      .filter((entry): entry is { field: string; generated?: boolean; allowed: string[] } => Array.isArray(entry.allowed));
+      .map((scope) => ({ field: scope.field, generated: Boolean(scope.generated), allowed: scopeValue(request, scope.contextKey, scope.kind) }))
+      .filter((entry): entry is { field: string; generated: boolean; allowed: string[] } => Array.isArray(entry.allowed));
     if (lists.length === 0) {
       return;
     }
