@@ -975,6 +975,25 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
     expect(check({ id: "s2" })).toThrow(exported.Forbidden);
   });
 
+  test("a uuid primary key with primaryKeyDefault null is chosen by the client, so a list-scoped write is checked, not refused", async () => {
+    const exported = await compiledGuard([{ name: "Site", primaryKeyType: "uuid", primaryKeyDefault: null, scopeBy: ["id"], fields: [{ name: "name", type: "text" }] }]);
+    const scope = exported.ENTITY_SCOPES.sites;
+    expect(scope.scopes.find((s: any) => s.field === "id").generated).toBeFalsy();
+    const g = Object.create(exported.ScopeGuard.prototype);
+    g.dataSource = { getMetadata: () => ({ relations: [], findColumnWithPropertyName: () => ({ isGenerated: false }) }) };
+    const allowed = "11111111-1111-4111-8111-111111111111";
+    for (const method of ["POST", "PUT", "PATCH"]) {
+      const check = (id: string) => () => g.checkListScopes({ method, body: { id }, id: [allowed] }, "sites", scope, method, "/sites");
+      expect(check(allowed)).not.toThrow();
+      expect(check("22222222-2222-4222-8222-222222222222")).toThrow(exported.Forbidden);
+    }
+    // A uuid key the database generates stays refused.
+    for (const primaryKeyDefault of [undefined, "uuid_generate_v4()"]) {
+      const generated = await compiledGuard([{ name: "Site", primaryKeyType: "uuid", primaryKeyDefault, scopeBy: ["id"], fields: [{ name: "name", type: "text" }] }]);
+      expect(generated.ENTITY_SCOPES.sites.scopes.find((s: any) => s.field === "id").generated).toBe(true);
+    }
+  });
+
   test("a relation object that sets the list-scoped join column is checked as that column", async () => {
     const world = await scenarioWorld();
     const facilityRelation = {

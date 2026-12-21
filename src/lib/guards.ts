@@ -13,6 +13,7 @@ import {
 } from "./types";
 import pluralize from "pluralize";
 import { snakeCase } from "./utils/casing";
+import { isUuidGenerator } from "./utils/field";
 import {
   getRelationshipIdField,
   getRelationshipName,
@@ -73,9 +74,16 @@ export function scopeColumnOf(
   }
   if (field === "id" && entity && !entity.fields?.some((f) => f.primary)) {
     const type = entity.primaryKeyType ?? "serial";
+    // Match the entity template: a uuid id is generated only when it is a
+    // PrimaryGeneratedColumn (no default) or carries @Generated('uuid'). With
+    // primaryKeyDefault null, or a default that is not a uuid generator, the
+    // client chooses the id and TypeORM stores the checked value.
+    const uuidGenerated =
+      entity.primaryKeyDefault !== null &&
+      (!entity.primaryKeyDefault || isUuidGenerator(entity.primaryKeyDefault));
     return {
       kind: type === "serial" || type === "bigserial" ? "integer" : "text",
-      generated: type !== "text",
+      generated: type === "uuid" ? uuidGenerated : type !== "text",
     };
   }
   const relation = (relationshipMap?.[entityName] ?? []).find(
