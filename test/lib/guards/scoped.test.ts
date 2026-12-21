@@ -1,4 +1,4 @@
-import { expect, describe, test } from "@jest/globals";
+import { afterAll, beforeAll, expect, describe, test } from "@jest/globals";
 import * as fs from "fs";
 import * as path from "path";
 import * as ts from "typescript";
@@ -106,6 +106,7 @@ describe("@Scoped in the generated TypeScript guards", () => {
  * test can run the guard's check against a request.
  */
 class Forbidden extends Error {}
+class ServerError extends Error {}
 const noop = () => null;
 const decorator = () => noop;
 const loadGuard = (source: string) => {
@@ -117,10 +118,11 @@ const loadGuard = (source: string) => {
       BadRequestException: class extends Error {},
       ConflictException: class extends Error {},
       ForbiddenException: Forbidden,
-      InternalServerErrorException: class extends Error {},
+      InternalServerErrorException: ServerError,
       Injectable: decorator,
       SetMetadata: decorator,
-      createParamDecorator: () => decorator,
+      // The factory stays reachable, so a test can run the param decorator.
+      createParamDecorator: (factory: unknown) => Object.assign(() => noop, { factory }),
     },
     "@nestjs/core": { Reflector: class {} },
     "@nestjs/typeorm": { InjectRepository: decorator },
@@ -377,5 +379,206 @@ describe("@Scoped revision 2", () => {
       await expect(runGuard(guard, { route: "tasks", key: { id: "id" } }, req, { task, dataSource })).resolves.toBe(true);
       expect(String(req.body.projectId)).toBe("1");
     });
+  });
+});
+
+
+// A member of the given tenant, and a request to a reports/* route.
+const member = (org: string, roles: string[] = ["member"]) => ({ organizationId: org, roles });
+type Call = { params?: Record<string, unknown>; body?: any; path?: string };
+const request = (method: string, auth: any, { params = {}, body, path = "/reports/projects" }: Call = {}) =>
+  ({ method, params, body, auth, route: { path } });
+
+/**
+ * The guard on the auth smoke schema, on PGlite: each handler below does what
+ * the matching reports/* controller in scripts/auth-smoke.mjs does, with the
+ * where clause the guard leaves for @ScopeWhere(). The same scenarios also run
+ * end to end in the auth-smoke (typescript) CI job.
+ */
+describe("@Scoped on the auth smoke schema", () => {
+  const smoke: Entity[] = [
+    { name: "Organization", fields: [{ name: "name", type: "text" }] },
+    { name: "Project", scopeBy: "organizationId", fields: [{ name: "title", type: "text" }] },
+    { name: "Task", scopeBy: "project.organizationId", fields: [{ name: "title", type: "text" }] },
+    { name: "Ticket", scopeBy: "organizationId", scopeOptions: { bypassRoles: ["support"] }, fields: [{ name: "title", type: "text" }] },
+  ];
+  const smokeMap: RelationshipMap = {
+    Organization: [{ name: "Project", type: "OneToMany" }, { name: "Ticket", type: "OneToMany" }],
+    Project: [{ name: "Organization", type: "ManyToOne" }, { name: "Task", type: "OneToMany" }, { name: "Ticket", type: "OneToMany" }],
+    Task: [{ name: "Project", type: "ManyToOne" }],
+    Ticket: [{ name: "Organization", type: "ManyToOne" }, { name: "Project", type: "ManyToOne" }],
+  };
+  const id = { type: Number, primary: true, generated: true } as const;
+  const schemas = [
+    new EntitySchema<any>({ name: "Organization", columns: { id, name: { type: String } } }),
+    new EntitySchema<any>({
+      name: "Project",
+      columns: { id, title: { type: String }, organizationId: { type: Number } },
+      relations: { organization: { type: "many-to-one", target: "Organization", joinColumn: { name: "organizationId" } } },
+    }),
+    new EntitySchema<any>({
+      name: "Task",
+      columns: { id, title: { type: String }, projectId: { type: Number } },
+      relations: { project: { type: "many-to-one", target: "Project", joinColumn: { name: "projectId" } } },
+    }),
+    new EntitySchema<any>({
+      name: "Ticket",
+      columns: { id, title: { type: String }, organizationId: { type: Number }, projectId: { type: Number, nullable: true } },
+      relations: {
+        organization: { type: "many-to-one", target: "Organization", joinColumn: { name: "organizationId" } },
+        project: { type: "many-to-one", target: "Project", joinColumn: { name: "projectId" } },
+      },
+    }),
+  ];
+  const PROJECT = { route: "projects", key: { id: "id" } };
+  const TICKET = { route: "tickets", key: { id: "id" } };
+  let db: DataSource;
+  let guard: any;
+  // Organization 1 owns P1 (id 1) and K1; organization 2 owns P2 (id 2), K2 and T2; organization 3 owns nothing.
+  const P1 = 1;
+  const P2 = 2;
+  const repo = (name: string) => db.getRepository(name);
+  // The generated constructor takes one repository per scoped entity, in schema order, then the DataSource.
+  const run = (scoped: unknown, req: any) => {
+    const reflector = { getAllAndOverride: (key: string) => (key === guard.SCOPED_ENTITY ? scoped : null) };
+    const instance = new guard.ScopeGuard(reflector, repo("Project"), repo("Task"), repo("Ticket"), db);
+    const context = { getHandler: noop, getClass: noop, switchToHttp: () => ({ getRequest: () => req }) };
+    return instance.canActivate(context);
+  };
+
+  beforeAll(async () => {
+    const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities: smoke, relationshipMap: smokeMap, apiType: "rest", language: "typescript" };
+    const files = await new TypeScriptGenerator(config).generateGuards(smoke, jwt, smokeMap);
+    const source = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+    expect(source).toMatch(/projectRepository[\S\s]*taskRepository[\S\s]*ticketRepository[\S\s]*private dataSource/);
+    guard = loadGuard(source);
+    db = new DataSource({ type: "postgres", driver: new PGliteDriver().driver, entities: schemas, synchronize: true });
+    await db.initialize();
+    await repo("Organization").insert([{ name: "Custom 1" }, { name: "Custom 2" }, { name: "Custom 3" }]);
+    await repo("Project").insert([{ title: "Custom P1", organizationId: 1 }, { title: "Custom P2 secret", organizationId: 2 }]);
+    await repo("Task").insert([{ title: "K1", projectId: P1 }, { title: "K2", projectId: P2 }]);
+    await repo("Ticket").insert([{ title: "T2", organizationId: 2 }]);
+  });
+  afterAll(async () => {
+    await db?.destroy();
+  });
+
+  test("[312.1] a decorated custom route returns a row in the caller's tenant", async () => {
+    const req: any = request("GET", member("1"), { params: { id: String(P1) } });
+    await expect(run(PROJECT, req)).resolves.toBe(true);
+    const row: any = await repo("Project").findOne({ where: { ...req.apsoScopeWhere, id: P1 } });
+    expect(row?.id).toBe(P1);
+  });
+
+  test("[312.3] a decorated custom route answers 403 for a caller with no tenant", async () => {
+    const noTenant = { roles: ["member"] };
+    await expect(run(PROJECT, request("GET", noTenant))).rejects.toThrow("No tenant in the auth context");
+    await expect(run(PROJECT, request("GET", noTenant))).rejects.toBeInstanceOf(Forbidden);
+    await expect(run(PROJECT, request("GET", noTenant, { params: { id: String(P1) } }))).rejects.toBeInstanceOf(Forbidden);
+  });
+
+  test("[312.4] a decorated custom list route returns only the caller's tenant rows", async () => {
+    const req: any = request("GET", member("1"));
+    await expect(run(PROJECT, req)).resolves.toBe(true);
+    const rows = await repo("Project").find({ where: req.apsoScopeWhere });
+    const ids = rows.map((r: any) => r.id);
+    expect(ids).toContain(P1);
+    expect(ids).not.toContain(P2);
+  });
+
+  test("[312.5] a decorated custom write route stores the caller's tenant over the one in the body", async () => {
+    const req: any = request("POST", member("1"), { body: { title: "Custom", organizationId: 2 } });
+    await expect(run(PROJECT, req)).resolves.toBe(true);
+    const result = await repo("Project").insert(req.body);
+    const stored: any = await repo("Project").findOneBy({ id: result.identifiers[0].id });
+    expect(String(stored.organizationId)).toBe("1");
+    await repo("Project").delete(stored.id);
+  });
+
+  test("[312.6] a decorated custom write route refuses a foreign key to another tenant's row", async () => {
+    const req = request("POST", member("1"), { body: { title: "Leak", projectId: P2 }, path: "/reports/tickets" });
+    await expect(run(TICKET, req)).rejects.toBeInstanceOf(Forbidden);
+    expect(await repo("Ticket").countBy({ title: "Leak" })).toBe(0);
+  });
+
+  test("[312.7] a bypass role reaches another tenant's row through a decorated custom route", async () => {
+    const t2: any = await repo("Ticket").findOneByOrFail({ title: "T2" });
+    const req: any = request("GET", member("1", ["support"]), { params: { id: String(t2.id) }, path: "/reports/tickets/:id" });
+    await expect(run(TICKET, req)).resolves.toBe(true);
+    const row: any = await repo("Ticket").findOne({ where: { ...req.apsoScopeWhere, id: t2.id } });
+    expect(row?.id).toBe(t2.id);
+    const denied = request("GET", member("1"), { params: { id: String(t2.id) }, path: "/reports/tickets/:id" });
+    await expect(run(TICKET, denied)).rejects.toBeInstanceOf(Forbidden);
+  });
+
+  test("[312.8] a service caller passes a decorated custom route without a tenant", async () => {
+    const req: any = request("GET", { serviceId: "svc" }, { params: { id: String(P2) } });
+    await expect(run(PROJECT, req)).resolves.toBe(true);
+    const row: any = await repo("Project").findOne({ where: { ...req.apsoScopeWhere, id: P2 } });
+    expect(row?.id).toBe(P2);
+  });
+
+  test("[312.9] a decorator naming an entity that is not in ENTITY_SCOPES stops the service at start-up", () => {
+    const scopedFor: (entity: string) => unknown = guard.Scoped;
+    for (const entity of ["Invoice", "Projct"]) {
+      expect(() => scopedFor(entity)).toThrow(`@Scoped('${entity}'): ${entity} is not a tenant-scoped entity`);
+    }
+  });
+
+  test("[312.10] a custom route without the decorator behaves as it does today", async () => {
+    const raw = request("GET", member("1"), { params: { id: String(P2) }, path: "/reports/raw-projects/:id" });
+    await expect(run(undefined, raw)).resolves.toBe(true);
+    const generated = request("GET", member("1"), { params: { id: String(P2) }, path: "/Projects/:id" });
+    await expect(run(undefined, generated)).rejects.toBeInstanceOf(Forbidden);
+  });
+
+  test("[312.13] a decorated route whose parameters do not name the entity key is refused", async () => {
+    const req = request("GET", member("1"), { params: { projectId: String(P2) }, path: "/reports/projects/by-key/:projectId" });
+    await expect(run(PROJECT, req)).rejects.toThrow("The route does not name the key of Project");
+    await expect(run(PROJECT, req)).rejects.toBeInstanceOf(Forbidden);
+  });
+
+  test("[312.15] a decorated custom update or delete is held to the caller's tenant", async () => {
+    await expect(run(PROJECT, request("PATCH", member("1"), { params: { id: String(P2) }, body: { title: "Taken" } }))).rejects.toBeInstanceOf(Forbidden);
+    await expect(run(PROJECT, request("DELETE", member("1"), { params: { id: String(P2) } }))).rejects.toBeInstanceOf(Forbidden);
+    const p2: any = await repo("Project").findOneBy({ id: P2 });
+    expect(p2?.title).toBe("Custom P2 secret");
+
+    const req: any = request("PATCH", member("1"), { params: { id: String(P1) }, body: { title: "Renamed", organizationId: 2 } });
+    await expect(run(PROJECT, req)).resolves.toBe(true);
+    await repo("Project").update({ ...req.apsoScopeWhere, id: P1 }, req.body);
+    const p1: any = await repo("Project").findOneBy({ id: P1 });
+    expect(p1.title).toBe("Renamed");
+    expect(String(p1.organizationId)).toBe("1");
+    await repo("Project").update({ id: P1 }, { title: "Custom P1" });
+  });
+
+  test("[312.16] a decorated POST action on one row checks that row", async () => {
+    const other = request("POST", member("1"), { params: { id: String(P2) }, body: {}, path: "/reports/projects/:id/archive" });
+    await expect(run(PROJECT, other)).rejects.toBeInstanceOf(Forbidden);
+    const own = request("POST", member("1"), { params: { id: String(P1) }, body: {}, path: "/reports/projects/:id/archive" });
+    await expect(run(PROJECT, own)).resolves.toBe(true);
+  });
+
+  test("[312.17] a service caller and a bypass role list every tenant through a decorated list route", async () => {
+    const service: any = request("GET", { serviceId: "svc" });
+    await expect(run(PROJECT, service)).resolves.toBe(true);
+    const rows = await repo("Project").find({ where: service.apsoScopeWhere });
+    const ids = rows.map((r: any) => r.id);
+    expect(ids).toEqual(expect.arrayContaining([P1, P2]));
+
+    const support: any = request("GET", member("1", ["support"]), { path: "/reports/tickets" });
+    await expect(run(TICKET, support)).resolves.toBe(true);
+    const found = await repo("Ticket").find({ where: support.apsoScopeWhere });
+    const tickets = found.map((r: any) => r.title);
+    expect(tickets).toContain("T2");
+  });
+
+  test("[312.19] @ScopeWhere on a route without @Scoped fails closed", async () => {
+    const req: any = request("GET", member("1"), { path: "/reports/raw-projects" });
+    await expect(run(undefined, req)).resolves.toBe(true);
+    const context = { switchToHttp: () => ({ getRequest: () => req }) };
+    expect(() => guard.ScopeWhere.factory(undefined, context)).toThrow(ServerError);
+    expect(() => guard.ScopeWhere.factory(undefined, context)).toThrow("@ScopeWhere() is used on a route without @Scoped()");
   });
 });
