@@ -87,12 +87,16 @@ beforeAll(async () => {
       .split(":")
       .pop();
     adminDatabase = `postgres://postgres@127.0.0.1:${port}/postgres?sslmode=disable`;
-    for (let attempt = 0; attempt < 60; attempt++) {
+    // The entrypoint starts a temporary Unix-socket server before the final TCP
+    // server. Check the mapped connection used below, after initialization ends.
+    const deadline = Date.now() + 60_000;
+    for (;;) {
       try {
-        run("docker", ["exec", container, "pg_isready", "-U", "postgres"]);
+        // eslint-disable-next-line no-await-in-loop
+        await sql(adminDatabase, "SELECT 1");
         break;
-      } catch {
-        // Poll until this test database accepts connections.
+      } catch (error) {
+        if (Date.now() >= deadline) throw error;
         // eslint-disable-next-line no-await-in-loop
         await new Promise((resolve) => {
           setTimeout(resolve, 250);
