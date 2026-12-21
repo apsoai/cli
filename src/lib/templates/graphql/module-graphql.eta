@@ -4,7 +4,7 @@ import { Module } from '@nestjs/common';
 import { NestjsQueryGraphQLModule } from '@ptc-org/nestjs-query-graphql';
 import { NestjsQueryTypeOrmModule } from '@ptc-org/nestjs-query-typeorm';
 import { <%= it.entityName %> } from './<%= it.entityName %>.entity';
-import { <%= it.entityName %>DTO, Create<%= it.entityName %>Input, Update<%= it.entityName %>Input } from './dtos/<%= it.entityName %>.dto';
+import { <%= [it.entityName + 'DTO', ...(it.hasCreate ? ['Create' + it.entityName + 'Input'] : []), ...(it.hasUpdate ? ['Update' + it.entityName + 'Input'] : [])].join(', ') %> } from './dtos/<%= it.entityName %>.dto';
 
 /**
  * The GraphQL query and mutations for <%= it.entityName %>: <%= it.names.baseNameLower %>,
@@ -12,6 +12,11 @@ import { <%= it.entityName %>DTO, Create<%= it.entityName %>Input, Update<%= it.
  * deleteOne<%= it.names.baseName %>. The global guards check each one as REST checks the
  * route for it. The many-row mutations are off: the tenant check reads one row
  * at a time.
+<% if (!it.hasCreate || !it.hasUpdate) { %>
+ *
+ * <%= it.entityName %> has no column a caller can <%= it.hasCreate ? 'change' : 'set' %>, and GraphQL refuses an
+ * input with no fields, so <%= [!it.hasCreate && 'createOne' + it.names.baseName, !it.hasUpdate && 'updateOne' + it.names.baseName].filter(Boolean).join(' and ') %> <%= !it.hasCreate && !it.hasUpdate ? 'are' : 'is' %> off.
+<% } %>
  */
 @Module({
   imports: [
@@ -21,10 +26,14 @@ import { <%= it.entityName %>DTO, Create<%= it.entityName %>Input, Update<%= it.
         {
           DTOClass: <%= it.entityName %>DTO,
           EntityClass: <%= it.entityName %>,
+<% if (it.hasCreate) { %>
           CreateDTOClass: Create<%= it.entityName %>Input,
+<% } %>
+<% if (it.hasUpdate) { %>
           UpdateDTOClass: Update<%= it.entityName %>Input,
-          create: { many: { disabled: true } },
-          update: { many: { disabled: true } },
+<% } %>
+          create: <%~ it.hasCreate ? '{ many: { disabled: true } }' : '{ disabled: true }' %>,
+          update: <%~ it.hasUpdate ? '{ many: { disabled: true } }' : '{ disabled: true }' %>,
           delete: { many: { disabled: true } },
         },
       ],

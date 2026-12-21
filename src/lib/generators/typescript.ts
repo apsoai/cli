@@ -498,36 +498,13 @@ export class TypeScriptGenerator extends BaseGenerator {
 
   async generateDto(options: DtoGenerationOptions): Promise<GeneratedFile[]> {
     const { entity, relationships, allEntities, apiType, auth } = options;
-    const { name: entityName, fields = [] } = entity;
+    const { name: entityName } = entity;
 
-    const columns = getFieldForTemplate(fields, entityName);
     const relationshipsTemplate = getRelationshipForTemplate(
       entityName,
       relationships
     );
-
-    // Add foreign key columns for ManyToOne relationships
-    relationshipsTemplate.forEach((rel) => {
-      if (rel.type === "ManyToOne") {
-        const fkName = camelCase(rel.referenceName || rel.name) + "Id";
-        const referencedEntity = allEntities?.find((e) => e.name === rel.name);
-        const fkDataType = keyColumn(referencedEntity, {
-          entities: allEntities ?? [],
-          relationshipMap: this.config.relationshipMap ?? {},
-        }).ts;
-        const fkType = fkDataType === "string" ? "text" : "integer";
-
-        if (!columns.some((col) => col.name === fkName)) {
-          columns.push({
-            name: fkName,
-            dataType: fkDataType,
-            type: fkType,
-            ...(rel.primary && { primary: true }),
-            nullable: rel.nullable,
-          });
-        }
-      }
-    });
+    const columns = this.dtoColumns(entity, relationships, allEntities);
 
     const primaryKeyColumns = columns.filter(
       (column: any) => column.primary === true
@@ -612,6 +589,16 @@ export class TypeScriptGenerator extends BaseGenerator {
       entityName,
       includeController,
       names: graphqlNames(entityName),
+      // Which inputs the GraphQL DTO defines (none for a mutation with nothing to write).
+      ...(apiType === "graphql" &&
+        (({ hasCreate, hasUpdate }) => ({ hasCreate, hasUpdate }))(
+          this.graphqlDtoData(
+            entity,
+            this.dtoColumns(entity, options.relationships, options.allEntities),
+            options.allEntities ?? [],
+            []
+          ) as { hasCreate: boolean; hasUpdate: boolean }
+        )),
     };
 
     const templatePath =
@@ -906,6 +893,44 @@ export class TypeScriptGenerator extends BaseGenerator {
     ];
   }
 
+  /**
+   * The DTO columns of an entity: its fields, and the foreign key column of
+   * each ManyToOne it does not declare as a field.
+   */
+  private dtoColumns(
+    entity: Entity,
+    relationships: DtoGenerationOptions["relationships"],
+    allEntities?: Entity[]
+  ): any[] {
+    const columns = getFieldForTemplate(entity.fields ?? [], entity.name);
+    const relationshipsTemplate = getRelationshipForTemplate(
+      entity.name,
+      relationships
+    );
+    relationshipsTemplate.forEach((rel) => {
+      if (rel.type === "ManyToOne") {
+        const fkName = camelCase(rel.referenceName || rel.name) + "Id";
+        const referencedEntity = allEntities?.find((e) => e.name === rel.name);
+        const fkDataType = keyColumn(referencedEntity, {
+          entities: allEntities ?? [],
+          relationshipMap: this.config.relationshipMap ?? {},
+        }).ts;
+        const fkType = fkDataType === "string" ? "text" : "integer";
+
+        if (!columns.some((col) => col.name === fkName)) {
+          columns.push({
+            name: fkName,
+            dataType: fkDataType,
+            type: fkType,
+            ...(rel.primary && { primary: true }),
+            nullable: rel.nullable,
+          });
+        }
+      }
+    });
+    return columns;
+  }
+
   /** The entities a GraphQL service serves: every entity but the auth entities. */
   private graphqlEntities(entities: Entity[], auth?: AuthConfig): Entity[] {
     const authNames = new Set(authEntityNames(entities, auth));
@@ -955,14 +980,26 @@ export class TypeScriptGenerator extends BaseGenerator {
       name: primary ? primary.name : "id",
       graphql: idTs === "number" ? "Int" : "ID",
       ts: idTs === "number" ? "number" : "string",
-      // A serial or generated uuid id is the database's; a text key is the caller's.
+      // A serial id, or a uuid id with a default, is the database's. A text
+      // key, or a uuid with "primaryKeyDefault": null, is the caller's.
       writable: primary
         ? true
-        : !["serial", "uuid"].includes(entity.primaryKeyType || "serial"),
+        : !["serial", "uuid"].includes(entity.primaryKeyType || "serial") ||
+          (entity.primaryKeyType === "uuid" && entity.primaryKeyDefault === null),
+      // The database has no value for a uuid with no default: a create sends it.
+      required:
+        !primary &&
+        entity.primaryKeyType === "uuid" &&
+        entity.primaryKeyDefault === null,
     };
+    const writable = fields.filter((f) => !f.primary && f.writable);
     return {
       name: entity.name,
       id,
+      // GraphQL refuses an input type with no fields, so an entity with
+      // nothing to write gets no input and no mutation that takes one.
+      hasCreate: id.writable || writable.length > 0,
+      hasUpdate: writable.length > 0,
       createdAt: entity.created_at,
       updatedAt: entity.updated_at,
       fields: fields.filter((f) => !f.primary),

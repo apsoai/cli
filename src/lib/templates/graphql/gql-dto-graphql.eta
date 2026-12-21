@@ -34,12 +34,13 @@ export class <%= it.name %>DTO {
 <% }) %>
 }
 
+<% if (it.hasCreate) { %>
 /** The input of createOne<%= it.name %>. The database sets the id and timestamps. */
 @InputType('Create<%= it.name %>')
 export class Create<%= it.name %>Input {
 <% if (it.id.writable) { %>
-  @Field(() => <%= it.id.graphql %>, { nullable: true })
-  <%= it.id.name %>?: <%= it.id.ts %>;
+  @Field(() => <%= it.id.graphql %>, { nullable: <%= !it.id.required %> })
+  <%= it.id.name %><%= it.id.required ? '!' : '?' %>: <%= it.id.ts %>;
 
 <% } %>
 <% it.fields.filter((field) => field.writable).forEach((field) => { %>
@@ -48,6 +49,8 @@ export class Create<%= it.name %>Input {
 
 <% }) %>
 }
+<% } %>
+<% if (it.hasUpdate) { %>
 
 /** The input of updateOne<%= it.name %>: only the fields it sets change. */
 @InputType('Update<%= it.name %>')
@@ -58,3 +61,4 @@ export class Update<%= it.name %>Input {
 
 <% }) %>
 }
+<% } %>

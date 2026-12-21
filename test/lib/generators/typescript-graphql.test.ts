@@ -221,4 +221,55 @@ describe("TypeScript GraphQL API (apsoai/cli#316)", () => {
     expect(create).not.toMatch(/\bid[!?]:|created_at|updated_at/);
     expect(classBody(dto.content, "UpdateProjectInput")).not.toMatch(/!:/);
   });
+  test("a uuid id with primaryKeyDefault null is a required field of the create input", async () => {
+    const dtos = await graphqlDtos({
+      version: 2,
+      rootFolder: "src",
+      entities: [{ name: "Project", primaryKeyType: "uuid", primaryKeyDefault: null, fields: [{ name: "title", type: "text" }] }],
+      relationships: [],
+    });
+    expect(classBody(dtos.get("Project")!, "CreateProjectInput")).toMatch(/@Field\(\(\) => ID, { nullable: false }\)\n {2}id!: string;/);
+    // A uuid the database fills in stays out of the input.
+    const generated = await graphqlDtos({
+      version: 2,
+      rootFolder: "src",
+      entities: [{ name: "Project", primaryKeyType: "uuid", fields: [{ name: "title", type: "text" }] }],
+      relationships: [],
+    });
+    expect(classBody(generated.get("Project")!, "CreateProjectInput")).not.toMatch(/\bid[!?]:/);
+  });
+
+  test("an entity with no writable column gets no empty input type, and its create and update mutations are off", async () => {
+    const apsorc = {
+      version: 2,
+      rootFolder: "src",
+      entities: [
+        { name: "Widget", fields: [] },
+        { name: "Project", fields: [{ name: "title", type: "text" }] },
+      ],
+      relationships: [],
+    };
+    const dtos = await graphqlDtos(apsorc);
+    const widget = dtos.get("Widget")!;
+    expect(widget).toContain("export class WidgetDTO");
+    expect(widget).not.toMatch(/class (Create|Update)WidgetInput/);
+    // GraphQL rejects an input type with no fields, so none is emitted.
+    for (const body of widget.matchAll(/@InputType\([^)]*\)\nexport class \w+ {\n([\S\s]*?)\n}/g)) expect(body[1].trim()).not.toBe("");
+
+    const config = graphqlConfig(apsorc);
+    const generator = new TypeScriptGenerator(config);
+    const moduleOf = async (name: string) => {
+      const entity = config.entities.find((e) => e.name === name)!;
+      const [file] = await generator.generateModule({ entity, relationships: config.relationshipMap[name] || [], allEntities: config.entities, apiType: "graphql" });
+      return file.content;
+    };
+    const widgetModule = await moduleOf("Widget");
+    expect(widgetModule).not.toMatch(/CreateWidgetInput|UpdateWidgetInput/);
+    expect(widgetModule).toContain("create: { disabled: true }");
+    expect(widgetModule).toContain("update: { disabled: true }");
+    expect(widgetModule).toContain("delete: { many: { disabled: true } }");
+    const projectModule = await moduleOf("Project");
+    expect(projectModule).toContain("CreateDTOClass: CreateProjectInput");
+    expect(projectModule).toContain("create: { many: { disabled: true } }");
+  });
 });
