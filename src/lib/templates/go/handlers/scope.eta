@@ -35,22 +35,62 @@ func scopeError(c *gin.Context, err error) bool {
 	return false
 }
 
+// omitsTenant answers 400 and reports true when a service caller's create
+// leaves one of the scopeBy fields (JSON names) out, or sends it as null or "".
+// A service caller names the tenant itself, and the create DTO's typed fields
+// cannot tell a missing value from a zero, so the raw body is read, and put
+// back for the binding. Keys match without regard to case, as encoding/json
+// binds them.
+func omitsTenant(c *gin.Context, fields ...string) bool {
+	sent, ok := serviceBody(c)
+	if !ok {
+		return false
+	}
+	for _, field := range fields {
+		found := false
+		for key, v := range sent {
+			if !strings.EqualFold(key, field) {
+				continue
+			}
+			found = true
+			if s := string(bytes.TrimSpace(v)); s == "null" || s == `""` {
+				return scopeError(c, services.TenantRequired(field))
+			}
+		}
+		if !found {
+			return scopeError(c, services.TenantRequired(field))
+		}
+	}
+	return false
+}
+
+// serviceBody reads a service caller's JSON object body and puts it back for
+// the binding. It reports false for a user caller or a body that is not a
+// JSON object, which the binding then answers.
+func serviceBody(c *gin.Context) (map[string]json.RawMessage, bool) {
+	if a, _ := middleware.FromContext(c.Request.Context()); a == nil || a.Kind != "service" {
+		return nil, false
+	}
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		return nil, false
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
+	var sent map[string]json.RawMessage
+	if json.Unmarshal(body, &sent) != nil {
+		return nil, false
+	}
+	return sent, true
+}
+
 // clearsTenant answers 400 and reports true when a service caller's update
 // sets one of the scopeBy fields (JSON names) to null or "", which would leave
 // the row with no tenant. The update DTO's pointer fields cannot tell null
 // from absent, so the raw body is read, and put back for the binding. Keys
 // match without regard to case, as encoding/json binds them.
 func clearsTenant(c *gin.Context, fields ...string) bool {
-	if a, _ := middleware.FromContext(c.Request.Context()); a == nil || a.Kind != "service" {
-		return false
-	}
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		return false
-	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(body))
-	var sent map[string]json.RawMessage
-	if json.Unmarshal(body, &sent) != nil {
+	sent, ok := serviceBody(c)
+	if !ok {
 		return false
 	}
 	for _, field := range fields {

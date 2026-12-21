@@ -196,6 +196,11 @@ func (h *<%= it.entityName %>Handler) FindOne(c *gin.Context) {
 // @Failure      500   {object}  map[string]string
 // @Router       /<%= it.kebabPluralName %> [post]
 func (h *<%= it.entityName %>Handler) Create(c *gin.Context) {
+<% if (it.scope) { %>
+	if omitsTenant(c<% it.scope.fields.forEach((f) => { %>, <%~ JSON.stringify(f.field) %><% }) %><% it.scope.nested.forEach((n) => { %>, <%~ JSON.stringify(n.field) %><% }) %>) {
+		return
+	}
+<% } %>
 	var input dto.<%= it.entityName %>Create
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

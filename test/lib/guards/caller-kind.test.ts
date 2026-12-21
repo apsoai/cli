@@ -460,6 +460,12 @@ describe("a service caller names the tenant on create (R13)", () => {
     expect(await serviceOf("python", "Task")).toContain('fields = ["projectId"] if service else ["projectId"]');
     expect(await serviceOf("python", "Note")).toContain('fields = ["orgId"] if service else []');
     expect(await serviceOf("go", "Task")).toContain('[2]string{"projectId", "ProjectID"}');
+    // Go checks the raw body before binding, so a missing, null or "" parent key gets the same 400 and not a binding error.
+    expect(await controllerOf("go", "Task")).toContain('if omitsTenant(c, "projectId") {');
+    expect(await controllerOf("go", "Note")).toContain('if omitsTenant(c, "orgId") {');
+    const goScope = fileOf(await guardFiles("go"), "handlers/scope.go");
+    expect(goScope).toContain("func omitsTenant(c *gin.Context, fields ...string) bool {");
+    expect(goScope).toContain("return scopeError(c, services.TenantRequired(field))");
   });
 });
 

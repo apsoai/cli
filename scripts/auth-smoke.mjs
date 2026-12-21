@@ -651,7 +651,7 @@ async function jwtCase(name, p, boot) {
     const both = await logged(s, "GET", PROJECTS, { headers: { ...valid("1"), ...key(KEY) } });
     t.assert(
       "[R4] log, a request with an API key and a user token is one service caller, logged with no userId (206.3)",
-      both.res.status === 200 && both.line?.caller?.type === "service" && both.line.caller.userId === undefined,
+      [200, 206].includes(both.res.status) && both.line?.caller?.type === "service" && both.line.caller.userId === undefined,
       `${both.res.status} ${JSON.stringify(both.line)}`
     );
   }

@@ -24,7 +24,7 @@ const TS = {
   services: "src/autogen/*/*.service.ts",
 };
 const PY = { auth: "app/autogen/auth.py", permission: "app/autogen/permissions.py", services: "app/autogen/services/*.py" };
-const GO = { auth: "autogen/middleware/auth.go", permission: "autogen/middleware/permission.go", services: "autogen/services/*.go" };
+const GO = { handlers: "autogen/handlers/scope.go", auth: "autogen/middleware/auth.go", permission: "autogen/middleware/permission.go", services: "autogen/services/*.go" };
 
 export const MUTATIONS = [
   {
@@ -147,7 +147,7 @@ export const MUTATIONS = [
     rules: ["R7"],
     legs: ["jwt"],
     typescript: [[TS.relations, /join\.on = \[\s*\.\.\.\(join\.on \?\? \[\]\),\s*\{ field, operator: "\$eq", value \},?\s*\];/, ""]],
-    python: [[PY.auth, /return _tenant_conditions\(target, values\) \+ nested_conditions\(auth, hop\[0\], target\)/, "return []"]],
+    python: [[PY.auth, /return _tenant_conditions\(auth, target, values\) \+ nested_conditions\(auth, hop\[0], target\)/, "return []"]],
     go: [[GO.auth, /load\.Conds = append\(\[\]interface\{\}\{where\}, args\.\.\.\)/, "_ = args"]],
   },
   {
@@ -289,8 +289,11 @@ export const MUTATIONS = [
     rules: ["R13"],
     legs: ["jwt"],
     typescript: [[TS.scope, /this\.requireServiceTenant\(request\);/, ""]],
-    python: [[PY.services, /if self\.auth is None or self\.auth\.kind != "service":/g, "if True:"]],
-    go: [[GO.services, /if a, _ := middleware\.FromContext\(ctx\); a == nil \|\| a\.Kind != "service" \{/, "if true {"]],
+    python: [[PY.services, /service = self\.auth\.kind == "service"/g, "service = False"]],
+    go: [
+      [GO.services, /if a, _ := middleware\.FromContext\(ctx\); a == nil \|\| a\.Kind != "service" \{/, "if true {"],
+      [GO.handlers, /func omitsTenant\(c \*gin\.Context, fields \.\.\.string\) bool {/, "func omitsTenant(c *gin.Context, fields ...string) bool {\n\treturn false\n"],
+    ],
   },
   {
     id: "role-check",

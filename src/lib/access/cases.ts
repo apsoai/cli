@@ -868,13 +868,16 @@ async function tenantScope(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
     const list = await call("GET", url, { headers: noTenant });
     t.expect(`[R9] ${n}: a caller with no tenant cannot list`, list, 403);
     t.expect(`[R9] ${n}: a caller with no tenant cannot read a row`, await call("GET", `${url}/${mine.id}`, { headers: noTenant }), 403, 404);
-    const create = await call("POST", url, { headers: noTenant, body: { ...payloadFor(entity, 31), ...parentsOf(entity, a) } });
+    // An entity whose create needs a role checks it before the tenant, so the
+    // caller holds a create role that is not a bypass role.
+    const createRoles = entity.permissions?.create?.filter((r) => !entity.scope!.bypassRoles.includes(r));
+    const create = await call("POST", url, { headers: createRoles ? ctx.user({ roles: createRoles }) : noTenant, body: { ...payloadFor(entity, 31), ...parentsOf(entity, a) } });
     t.expect(`[R9] ${n}: a caller with no tenant cannot create`, create, 403);
     const expected = noTenantMessage(ctx);
     if (expected) {
       t.assert(`[R9] ${n}: the 403 for a list with no tenant names the claim the service looked for (206.5)`, messageOf(list.text) === expected, `expected "${expected}", got ${list.status} ${list.text.slice(0, 300)}`);
       // A row scoped through its parent is refused on create for naming a parent outside the tenant.
-      if (!entity.scope!.parent)
+      if (!entity.scope!.parent && createRoles?.length !== 0)
         t.assert(`[R9] ${n}: the 403 for a create with no tenant names the claim the service looked for (206.5)`, messageOf(create.text) === expected, `expected "${expected}", got ${create.status} ${create.text.slice(0, 300)}`);
     }
   }
