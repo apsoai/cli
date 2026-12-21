@@ -1,0 +1,344 @@
+{
+  "typescript": [
+    {
+      "id": "filter-not-ilike",
+      "reason": "body: expected 6 rows, observed 4"
+    },
+    {
+      "id": "select-no-primary-key",
+      "reason": "body[0]: unexpected keys id"
+    },
+    {
+      "id": "select-star",
+      "reason": "body[0].price: expected int, observed str"
+    },
+    {
+      "id": "page-count",
+      "reason": "Expected HTTP 200, observed 206 [{'id': 3, 'name': 'Charlie'}, {'id': 4, 'name': 'Delta, comma'}]"
+    },
+    {
+      "id": "embed-to-one",
+      "reason": "body[0]: unexpected keys id"
+    },
+    {
+      "id": "embed-to-many",
+      "reason": "body[0]: unexpected keys id"
+    },
+    {
+      "id": "embed-nested",
+      "reason": "body[0]: unexpected keys id"
+    },
+    {
+      "id": "embed-many-to-many",
+      "reason": "body[0]: unexpected keys id"
+    },
+    {
+      "id": "embed-by-id",
+      "reason": "body: unexpected keys id"
+    },
+    {
+      "id": "embed-filter",
+      "reason": "body[0]: unexpected keys id"
+    },
+    {
+      "id": "embed-inner",
+      "reason": "body[0]: unexpected keys id"
+    },
+    {
+      "id": "order-related",
+      "reason": "body[0]: unexpected keys id"
+    }
+  ],
+  "python": [
+    {
+      "id": "filter-not-ilike",
+      "reason": "body: expected 6 rows, observed 4"
+    },
+    {
+      "id": "select-star",
+      "reason": "body[0]: unexpected keys category,notes,tags"
+    },
+    {
+      "id": "page-count",
+      "reason": "Expected HTTP 200, observed 206 [{'id': 3, 'name': 'Charlie'}, {'id': 4, 'name': 'Delta, comma'}]"
+    },
+    {
+      "id": "embed-to-one",
+      "reason": "Expected HTTP 200, observed 400 {'detail': 'A column list cannot be combined with a relation; leave out the column list'}"
+    },
+    {
+      "id": "embed-to-many",
+      "reason": "Expected HTTP 200, observed 400 {'detail': 'A column list cannot be combined with a relation; leave out the column list'}"
+    },
+    {
+      "id": "embed-nested",
+      "reason": "Expected HTTP 200, observed 400 {'detail': 'A column list cannot be combined with a relation; leave out the column list'}"
+    },
+    {
+      "id": "embed-many-to-many",
+      "reason": "Expected HTTP 200, observed 400 {'detail': 'A column list cannot be combined with a relation; leave out the column list'}"
+    },
+    {
+      "id": "embed-by-id",
+      "reason": "body: unexpected keys active,categoryId,id,notes,price,qty,released,sku,tags"
+    },
+    {
+      "id": "embed-filter",
+      "reason": "Expected HTTP 200, observed 400 {'detail': \"Embedded filter 'notes.name' is not supported yet (embedded resource filtering is deferred).\"}"
+    },
+    {
+      "id": "embed-inner",
+      "reason": "Expected HTTP 200, observed 400 {'detail': \"Embedded filter 'notes.name' is not supported yet (embedded resource filtering is deferred).\"}"
+    },
+    {
+      "id": "order-related",
+      "reason": "Expected HTTP 200, observed 400 {'detail': \"Embedded order 'category(name).asc' is not supported (embeds are deferred).\"}"
+    },
+    {
+      "id": "unsupported-cast",
+      "reason": "Expected HTTP 400, observed 200 [{'id': 1, 'qty': 1}, {'id': 2, 'qty': 5}, {'id': 3, 'qty': 10}, {'id': 4, 'qty': 20}, {'id': 5, 'qty': 20}, {'id': 6, 'qty': 50}, {'id': 7, 'qty': 60"
+    },
+    {
+      "id": "unsupported-embed-null",
+      "reason": "Expected HTTP 400, observed 500 Internal Server Error"
+    },
+    {
+      "id": "unsupported-aggregate",
+      "reason": "Expected HTTP 400, observed 200 [{'id': 1, 'name': 'Alpha', 'qty': 1, 'active': True, 'price': '1.00', 'sku': None, 'released': '2023-01-01', 'categoryId': 1, 'notes': None, 'tags': "
+    }
+  ],
+  "go": [
+    {
+      "id": "filter-eq",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-neq",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-gt",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-gte",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-lt",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-lte",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-like",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-ilike",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-in",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-in-quoted",
+      "reason": "body: expected 2 rows, observed 1"
+    },
+    {
+      "id": "filter-null",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-not-null",
+      "reason": "Expected HTTP 200, observed 400 {'error': \"Invalid 'is' value for 'sku': not_null\"}"
+    },
+    {
+      "id": "filter-not-is-null",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-not-eq",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-not-in",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-not-gt",
+      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'gt' for 'qty'\"}"
+    },
+    {
+      "id": "filter-not-gte",
+      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'gte' for 'qty'\"}"
+    },
+    {
+      "id": "filter-not-lt",
+      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'lt' for 'qty'\"}"
+    },
+    {
+      "id": "filter-not-lte",
+      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'lte' for 'qty'\"}"
+    },
+    {
+      "id": "filter-not-like",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-not-ilike",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-boolean",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-false",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-decimal",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-date",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-columns",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "filter-repeated",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "group-or",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "group-and",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "group-nested",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "group-in",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "group-column",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "group-negated",
+      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'gte' for 'qty'\"}"
+    },
+    {
+      "id": "group-quoted",
+      "reason": "Expected HTTP 200, observed 400 {'error': 'Invalid condition in or= group: comma\"'}"
+    },
+    {
+      "id": "select-columns",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "select-no-primary-key",
+      "reason": "body[0]: unexpected keys categoryId,id"
+    },
+    {
+      "id": "select-star",
+      "reason": "body[0]: missing keys sku"
+    },
+    {
+      "id": "select-alias",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "order-multiple",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "order-default",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "order-nulls-first",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "order-nulls-last",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "page-no-count",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "page-count",
+      "reason": "body[0]: unexpected keys categoryId"
+    },
+    {
+      "id": "embed-to-one",
+      "reason": "body[0]: unexpected keys categoryId,id"
+    },
+    {
+      "id": "embed-to-many",
+      "reason": "body[0]: unexpected keys categoryId,id"
+    },
+    {
+      "id": "embed-nested",
+      "reason": "body[0]: unexpected keys categoryId,id"
+    },
+    {
+      "id": "embed-many-to-many",
+      "reason": "body[0]: unexpected keys categoryId,id"
+    },
+    {
+      "id": "embed-by-id",
+      "reason": "body: unexpected keys active,categoryId,id,price,qty,released"
+    },
+    {
+      "id": "embed-filter",
+      "reason": "Expected HTTP 200, observed 400 {'error': \"Unknown column 'notes.name' in query\"}"
+    },
+    {
+      "id": "embed-inner",
+      "reason": "Expected HTTP 200, observed 400 {'error': \"Unknown column 'notes.name' in query\"}"
+    },
+    {
+      "id": "order-related",
+      "reason": "Expected HTTP 200, observed 400 {'error': \"Unknown column 'category(name)' in order\"}"
+    },
+    {
+      "id": "unsupported-cast",
+      "reason": "Expected HTTP 400, observed 200 [{'id': 1, 'qty': 1, 'categoryId': 0}, {'id': 2, 'qty': 5, 'categoryId': 0}, {'id': 3, 'qty': 10, 'categoryId': 0}, {'id': 4, 'qty': 20, 'categoryId':"
+    },
+    {
+      "id": "unsupported-embed-alias",
+      "reason": "Expected HTTP 400, observed 200 [{'id': 0, 'name': 'Alpha', 'categoryId': 0}, {'id': 0, 'name': 'Beta', 'categoryId': 0}, {'id': 0, 'name': 'Charlie', 'categoryId': 0}, {'id': 0, 'na"
+    },
+    {
+      "id": "unsupported-embed-empty",
+      "reason": "Expected HTTP 400, observed 200 [{'id': 0, 'name': 'Alpha', 'categoryId': 0}, {'id': 0, 'name': 'Beta', 'categoryId': 0}, {'id': 0, 'name': 'Charlie', 'categoryId': 0}, {'id': 0, 'na"
+    },
+    {
+      "id": "unsupported-spread",
+      "reason": "Expected HTTP 400, observed 500 {'error': ': unsupported relations for schema Gadget'}"
+    },
+    {
+      "id": "unsupported-unknown-relation",
+      "reason": "Expected HTTP 400, observed 500 {'error': 'Nope: unsupported relations for schema Gadget'}"
+    },
+    {
+      "id": "unsupported-aggregate",
+      "reason": "Expected HTTP 400, observed 500 {'error': 'Qty: unsupported relations for schema Gadget'}"
+    }
+  ]
+}
