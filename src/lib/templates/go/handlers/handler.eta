@@ -4,6 +4,8 @@ package handlers
 
 import (
 	"net/http"
+ "fmt"
+ "strings"
 <% if (it.importStrconv) { %>
 	"strconv"
 <% } %>
@@ -115,7 +117,10 @@ func (h *<%= it.entityName %>Handler) FindAll(c *gin.Context) {
 
 	// PostgREST dialect => bare JSON array (no envelope) — apso #58.
 	if opts.Bare {
-		rows, err := h.service.FindAllBare(c.Request.Context(), opts)
+		for _, header := range c.Request.Header.Values("Prefer") {
+ for _, token := range strings.Split(header, ",") { if strings.TrimSpace(token) == "count=exact" { opts.CountExact = true } }
+ }
+ rows, total, err := h.service.FindAllBareWithCount(c.Request.Context(), opts)
 		if err != nil {
 <% if (it.scope || it.references) { %>
 			if scopeError(c, err) {
@@ -129,6 +134,13 @@ func (h *<%= it.entityName %>Handler) FindAll(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
+  denominator := "*"
+  if opts.CountExact { denominator = fmt.Sprint(total); c.Header("Preference-Applied", "count=exact") }
+  offset := opts.Offset
+ if offset < 0 { offset = 0 }
+  span := "*"
+  if len(rows) > 0 { span = fmt.Sprintf("%d-%d", offset, offset+len(rows)-1) }
+  c.Header("Content-Range", span+"/"+denominator)
 		c.JSON(http.StatusOK, rows)
 		return
 	}

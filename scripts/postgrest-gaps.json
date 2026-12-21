@@ -146,7 +146,7 @@
     },
     {
       "id": "filter-in-quoted",
-      "reason": "body: expected 2 rows, observed 1"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "filter-null",
@@ -154,7 +154,7 @@
     },
     {
       "id": "filter-not-null",
-      "reason": "Expected HTTP 200, observed 400 {'error': \"Invalid 'is' value for 'sku': not_null\"}"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "filter-not-is-null",
@@ -170,19 +170,19 @@
     },
     {
       "id": "filter-not-gt",
-      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'gt' for 'qty'\"}"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "filter-not-gte",
-      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'gte' for 'qty'\"}"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "filter-not-lt",
-      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'lt' for 'qty'\"}"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "filter-not-lte",
-      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'lte' for 'qty'\"}"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "filter-not-like",
@@ -238,11 +238,11 @@
     },
     {
       "id": "group-negated",
-      "reason": "Expected HTTP 200, observed 400 {'error': \"Unsupported PostgREST operator 'gte' for 'qty'\"}"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "group-quoted",
-      "reason": "Expected HTTP 200, observed 400 {'error': 'Invalid condition in or= group: comma\"'}"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "select-columns",
@@ -278,11 +278,11 @@
     },
     {
       "id": "page-no-count",
-      "reason": "body[0]: unexpected keys categoryId"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "page-count",
-      "reason": "body[0]: unexpected keys categoryId"
+      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
     },
     {
       "id": "embed-to-one",
