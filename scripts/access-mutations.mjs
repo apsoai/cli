@@ -363,7 +363,7 @@ export const MUTATIONS = [
     removes: "the agent test, so every user token is treated as an agent's",
     rules: ["R31"],
     legs: ["jwt"],
-    typescript: [[TS.permission, /const agent = Boolean\(request\.apso\?\.mcp\) \|\| request\.auth\?\.mcp === true;/, "const agent = true;"]],
+    typescript: [[TS.permission, /const agent = Boolean\(request\.apso\?\.mcp\) \|\| request\.auth\?\.mcp === true;/, "const agent = Boolean(request.apso?.mcp) || request.auth?.mcp !== undefined;"]],
   },
   {
     id: "mcp-internal-user-token",

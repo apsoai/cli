@@ -623,6 +623,12 @@ async function jwtCase(name, p, boot) {
   await reject('[R2] alg "none"', bearer(mint(p.claims("1"), { alg: "none" })));
   await reject("[R2] HS256 signed with the public key", bearer(mint(p.claims("1"), { alg: "HS256", key: signing.publicKey.export({ type: "spki", format: "pem" }) })));
   await reject("[R2] no subject", bearer(sign({ ...p.claims("1"), sub: undefined })));
+  if (name === "jwt" && language === "typescript") {
+    // Note is not an MCP tool. This runs before the CRUD cases, which need an ordinary
+    // user token to work, so a too-broad agent test fails a case for R31 (apsoai/cli#285).
+    const plain = await call("GET", base + route("Notes"), { headers: valid("1") });
+    t.assert("[R31] a token for the service's own audience reaches a route that is not a tool", plain.status === 200 && !plain.text.includes("This route is not an MCP tool"), `${plain.status} ${plain.text.slice(0, 200)}`);
+  }
 
   // Only the Supabase-shaped case maps a roles array we can set per token.
   const support = name === "jwt" ? (org) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles: ["support"] } })) : undefined;
