@@ -26,25 +26,6 @@ const available = (): boolean => {
 
 type Check = { label: string; pass: boolean; detail?: string };
 
-const scenarios: [string, string][] = [
-  ["318.7", "a signed-in caller reads an entity through a GraphQL query"],
-  ["318.8", "a GraphQL query with no credentials is refused"],
-  ["318.9", "a caller without the required role cannot run a mutation"],
-  ["318.10", "a caller cannot read another tenant's rows through a scopeBy entity"],
-  ["318.11", "a GraphQL create puts the row in the caller's tenant"],
-  ["318.12", "a signed-in user cannot read an auth entity through GraphQL"],
-  ["318.15", "a Go GraphQL service with no auth block and no permissions builds and keeps the key guard"],
-  ["318.16", "a caller cannot change or delete another tenant's row through GraphQL"],
-  ["318.17", "a user token with no tenant is refused on a scopeBy entity"],
-  ["318.18", "a malformed request or key is refused before a service call"],
-  ["318.19", "a create without a required field is refused"],
-  ["318.20", "variables and a successful delete work"],
-  ["318.21", "a request with more than 20 root fields is refused before a service call"],
-  ["318.22", "a body with data after the JSON object is refused before a service call"],
-  ["318.23", "the root field limit counts only the operation that runs, with its fragments"],
-  ["318.26", "a Go GraphQL service with no exposed entity has no GraphQL route"],
-  ["318.28", "a database grant allows a GraphQL mutation only in its own tenant"],
-];
 
 (available() ? describe : describe.skip)("Go GraphQL over HTTP (auth-smoke, apsoai/cli#318)", () => {
   let checks: Check[] = [];
@@ -71,9 +52,30 @@ const scenarios: [string, string][] = [
     checks = fs.existsSync(out) ? (JSON.parse(fs.readFileSync(out).toString()).results as Check[]) : [];
   }, 45 * 60_000);
 
-  test.each(scenarios)("[%s] %s", (id) => {
+  // Every auth-smoke check whose label names the scenario ID passed, and at least one ran.
+  const passed = (id: string) => {
     const mine = checks.filter((c) => c.label.includes(`[${id}]`));
     if (mine.length === 0) throw new Error(`no auth-smoke check names [${id}]:\n${log.slice(-3000)}`);
     expect(mine.filter((c) => !c.pass).map((c) => `${c.label} ${c.detail ?? ""}`)).toEqual([]);
-  });
+  };
+
+  // One test per scenario, each titled with its ID, so the acceptance check finds it.
+  test("[318.6] the GraphQL service from the auth-smoke schema builds with go build, and go.mod requires github.com/graphql-go/graphql", () => passed("318.6"));
+  test("[318.7] a signed-in caller reads an entity through a GraphQL query", () => passed("318.7"));
+  test("[318.8] a GraphQL query with no credentials is refused", () => passed("318.8"));
+  test("[318.9] a caller without the required role cannot run a mutation", () => passed("318.9"));
+  test("[318.10] a caller cannot read another tenant's rows through a scopeBy entity", () => passed("318.10"));
+  test("[318.11] a GraphQL create puts the row in the caller's tenant", () => passed("318.11"));
+  test("[318.12] a signed-in user cannot read an auth entity through GraphQL", () => passed("318.12"));
+  test("[318.15] a Go GraphQL service with no auth block and no permissions builds and keeps the key guard", () => passed("318.15"));
+  test("[318.16] a caller cannot change or delete another tenant's row through GraphQL", () => passed("318.16"));
+  test("[318.17] a user token with no tenant is refused on a scopeBy entity", () => passed("318.17"));
+  test("[318.18] a malformed request or key is refused before a service call", () => passed("318.18"));
+  test("[318.19] a create without a required field is refused", () => passed("318.19"));
+  test("[318.20] variables and a successful delete work", () => passed("318.20"));
+  test("[318.21] a request with more than 20 root fields is refused before a service call", () => passed("318.21"));
+  test("[318.22] a body with data after the JSON object is refused before a service call", () => passed("318.22"));
+  test("[318.23] the root field limit counts only the operation that runs, with its fragments", () => passed("318.23"));
+  test("[318.26] a Go GraphQL service with no exposed entity has no GraphQL route", () => passed("318.26"));
+  test("[318.28] a database grant allows a GraphQL mutation only in its own tenant", () => passed("318.28"));
 });
