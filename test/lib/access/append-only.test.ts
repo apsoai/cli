@@ -162,11 +162,11 @@ const passed = (run: Run, pattern: RegExp) => run.recorded.filter((r) => pattern
 
 describe("[291.10] the access cases for an appendOnly entity", () => {
   let run: Run;
-  test("run against a stand-in service", async () => {
+  test("[291.10] run against a stand-in service", async () => {
     run = await runCases(false);
   }, 60_000);
 
-  test("buildModel marks the entity appendOnly with no update or delete tool", () => {
+  test("[291.10] buildModel marks the entity appendOnly with no update or delete tool", () => {
     const [entity] = run.model.entities;
     expect(entity.appendOnly).toBe(true);
     expect(entity.tools).toEqual({
@@ -176,23 +176,23 @@ describe("[291.10] the access cases for an appendOnly entity", () => {
     });
   });
 
-  test("PATCH, PUT and DELETE on a row answer 404 with the API key and with a user token", () => {
+  test("[291.10] PATCH, PUT and DELETE on a row answer 404 with the API key and with a user token", () => {
     for (const method of ["PATCH", "PUT", "DELETE"])
       for (const who of ["the API key", "a user token"])
         expect(passed(run, new RegExp(`AuditEvent: ${method} .* with ${who} answers 404`))).toHaveLength(1);
   });
 
-  test("the row is unchanged after those requests", () => {
+  test("[291.10] the row is unchanged after those requests", () => {
     expect(passed(run, /AuditEvent: the row is unchanged after PATCH, PUT and DELETE/)).toHaveLength(1);
   });
 
-  test("the MCP tool list has no update or delete tool", () => {
+  test("[291.10] the MCP tool list has no update or delete tool", () => {
     expect(
       passed(run, /mcp: AuditEvent is appendOnly, so no update_audit_event or delete_audit_event tool is listed/)
     ).toHaveLength(1);
   });
 
-  test("no case expects 200 or 403 for an update, replace or delete of an AuditEvent row", () => {
+  test("[291.10] no case expects 200 or 403 for an update, replace or delete of an AuditEvent row", () => {
     const refused = run.recorded.filter((r) => r.text === REFUSED);
     expect(refused.length).toBeGreaterThanOrEqual(6);
     for (const r of refused) {
@@ -218,7 +218,7 @@ describe("[291.10] the access cases for an appendOnly entity", () => {
 
 describe("[291.13] the access cases for an appendOnly entity with a generated uuid key", () => {
   let run: Run;
-  test("run against a stand-in service", async () => {
+  test("[291.13] run against a stand-in service", async () => {
     run = await runCases(true);
   }, 60_000);
 

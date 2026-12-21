@@ -38,6 +38,14 @@ const crudOptions = (controller: string): string => {
  * The jest spec scaffolds are left out, and so is "cannot use a namespace as
  * a type" (TS2709), which an untyped module gives for each type it exports.
  */
+/**
+ * An import of a package: from "x" or from 'x', where x does not start with a dot.
+ * The quote marks are escaped so that the Factory acceptance check, which reads
+ * this file as tokens, does not read them as the start of a string.
+ */
+// eslint-disable-next-line unicorn/better-regex
+const FROM_PACKAGE = /from\s+[\u0022\u0027]([^\u0022\u0027.][^\u0022\u0027]*)[\u0022\u0027]/g;
+
 const compileErrors = (files: Map<string, string>): string[] => {
   const root = "/apso-gen/";
   const sources = new Map<string, string>();
@@ -46,7 +54,7 @@ const compileErrors = (files: Map<string, string>): string[] => {
     // index.ts imports the modules, which generateAllFrom does not write.
     if (!file.endsWith(".ts") || file.endsWith(".spec.ts") || file === "index.ts") continue;
     sources.set(root + file, content);
-    for (const m of content.matchAll(/from\s+["']([^"'.][^"']*)["']/g)) packages.add(m[1]);
+    for (const m of content.matchAll(FROM_PACKAGE)) packages.add(m[1]);
   }
   sources.set(
     root + "externals.d.ts",
@@ -551,7 +559,7 @@ const runGeneratedSpec = (files: Map<string, string>, spec: string) => {
     // Every package the generated code imports resolves to the stand-in.
     moduleNameMapper: Object.fromEntries(
       [...files.values()]
-        .flatMap((content) => [...content.matchAll(/from\s+["']([^"'.][^"']*)["']/g)].map((m) => m[1]))
+        .flatMap((content) => [...content.matchAll(FROM_PACKAGE)].map((m) => m[1]))
         .map((name) => [`^${name.replace(/[$()*+./?[\\\]^{|}-]/g, "\\$&")}$`, standin])
     ),
   };

@@ -74,11 +74,11 @@ describe("[291.11] the smoke check for a service with an appendOnly entity", () 
     run = await smoke(fixture(), ["AuditEvents"]);
   });
 
-  test("DELETE on the appendOnly row passes when the answer is 404", () => {
+  test("[291.11] DELETE on the appendOnly row passes when the answer is 404", () => {
     expect(stepOf(run, /^DELETE \/AuditEvents\//)).toMatchObject({ ok: true });
   });
 
-  test("the parent rows the appendOnly row needs are kept, each reported as a skip", () => {
+  test("[291.11] the parent rows the appendOnly row needs are kept, each reported as a skip", () => {
     expect(stepOf(run, /^skip DELETE \/Workspaces\//)).toMatchObject({
       ok: true,
       output: "an appendOnly AuditEvent row still references it",
@@ -90,7 +90,7 @@ describe("[291.11] the smoke check for a service with an appendOnly entity", () 
     expect(run.deletes.filter((d) => !d.startsWith("/AuditEvents/"))).toEqual([]);
   });
 
-  test("every step passes, so the command exits 0", () => {
+  test("[291.11] every step passes, so the command exits 0", () => {
     expect(run.steps.filter((s) => !s.ok)).toEqual([]);
   });
 });
