@@ -3,12 +3,30 @@ import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { Client } from "pg";
 import { generateAllFrom } from "../../helpers/generate-all";
 
 const root = path.resolve(__dirname, "../../..");
 let dir: string;
 let container: string;
 let database: string;
+let adminDatabase: string;
+const databaseName = `apso_303_${process.pid}_${Date.now()}`;
+const sql = async (
+  connectionString: string,
+  statement: string
+): Promise<void> => {
+  const client = new Client({
+    connectionString,
+    connectionTimeoutMillis: 5000,
+  });
+  try {
+    await client.connect();
+    await client.query(statement);
+  } finally {
+    await client.end();
+  }
+};
 const run = (command: string, args: string[], cwd = dir) =>
   execFileSync(command, args, {
     cwd,
@@ -49,33 +67,43 @@ beforeAll(async () => {
     path.join(dir, "go.mod"),
     "module app\n\ngo 1.23\n\nrequire (\n github.com/gin-gonic/gin v1.9.1\n github.com/go-playground/validator/v10 v10.14.0\n gorm.io/gorm v1.25.2\n gorm.io/driver/postgres v1.5.2\n)\n"
   );
-  container = run("docker", [
-    "run",
-    "--rm",
-    "-d",
-    "-e",
-    "POSTGRES_HOST_AUTH_METHOD=trust",
-    "-P",
-    "postgres:16-alpine",
-  ]).trim();
-  const port = run("docker", ["port", container, "5432/tcp"])
-    .trim()
-    .split("\n")[0]
-    .split(":")
-    .pop();
-  database = `postgres://postgres@127.0.0.1:${port}/postgres?sslmode=disable`;
-  for (let attempt = 0; attempt < 60; attempt++) {
-    try {
-      run("docker", ["exec", container, "pg_isready", "-U", "postgres"]);
-      break;
-    } catch {
-      // Poll until this test database accepts connections.
-      // eslint-disable-next-line no-await-in-loop
-      await new Promise((resolve) => {
-        setTimeout(resolve, 250);
-      });
+  if (process.env.AUTH_SMOKE_DATABASE_URL) {
+    const url = new URL(process.env.AUTH_SMOKE_DATABASE_URL);
+    if (url.pathname === "/" || url.pathname === "") url.pathname = "/postgres";
+    adminDatabase = url.toString();
+  } else {
+    container = run("docker", [
+      "run",
+      "--rm",
+      "-d",
+      "-e",
+      "POSTGRES_HOST_AUTH_METHOD=trust",
+      "-P",
+      "postgres:16-alpine",
+    ]).trim();
+    const port = run("docker", ["port", container, "5432/tcp"])
+      .trim()
+      .split("\n")[0]
+      .split(":")
+      .pop();
+    adminDatabase = `postgres://postgres@127.0.0.1:${port}/postgres?sslmode=disable`;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      try {
+        run("docker", ["exec", container, "pg_isready", "-U", "postgres"]);
+        break;
+      } catch {
+        // Poll until this test database accepts connections.
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => {
+          setTimeout(resolve, 250);
+        });
+      }
     }
   }
+  await sql(adminDatabase, `CREATE DATABASE "${databaseName}"`);
+  const url = new URL(adminDatabase);
+  url.pathname = `/${databaseName}`;
+  database = url.toString();
   const seed = JSON.parse(
     run(
       "node",
@@ -87,7 +115,7 @@ beforeAll(async () => {
       root
     )
   );
-  const sql = `CREATE TABLE gadget (id serial PRIMARY KEY, name text, qty integer, active boolean, price numeric, sku text, released date, "categoryId" integer); INSERT INTO gadget(name,qty,active,sku) VALUES ${seed
+  const seedSql = `CREATE TABLE gadget (id serial PRIMARY KEY, name text, qty integer, active boolean, price numeric, sku text, released date, "categoryId" integer); INSERT INTO gadget(name,qty,active,sku) VALUES ${seed
     .map(
       (row: any) =>
         `('${row.name}',${row.qty},${row.active},${
@@ -95,17 +123,7 @@ beforeAll(async () => {
         })`
     )
     .join(",")};`;
-  run("docker", [
-    "exec",
-    container,
-    "psql",
-    "-U",
-    "postgres",
-    "-v",
-    "ON_ERROR_STOP=1",
-    "-c",
-    sql,
-  ]);
+  await sql(database, seedSql);
   run("go", [
     "test",
     "-c",
@@ -114,9 +132,17 @@ beforeAll(async () => {
     "./autogen/handlers",
   ]);
 }, 240_000);
-afterAll(() => {
-  if (container) run("docker", ["stop", container]);
-  if (dir) fs.rmSync(dir, { recursive: true, force: true });
+afterAll(async () => {
+  try {
+    if (adminDatabase && database)
+      await sql(
+        adminDatabase,
+        `DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`
+      );
+  } finally {
+    if (container) run("docker", ["stop", container]);
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
 }, 30_000);
 const scenario = (id: number): void => {
   try {
