@@ -391,3 +391,56 @@ describe.each(["python", "go"])("apso migrate for %s", (language) => {
     }
   }, 60_000);
 });
+
+// #377: a down that adds enum values back has a guard with RAISE EXCEPTION of
+// its own; only the refusal statement marks a down irreversible.
+const member = (role: string[], language?: string) => ({
+  version: 2,
+  rootFolder: "src",
+  apiType: "Rest",
+  ...(language && { language }),
+  entities: [{ name: "Member", fields: [{ name: "role", type: "enum", values: role }] }],
+  relationships: [],
+});
+describe("a down that restores an enum after added values", () => {
+  const refusal = "This migration can't be reversed automatically";
+
+  test.each(["typescript", "python", "go"])(
+    "[377.1] the %s migration that writePlannedMigration writes has no refusal",
+    (language) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `apso-377-${language}-`));
+      try {
+        const before = member(["owner", "admin"]);
+        fs.writeFileSync(
+          path.join(dir, ".apsorc"),
+          JSON.stringify(member(["owner", "admin", "manager", "viewer"], language))
+        );
+        const written = writePlannedMigration(
+          dir,
+          before as any,
+          "SchemaUpdate",
+          path.join(dir, ".apso", "migration-plan.json")
+        );
+        expect(written.ok).toBe(true);
+        const source = fs.readFileSync(path.join(dir, written.file!)).toString();
+        expect(source).not.toContain(refusal);
+        expect(source).not.toContain("can''t be reversed");
+        expect(source).toContain("RAISE EXCEPTION");
+        if (language !== "typescript")
+          expect(migrationSql(written.file!, source).down).toEqual(
+            expect.stringContaining("member_role_enum")
+          );
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  test("[377.1] migrationSql runs a goose down with a guard and skips the refusal", () => {
+    const guard = `DO $apso_guard$ BEGIN IF EXISTS (SELECT 1 FROM "member" WHERE "role"::text IN ('viewer')) THEN RAISE EXCEPTION 'member.role holds viewer'; END IF; END $apso_guard$`;
+    const guarded = gooseMigration(["SELECT 1"], { down: [guard, "SELECT 2"] });
+    expect(migrationSql("x.sql", guarded).down).toContain("SELECT 2;");
+    const refused = gooseMigration(["SELECT 1"], { irreversible: ["enum:Member.labels:urgent: 100%"] });
+    expect(migrationSql("x.sql", refused).down).toBeUndefined();
+  });
+});
