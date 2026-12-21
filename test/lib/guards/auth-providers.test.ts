@@ -130,7 +130,9 @@ describe("generated wiring", () => {
     const withAuth = await generators.typescript.generateController({ ...opts, auth: jwt("jwt") });
     const ctrl = withAuth.find((f) => f.path.endsWith(".controller.ts"))!.content;
     expect(ctrl).toContain("@CrudAuth");
-    expect(ctrl).toContain("organizationId: req.organizationId");
+    expect(ctrl).toContain("organizationId: scopeFilter(req, 'organizationId', 'text'),");
+    expect(ctrl).toContain("...scopePersist(req, 'organizationId', 'organizationId'),");
+    expect(ctrl).toContain("import { scopeValue } from '../guards/scope.guard';");
     const without = await generators.typescript.generateController(opts);
     expect(without.find((f) => f.path.endsWith(".controller.ts"))!.content).not.toContain("@CrudAuth");
   });
@@ -178,11 +180,11 @@ describe("generated wiring", () => {
     const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
     // Scoped or not, every entity is listed: a shared entity's body can name scoped rows.
     for (const entity of entities) expect(guard).toContain(`: '${entity.name}',`);
-    expect(guard).toContain("item[scope.field] = scopeValue;");
+    expect(guard).toContain("item[scope.field] = value;");
     expect(guard).toContain("delete item[property];");
     // A create is refused only when a row has the whole key, with the tenant
     // column of that key read from the caller.
-    expect(guard).toContain("const value = scope ? own : item[property];");
+    expect(guard).toContain("const value = scope && !listed ? own : item[property];");
     expect(guard).toContain("Object.keys(chosen).length === metadata.primaryColumns.length");
     expect(guard).toContain("throw new ConflictException(");
     // A relation object for a key column is read as the column before the key is
@@ -231,6 +233,803 @@ describe("generated wiring", () => {
     expect(index.content).toContain("dependencies=[Depends(require_auth)]");
     const [noAuth] = await generators.python.generateIndexModule(entities, "rest", {});
     expect(noAuth.content).toContain("dependencies=[Depends(require_auth)]");
+  });
+});
+
+// The generated scopeValue, compiled on its own, so its reading of the request can be checked here.
+const scopeValueOf = async (auth?: AuthConfig) => {
+  const files = await generators.typescript.generateGuards(entities, auth);
+  const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+  const start = guard.indexOf("export function scopeValue(");
+  const end = guard.indexOf("\n}\n", start) + 3;
+  const ts = require("typescript");
+  const js = ts.transpileModule(guard.slice(start, end).replace("export ", ""), { compilerOptions: { target: "es2020" } }).outputText;
+  // eslint-disable-next-line no-new-func
+  return new Function(`${js}; return scopeValue;`)() as (request: any, key: string) => string | string[] | undefined;
+};
+
+describe("a scopeBy value that is a list (apsoai/cli#293)", () => {
+  test("scopeValue returns the first list or value, and reads a list holding anything but plain values as []", async () => {
+    const scopeValue = await scopeValueOf(jwt("jwt"));
+    expect(scopeValue({ facilityId: ["f1", 2] }, "facilityId")).toEqual(["f1", "2"]);
+    expect(scopeValue({ facilityId: [], auth: { workspaceId: "1" } }, "facilityId")).toEqual([]);
+    expect(scopeValue({ facilityId: ["f1", null] }, "facilityId")).toEqual([]);
+    expect(scopeValue({ facilityId: ["f1", { id: "f2" }] }, "facilityId")).toEqual([]);
+    expect(scopeValue({ facilityId: [["f1"]] }, "facilityId")).toEqual([]);
+    expect(scopeValue({ facilityId: "", user: { facilityId: ["f1"] } }, "facilityId")).toEqual(["f1"]);
+    // An object is a filter condition, not a value: it cannot hide the list behind it.
+    expect(scopeValue({ facilityId: { $ne: "f9" }, user: { facilityId: ["f1"] } }, "facilityId")).toEqual(["f1"]);
+    expect((await scopeValueOf())({ facilityId: {} }, "facilityId")).toBeUndefined();
+    // No list: the value as before, down to the caller's tenant.
+    expect(scopeValue({ auth: { workspaceId: "7" } }, "facilityId")).toBe("7");
+    expect(scopeValue({ organizationId: null, auth: { organizationId: "3", workspaceId: "7" } }, "organizationId")).toBe("3");
+    expect(scopeValue({}, "facilityId")).toBeUndefined();
+    // Without sign-in there is no auth context to fall back to.
+    expect((await scopeValueOf())({ auth: { workspaceId: "7" } }, "facilityId")).toBeUndefined();
+  });
+
+  test("ScopeGuard checks a listed value before the body checks, and a nested path refuses a list", async () => {
+    const nested: Entity[] = [...entities, { name: "Task", scopeBy: "project.organizationId", fields: [{ name: "title", type: "text" }] }];
+    const files = await generators.typescript.generateGuards(nested, jwt("jwt"), { Task: [{ name: "Project", type: "ManyToOne" }] });
+    const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+    const listCheck = guard.indexOf("this.checkListScopes(request, entityType, scopeConfig, method, path);");
+    expect(listCheck).toBeGreaterThan(-1);
+    expect(listCheck).toBeLessThan(guard.indexOf("await this.checkBody(request, entityType, scopeConfig);"));
+    expect(guard).not.toContain("getScopeValue");
+    expect(guard).toContain("if (method === 'PATCH') continue;");
+    expect(guard).toContain("if (column == null || !expectedValue.includes(String(column))) {");
+    expect(guard).toMatch(/if \(Array\.isArray\(value\)\) {\s*throw new ForbiddenException\('You do not have access to this resource'\);/);
+  });
+
+  test("RelationAccess reads the scope guard's value, and needs no scope guard when nothing is scoped", async () => {
+    const relationshipMap = { Organization: [{ name: "Project", type: "OneToMany" as const }], Project: [{ name: "Organization", type: "ManyToOne" as const }] };
+    const scoped = await generators.typescript.generateGuards(entities, jwt("jwt"), relationshipMap);
+    const interceptor = scoped.find((f) => f.path === "guards/relations.interceptor.ts")!.content;
+    expect(interceptor).toContain("import { scopeValue } from './scope.guard';");
+    expect(interceptor).toContain("{ field, operator: '$in', value }");
+    const shared = entities.map(({ scopeBy: _scopeBy, ...entity }) => entity);
+    const plain = await generators.typescript.generateGuards(shared, { ...jwt("jwt") }, relationshipMap);
+    const unscoped = plain.find((f) => f.path === "guards/relations.interceptor.ts");
+    if (unscoped) expect(unscoped.content).not.toContain("from './scope.guard'");
+    expect(plain.some((f) => f.path === "guards/scope.guard.ts")).toBe(false);
+  });
+});
+
+
+// A decorator that does nothing, for the guard's stubbed framework imports.
+const noDecoration = () => null;
+const decorator = () => noDecoration;
+// A member of organization 1 whose allowed facilityId list is the one given.
+const listRequest = (method: string, body: any, list: string[] = ["f1", "f2"], params: any = {}) => ({
+  method,
+  body,
+  params,
+  facilityId: list,
+  auth: { workspaceId: "1", organizationId: "1", roles: [] },
+});
+// The generated ScopeGuard, compiled with its framework imports stubbed, so its
+// body checks can run against rows held in memory.
+const listEntities: Entity[] = [
+  { name: "Organization", fields: [{ name: "name", type: "text" }] },
+  { name: "Facility", scopeBy: "organizationId", fields: [{ name: "name", type: "text" }] },
+  { name: "Visit", scopeBy: ["organizationId", "facilityId"], fields: [{ name: "title", type: "text" }] },
+  { name: "VisitNote", scopeBy: ["organizationId", "facilityId"], fields: [{ name: "title", type: "text" }] },
+];
+const compiledGuard = async (guardEntities = listEntities) => {
+  const files = await generators.typescript.generateGuards(guardEntities, jwt("jwt"));
+  const source = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+  const ts = require("typescript");
+  const js = ts.transpileModule(source, {
+    compilerOptions: { target: "es2020", module: ts.ModuleKind.CommonJS, experimentalDecorators: true },
+  }).outputText;
+  class Forbidden extends Error {}
+  const stubs: Record<string, any> = {
+    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator },
+    "@nestjs/core": { Reflector: class {} },
+    "@nestjs/typeorm": { InjectRepository: decorator },
+    typeorm: { DataSource: class {}, Repository: class {} },
+  };
+  const mod = { exports: {} as any };
+  // eslint-disable-next-line no-new-func
+  new Function("require", "module", "exports", js)((name: string) => stubs[name] ?? {}, mod, mod.exports);
+  return { ...mod.exports, Forbidden };
+};
+const fkColumn = (property: string, target: any) => ({
+  propertyName: property.replace(/Id$/, ""),
+  isManyToOne: true,
+  joinColumns: [{ propertyName: property, referencedColumn: { propertyName: "id" }, isPrimary: false, isVirtual: false }],
+  inverseEntityMetadata: target,
+});
+const memoryRepo = (rows: any[]) => ({
+  metadata: { findColumnWithPropertyName: () => null },
+  findOne: async ({ where }: any) => rows.find((r) => Object.entries(where).every(([k, v]) => String(r[k]) === String(v))) ?? null,
+});
+const listWorld = async () => {
+  const exported = await compiledGuard();
+  const facilityMeta = { name: "Facility", primaryColumns: [{ propertyName: "id" }] };
+  const noteMeta = { name: "VisitNote", primaryColumns: [{ propertyName: "id" }] };
+  const visitMeta = {
+    name: "Visit",
+    primaryColumns: [{ propertyName: "id", isGenerated: true }],
+    relations: [fkColumn("facilityId", facilityMeta), { propertyName: "visitNotes", isOneToMany: true, joinColumns: [], inverseEntityMetadata: noteMeta }],
+    findColumnWithPropertyName: () => null,
+  };
+  const facilities = [{ id: "f1", organizationId: "1" }, { id: "fx", organizationId: "2" }];
+  const notes = [
+    { id: "n1", organizationId: "1", facilityId: "f1" },
+    { id: "n3", organizationId: "1", facilityId: "f3" },
+  ];
+  const visits = [
+    { id: "v1", organizationId: "1", facilityId: "f1", visitNotes: notes },
+    { id: "v2", organizationId: "1", facilityId: "f1", visitNotes: [notes[0]] },
+  ];
+  const repos: Record<string, any> = { Facility: memoryRepo(facilities), VisitNote: memoryRepo(notes), Visit: memoryRepo(visits) };
+  const guard = Object.create(exported.ScopeGuard.prototype);
+  guard.facilityRepository = repos.Facility;
+  guard.visitNoteRepository = repos.VisitNote;
+  guard.visitRepository = repos.Visit;
+  guard.dataSource = {
+    getMetadata: (name: string) => (name === "Visit" ? visitMeta : { relations: [], primaryColumns: [] }),
+    getRepository: (name: string) => repos[name],
+  };
+  const route = Object.entries(exported.ROUTE_ENTITIES as Record<string, string>).find(([, name]) => name === "Visit")![0];
+  const scope = exported.ENTITY_SCOPES[route];
+  const denied = async (run: () => unknown) => {
+    try {
+      await run();
+    } catch (error) {
+      return error instanceof exported.Forbidden;
+    }
+    return false;
+  };
+  return { guard, route, scope, request: listRequest, denied };
+};
+
+describe("a list-scoped write body (apsoai/cli#293, review round 1)", () => {
+  test("[293.5] a single-row write checks the body's own value even when it carries a bulk array", async () => {
+    const { guard, route, scope, request, denied } = await listWorld();
+    const check = (method: string, path: string, body: any) => () => guard.checkListScopes(request(method, body), route, scope, method, path);
+    expect(await denied(check("POST", "/Visits", { title: "x", facilityId: "f3", bulk: [{ facilityId: "f1" }] }))).toBe(true);
+    expect(await denied(check("POST", "/Visits", { title: "x", facilityId: "f3", bulk: [] }))).toBe(true);
+    expect(await denied(check("PATCH", "/Visits/:id", { facilityId: "f3", bulk: [] }))).toBe(true);
+    expect(await denied(check("PUT", "/Visits/:id", { title: "x", facilityId: "f3", bulk: [{ facilityId: "f1" }] }))).toBe(true);
+    expect(await denied(check("POST", "/Visits", { title: "x", facilityId: "f1", bulk: [{ facilityId: "f3" }] }))).toBe(false);
+  });
+
+  test("[293.15] a bulk create checks each row under bulk and needs the array", async () => {
+    const { guard, route, scope, request, denied } = await listWorld();
+    const check = (body: any) => () => guard.checkListScopes(request("POST", body), route, scope, "POST", "/Visits/bulk");
+    expect(await denied(check({ bulk: [{ facilityId: "f1" }, { facilityId: "f2" }] }))).toBe(false);
+    expect(await denied(check({ bulk: [{ facilityId: "f1" }, { facilityId: "f3" }] }))).toBe(true);
+    expect(await denied(check({ facilityId: "f1" }))).toBe(true);
+  });
+
+  test("[293.18] a list-scoped foreign key must name a row the caller can read", async () => {
+    const { guard, route, scope, request, denied } = await listWorld();
+    const body = (facilityId: string) => request("POST", { title: "x", facilityId }, ["f1", "fx"]);
+    expect(await denied(() => guard.checkBody(body("fx"), route, scope))).toBe(true);
+    expect(await denied(() => guard.checkBody(body("f1"), route, scope))).toBe(false);
+  });
+
+  test("an update that replaces a to-many relation is refused when a row linked now is outside the list", async () => {
+    const { guard, route, scope, request, denied } = await listWorld();
+    const update = (id: string) => request("PATCH", { visitNotes: [{ id: "n1" }] }, ["f1", "f2"], { id });
+    expect(await denied(() => guard.checkBody(update("v1"), route, scope))).toBe(true);
+    expect(await denied(() => guard.checkBody(update("v2"), route, scope))).toBe(false);
+  });
+});
+
+describe("a to-many relation onto a list-scoped child (apsoai/cli#293, review round 2)", () => {
+  test("[293.21] a write to a parent cannot move a listed child to a parent key outside the caller's list", async () => {
+    const { guard, scope: visitScope, request, denied } = await listWorld();
+    const exported = await compiledGuard();
+    const visitMeta = { name: "Visit", primaryColumns: [{ propertyName: "id" }] };
+    const facilityMeta = {
+      name: "Facility",
+      primaryColumns: [{ propertyName: "id", isGenerated: true }],
+      findColumnWithPropertyName: () => null,
+      relations: [
+        {
+          propertyName: "visits",
+          isOneToMany: true,
+          joinColumns: [],
+          inverseEntityMetadata: visitMeta,
+          inverseRelation: { joinColumns: [{ propertyName: "facilityId", referencedColumn: { propertyName: "id" } }] },
+        },
+      ],
+    };
+    const facilities = [
+      { id: "f2", organizationId: "1", visits: [] },
+      { id: "f9", organizationId: "1", visits: [] },
+    ];
+    const visits = [{ id: "v1", organizationId: "1", facilityId: "f1" }];
+    const repos: Record<string, any> = { Facility: memoryRepo(facilities), Visit: memoryRepo(visits) };
+    guard.facilityRepository = repos.Facility;
+    guard.visitRepository = repos.Visit;
+    guard.dataSource = {
+      getMetadata: (name: string) => (name === "Facility" ? facilityMeta : { relations: [], primaryColumns: [] }),
+      getRepository: (name: string) => repos[name],
+    };
+    const route = Object.entries(exported.ROUTE_ENTITIES as Record<string, string>).find(([, name]) => name === "Facility")![0];
+    const scope = exported.ENTITY_SCOPES[route];
+    expect(visitScope).toBeDefined();
+    const write = (method: string, params: any = {}) => () =>
+      guard.checkBody(request(method, { name: "x", visits: [{ id: "v1" }] }, ["f1", "f2"], params), route, scope);
+    expect(await denied(write("POST"))).toBe(true);
+    expect(await denied(write("PATCH", { id: "f9" }))).toBe(true);
+    expect(await denied(write("PUT", { id: "f9" }))).toBe(true);
+    expect(await denied(write("PATCH", { id: "f2" }))).toBe(false);
+  });
+});
+
+const persistenceWorld = async (single = false, generatedScope = false) => {
+  const { DataSource, EntitySchema } = await import("typeorm");
+  const { PGliteDriver } = await import("typeorm-pglite");
+  const relation = single ? "visit" : "visits";
+  const exported = await compiledGuard([
+    { name: "Facility", scopeBy: "id" },
+    { name: "Visit", scopeBy: generatedScope ? "id" : ["organizationId", "facilityId"] },
+  ]);
+  const db = await new DataSource({
+    type: "postgres",
+    driver: new PGliteDriver().driver,
+    synchronize: true,
+    entities: [
+      new EntitySchema<any>({
+        name: "Facility",
+        columns: { id: { type: "text", primary: true } },
+        relations: { [relation]: { type: single ? "one-to-one" : "one-to-many", target: "Visit", inverseSide: "facility" } },
+      }),
+      new EntitySchema<any>({
+        name: "Visit",
+        columns: {
+          id: { type: Number, primary: true, generated: true },
+          organizationId: { type: Number },
+          facilityId: { type: "text", nullable: true },
+        },
+        relations: {
+          facility: { type: single ? "one-to-one" : "many-to-one", target: "Facility", inverseSide: relation, joinColumn: { name: "facilityId" }, nullable: true },
+        },
+      }),
+    ],
+  }).initialize();
+  const facilities = db.getRepository("Facility");
+  const visits = db.getRepository("Visit");
+  const guard = Object.create(exported.ScopeGuard.prototype);
+  Object.assign(guard, { dataSource: db, facilityRepository: facilities, visitRepository: visits, reflector: { getAllAndOverride: () => false } });
+  const check = async (request: any, path: string) => {
+    request.route = { path };
+    await guard.canActivate({ getHandler: () => null, getClass: () => null, switchToHttp: () => ({ getRequest: () => request }) });
+  };
+  return { db, facilities, visits, check, relation, Forbidden: exported.Forbidden };
+};
+
+describe("list-scoped values written by TypeORM (apsoai/cli#293, rescue)", () => {
+  test.each([false, true])("a parent link checks the scalar-scoped key that will be saved (inverse one-to-one: %s)", async (single) => {
+    const { db, facilities, visits, check, relation, Forbidden } = await persistenceWorld(single);
+    try {
+      await facilities.save({ id: "f1" });
+      const visit = await visits.save({ organizationId: 1, facilityId: "f1" });
+      const links = (ids: number[]) => single ? (ids.length > 0 ? { id: ids[0] } : null) : ids.map((id) => ({ id }));
+      const create = (callerId: string, submittedId: string, allowed = ["f1"]) => ({
+        ...listRequest("POST", { id: submittedId, [relation]: links([visit.id]) }, allowed),
+        id: callerId,
+      });
+      // Scope injection will replace f1 with f9 before TypeORM writes the child.
+      await expect(check(create("f9", "f1"), "/Facilities")).rejects.toBeInstanceOf(Forbidden);
+      expect(await facilities.findOneBy({ id: "f9" })).toBeNull();
+      expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f1" });
+
+      const allowed = create("f2", "f9", ["f1", "f2"]);
+      await check(allowed, "/Facilities");
+      await facilities.save(allowed.body);
+      expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f2" });
+    } finally {
+      await db.destroy();
+    }
+  });
+
+  test.each([false, true])("removing a child cannot clear its list-scoped foreign key (inverse one-to-one: %s)", async (single) => {
+    const { db, facilities, visits, check, relation, Forbidden } = await persistenceWorld(single);
+    try {
+      await facilities.save({ id: "f2" });
+      const visit = await visits.save({ organizationId: 1, facilityId: "f2" });
+      const links = (ids: number[]) => single ? (ids.length > 0 ? { id: ids[0] } : null) : ids.map((id) => ({ id }));
+      for (const method of ["PATCH", "PUT"]) {
+        const remove = { ...listRequest(method, { [relation]: links([]) }, ["f2"], { id: "f2" }), id: "f2" };
+        await expect(check(remove, "/Facilities/:id")).rejects.toBeInstanceOf(Forbidden);
+        expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f2" });
+      }
+      const keep = { ...listRequest("PATCH", { [relation]: links([visit.id]) }, ["f2"], { id: "f2" }), id: "f2" };
+      await check(keep, "/Facilities/:id");
+      await facilities.save(keep.body);
+      expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f2" });
+      if (!single) {
+        const second = await visits.save({ organizationId: 1, facilityId: "f2" });
+        const partial = { ...listRequest("PATCH", { visits: [{ id: visit.id }] }, ["f2"], { id: "f2" }), id: "f2" };
+        await expect(check(partial, "/Facilities/:id")).rejects.toBeInstanceOf(Forbidden);
+        expect(await visits.findOneByOrFail({ id: second.id })).toMatchObject({ facilityId: "f2" });
+      }
+    } finally {
+      await db.destroy();
+    }
+  });
+
+  test("a create cannot replace a checked list-scoped primary key with a generated one", async () => {
+    const { db, visits, check, Forbidden } = await persistenceWorld(false, true);
+    try {
+      const create = { ...listRequest("POST", { id: 42, organizationId: 1 }), id: ["42"] };
+      await expect(check(create, "/Visits")).rejects.toBeInstanceOf(Forbidden);
+      const outside = { ...listRequest("POST", { id: 43, organizationId: 1 }), id: ["42"] };
+      await expect(check(outside, "/Visits")).rejects.toBeInstanceOf(Forbidden);
+      const bulk = { ...listRequest("POST", { bulk: [{ id: 43, organizationId: 1 }, { id: 44, organizationId: 1 }] }), id: ["43", "44"] };
+      await expect(check(bulk, "/Visits/bulk")).rejects.toBeInstanceOf(Forbidden);
+      expect(await visits.count()).toBe(0);
+    } finally {
+      await db.destroy();
+    }
+  });
+});
+
+describe("a direct scope field that is also a nested path's foreign key (apsoai/cli#293, review round 1)", () => {
+  test("@CrudAuth applies both conditions instead of letting the nested one replace the list", async () => {
+    const nested: Entity[] = [
+      ...entities,
+      { name: "Task", scopeBy: ["projectId", "project.organizationId"], fields: [{ name: "title", type: "text" }] },
+    ];
+    const relationshipMap = { Task: [{ name: "Project", type: "ManyToOne" as const }] };
+    const opts = { entity: nested[3], relationships: relationshipMap.Task, allEntities: nested, apiType: "rest", relationshipMap, auth: jwt("jwt") };
+    const files = await generators.typescript.generateController(opts as any);
+    const ctrl = files.find((f) => f.path.endsWith(".controller.ts"))!.content;
+    expect(ctrl).toMatch(/\$and: \[\s*{\s*projectId: scopeFilter\(req, 'projectId', 'integer'\),\s*},\s*nestedScope\(req, 'projectId'\),\s*]/);
+    expect(ctrl).not.toContain("...nestedScope(req, 'projectId')");
+  });
+});
+
+// The scenarios of features/293.feature, run against the generated code: the
+// ScopeGuard, the controller's @CrudAuth filter and persist, and RelationAccess,
+// each compiled from what apso generate writes, with rows held in memory.
+const scenarioEntities: Entity[] = [
+  { name: "Organization", fields: [{ name: "name", type: "text" }] },
+  { name: "Facility", primaryKeyType: "text", scopeBy: "organizationId", fields: [{ name: "organizationId", type: "integer" }] },
+  {
+    name: "Visit",
+    scopeBy: ["organizationId", "facilityId"],
+    scopeOptions: { bypassRoles: ["support"] },
+    fields: [{ name: "title", type: "text", nullable: true }, { name: "organizationId", type: "integer" }],
+  },
+  {
+    name: "VisitNote",
+    scopeBy: ["organizationId", "facilityId"],
+    fields: [{ name: "title", type: "text", nullable: true }, { name: "organizationId", type: "integer" }, { name: "facilityId", type: "text" }],
+  },
+  { name: "VisitComment", scopeBy: "visit.facilityId", fields: [{ name: "body", type: "text", nullable: true }] },
+  { name: "Project", scopeBy: "organizationId", fields: [{ name: "title", type: "text" }, { name: "organizationId", type: "integer" }] },
+];
+const scenarioRelations: any = {
+  Facility: [{ name: "Visit", type: "OneToMany" }],
+  Visit: [
+    { name: "Facility", type: "ManyToOne" },
+    { name: "VisitNote", type: "OneToMany" },
+    { name: "VisitComment", type: "OneToMany" },
+  ],
+  VisitNote: [{ name: "Visit", type: "ManyToOne" }],
+  VisitComment: [{ name: "Visit", type: "ManyToOne" }],
+};
+
+/** Runs generated TypeScript with its imports stubbed; any unknown import is a no-op decorator. */
+const runGenerated = (source: string, modules: Record<string, any>) => {
+  const ts = require("typescript");
+  const js = ts.transpileModule(source, {
+    compilerOptions: { target: "es2020", module: ts.ModuleKind.CommonJS, experimentalDecorators: true, emitDecoratorMetadata: false },
+  }).outputText;
+  const anything: any = new Proxy(class Stub {}, {
+    get: (_target, key) => (key === "__esModule" ? false : anything),
+    apply: () => anything,
+    construct: () => ({}),
+  });
+  const mod = { exports: {} as any };
+  // eslint-disable-next-line no-new-func
+  new Function("require", "module", "exports", js)((name: string) => modules[name] ?? anything, mod, mod.exports);
+  return mod.exports;
+};
+
+// A column as TypeORM describes it, for the in-memory metadata.
+const column = (propertyName: string, extra: any = {}) => ({ propertyName, type: "text", isGenerated: false, ...extra });
+// The route parameters that name Visit v<n>.
+const v = (id: number) => ({ id: String(id) });
+
+const scenarioWorld = async (list: string[] = ["f1", "f2"]) => {
+  const generator = generators.typescript;
+  const files = await generator.generateGuards(scenarioEntities, jwt("jwt"), scenarioRelations);
+  const guardSource = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+  class Forbidden extends Error {}
+  const guardExports = runGenerated(guardSource, {
+    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator },
+    "@nestjs/core": { Reflector: class {} },
+    "@nestjs/typeorm": { InjectRepository: decorator },
+    typeorm: { DataSource: class {}, Repository: class {} },
+  });
+  const interceptorSource = files.find((f) => f.path === "guards/relations.interceptor.ts")!.content;
+  const interceptorExports = runGenerated(interceptorSource, {
+    "@nestjs/common": { Injectable: decorator, ForbiddenException: Forbidden, SetMetadata: () => noDecoration },
+    "@nestjs/core": { Reflector: class {} },
+    "@apso/crud": { PARSED_CRUD_REQUEST_KEY: "parsedCrud" },
+    "./scope.guard": guardExports,
+  });
+  // The @CrudAuth options of a generated controller.
+  const crudAuthOf = async (name: string) => {
+    const entity = scenarioEntities.find((e) => e.name === name)!;
+    const ctrlFiles = await generator.generateController({
+      entity,
+      relationships: scenarioRelations[name] ?? [],
+      allEntities: scenarioEntities,
+      apiType: "rest",
+      relationshipMap: scenarioRelations,
+      auth: jwt("jwt"),
+    } as any);
+    const source = ctrlFiles.find((f) => f.path.endsWith(".controller.ts"))!.content;
+    let options: any;
+    runGenerated(source, {
+      "@apso/crud": new Proxy({}, {
+        get(_t, key) {
+          if (key === "__esModule") return false;
+          if (key !== "CrudAuth") return () => noDecoration;
+          return (o: any) => {
+            options = o;
+            return noDecoration;
+          };
+        },
+      }),
+      "../guards/scope.guard": guardExports,
+    });
+    return options as { filter: (req: any) => any; persist: (req: any) => any };
+  };
+
+  const rows: Record<string, any[]> = {
+    Facility: [{ id: "f1", organizationId: 1 }, { id: "f2", organizationId: 1 }, { id: "f3", organizationId: 1 }],
+    Visit: [
+      { id: 1, title: "v1", organizationId: 1, facilityId: "f1" },
+      { id: 2, title: "v2", organizationId: 1, facilityId: "f2" },
+      { id: 3, title: "v3", organizationId: 1, facilityId: "f3" },
+      { id: 4, title: "v4", organizationId: 2, facilityId: "f1" },
+    ],
+    VisitNote: [
+      { id: 1, organizationId: 1, facilityId: "f1", visitId: 1 },
+      { id: 3, organizationId: 1, facilityId: "f3", visitId: 1 },
+    ],
+    VisitComment: [{ id: 1, visitId: 1 }],
+    Project: [{ id: 1, organizationId: 1 }],
+  };
+  const meta: Record<string, any> = {
+    Facility: { name: "Facility", primaryColumns: [column("id")], relations: [], columns: [column("id"), column("organizationId", { type: "integer" })] },
+    Visit: {
+      name: "Visit",
+      primaryColumns: [column("id", { type: "integer", isGenerated: true })],
+      relations: [],
+      columns: [column("id", { type: "integer", isGenerated: true }), column("organizationId", { type: "integer" }), column("facilityId")],
+    },
+    VisitNote: { name: "VisitNote", primaryColumns: [column("id", { isGenerated: true })], relations: [], columns: [column("facilityId")] },
+    VisitComment: { name: "VisitComment", primaryColumns: [column("id", { isGenerated: true })], relations: [], columns: [] },
+    Project: { name: "Project", primaryColumns: [column("id", { isGenerated: true })], relations: [], columns: [] },
+  };
+  for (const m of Object.values(meta)) m.findColumnWithPropertyName = (p: string) => m.columns.find((c: any) => c.propertyName === p) ?? null;
+  const repo = (name: string) => ({
+    metadata: meta[name],
+    findOne: async ({ where }: any) => rows[name].find((r) => Object.entries(where).every(([k, v]) => String(r[k]) === String(v))) ?? null,
+    find: async ({ where }: any) => rows[name].filter((r) => Object.entries(where ?? {}).every(([k, v]) => String(r[k]) === String(v))),
+  });
+  const guard = Object.create(guardExports.ScopeGuard.prototype);
+  for (const name of Object.keys(rows)) guard[name.charAt(0).toLowerCase() + name.slice(1) + "Repository"] = repo(name);
+  guard.reflector = { getAllAndOverride: () => false };
+  guard.dataSource = { getMetadata: (name: string) => meta[name], getRepository: (name: string) => repo(name) };
+
+  const caller = (extra: any = {}) => ({ auth: { workspaceId: "1", organizationId: "1", roles: [] }, facilityId: list, ...extra });
+  const request = (method: string, path: string, body?: any, params: any = {}, extra: any = {}) => ({
+    method,
+    route: { path },
+    path,
+    params,
+    query: {},
+    body,
+    ...caller(extra),
+  });
+  const run = async (req: any) => {
+    try {
+      await guard.canActivate({ getHandler: () => null, getClass: () => null, switchToHttp: () => ({ getRequest: () => req }) });
+      return "allowed";
+    } catch (error) {
+      return error instanceof Forbidden ? 403 : (error as Error).message;
+    }
+  };
+  const relationAccess = (req: any, join: { field: string; on?: any[] }[], root = "Visit") => {
+    const interceptor = new interceptorExports.RelationAccess({ get: () => root });
+    req.parsedCrud = { parsed: { join } };
+    return interceptor
+      .intercept({ switchToHttp: () => ({ getRequest: () => req }), getClass: () => null }, { handle: () => "loaded" })
+      .then((value: any) => value, (error: any) => (error instanceof Forbidden ? 403 : error.message));
+  };
+  return { guard, rows, request, run, crudAuthOf, relationAccess, caller, scopeValue: guardExports.scopeValue, Forbidden };
+};
+
+describe("features/293.feature against the generated TypeScript service", () => {
+
+  test("[293.1] a list filters facilityId to the caller's list and organizationId to the caller's tenant", async () => {
+    const { crudAuthOf, caller } = await scenarioWorld();
+    const { filter } = await crudAuthOf("Visit");
+    expect(filter(caller())).toEqual({ organizationId: "1", facilityId: { $in: ["f1", "f2"] } });
+  });
+
+  test("[293.2] a create keeps the body's facilityId in the list and saves the caller's organizationId", async () => {
+    const { request, run, crudAuthOf } = await scenarioWorld();
+    const req = request("POST", "/visits", { title: "Mine", facilityId: "f2", organizationId: 2 });
+    expect(await run(req)).toBe("allowed");
+    expect(req.body).toMatchObject({ facilityId: "f2", organizationId: "1" });
+    const { persist } = await crudAuthOf("Visit");
+    expect(persist(req)).toEqual({ organizationId: "1" });
+  });
+
+  test("[293.3] a get of a row whose facilityId is outside the list is refused", async () => {
+    const { request, run } = await scenarioWorld();
+    expect(await run(request("GET", "/visits/:id", undefined, v(3)))).toBe(403);
+  });
+
+  test.each(["PATCH", "PUT", "DELETE"])("[293.4] %s of a row outside the list is refused", async (method) => {
+    const { request, run, rows } = await scenarioWorld();
+    const body = method === "DELETE" ? undefined : { title: "Taken", ...(method === "PUT" ? { facilityId: "f1" } : {}) };
+    expect(await run(request(method, "/visits/:id", body, v(3)))).toBe(403);
+    expect(rows.Visit[2]).toEqual({ id: 3, title: "v3", organizationId: 1, facilityId: "f3" });
+  });
+
+  test("[293.6] a create naming no facilityId is refused", async () => {
+    const { request, run } = await scenarioWorld();
+    expect(await run(request("POST", "/visits", { title: "None" }))).toBe(403);
+    expect(await run(request("POST", "/visits", { title: "None", facilityId: undefined }))).toBe(403);
+  });
+
+  test("[293.7] a query filter or an or group is joined with the list condition, never replaced", async () => {
+    const { request, run, crudAuthOf } = await scenarioWorld();
+    const { filter } = await crudAuthOf("Visit");
+    for (const query of [{ facilityId: "eq.f3" }, { or: "(facilityId.eq.f3,facilityId.eq.f1)" }, { facilityId: "in.(f1,f2,f3)" }]) {
+      const req = { ...request("GET", "/visits"), query };
+      expect(await run(req)).toBe("allowed");
+      expect(filter(req)).toEqual({ organizationId: "1", facilityId: { $in: ["f1", "f2"] } });
+    }
+  });
+
+  test("[293.8] an empty list matches no rows and refuses every single-row request and write", async () => {
+    const { request, run, crudAuthOf } = await scenarioWorld([]);
+    const { filter } = await crudAuthOf("Visit");
+    expect(await run(request("GET", "/visits"))).toBe("allowed");
+    expect(filter(request("GET", "/visits"))).toEqual({ organizationId: "1", facilityId: { $isnull: true, $notnull: true } });
+    expect(await run(request("GET", "/visits/:id", undefined, v(1)))).toBe(403);
+    expect(await run(request("POST", "/visits", { title: "Empty", facilityId: "f1" }))).toBe(403);
+    expect(await run(request("PATCH", "/visits/:id", { title: "Empty" }, v(1)))).toBe(403);
+    expect(await run(request("DELETE", "/visits/:id", undefined, v(1)))).toBe(403);
+  });
+
+  test("[293.9] a row in the list but in another organization is refused and not listed", async () => {
+    const { request, run, crudAuthOf } = await scenarioWorld();
+    expect(await run(request("GET", "/visits/:id", undefined, v(4)))).toBe(403);
+    const { filter } = await crudAuthOf("Visit");
+    expect(filter(request("GET", "/visits")).organizationId).toBe("1");
+  });
+
+  test("[293.10] a scopeBy field with one context value behaves as before", async () => {
+    const { request, run, crudAuthOf } = await scenarioWorld();
+    const plain = (method: string, body?: any) => ({ ...request(method, "/projects", body), facilityId: undefined });
+    const { filter, persist } = await crudAuthOf("Project");
+    expect(filter(plain("GET"))).toEqual({ organizationId: "1" });
+    const create = plain("POST", { title: "Single", organizationId: 2 });
+    expect(await run(create)).toBe("allowed");
+    expect(create.body.organizationId).toBe("1");
+    expect(persist(create)).toEqual({ organizationId: "1" });
+  });
+
+  test.each([
+    ["a user of organization 1 with role support", { auth: { workspaceId: "1", organizationId: "1", roles: ["support"] } }],
+    ["a service with a valid API key", { auth: { serviceId: "svc" } }],
+  ])("[293.11] %s is not limited by the list", async (_caller, extra) => {
+    const { request, run, crudAuthOf } = await scenarioWorld();
+    const { filter } = await crudAuthOf("Visit");
+    const req = request("GET", "/visits", undefined, {}, extra);
+    expect(await run(req)).toBe("allowed");
+    if (!(extra.auth as any).serviceId) expect(filter(req)).toEqual({});
+    expect(await run(request("GET", "/visits/:id", undefined, v(3), extra))).toBe("allowed");
+  });
+
+  test("[293.12] an update moving a row to a facilityId outside the list is refused", async () => {
+    const { request, run, rows } = await scenarioWorld();
+    expect(await run(request("PATCH", "/visits/:id", { facilityId: "f3" }, v(1)))).toBe(403);
+    expect(rows.Visit[0].facilityId).toBe("f1");
+  });
+
+  test("[293.13] an embed onto an entity scoped by the same list carries the list in its join", async () => {
+    const { request, relationAccess } = await scenarioWorld();
+    const join: any[] = [{ field: "visitNotes" }];
+    expect(await relationAccess(request("GET", "/visits"), join)).toBe("loaded");
+    expect(join[0].on).toEqual([
+      { field: "organizationId", operator: "$eq", value: "1" },
+      { field: "facilityId", operator: "$in", value: ["f1", "f2"] },
+    ]);
+  });
+
+  test("[293.14] read, update and delete of a row in the list are allowed", async () => {
+    const { request, run } = await scenarioWorld();
+    expect(await run(request("GET", "/visits/:id", undefined, v(1)))).toBe("allowed");
+    const keep = request("PATCH", "/visits/:id", { title: "Checked" }, v(1));
+    expect(await run(keep)).toBe("allowed");
+    expect(keep.body).toEqual({ title: "Checked", organizationId: "1" });
+    const move = request("PATCH", "/visits/:id", { facilityId: "f2" }, v(1));
+    expect(await run(move)).toBe("allowed");
+    expect(move.body.facilityId).toBe("f2");
+    expect(await run(request("DELETE", "/visits/:id", undefined, v(1)))).toBe("allowed");
+  });
+
+  test("[293.16] a PUT that omits facilityId is refused", async () => {
+    const { request, run, rows } = await scenarioWorld();
+    expect(await run(request("PUT", "/visits/:id", { title: "Replaced" }, v(1)))).toBe(403);
+    expect(rows.Visit[0].facilityId).toBe("f1");
+  });
+
+  test.each([null, ["f1"], {}])("[293.17] an update with facilityId %p is refused", async (value) => {
+    const { request, run } = await scenarioWorld();
+    expect(await run(request("PATCH", "/visits/:id", { facilityId: value }, v(1)))).toBe(403);
+  });
+
+  test("[293.19] an embed onto an entity whose nested scope resolves to the list is refused, and so is its list", async () => {
+    const { request, run, relationAccess } = await scenarioWorld();
+    expect(await relationAccess(request("GET", "/visits"), [{ field: "visitComments" }])).toBe(403);
+    expect(await run(request("GET", "/visitcomments"))).toBe(403);
+    // With one value the nested scope still loads as before.
+    expect(await relationAccess({ ...request("GET", "/visits"), facilityId: undefined }, [{ field: "visitComments" }])).toBe("loaded");
+  });
+
+  test("[293.20] a single-row create is checked on its own facilityId, whatever its bulk property holds", async () => {
+    const { request, run, rows } = await scenarioWorld();
+    const before = rows.Visit.length;
+    expect(await run(request("POST", "/visits", { title: "Out", facilityId: "f3", bulk: [{ title: "In", facilityId: "f1" }] }))).toBe(403);
+    expect(rows.Visit.length).toBe(before);
+  });
+
+  test.each([
+    ["f1, f2", ["f1", "f2"], [{ field: "organizationId", operator: "$eq", value: "1" }, { field: "facilityId", operator: "$in", value: ["f1", "f2"] }]],
+    ["empty", [], [
+      { field: "organizationId", operator: "$eq", value: "1" },
+      { field: "facilityId", operator: "$isnull", value: true },
+      { field: "facilityId", operator: "$notnull", value: true },
+    ]],
+  ])("[293.22] an embed keeps the parent: the list condition stays in the join (list %s)", async (_name, list, on) => {
+    const { request, relationAccess, crudAuthOf } = await scenarioWorld(list as string[]);
+    const req = request("GET", "/visits");
+    const join: any[] = [{ field: "visitNotes" }];
+    expect(await relationAccess(req, join)).toBe("loaded");
+    // The join's own condition limits the children; the parent is limited only by @CrudAuth.
+    expect(join[0].on).toEqual(on);
+    const { filter } = await crudAuthOf("Visit");
+    expect(filter(req).facilityId).toEqual((list as string[]).length > 0 ? { $in: list } : { $isnull: true, $notnull: true });
+  });
+});
+
+// The scope guard and the controller generated for a Site scoped by organizationId and the given field.
+const typed = async (field: any, extra: Partial<Entity> = {}) => {
+  const typedEntities: Entity[] = [{ name: "Site", scopeBy: ["organizationId", field.name], fields: [{ name: "organizationId", type: "integer" }, field], ...extra }];
+  const files = await generators.typescript.generateGuards(typedEntities, jwt("jwt"));
+  const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+  const ctrlFiles = await generators.typescript.generateController({ entity: typedEntities[0], relationships: [], allEntities: typedEntities, apiType: "rest", relationshipMap: {}, auth: jwt("jwt") } as any);
+  const ctrl = ctrlFiles.find((f) => f.path.endsWith(".controller.ts"))!.content;
+  return { guard, ctrl };
+};
+
+describe("the list value for each column type (apsoai/cli#293)", () => {
+  test("scopeValue reads request, user, scope, context, then auth, in that order", async () => {
+    const { scopeValue } = await scenarioWorld();
+    expect(scopeValue({ facilityId: ["a"], user: { facilityId: ["b"] } }, "facilityId")).toEqual(["a"]);
+    expect(scopeValue({ user: { facilityId: ["b"] }, scope: { facilityId: ["c"] } }, "facilityId")).toEqual(["b"]);
+    expect(scopeValue({ scope: { facilityId: ["c"] }, context: { facilityId: ["d"] } }, "facilityId")).toEqual(["c"]);
+    expect(scopeValue({ context: { facilityId: ["d"] }, auth: { facilityId: ["e"] } }, "facilityId")).toEqual(["d"]);
+    expect(scopeValue({ auth: { facilityId: ["e"], workspaceId: "w" } }, "facilityId")).toEqual(["e"]);
+    expect(scopeValue({ auth: { workspaceId: "w" } }, "facilityId")).toBe("w");
+  });
+
+  test("an integer column drops each element that is not a canonical integer; a decimal column fails closed", async () => {
+    const { scopeValue } = await scenarioWorld();
+    expect(scopeValue({ siteId: ["1", "01", 2, "2.0", " 3", "-4"] }, "siteId", "integer")).toEqual(["1", "2", "-4"]);
+    expect(scopeValue({ siteId: ["1.5", 2] }, "siteId", "decimal")).toEqual([]);
+    expect(scopeValue({ siteId: ["01"] }, "siteId", "text")).toEqual(["01"]);
+    // One value is not a list: its type handling is unchanged.
+    expect(scopeValue({ siteId: "01" }, "siteId", "integer")).toBe("01");
+  });
+
+
+  test("the guard and the controller read a decimal and an integer list-scoped column by its type", async () => {
+    const decimal = await typed({ name: "rate", type: "decimal" });
+    expect(decimal.guard).toMatch(/field: 'rate',\s*contextKey: 'rate',\s*direct: true,\s*kind: 'decimal',/);
+    expect(decimal.ctrl).toContain("rate: scopeFilter(req, 'rate', 'decimal'),");
+    const integer = await typed({ name: "siteNo", type: "integer" });
+    expect(integer.ctrl).toContain("siteNo: scopeFilter(req, 'siteNo', 'integer'),");
+    // A serial id is an integer; a uuid id is text.
+    const byId = await typed({ name: "label", type: "text" }, { scopeBy: ["organizationId", "id"] });
+    expect(byId.guard).toMatch(/field: 'id',\s*contextKey: 'id',\s*direct: true,\s*kind: 'integer',\s*generated: true,/);
+  });
+
+  test("a generated list-scoped column refuses every write, and still reads with $in", async () => {
+    const { guard } = await typed({ name: "code", type: "text", generated: "upper(name)" });
+    expect(guard).toMatch(/field: 'code',\s*contextKey: 'code',\s*direct: true,\s*kind: 'text',\s*generated: true,/);
+    const exported = await compiledGuard([{ name: "Site", scopeBy: ["code"], fields: [{ name: "code", type: "text", generated: "upper(name)" }] }]);
+    const scope = exported.ENTITY_SCOPES.sites;
+    const g = Object.create(exported.ScopeGuard.prototype);
+    g.dataSource = { getMetadata: () => ({ relations: [], findColumnWithPropertyName: () => null }) };
+    for (const method of ["POST", "PUT", "PATCH"]) {
+      expect(() => g.checkListScopes({ method, body: { code: "A" }, code: ["A"] }, "sites", scope, method, "/sites")).toThrow(exported.Forbidden);
+    }
+  });
+
+  test("a list-scoped primary key the client chooses is checked like any other list-scoped field", async () => {
+    const exported = await compiledGuard([{ name: "Site", primaryKeyType: "text", scopeBy: ["id"], fields: [{ name: "name", type: "text" }] }]);
+    const scope = exported.ENTITY_SCOPES.sites;
+    const g = Object.create(exported.ScopeGuard.prototype);
+    g.dataSource = { getMetadata: () => ({ relations: [], findColumnWithPropertyName: () => ({ isGenerated: false }) }) };
+    const check = (body: any) => () => g.checkListScopes({ method: "POST", body, id: ["s1"] }, "sites", scope, "POST", "/sites");
+    expect(check({ id: "s1" })).not.toThrow();
+    expect(check({ id: "s2" })).toThrow(exported.Forbidden);
+  });
+
+  test("a uuid primary key with primaryKeyDefault null is chosen by the client, so a list-scoped write is checked, not refused", async () => {
+    const exported = await compiledGuard([{ name: "Site", primaryKeyType: "uuid", primaryKeyDefault: null, scopeBy: ["id"], fields: [{ name: "name", type: "text" }] }]);
+    const scope = exported.ENTITY_SCOPES.sites;
+    expect(scope.scopes.find((s: any) => s.field === "id").generated).toBeFalsy();
+    const g = Object.create(exported.ScopeGuard.prototype);
+    g.dataSource = { getMetadata: () => ({ relations: [], findColumnWithPropertyName: () => ({ isGenerated: false }) }) };
+    const allowed = "11111111-1111-4111-8111-111111111111";
+    for (const method of ["POST", "PUT", "PATCH"]) {
+      const check = (id: string) => () => g.checkListScopes({ method, body: { id }, id: [allowed] }, "sites", scope, method, "/sites");
+      expect(check(allowed)).not.toThrow();
+      expect(check("22222222-2222-4222-8222-222222222222")).toThrow(exported.Forbidden);
+    }
+    // A uuid key the database generates stays refused.
+    for (const primaryKeyDefault of [undefined, "uuid_generate_v4()"]) {
+      const generated = await compiledGuard([{ name: "Site", primaryKeyType: "uuid", primaryKeyDefault, scopeBy: ["id"], fields: [{ name: "name", type: "text" }] }]);
+      expect(generated.ENTITY_SCOPES.sites.scopes.find((s: any) => s.field === "id").generated).toBe(true);
+    }
+  });
+
+  test("a relation object that sets the list-scoped join column is checked as that column", async () => {
+    const world = await scenarioWorld();
+    const facilityRelation = {
+      propertyName: "facility",
+      isManyToOne: true,
+      joinColumns: [{ propertyName: "facilityId", referencedColumn: { propertyName: "id" }, isVirtual: false }],
+      inverseEntityMetadata: world.guard.dataSource.getMetadata("Facility"),
+    };
+    const meta = world.guard.dataSource.getMetadata("Visit");
+    meta.relations = [facilityRelation];
+    const outside = world.request("POST", "/visits", { title: "x", facility: { id: "f3" } });
+    expect(await world.run(outside)).toBe(403);
+    const inside = world.request("POST", "/visits", { title: "x", facility: { id: "f2" } });
+    expect(await world.run(inside)).toBe("allowed");
+    expect(inside.body.facilityId).toBe("f2");
+  });
+
+  test("a bulk create reads key columns only from its rows, never from the envelope", async () => {
+    const world = await scenarioWorld();
+    const items = world.guard.writeRows({ bulk: [{ id: 1 }], id: 9 }, true);
+    expect(items).toEqual([{ id: 1 }]);
+    expect(world.guard.writeRows({ id: 9, bulk: [{ id: 1 }] }, false)[0]).toEqual({ id: 9, bulk: [{ id: 1 }] });
+  });
+
+  test("a service with permissions and no scopeBy generates RelationAccess without the scope guard", async () => {
+    const permitted: Entity[] = [
+      { name: "Organization", fields: [{ name: "name", type: "text" }] },
+      { name: "Invoice", fields: [{ name: "total", type: "integer" }], permissions: { read: ["member"] } } as any,
+    ];
+    const files = await generators.typescript.generateGuards(permitted, jwt("jwt"), { Organization: [{ name: "Invoice", type: "OneToMany" }], Invoice: [{ name: "Organization", type: "ManyToOne" }] } as any);
+    expect(files.some((f) => f.path === "guards/scope.guard.ts")).toBe(false);
+    const interceptor = files.find((f) => f.path === "guards/relations.interceptor.ts")!.content;
+    expect(interceptor).not.toContain("./scope.guard");
+    const ts = require("typescript");
+    const out = ts.transpileModule(interceptor, { reportDiagnostics: true, compilerOptions: { experimentalDecorators: true } });
+    expect(out.diagnostics).toEqual([]);
   });
 });
 

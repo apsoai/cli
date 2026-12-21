@@ -13,6 +13,7 @@ import {
 } from "./types";
 import pluralize from "pluralize";
 import { snakeCase } from "./utils/casing";
+import { isUuidGenerator } from "./utils/field";
 import {
   getRelationshipIdField,
   getRelationshipName,
@@ -34,6 +35,65 @@ export interface ScopeFieldConfig {
   fkField?: string;
   parentEntity?: string;
   parentPath?: string;
+  /**
+   * Direct fields, TypeScript only: how a list of allowed values compares
+   * with the column (apsoai/cli#293), and whether the database computes it.
+   */
+  kind?: ScopeColumnKind;
+  generated?: boolean;
+}
+
+/**
+ * How a list of allowed values for a scopeBy field compares with its column
+ * (apsoai/cli#293): integers compare as canonical integer text, decimals fail
+ * closed because Postgres rounds them, and every other type compares as text.
+ */
+export type ScopeColumnKind = "integer" | "decimal" | "text";
+
+/**
+ * The kind of a direct scopeBy column and whether the database computes its
+ * value: a declared field by its type, the id by primaryKeyType, and a
+ * many-to-one foreign key by the id of the entity it points at.
+ */
+export function scopeColumnOf(
+  entityName: string,
+  field: string,
+  entities: Entity[],
+  relationshipMap?: RelationshipMap
+): { kind: ScopeColumnKind; generated: boolean } {
+  const entity = entities.find((e) => e.name === entityName);
+  const declared = entity?.fields?.find((f) => f.name === field);
+  if (declared) {
+    const kind: ScopeColumnKind =
+      declared.type === "integer"
+        ? "integer"
+        : ["decimal", "float", "numeric"].includes(declared.type)
+          ? "decimal"
+          : "text";
+    return { kind, generated: Boolean(declared.generated) };
+  }
+  if (field === "id" && entity && !entity.fields?.some((f) => f.primary)) {
+    const type = entity.primaryKeyType ?? "serial";
+    // Match the entity template: a uuid id is generated only when it is a
+    // PrimaryGeneratedColumn (no default) or carries @Generated('uuid'). With
+    // primaryKeyDefault null, or a default that is not a uuid generator, the
+    // client chooses the id and TypeORM stores the checked value.
+    const uuidGenerated =
+      entity.primaryKeyDefault !== null &&
+      (!entity.primaryKeyDefault || isUuidGenerator(entity.primaryKeyDefault));
+    return {
+      kind: type === "serial" || type === "bigserial" ? "integer" : "text",
+      generated: type === "uuid" ? uuidGenerated : type !== "text",
+    };
+  }
+  const relation = (relationshipMap?.[entityName] ?? []).find(
+    (r) => (r.type === "ManyToOne" || r.type === "OneToOne") && getRelationshipIdField(r) === field
+  );
+  // The id field is never a foreign key, so this looks up one level only.
+  if (relation) {
+    return { kind: scopeColumnOf(relation.name, "id", entities, relationshipMap).kind, generated: false };
+  }
+  return { kind: "text", generated: false };
 }
 
 /**

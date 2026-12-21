@@ -63,7 +63,7 @@
       "group": "Tenant scope",
       "rule": "On create and update the tenant always becomes the caller's tenant, whatever the body says.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
-      "note": "No schema option turns this off: `apso generate` refuses `scopeOptions.injectOnCreate`. A foreign key to a tenant-scoped entity must name a row the caller can read, or the write is refused with 403. A service caller can set any tenant and any foreign key."
+      "note": "No schema option turns this off: `apso generate` refuses `scopeOptions.injectOnCreate`. A foreign key to a tenant-scoped entity must name a row the caller can read, or the write is refused with 403. A service caller can set any tenant and any foreign key. A scopeBy field whose caller value is a list is not set from the caller: R30 checks the value the body names."
     },
     {
       "id": "R9",
@@ -209,6 +209,14 @@
       "rule": "MCP tools have one address per audience. `/mcp/internal` exists whenever an entity has `mcp`, with or without sign-in, and answers service callers only: an API key, or the gateway's service token for a key or an Apso user. A user token is not a credential there. `/mcp` exists only when sign-in is configured and answers signed-in users only: an API key or a service token is not a credential there and does not reach the route a tool calls.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
       "issue": "apsoai/cli#232"
+    },
+    {
+      "id": "R30",
+      "group": "Tenant scope",
+      "rule": "When the caller's value for a direct scopeBy field is a list, the caller reads and writes only rows whose field is in the list. A list, count, filter, `or` group or embed returns no other rows. A get, update or delete of another row is refused with 403, and so is a write body that names a value outside the list, a value that is not a string or number, or no value on create or replace. An empty list matches no rows and refuses every single-row request and write. Service callers and bypass roles are not limited.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#293",
+      "note": "Part 1 of apsoai/cli#272. Wildcard grants and the scope resolver hook are part 2."
     }
   ]
 }

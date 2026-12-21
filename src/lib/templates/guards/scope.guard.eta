@@ -82,7 +82,14 @@ export interface ScopeField {
   parentEntity?: string;
   /** Nested paths: the rest of the path on that entity (e.g., 'workspaceId') */
   parentPath?: string;
+  /** Direct fields: how a list of allowed values compares with the column */
+  kind?: ScopeKind;
+  /** Direct fields: the database computes the column, so a list refuses writes */
+  generated?: boolean;
 }
+
+/** How a list of allowed values compares with a scope column (apsoai/cli#293). */
+export type ScopeKind = 'integer' | 'decimal' | 'text';
 
 /**
  * Entity scope configuration map
@@ -105,6 +112,12 @@ export const ENTITY_SCOPES: Record<string, ScopeConfig> = {
         parentEntity: '<%= scope.parentEntity %>',
         parentPath: '<%= scope.parentPath %>',
 <% } %>
+<% if (scope.direct && scope.kind) { %>
+        kind: '<%= scope.kind %>',
+<% } %>
+<% if (scope.direct && scope.generated) { %>
+        generated: true,
+<% } %>
       }<%= scopeIndex < entity.scopes.length - 1 ? ',' : '' %>
 <% }) %>
     ],
@@ -126,6 +139,48 @@ export const ROUTE_ENTITIES: Record<string, string> = {
 const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
   Object.entries(ROUTE_ENTITIES).map(([route, name]) => [name, route]),
 );
+
+/**
+ * The caller's value for a scopeBy field: one value, or a list of the values
+ * the caller may use for a direct field (apsoai/cli#293). ScopeGuard, the
+ * controllers' @CrudAuth filter and RelationAccess all read it here, so they
+ * agree. The first place that holds an array (an empty one too) or a value
+ * other than undefined, null or '' wins. The elements of a list become
+ * strings, and a list that holds null, undefined, an object or an array is
+ * read as [], which matches no row. A value that is an object is skipped.
+ *
+ * `kind` is the column's: for an integer column a list keeps only canonical
+ * integers ("1", not "01"), so this check and the SQL $in agree. For a decimal
+ * column a list is [], because Postgres rounds such values and the two
+ * comparisons could disagree. A single value is returned as it is.
+ */
+export function scopeValue(request: any, contextKey: string, kind?: ScopeKind): string | string[] | undefined {
+  const candidates = [
+    request?.[contextKey],
+    request?.user?.[contextKey],
+    request?.scope?.[contextKey],
+    request?.context?.[contextKey],
+<% if (it.hasAuth) { %>
+    // A scope field with another name (orgId, tenantId) is the caller's tenant.
+    request?.auth?.[contextKey],
+    request?.auth?.workspaceId,
+<% } %>
+  ];
+  for (const value of candidates) {
+    if (Array.isArray(value)) {
+      const usable = value.every((v) => v !== null && v !== undefined && typeof v !== 'object');
+      if (!usable || kind === 'decimal') return [];
+      const list = value.map((v) => String(v));
+      return kind === 'integer' ? list.filter((v) => /^-?(0|[1-9][0-9]*)$/.test(v)) : list;
+    }
+    // An object is a filter condition, not a value: it is skipped, so it can
+    // neither stand in for the caller's value nor hide a list read later.
+    if (value !== undefined && value !== null && value !== '' && typeof value !== 'object') {
+      return value;
+    }
+  }
+  return undefined;
+}
 
 @Injectable()
 export class ScopeGuard implements CanActivate {
@@ -210,7 +265,10 @@ export class ScopeGuard implements CanActivate {
     }
 
     // A body must not reach another entity's rows or write over an existing row.
+    // A value for a list-scoped field is checked first, so a body outside the
+    // caller's list is a 403 before any other answer (a 409 for a taken key).
     if (writes) {
+      this.checkListScopes(request, entityType, scopeConfig, method, path);
       await this.checkBody(request, entityType, scopeConfig);
     }
 
@@ -347,8 +405,17 @@ export class ScopeGuard implements CanActivate {
 
       // Verify all scope conditions
       for (const scope of scopeConfig.scopes) {
-        const expectedValue = this.getScopeValue(request, scope.contextKey);
-        if (!expectedValue) {
+        const expectedValue = scopeValue(request, scope.contextKey, scope.kind);
+        if (Array.isArray(expectedValue)) {
+          // A list: the row's column must hold one of its values. A nested
+          // path and an empty list match nothing.
+          const column = scope.direct ? (entity as any)[scope.field] : undefined;
+          if (column == null || !expectedValue.includes(String(column))) {
+            return false;
+          }
+          continue;
+        }
+        if (expectedValue === undefined) {
 <% if (it.hasAuth) { %>
           return false; // The caller has no tenant, so it owns no scoped rows
 <% } else { %>
@@ -380,24 +447,118 @@ export class ScopeGuard implements CanActivate {
   private injectScopeValues(request: any, scopeConfig: ScopeConfig): void {
     for (const scope of scopeConfig.scopes) {
       if (scope.direct) {
-        const scopeValue = this.getScopeValue(request, scope.contextKey);
+        const value = scopeValue(request, scope.contextKey, scope.kind);
+        // A list: the body names the value, and checkListScopes checked it.
+        if (Array.isArray(value)) {
+          continue;
+        }
 <% if (it.hasAuth) { %>
-        if (!scopeValue) {
+        if (value === undefined) {
           throw new ForbiddenException('No tenant in the auth context');
         }
         // Always the caller's tenant, never one from the body.
         for (const item of this.bodyItems(request.body)) {
-          item[scope.field] = scopeValue;
+          item[scope.field] = value;
         }
 <% } else { %>
         for (const item of this.bodyItems(request.body)) {
-          if (scopeValue && !item[scope.field]) {
-            item[scope.field] = scopeValue;
+          if (value !== undefined && !item[scope.field]) {
+            item[scope.field] = value;
           }
         }
 <% } %>
       }
     }
+  }
+
+  /**
+   * A direct scope whose caller value is a list (apsoai/cli#293): each row the
+   * body writes must name one of the listed values, as a string or a number.
+   * A bulk create (POST .../bulk) saves the rows under bulk and not the
+   * envelope, so its rows are checked. Every other route saves the body
+   * itself, so the body is checked, whatever it carries under bulk. A create
+   * or a replace must name a value; an update may leave it out, and the row
+   * keeps the value it has. An empty list refuses every write. A relation
+   * object that sets the column is read as the column first, as checkBody
+   * reads it, so the value checked is the value saved.
+   */
+  private checkListScopes(request: any, entityType: string, scopeConfig: ScopeConfig, method: string, path: string): void {
+    const lists = scopeConfig.scopes
+      .filter((scope) => scope.direct)
+      .map((scope) => ({ field: scope.field, generated: Boolean(scope.generated), allowed: scopeValue(request, scope.contextKey, scope.kind) }))
+      .filter((entry): entry is { field: string; generated: boolean; allowed: string[] } => Array.isArray(entry.allowed));
+    if (lists.length === 0) {
+      return;
+    }
+    const denied = () => new ForbiddenException('You do not have access to this resource');
+    if (lists.some((entry) => entry.allowed.length === 0)) {
+      throw denied();
+    }
+    const name = ROUTE_ENTITIES[entityType];
+    const metadata = name ? this.dataSource.getMetadata(name) : undefined;
+    // The database computes a generated column or key, so the value saved is
+    // not one this check saw: a write is refused. Reads still use the list.
+    if (lists.some((entry) => entry.generated || metadata?.findColumnWithPropertyName(entry.field)?.isGenerated)) {
+      throw denied();
+    }
+    const plain = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v);
+    const body = request.body;
+    if (!plain(body)) {
+      throw denied();
+    }
+    const bulkRoute = this.isBulkRoute(method, path);
+    if (bulkRoute && !Array.isArray(body.bulk)) {
+      throw denied();
+    }
+    const rows: any[] = bulkRoute ? body.bulk : [body];
+    const fields = lists.map((entry) => entry.field);
+    const relations = metadata ? metadata.relations : [];
+    for (const row of rows) {
+      if (!plain(row)) {
+        throw denied();
+      }
+      // A to-one relation whose join column is a list-scoped field.
+      for (const relation of relations) {
+        if (!(relation.isManyToOne || relation.isOneToOneOwner)) continue;
+        if (!relation.joinColumns.some((join) => fields.includes(join.propertyName))) continue;
+        if (!Object.prototype.hasOwnProperty.call(row, relation.propertyName)) continue;
+        const value = row[relation.propertyName];
+        delete row[relation.propertyName];
+        for (const join of relation.joinColumns) {
+          const id = value !== null && typeof value === 'object' ? value[join.referencedColumn!.propertyName] : value;
+          if (id === undefined) continue;
+          if (join.isVirtual || (id !== null && typeof id === 'object')) throw denied();
+          row[join.propertyName] = id;
+        }
+      }
+      for (const { field, allowed } of lists) {
+        const value = row[field];
+        if (!Object.prototype.hasOwnProperty.call(row, field) || value === undefined) {
+          if (method === 'PATCH') continue;
+          throw denied();
+        }
+        if ((typeof value !== 'string' && typeof value !== 'number') || !allowed.includes(String(value))) {
+          throw denied();
+        }
+      }
+    }
+  }
+
+  /** A bulk create: POST .../bulk saves the rows under bulk, not the envelope. */
+  private isBulkRoute(method: string, path: string): boolean {
+    return method === 'POST' && /\/bulk\/?$/.test(path ?? '');
+  }
+
+  /**
+   * The rows a write saves. A bulk create saves only the rows under bulk, so
+   * its envelope is never read for a key column or a foreign key.
+   */
+  private writeRows(body: any, bulkRoute: boolean): any[] {
+    if (!bulkRoute) {
+      return this.bodyItems(body);
+    }
+    const plain = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v);
+    return plain(body) && Array.isArray(body.bulk) ? body.bulk.filter(plain) : [];
   }
 
   /** The rows a write body carries: the body itself and each row of a bulk create. */
@@ -441,6 +602,12 @@ export class ScopeGuard implements CanActivate {
     }
     const metadata = this.dataSource.getMetadata(name);
     const scopeFields = (scopeConfig?.scopes ?? []).map((s) => s.fkField ?? s.field);
+    // A list-scoped field holds the value the body names (apsoai/cli#293), not
+    // the caller's, so as a foreign key it must still name a readable row.
+    const listFields = (scopeConfig?.scopes ?? [])
+      .filter((s) => s.direct && Array.isArray(scopeValue(request, s.contextKey, s.kind)))
+      .map((s) => s.field);
+    const setByScope = (field: string) => scopeFields.includes(field) && !listFields.includes(field);
     const denied = () => new ForbiddenException('You do not have access to this resource');
     const roles: string[] = request.auth?.roles ?? request.user?.roles ?? request.roles ?? [];
     // An entity whose rows the caller reads only inside its tenant.
@@ -452,8 +619,23 @@ export class ScopeGuard implements CanActivate {
       if (!lookups.has(key)) lookups.set(key, this.verifyResourceAccess(route, { [column]: String(id) }, request, scope));
       return lookups.get(key)!;
     };
+    // Match injectScopeValues when checking a key or a child's new foreign key.
+    const createValue = (item: any, property: string) => {
+      const scope = scopeConfig?.scopes.find((s) => s.direct && s.field === property);
+      const own = scope && scopeValue(request, scope.contextKey, scope.kind);
+      const listed = Array.isArray(own);
+<% if (it.hasAuth) { %>
+      const value = scope && !listed ? own : item[property];
+<% } else { %>
+      const value = listed ? item[property] : item[property] || own;
+<% } %>
+      return value;
+    };
 
-    for (const item of this.bodyItems(request.body)) {
+    // A bulk create saves only its rows: a key column in the envelope cannot
+    // answer 409, nor a foreign key there 403.
+    const bulkRoute = this.isBulkRoute(request.method, request.route?.path || request.path);
+    for (const item of this.writeRows(request.body, bulkRoute)) {
       if (scopeConfig) {
         // A relation whose foreign key is a key column names the row as much
         // as the column does, and TypeORM reads the relation first. It becomes
@@ -473,19 +655,13 @@ export class ScopeGuard implements CanActivate {
         const chosen: Record<string, any> = {};
         for (const column of metadata.primaryColumns) {
           const property = column.propertyName;
+          // TypeORM can ignore a supplied generated key and insert one outside the list.
+          if (request.method === 'POST' && column.isGenerated && listFields.includes(property)) throw denied();
           if (column.isGenerated || request.method !== 'POST') {
             delete item[property];
             continue;
           }
-          // A key column that is the tenant column is saved as the caller's tenant.
-          const scope = scopeConfig.scopes.find((s) => s.direct && s.field === property);
-          const own = scope && this.getScopeValue(request, scope.contextKey);
-<% if (it.hasAuth) { %>
-          const value = scope ? own : item[property];
-<% } else { %>
-          // As injectScopeValues fills it: the caller's value where the body has none.
-          const value = item[property] || own;
-<% } %>
+          const value = createValue(item, property);
           if (value != null) chosen[property] = value;
         }
         // A whole key the client chooses: a create must not write over the row
@@ -523,9 +699,10 @@ export class ScopeGuard implements CanActivate {
             }
           }
           // The foreign key as it will be saved. The entity's own scope fields
-          // are set from the caller or checked as its parent, further on.
+          // are set from the caller or checked as its parent, further on; a
+          // list-scoped field is the body's value and is checked here too.
           if (!join.isVirtual) id = item[join.propertyName];
-          if (id == null || scopeFields.includes(join.propertyName) || !limited(targetScope)) continue;
+          if (id == null || setByScope(join.propertyName) || !limited(targetScope)) continue;
           if (typeof id === 'object' || !(await readable(targetRoute, referenced, id, targetScope))) throw denied();
           continue;
         }
@@ -536,12 +713,52 @@ export class ScopeGuard implements CanActivate {
         // A shared row cannot take over or let go of scoped rows.
         if (!scopeConfig) throw denied();
         const primary = target.primaryColumns[0].propertyName;
+        const childJoins = (relation.isOneToMany || relation.isOneToOneNotOwner) ? (relation.inverseRelation?.joinColumns ?? []) : [];
+        const childLists = limited(targetScope)
+          ? targetScope.scopes
+              .filter((s) => s.direct && childJoins.some((join) => join.propertyName === s.field))
+              .map((s) => ({ field: s.field, allowed: scopeValue(request, s.contextKey, s.kind) }))
+              .filter((entry): entry is { field: string; allowed: string[] } => Array.isArray(entry.allowed))
+          : [];
         const kept: any[] = [];
         for (const row of Array.isArray(value) ? value : value == null ? [] : [value]) {
           const id = row !== null && typeof row === 'object' ? row[primary] : row;
           if (id == null || typeof id === 'object') throw denied();
           if (!(await readable(targetRoute, primary, id, targetScope))) throw denied();
           kept.push({ [primary]: id });
+        }
+        // An update replaces the relation: a row linked now and left out of the
+        // body is let go (TypeORM clears its foreign key or link). Every row
+        // linked now must be one the caller could read.
+        if ((request.method === 'PUT' || request.method === 'PATCH') && limited(targetScope)) {
+          const ownKey = this.rowKey(request, scopeConfig);
+          const owner = ownKey
+            ? await this.dataSource.getRepository(name).findOne({ where: this.asColumnValues(metadata, ownKey), relations: [key] })
+            : null;
+          const linked = owner ? (owner as any)[key] : null;
+          for (const row of Array.isArray(linked) ? linked : linked == null ? [] : [linked]) {
+            if (!(await readable(targetRoute, primary, row[primary], targetScope))) throw denied();
+            // Removing this link would write null to a list-scoped foreign key.
+            if (childLists.length > 0 && !kept.some((entry) => String(entry[primary]) === String(row[primary]))) throw denied();
+          }
+        }
+        // A child whose list-scoped field (apsoai/cli#293) is its foreign key
+        // to this row takes this row's key as its new value when it is linked
+        // here. checkListScopes never sees that value, so it is checked here:
+        // the key must be known and in the caller's list for that field.
+        if (childLists.length > 0 && kept.length > 0) {
+          const ownKey = this.rowKey(request, scopeConfig);
+          for (const { field, allowed } of childLists) {
+            const join = childJoins.find((j) => j.propertyName === field)!;
+            const property = join.referencedColumn!.propertyName;
+            const parentValue = request.method === 'POST' ? createValue(item, property) : ownKey?.[property];
+            if (
+              (typeof parentValue !== 'string' && typeof parentValue !== 'number') ||
+              !allowed.includes(String(parentValue))
+            ) {
+              throw denied();
+            }
+          }
         }
         item[key] = Array.isArray(value) ? kept : kept[0] ?? null;
       }
@@ -556,7 +773,8 @@ export class ScopeGuard implements CanActivate {
   private addScopeFilter(request: any, scopeConfig: ScopeConfig): void {
 <% if (it.hasAuth) { %>
     for (const scope of scopeConfig.scopes) {
-      if (scope.direct && !this.getScopeValue(request, scope.contextKey)) {
+      // An empty list is a value: the controller's filter then matches no row.
+      if (scope.direct && scopeValue(request, scope.contextKey, scope.kind) === undefined) {
         throw new ForbiddenException('No tenant in the auth context');
       }
     }
@@ -564,19 +782,6 @@ export class ScopeGuard implements CanActivate {
     void request;
     void scopeConfig;
 <% } %>
-  }
-
-  private getScopeValue(request: any, contextKey: string): string | undefined {
-    // Try multiple locations for the scope value
-    return (
-      request[contextKey] ||
-      request.user?.[contextKey] ||
-      request.scope?.[contextKey] ||
-      request.context?.[contextKey]<% if (it.hasAuth) { %> ||
-      // A scope field with another name (orgId, tenantId) is the caller's tenant.
-      request.auth?.[contextKey] ||
-      request.auth?.workspaceId<% } %>
-    );
   }
 
 <% if (it.hasNestedFk) { %>
@@ -593,9 +798,13 @@ export class ScopeGuard implements CanActivate {
   ): Promise<void> {
     for (const scope of scopeConfig.scopes) {
       if (!scope.fkField || !scope.parentEntity || !scope.parentPath) continue;
-      const scopeValue = this.getScopeValue(request, scope.contextKey);
-      if (!scopeValue) {
+      const value = scopeValue(request, scope.contextKey);
+      if (value === undefined) {
         throw new ForbiddenException('No tenant in the auth context');
+      }
+      // A list is for a direct field only (apsoai/cli#293); a path refuses one.
+      if (Array.isArray(value)) {
+        throw new ForbiddenException('You do not have access to this resource');
       }
       // ponytail: loads every parent id in the tenant per request; switch to a
       // subquery filter if a tenant grows past tens of thousands of parents.
@@ -604,7 +813,7 @@ export class ScopeGuard implements CanActivate {
       const where = scope.parentPath
         .split('.')
         .reverse()
-        .reduce<any>((inner, key) => ({ [key]: inner }), scopeValue);
+        .reduce<any>((inner, key) => ({ [key]: inner }), value);
       const parents = await repo.find({ select: { [pk]: true } as any, where });
       const ids = parents.map((p: any) => p[pk]);
       request.apsoScope = { ...request.apsoScope, [scope.fkField]: ids };

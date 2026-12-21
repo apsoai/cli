@@ -57,6 +57,18 @@ A foreign key in a write body must name a row the caller could read. This holds 
 | Python | `check_references` in `auth.py`, called by each service's create, bulk create, update and replace |
 | Go | `CheckReferences` in `middleware/auth.go`, called by each service's create and update |
 
+## A scope value that is a list
+
+A direct `scopeBy` field can hold a list of the values a caller may use (R30, [apsoai/cli#293](https://github.com/apsoai/cli/issues/293), TypeScript only). When the caller's value for the field is an array, for example `request.facilityId = ["f1", "f2"]` set by your own middleware, the caller reads and writes only rows whose field is in the list:
+
+- a list, a count, a filter, an `or` group and an embed onto an entity scoped by the same keys return no other rows
+- a get, update or delete of another row is refused with 403
+- a create or a replace must name a value in the list; an update may leave the field out, and the row keeps its value
+- a value outside the list, or one that is not a string or a number (`null`, an array, an object), is refused with 403, as is a foreign key to a row outside the list
+- an empty list matches no rows and refuses every single-row request and write
+
+Every other `scopeBy` field keeps its single value and is still set from the caller (R8). Service callers and `scopeOptions.bypassRoles` are not limited. A nested path (`task.facilityId`) does not take a list: a list there is refused with 403. `scopeValue` in `guards/scope.guard.ts` reads the value for the guard, the controllers' filter and the relation check alike.
+
 ## Query syntax
 
 A TypeScript service accepts the PostgREST query syntax only. Each nestjsx parameter (`fields`, `filter`, `or`, `join`, `sort`, `s`, `per_page`, `page`, `cache`) and the `X-Crud-Dialect: nestjsx` header get a 400. Python and Go services accept both syntaxes for now.

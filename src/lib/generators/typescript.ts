@@ -64,6 +64,7 @@ import {
   hasScopedEntities,
   relationScopes,
   removedScopeOptionErrors,
+  scopeColumnOf,
   toRouteName,
   mcpOperations,
   accessSummary,
@@ -388,7 +389,14 @@ export class TypeScriptGenerator extends BaseGenerator {
       // authenticated. Direct fields match the caller's tenant; nested paths
       // (task.workspaceId) match the foreign key (taskId) against the parent
       // ids ScopeGuard loaded for the caller into req.apsoScope.
-      crudAuth: scopes.filter((s) => s.direct),
+      // Each direct field carries its column kind, which decides how a list
+      // of allowed values compares with it (apsoai/cli#293).
+      crudAuth: scopes
+        .filter((s) => s.direct)
+        .map((s) => ({
+          ...s,
+          kind: scopeColumnOf(entityName, s.field, options.allEntities ?? [entity], relationshipMap).kind,
+        })),
       crudAuthNested: scopes.filter((s) => s.fkField),
       scopeOptions,
       // Every controller checks which relations a request may load.
@@ -689,6 +697,38 @@ export class TypeScriptGenerator extends BaseGenerator {
     ];
   }
 
+  /**
+   * The relation table with what RelationAccess needs for a list of allowed
+   * values (apsoai/cli#293): the kind of each direct scope column, and the
+   * caller values a nested scopeBy path reads, which refuse a list.
+   */
+  private relationScopesWithKinds(
+    entities: Entity[],
+    relationshipMap: RelationshipMap | undefined,
+    hasAuth: boolean
+  ) {
+    const table = relationScopes(entities, relationshipMap, hasAuth);
+    if (!table) return table;
+    const scoped = new Map(getScopedEntities(entities, relationshipMap).map((s) => [s.name, s]));
+    return Object.fromEntries(
+      Object.entries(table).map(([name, entry]) => {
+        const config = scoped.get(name);
+        const nestedKeys = (config?.scopes ?? []).filter((s) => !s.direct).map((s) => s.contextKey);
+        const kinds = Object.fromEntries(
+          Object.keys(entry.scope ?? {}).map((field) => [field, scopeColumnOf(name, field, entities, relationshipMap).kind])
+        );
+        return [
+          name,
+          {
+            ...entry,
+            ...(entry.scope ? { kinds } : {}),
+            ...(nestedKeys.length > 0 ? { nestedKeys } : {}),
+          },
+        ];
+      })
+    );
+  }
+
   async generateGuards(
     entities: Entity[],
     auth?: AuthConfig,
@@ -712,6 +752,11 @@ export class TypeScriptGenerator extends BaseGenerator {
     const scopedEntities = getScopedEntities(entities, relationshipMap).map(
       (scoped) => ({
         ...scoped,
+        // How a list of allowed values compares with each direct column, and
+        // whether the database computes it (apsoai/cli#293).
+        scopes: scoped.scopes.map((s) =>
+          s.direct ? { ...s, ...scopeColumnOf(scoped.name, s.field, entities, relationshipMap) } : s
+        ),
         // The guard finds the row a route names by the same key the controller uses.
         keyParams: oneRowParams(
           keyFieldsOf(
@@ -766,7 +811,9 @@ export class TypeScriptGenerator extends BaseGenerator {
         path: "guards/relations.interceptor.ts",
         content: await this.renderTemplate("./guards/relations.interceptor.eta", {
           permissions: Boolean(permissions),
-          relationScopes: relationScopes(entities, relationshipMap, hasAuth),
+          relationScopes: this.relationScopesWithKinds(entities, relationshipMap, hasAuth),
+          // The tenant conditions read the caller's values from the scope guard.
+          scopeGuard: hasScopes,
         }),
       });
     }
