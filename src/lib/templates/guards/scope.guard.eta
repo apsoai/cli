@@ -154,6 +154,11 @@ export const SCOPED_ENTITY = 'apsoScopedEntity';
  *     list(@ScopeWhere() where: FindOptionsWhere<Project>) {
  *       return this.projects.find({ where });
  *     }
+ *
+ *     @Get(':id')
+ *     one(@ScopeWhere() where: FindOptionsWhere<Project>, @Param('id') id: string) {
+ *       return this.projects.findOne({ where: { ...where, id } });
+ *     }
  *   }
  *
  * The route then gets the checks of the entity's generated routes: a row it
@@ -164,8 +169,10 @@ export const SCOPED_ENTITY = 'apsoScopedEntity';
  *
  * - It applies the tenant scope only. @Permission rules and the relation
  *   load checks are not applied by it.
- * - A list, or any lookup not by the route's key, must pass @ScopeWhere()
- *   into its query; the guard cannot filter a query it does not run.
+ * - Every query the handler runs must take @ScopeWhere(), a read by the
+ *   route's key included ({ ...where, id }). The guard cannot filter a query
+ *   it does not run, and the row it checked can move to another tenant
+ *   before the handler reads it.
  * - The route params must name the whole key of the entity, by default the
  *   names its generated routes use (:id). Map other names with
  *   { key: { projectId: 'id' } }. A key option that does not map every key
@@ -182,10 +189,16 @@ export const Scoped = (
   entity: string,
   options?: { key?: Record<string, string> },
 ) => {
+  // An entity with scopeBy: [] has an ENTITY_SCOPES entry and no scope, so
+  // its where clause would be empty: it is not tenant-scoped either.
+  const tenantScoped = (route?: string) =>
+    route !== undefined &&
+    hasOwn(ENTITY_SCOPES, route) &&
+    ENTITY_SCOPES[route].scopes.length > 0;
   const route = hasOwn(ENTITY_ROUTES, entity) ? ENTITY_ROUTES[entity] : undefined;
-  if (route === undefined || !hasOwn(ENTITY_SCOPES, route)) {
+  if (route === undefined || !tenantScoped(route)) {
     const scoped = Object.keys(ENTITY_ROUTES).filter((name) =>
-      hasOwn(ENTITY_SCOPES, ENTITY_ROUTES[name]),
+      tenantScoped(ENTITY_ROUTES[name]),
     );
     throw new Error(
       `@Scoped('${entity}'): ${entity} is not a tenant-scoped entity. Tenant-scoped entities: ${scoped.join(', ')}`,
@@ -347,6 +360,20 @@ export class ScopeGuard implements CanActivate {
       await this.checkBody(request, entityType, scopeConfig, operation);
     }
 
+    // On create the scope values come from the caller, never from the body.
+    // They are written before the nested check below, so that check sees the
+    // foreign key the handler stores, a direct scope value included.
+    if (operation === 'create') {
+      this.injectScopeValues(request, scopeConfig);
+    }
+<% if (it.hasAuth) { %>
+
+    // A scoped row cannot move to another tenant on update.
+    if (operation === 'update') {
+      this.injectScopeValues(request, scopeConfig);
+    }
+<% } %>
+
 <% if (it.hasNestedFk) { %>
 
     // Nested paths (task.workspaceId): load the caller's parent ids for the
@@ -366,18 +393,6 @@ export class ScopeGuard implements CanActivate {
         throw new ForbiddenException('You do not have access to this resource');
       }
     }
-
-    // On create the scope values come from the caller, never from the body.
-    if (operation === 'create') {
-      this.injectScopeValues(request, scopeConfig);
-    }
-<% if (it.hasAuth) { %>
-
-    // A scoped row cannot move to another tenant on update.
-    if (operation === 'update') {
-      this.injectScopeValues(request, scopeConfig);
-    }
-<% } %>
 
     // For GET (list) requests, require the caller's tenant
     if (operation === 'find') {

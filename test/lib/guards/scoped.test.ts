@@ -93,6 +93,11 @@ describe("@Scoped in the generated TypeScript guards", () => {
     expect(section).toMatch(/tenant scope only/);
     expect(section).toMatch(/@Permission/);
     expect(section).toMatch(/relation/);
+    // Every repository call reads through the caller's tenant, the row routes included.
+    const calls = example.match(/\.(find|findOne|findBy|findOneBy|update|delete|count)\([^\n]*/g) ?? [];
+    expect(calls.length).toBeGreaterThan(1);
+    for (const call of calls) expect(call).toMatch(/{ where }|\.{3}where\b/);
+    expect(example).not.toMatch(/where: { id:/);
   });
 });
 
@@ -245,5 +250,132 @@ describe("@Scoped guard behaviour", () => {
       }
     `;
     execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: path.resolve(__dirname, "../../.."), input: scope });
+  });
+});
+
+
+// A request from a member of organization 1 whose auth context names P2 (project 2) as its projectId.
+const taskRequest = (method: string, params: Record<string, string> = {}, routePath = "/reports/tasks") => ({
+  method,
+  params,
+  route: { path: routePath },
+  body: { title: "Leak" },
+  auth: { organizationId: "1", projectId: "2", roles: [] as string[] },
+});
+
+describe("@Scoped revision 2", () => {
+  test("[312.20] a decorator naming an entity with an empty scopeBy stops at start-up", async () => {
+    const entities: Entity[] = [...scoped, { name: "Note", scopeBy: [], fields: [{ name: "body", type: "text" }] }];
+    const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap, apiType: "rest", language: "typescript" };
+    const files = await new TypeScriptGenerator(config).generateGuards(entities, jwt, relationshipMap);
+    const scopedFor: (entity: string) => unknown = loadGuard(files.find((f) => f.path === "guards/scope.guard.ts")!.content).Scoped;
+    let message = "";
+    try {
+      scopedFor("Note");
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain("@Scoped('Note'): Note is not a tenant-scoped entity");
+    const listed = message.slice(message.indexOf("Tenant-scoped entities:"));
+    expect(listed).toContain("Project");
+    expect(listed).not.toContain("Note");
+    expect(() => scopedFor("Project")).not.toThrow();
+  });
+
+  test("[312.21] the break-each-rule gate still removes the service caller exemption from the TypeScript guard", async () => {
+    const entities: Entity[] = [
+      ...scoped,
+      { name: "Task", scopeBy: "project.organizationId", fields: [{ name: "title", type: "text" }] },
+      { name: "Ticket", scopeBy: "organizationId", scopeOptions: { bypassRoles: ["support"] }, fields: [{ name: "title", type: "text" }] },
+    ];
+    const map: RelationshipMap = {
+      Organization: [{ name: "Project", type: "OneToMany" }, { name: "Ticket", type: "OneToMany" }],
+      Project: [{ name: "Organization", type: "ManyToOne" }, { name: "Task", type: "OneToMany" }],
+      Task: [{ name: "Project", type: "ManyToOne" }],
+      Ticket: [{ name: "Organization", type: "ManyToOne" }],
+    };
+    const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap: map, apiType: "rest", language: "typescript" };
+    const files = await new TypeScriptGenerator(config).generateGuards(entities, jwt, map);
+    const root = path.resolve(__dirname, "../../..");
+    // Formatted as apso generate formats src/autogen: the bundled Biome and its config.
+    const scope = execFileSync(
+      process.execPath,
+      [require.resolve("@biomejs/biome/bin/biome"), "format", "--stdin-file-path=scope.guard.ts", `--config-path=${path.join(root, "src", "lib", "biome")}`],
+      { input: files.find((f) => f.path === "guards/scope.guard.ts")!.content },
+    ).toString();
+    const script = `
+      import { MUTATIONS } from './scripts/access-mutations.mjs';
+      let source = '';
+      for await (const chunk of process.stdin) source += chunk;
+      const missed = [];
+      let unscoped = '';
+      for (const mutation of MUTATIONS) {
+        let mutated = source;
+        for (const [file, find, replace] of mutation.typescript ?? []) {
+          if (!file.endsWith('/scope.guard.ts')) continue;
+          const after = mutated.replace(find, replace);
+          if (after === mutated) missed.push(mutation.id + ': ' + find);
+          mutated = after;
+        }
+        if (mutation.id === 'service-caller-unscoped') unscoped = mutated;
+      }
+      process.stdout.write(JSON.stringify({ missed, unscoped }));
+    `;
+    const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: root, input: scope }).toString());
+    expect(out.missed).toEqual([]);
+    const check = out.unscoped.slice(out.unscoped.indexOf("private async check("), out.unscoped.indexOf("private scopeWhere("));
+    expect(check).not.toContain("request.auth?.serviceId");
+  });
+
+  describe("[312.22] a write cannot store a foreign key to another tenant's parent through a direct scope value", () => {
+    const entities: Entity[] = [...scoped, { name: "Task", scopeBy: ["projectId", "project.organizationId"], fields: [{ name: "title", type: "text" }] }];
+    const map: RelationshipMap = {
+      Organization: [{ name: "Project", type: "OneToMany" }],
+      Project: [{ name: "Organization", type: "ManyToOne" }, { name: "Task", type: "OneToMany" }],
+      Task: [{ name: "Project", type: "ManyToOne" }],
+    };
+    // Organization 1 owns project 1 (P1); project 2 (P2) is organization 2's.
+    // The caller's auth context names P2 as its projectId.
+    const setup = async () => {
+      const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap: map, apiType: "rest", language: "typescript" };
+      const files = await new TypeScriptGenerator(config).generateGuards(entities, jwt, map);
+      const guard = loadGuard(files.find((f) => f.path === "guards/scope.guard.ts")!.content);
+      const parents = {
+        metadata: { primaryColumns: [{ propertyName: "id" }] },
+        find: async ({ where }: any) => (String(where.organizationId) === "1" ? [{ id: 1 }] : [{ id: 2 }]),
+      };
+      const dataSource = {
+        getMetadata: () => ({ relations: [], primaryColumns: [{ propertyName: "id", isGenerated: true }], findColumnWithPropertyName: noop }),
+        getRepository: () => parents,
+      };
+      // K1 is under P1 in organization 1.
+      const task = { metadata: { findColumnWithPropertyName: noop }, findOne: async () => ({ id: 1, projectId: 1, project: { organizationId: "1" } }) };
+      return { guard, dataSource, task, request: taskRequest };
+    };
+    test("[312.22] a decorated POST with no projectId in the body is refused", async () => {
+      const { guard, dataSource, task, request } = await setup();
+      const req = request("POST");
+      await expect(runGuard(guard, { route: "tasks", key: { id: "id" } }, req, { task, dataSource })).rejects.toBeInstanceOf(Forbidden);
+    });
+
+    test("[312.22] a decorated PATCH of task K1 with no projectId in the body is refused", async () => {
+      const { guard, dataSource, task, request } = await setup();
+      const req = request("PATCH", { id: "1" });
+      await expect(runGuard(guard, { route: "tasks", key: { id: "id" } }, req, { task, dataSource })).rejects.toBeInstanceOf(Forbidden);
+    });
+
+    test("[312.22] a generated POST /Tasks with no projectId in the body is refused", async () => {
+      const { guard, dataSource, task, request } = await setup();
+      const req = request("POST", {}, "/Tasks");
+      await expect(runGuard(guard, undefined, req, { task, dataSource })).rejects.toBeInstanceOf(Forbidden);
+    });
+
+    test("[312.22] the same POST passes when the auth context names the caller's own project", async () => {
+      const { guard, dataSource, task, request } = await setup();
+      const req: any = request("POST");
+      req.auth.projectId = "1";
+      await expect(runGuard(guard, { route: "tasks", key: { id: "id" } }, req, { task, dataSource })).resolves.toBe(true);
+      expect(String(req.body.projectId)).toBe("1");
+    });
   });
 });

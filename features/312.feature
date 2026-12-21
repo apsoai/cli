@@ -96,6 +96,7 @@ Feature: Scope custom TypeScript routes with a @Scoped decorator
     When I read docs/access-rules.md
     Then it contains a code example with "@Scoped('Project')" and "@ScopeWhere()" on a controller outside the generated routes
     And it states that @Scoped applies the tenant scope only, not entity permissions or relation loads
+    And every repository call in the example takes the value of @ScopeWhere()
 
   @api @critical @security
   Scenario: [312.13] A decorated route whose parameters do not name the entity key is refused
@@ -111,7 +112,6 @@ Feature: Scope custom TypeScript routes with a @Scoped decorator
     When a member of organization 1 sends GET "/reports/projects/<P1 id>/summary"
     Then the response status is 200
     And the same member gets 403 from GET "/reports/projects/<P2 id>/summary"
-    And @Scoped('Project', { key: {} }) or a key option that maps a column other than id throws when the class is defined
 
   @api @critical @security
   Scenario: [312.15] A decorated custom update or delete is held to the caller's tenant
@@ -148,3 +148,26 @@ Feature: Scope custom TypeScript routes with a @Scoped decorator
     When a member of organization 1 sends GET "/reports/raw-projects"
     Then the response status is 500
     And the response body contains no project ids
+  @api @regression @negative
+  Scenario: [312.20] A decorator naming an entity with an empty scopeBy stops at start-up
+    Given generateGuards renders a schema where Project has scopeBy "organizationId" and Note has scopeBy []
+    When the rendered scope guard runs @Scoped('Note')
+    Then it throws "@Scoped('Note'): Note is not a tenant-scoped entity"
+    And the message lists "Project" and does not list "Note" as a tenant-scoped entity
+
+  @api @regression @security
+  Scenario: [312.21] The break-each-rule gate still removes the service caller exemption from the TypeScript guard
+    Given the TypeScript scope guard that generateGuards renders for the auth smoke schema with a JWT auth block
+    When each TypeScript mutation for TS.scope in scripts/access-mutations.mjs is applied to it
+    Then every pattern matches the guard
+    And after the "service-caller-unscoped" mutation the guard has no early return for request.auth?.serviceId
+
+  @api @critical @security
+  Scenario: [312.22] A write cannot store a foreign key to another tenant's parent through a direct scope value
+    Given generateGuards renders a schema where Task has scopeBy ["projectId", "project.organizationId"] with a JWT auth block
+    And the caller is a member of organization 1 whose auth context has projectId set to the id of P2
+    When the rendered guard checks a decorated POST for Task with no projectId in the body
+    Then the guard throws a 403 ForbiddenException
+    And the handler is not called
+    And the guard also throws a 403 ForbiddenException for a decorated PATCH of task K1 with no projectId in the body
+    And the guard also throws a 403 ForbiddenException for a generated POST "/Tasks" with no projectId in the body

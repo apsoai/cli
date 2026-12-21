@@ -259,7 +259,8 @@ export const MUTATIONS = [
     rules: ["R13"],
     legs: ["jwt"],
     typescript: [
-      [TS.scope, /if \(request\.auth\?\.serviceId\) \{\s*return true;\s*\}/, ""],
+      // The whole branch: on a @Scoped route it also sets an empty @ScopeWhere().
+      [TS.scope, /if \(request\.auth\?\.serviceId\) \{\s*if \(scoped\) \{\s*request\.apsoScopeWhere = \{\};\s*\}\s*return true;\s*\}/, ""],
       [TS.controllers, /if \(req\.auth\?\.serviceId\) return true;/g, ""],
     ],
     python: [[PY.services, /if a\.service_id:/g, "if False:"]],

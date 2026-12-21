@@ -433,7 +433,7 @@ export class ReportProjectsController {
   }
 
   @Get(':id')
-  one(@Param('id') id: string) { return this.repo.findOne({ where: { id: Number(id) } }); }
+  one(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string) { return this.repo.findOne({ where: { ...where, id: Number(id) } }); }
 
   @Post()
   async create(@Body() body: any) {
@@ -469,7 +469,7 @@ export class ReportTicketsController {
 
   @Get(':id')
   @Scoped('Ticket')
-  one(@Param('id') id: string) { return this.repo.findOne({ where: { id: Number(id) } }); }
+  one(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string) { return this.repo.findOne({ where: { ...where, id: Number(id) } }); }
 
   @Post()
   @Scoped('Ticket')
@@ -837,7 +837,14 @@ async function scopedStartup(t, project, entity) {
     let answered = false;
     const deadline = Date.now() + 30000;
     while (child.exitCode === null && Date.now() < deadline) {
-      if ((await call("GET", "http://127.0.0.1:" + port + "/health")).status) answered = true;
+      // A port that opens and never answers must not hold the run past the limit.
+      const left = Math.max(1, deadline - Date.now());
+      try {
+        const res = await fetch("http://127.0.0.1:" + port + "/health", { signal: AbortSignal.timeout(left) });
+        if (res.status) answered = true;
+      } catch {
+        // Refused, or no answer before the deadline.
+      }
       await sleep(250);
     }
     const message = "@Scoped('" + entity + "'): " + entity + " is not a tenant-scoped entity";
