@@ -188,6 +188,8 @@ describe("apso schema validate --local on entities that share a table", () => {
     process.chdir(cwd);
     fs.rmSync(dir, { recursive: true, force: true });
     jest.restoreAllMocks();
+    // oclif sets process.exitCode to 1 when a command fails; clear it so jest exits 0.
+    process.exitCode = undefined;
   });
 
   test("[295.1] apso schema validate --local fails on entities Member and member", async () => {
@@ -245,6 +247,8 @@ describe("apso schema validate --local on check expressions", () => {
     process.chdir(cwd);
     fs.rmSync(dir, { recursive: true, force: true });
     jest.restoreAllMocks();
+    // oclif sets process.exitCode to 1 when a command fails; clear it so jest exits 0.
+    process.exitCode = undefined;
   });
 
   test("[328.3] apso schema validate --local fails when a check expression names a column the entity does not have", async () => {
