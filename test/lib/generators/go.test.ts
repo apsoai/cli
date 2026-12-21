@@ -1841,8 +1841,11 @@ describe("GraphQL for Go (cli#318)", () => {
       jest.spyOn(console, "log").mockReturnValue();
       jest.spyOn(console, "error").mockReturnValue();
       await expect(Generate.run(["--language", "go"])).rejects.toThrow(/Query/);
+      expect(process.exitCode).toBe(1);
       expect(fs.readdirSync(dir)).toEqual([".apsorc"]);
     } finally {
+      // oclif sets process.exitCode when the command fails; a leaked code makes the jest run exit 1.
+      process.exitCode = undefined;
       process.chdir(cwd);
       jest.restoreAllMocks();
       fs.rmSync(dir, { recursive: true, force: true });
