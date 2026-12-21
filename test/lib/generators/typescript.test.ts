@@ -1390,7 +1390,7 @@ describe("a pointer declared before its back reference (apsoai/cli#308)", () => 
     const files = await generateAllFrom("typescript", apsorc);
     const user = [...files].find(([p]) => p.endsWith("User.entity.ts"))![1];
     expect(user).toMatch(/@ManyToOne\(\s*\(\) => Workspace/);
-    expect(user).toMatch(/@JoinColumn\({ name: ["']workspaceId["']/);
+    expect(user).toMatch(/@JoinColumn\({ name: (?:"workspaceId"|'workspaceId')/);
     expect(user).toMatch(/workspaceId!?: number;/);
     const { entities, relationshipMap } = parseApsorcV2(apsorc);
     expect(getScopedEntities(entities, relationshipMap)).toEqual([
@@ -1552,7 +1552,7 @@ describe("field shorthands", () => {
     expect(entity).toContain(`@Check("ticket_status_ck", "\\"status\\" IN ('open', 'closed')")`);
     expect(decoratorsOf(create, "status")).toContain('@IsIn(["open", "closed"])');
     expect(decoratorsOf(update, "status")).toContain('@IsIn(["open", "closed"])');
-    expect(entity).toMatch(/type: ["']varchar["']/);
+    expect(entity).toMatch(/type: (?:"varchar"|'varchar')/);
     expect(entity).not.toContain("TicketStatusEnum");
     expect([...files.keys()].filter((p) => p.includes("enums")).map((p) => files.get(p)).join("\n")).not.toContain("TicketStatusEnum");
     expect(schemaDdl(parseApsorcV2(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }]) as never)).join("\n")).not.toContain("ticket_status_enum");
