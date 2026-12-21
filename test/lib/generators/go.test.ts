@@ -3,7 +3,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import Generate from "../../../src/commands/generate";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { GeneratorConfig, Entity, Relationship } from "../../../src/lib/types";
@@ -1848,6 +1848,46 @@ describe("GraphQL for Go (cli#318)", () => {
       process.exitCode = undefined;
       process.chdir(cwd);
       jest.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the auth-entity-routes removal of the break-each-rule job applies to the generated auth.go and turns off the REST and GraphQL refusal", async () => {
+    const files = await generateAllFrom(
+      "go",
+      {
+        version: 2,
+        rootFolder: "src",
+        entities: [
+          { name: "User", fields: [{ name: "email", type: "text" }] },
+          { name: "Session", fields: [{ name: "token", type: "text" }, { name: "expiresAt", type: "timestamptz" }] },
+          { name: "Project", fields: [{ name: "title", type: "text" }] },
+        ],
+        relationships: [{ from: "Session", to: "User", type: "ManyToOne" }],
+      } as any,
+      { apiType: "graphql", auth: { provider: "better-auth", url: "http://127.0.0.1:3000/api/auth" } as any }
+    );
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "go-mutation-"));
+    try {
+      const authFile = path.join(dir, "autogen", "middleware", "auth.go");
+      fs.mkdirSync(path.dirname(authFile), { recursive: true });
+      fs.writeFileSync(authFile, files.get("middleware/auth.go")!);
+      expect(files.get("middleware/auth.go")).toContain("authEntityRoutes = map[string]bool{");
+      const script = path.resolve(__dirname, "../../../scripts/access-mutations.mjs");
+      const run = spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", `const m = await import(${JSON.stringify("file://" + script)}); m.mutate(process.argv[1], "go");`, dir],
+        { encoding: "utf8", env: { ...process.env, AUTH_SMOKE_MUTATION: "auth-entity-routes" } }
+      );
+      expect(run.stderr).toBe("");
+      expect(run.status).toBe(0);
+      // REST (AuthMiddleware) and GraphQL (Authorize) both ask serviceOnlyRoute, so one removal turns off both.
+      const auth = fs.readFileSync(authFile, "utf8");
+      const body = auth.slice(auth.indexOf("func serviceOnlyRoute("));
+      expect(body.slice(0, body.indexOf("\n}\n"))).not.toContain("authEntityRoutes[");
+      expect(auth).toContain("serviceOnlyRoute(parts[2])");
+      expect(auth.slice(auth.indexOf("func Authorize("))).toContain("serviceOnlyRoute(route)");
+    } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

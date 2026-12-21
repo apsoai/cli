@@ -83,7 +83,8 @@ export const MUTATIONS = [
     legs: ["auth-entities"],
     typescript: [[TS.key, /if \(route && AUTH_ENTITY_ROUTES\.has\(route\.toLowerCase\(\)\)\) \{/, "if (false) {"]],
     python: [[PY.auth, /in AUTH_ENTITY_ROUTES:/, "in set():"]],
-    go: [[GO.auth, /len\(parts\) > 2 && authEntityRoutes\[strings\.ToLower\(parts\[2\]\)\] \{/, "len(parts) > 2 && false {"]],
+    // serviceOnlyRoute decides for REST (AuthMiddleware) and GraphQL (Authorize).
+    go: [[GO.auth, /return authEntityRoutes\[strings\.ToLower\(route\)]/, "return false"]],
   },
   {
     id: "key-compare",
