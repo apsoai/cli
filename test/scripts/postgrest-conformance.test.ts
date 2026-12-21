@@ -25,7 +25,7 @@ describe("shared read conformance", () => {
   });
   it("[300.2] accepts only recorded language gaps", () => {
     const result = run(
-      sample.replaceAll("filter-eq", "select-columns") +
+      sample.split("filter-eq").join("select-columns") +
         'console.log(JSON.stringify(classify(registry,[{id:"select-columns",reason:"measured"}],[{...ok,body:[]}])) )'
     );
     expect(result.exitCode).toBe(0);
@@ -49,7 +49,7 @@ describe("shared read conformance", () => {
   });
   it("[300.5] rejects a passing gap", () => {
     const result = run(
-      sample.replaceAll("filter-eq", "select-columns") +
+      sample.split("filter-eq").join("select-columns") +
         'console.log(JSON.stringify(classify(registry,[{id:"select-columns",reason:"measured"}],[ok])))'
     );
     expect(result.exitCode).toBe(1);
