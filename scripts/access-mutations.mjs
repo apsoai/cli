@@ -194,7 +194,8 @@ export const MUTATIONS = [
     rules: ["R8"],
     legs: ["jwt"],
     typescript: [
-      [TS.scope, /if \(column\.isGenerated \|\| request\.method !== "POST"\) \{\s*delete item\[property\];/, "if (false) {"],
+      // checkBody takes the method as an argument (a GraphQL write has no POST).
+      [TS.scope, /if \(column\.isGenerated \|\| (?:request\.)?method !== "POST"\) \{\s*delete item\[property\];/, "if (false) {"],
       [TS.scope, /if \(\s*metadata\.primaryColumns\.length > 0 &&\s*Object\.keys\(chosen\)\.length === metadata\.primaryColumns\.length\s*\) \{/, "if (false) {"],
       // @apso/crud-typeorm 1.2.0 holds the same rule for a scoped create: it
       // drops a generated id and refuses an existing key. Turned off in the
