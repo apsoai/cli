@@ -124,6 +124,9 @@ ${downBody}
 `;
 }
 
+/** The statement gooseMigration writes for an irreversible down (the SQL literal doubles the apostrophe). */
+const REFUSAL = /RAISE EXCEPTION 'This migration can''t be reversed automatically/;
+
 /** The newest Alembic revision: the one no other revision names as its down_revision. */
 export function alembicHead(dir: string): string | undefined {
   if (!fs.existsSync(dir)) return undefined;
@@ -160,7 +163,8 @@ export function migrationSql(
     const [up, down = ""] = source
       .split(/^-- \+goose Down\b.*$/m)
       .map((s) => s.replace(/^[\S\s]*?^-- \+goose Up\b.*$/m, ""));
-    return { up, down: /RAISE EXCEPTION/.test(down) ? undefined : down };
+    // Only the refusal gooseMigration writes; a guard also raises an exception.
+    return { up, down: REFUSAL.test(down) ? undefined : down };
   }
   const [upBody, downBody = ""] = source.split(/^def downgrade\b/m);
   return {

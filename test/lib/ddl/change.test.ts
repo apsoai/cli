@@ -472,3 +472,189 @@ test("serial to bigserial widens the sequence as well as the column", async () =
   await db.exec(down.join(";\n"));
   expect(await types()).toEqual(["integer", "integer"]);
 });
+
+// #377: a migration that only adds enum values gets a down that restores the
+// old type, guarded so it refuses to run while a row holds an added value.
+type Db = Awaited<ReturnType<typeof pglite>>;
+const memberSchema = (role: string[], more: Field[] = [], others: ApsorcType["entities"] = []): ApsorcType => ({
+  version: 2,
+  rootFolder: "src",
+  apiType: "Rest" as ApsorcType["apiType"],
+  entities: [
+    { name: "Member", fields: [{ name: "role", type: "enum", values: role } as Field, ...more] },
+    ...others,
+  ],
+  relationships: [],
+});
+const projectEntity = (status: string[]) => [
+  { name: "Project", fields: [{ name: "status", type: "enum", values: status } as Field] },
+];
+const reversible = (b: ApsorcType, a: ApsorcType, plan = planMigration(b, a)) => {
+  expect(openQuestions(plan)).toEqual([]);
+  const { up } = changeDdl(b, a, plan);
+  const reverse = downDdl(b, a, plan);
+  expect(reverse).not.toHaveProperty("irreversible");
+  return { up, down: (reverse as { down: string[] }).down };
+};
+const built = async (schema: ApsorcType) => {
+  const db = await pglite();
+  await db.exec(schemaDdl(parseApsorcV2(schema)).join(";\n"));
+  return db;
+};
+const enumLabels = async (db: Db, type: string) => {
+  const { rows } = await db.query<{ r: string[] }>(`SELECT enum_range(NULL::"${type}")::text[] AS r`);
+  return rows[0].r;
+};
+const memberRoles = async (db: Db) => {
+  const { rows } = await db.query<{ role: string }>(`SELECT "role"::text AS role FROM "member" ORDER BY "id"`);
+  return rows.map((r) => r.role);
+};
+const noDrift = async (db: Db, schema: ApsorcType) => {
+  const fresh = await built(schema);
+  expect(catalogDiff(await readCatalog(fresh), await readCatalog(db))).toEqual([]);
+  await fresh.close();
+};
+const failureOf = (run: Promise<unknown>) =>
+  run.then(
+    () => "",
+    (error: Error) => error.message
+  );
+const tagsField = (type: "text" | "array") => ({ name: "tags", type, nullable: true } as Field);
+const labelsField = (values: string[]) => ({ name: "labels", type: "array", values, nullable: true } as Field);
+
+describe("adding enum values", () => {
+  const oldRoles = ["owner", "admin"];
+  const newRoles = ["owner", "admin", "manager", "viewer"];
+  const before = memberSchema(oldRoles);
+  const after = memberSchema(newRoles);
+
+  test("[377.1] downDdl gives a down and no irreversible", () => {
+    const plan = planMigration(before, after);
+    const reverse = downDdl(before, after, plan);
+    expect(reverse).toHaveProperty("down");
+    expect(reverse).not.toHaveProperty("irreversible");
+  });
+
+  test("[377.2] up then down restores the initial enum labels", async () => {
+    const { up, down } = reversible(before, after);
+    const db = await built(before);
+    await db.exec(`INSERT INTO "member" ("role") VALUES ('admin')`);
+    await db.exec(up.join(";\n"));
+    await db.exec(down.join(";\n"));
+    expect(await enumLabels(db, "member_role_enum")).toEqual(["owner", "admin"]);
+    await noDrift(db, before);
+    expect(await memberRoles(db)).toEqual(["admin"]);
+    await db.close();
+  });
+
+  test("[377.3] down fails while a row holds an added enum value", async () => {
+    const { up, down } = reversible(before, after);
+    const db = await built(before);
+    await db.exec(up.join(";\n"));
+    await db.exec(`INSERT INTO "member" ("role") VALUES ('viewer'), ('owner')`);
+    const failure = await failureOf(db.exec(down.join(";\n")));
+    expect(failure).toEqual(expect.stringContaining("viewer"));
+    expect(failure).toEqual(expect.stringContaining("member"));
+    expect(failure).toEqual(expect.stringContaining("role"));
+    expect(await memberRoles(db)).toEqual(["viewer", "owner"]);
+    expect(await enumLabels(db, "member_role_enum")).toEqual(expect.arrayContaining(["manager", "viewer"]));
+    await db.close();
+  });
+
+  test("[377.4] values added to two enum types are reversed on both types", async () => {
+    const b = memberSchema(oldRoles, [], projectEntity(["active", "archived"]));
+    const a = memberSchema(newRoles, [], projectEntity(["active", "archived", "paused"]));
+    const { up, down } = reversible(b, a);
+    const db = await built(b);
+    await db.exec(up.join(";\n"));
+    await db.exec(down.join(";\n"));
+    expect(await enumLabels(db, "member_role_enum")).toEqual(["owner", "admin"]);
+    expect(await enumLabels(db, "project_status_enum")).toEqual(["active", "archived"]);
+    await noDrift(db, b);
+    await db.close();
+  });
+
+  test("[377.6] a replaced enum value keeps its reverse mapping", async () => {
+    const a = memberSchema(["owner", "manager", "viewer"]);
+    const first = planMigration(before, a);
+    expect(first.questions.map((x) => x.id)).toEqual(["enum:Member.role:admin"]);
+    first.questions[0].answer = "manager";
+    const plan = planMigration(before, a, first);
+    const { up, down } = reversible(before, a, plan);
+    const guards = down.filter((s) => s.startsWith("DO "));
+    expect(guards).toHaveLength(1);
+    expect(guards[0]).toContain("'viewer'");
+    expect(guards[0]).not.toContain("manager");
+    const db = await built(before);
+    await db.exec(`INSERT INTO "member" ("role") VALUES ('admin')`);
+    await db.exec(up.join(";\n"));
+    expect(await memberRoles(db)).toEqual(["manager"]);
+    await db.exec(down.join(";\n"));
+    expect(await memberRoles(db)).toEqual(["admin"]);
+    await noDrift(db, before);
+    await db.close();
+  });
+
+  test("[377.7] another unanswered reverse question keeps the down irreversible", () => {
+    const b = memberSchema(oldRoles, [tagsField("text")]);
+    const a = memberSchema(newRoles, [tagsField("array")]);
+    const first = planMigration(b, a);
+    const cast = first.questions.find((x) => x.id === "cast:Member.tags")!;
+    cast.answer = "sql";
+    cast.sql = 'ARRAY["tags"]';
+    const plan = planMigration(b, a, first);
+    expect(openQuestions(plan)).toEqual([]);
+    const reverse = downDdl(b, a, plan) as { irreversible: string[] };
+    expect(reverse).toHaveProperty("irreversible");
+    expect(reverse.irreversible).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^cast:Member\.tags\b/)])
+    );
+    expect(reverse.irreversible.filter((x) => x.startsWith("enum:"))).toEqual([]);
+  });
+
+  test("[377.9] an added value in an enum array keeps the down irreversible", () => {
+    const b = memberSchema(oldRoles, [labelsField(["low", "high"])]);
+    const a = memberSchema(oldRoles, [labelsField(["low", "high", "urgent"])]);
+    const plan = planMigration(b, a);
+    expect(openQuestions(plan)).toEqual([]);
+    const reverse = downDdl(b, a, plan) as { irreversible: string[] };
+    expect(reverse).toHaveProperty("irreversible");
+    expect(reverse.irreversible).toEqual([
+      expect.stringMatching(/^enum:Member\.labels:urgent\b/),
+    ]);
+  });
+
+  test("[377.3] down fails with the whole label when an added label holds a colon or a dot", async () => {
+    const labels = ["in:progress", "v1.2"];
+    const a = memberSchema([...oldRoles, ...labels]);
+    const reverse = downDdl(before, a, planMigration(before, a));
+    expect(reverse).not.toHaveProperty("irreversible");
+    const { up, down } = reversible(before, a);
+    const guards = down.filter((s) => s.startsWith("DO "));
+    expect(guards).toHaveLength(1);
+    for (const l of labels) expect(guards[0]).toContain(`'${l}'`);
+    const check = async (l: string) => {
+      const db = await built(before);
+      await db.exec(up.join(";\n"));
+      await db.query(`INSERT INTO "member" ("role") VALUES ($1)`, [l]);
+      const failure = await failureOf(db.exec(down.join(";\n")));
+      expect(failure).toEqual(expect.stringContaining(l));
+      expect(await memberRoles(db)).toEqual([l]);
+      await db.close();
+    };
+    await Promise.all(labels.map((l) => check(l)));
+  });
+
+  test("[377.10] the guard runs with a quote, a percent sign and a dollar quote in the label", async () => {
+    const label = "it's 100% $$x$$";
+    const a = memberSchema([...oldRoles, label]);
+    const { up, down } = reversible(before, a);
+    const db = await built(before);
+    await db.exec(up.join(";\n"));
+    await db.query(`INSERT INTO "member" ("role") VALUES ($1)`, [label]);
+    const failure = await failureOf(db.exec(down.join(";\n")));
+    expect(failure).toEqual(expect.stringContaining(label));
+    expect(await memberRoles(db)).toEqual([label]);
+    await db.close();
+  });
+});

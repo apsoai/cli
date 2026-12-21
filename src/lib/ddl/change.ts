@@ -31,8 +31,15 @@ const answered = (plan: Plan, kind: Question["kind"]) =>
   plan.questions.filter((x) => x.kind === kind && x.answer);
 /** "field:Contact.phone" -> ["Contact", "phone"]; "enum:Contact.status:archived" -> [..., "archived"]. */
 const subject = (id: string) => {
-  const [entity, rest = ""] = id.slice(id.indexOf(":") + 1).split(".");
-  const [field, value] = rest.split(":");
+  // Entity and field names hold no "." or ":", but an enum label can, so the
+  // value is everything after the field.
+  const body = id.slice(id.indexOf(":") + 1);
+  const dot = body.indexOf(".");
+  const entity = dot < 0 ? body : body.slice(0, dot);
+  const rest = dot < 0 ? "" : body.slice(dot + 1);
+  const colon = rest.indexOf(":");
+  const field = colon < 0 ? rest : rest.slice(0, colon);
+  const value = colon < 0 ? undefined : rest.slice(colon + 1);
   return { entity, field, value };
 };
 
@@ -467,6 +474,25 @@ export function downDdl(
     rev = planMigration(after, before, rev);
   }
 
+  // A reverse enum question no forward answer maps to is a value the forward
+  // migration added. Down casts through text, so it needs no answer, but a
+  // guard refuses to run while a row still holds one. An enum array keeps
+  // the question: its values are not a Postgres enum type the cast restores.
+  const added = new Map<string, { table: string; column: string; values: string[] }>();
+  const isAdded = (x: Question) => {
+    if (x.kind !== "enumValue" || x.answer) return false;
+    const { entity, field, value } = subject(x.id);
+    const e = after.entities.find((y) => y.name === entity);
+    const f = e?.fields?.find((y) => y.name === field);
+    if (!e || f?.type !== "enum" || value === undefined) return false;
+    const key = `${entity}.${field}`;
+    if (!added.has(key))
+      added.set(key, { table: tableName(e), column: field, values: [] });
+    added.get(key)!.values.push(value);
+    return true;
+  };
+  rev = { ...rev, questions: rev.questions.filter((x) => !isAdded(x)) };
+
   // Data the forward migration moved out of a column comes back from where it went.
   const extra: Question[] = [];
   for (const x of answered(plan, "removedField")) {
@@ -524,9 +550,45 @@ export function downDdl(
   if (open.length > 0)
     return { irreversible: open.map((x) => `${x.id}: ${x.subject}`) };
   return {
-    down: changeDdl(after, before, {
-      ...rev,
-      questions: [...rev.questions, ...extra],
-    }).up,
+    down: [
+      ...[...added.values()].map((x) => addedValueGuard(x.table, x.column, x.values)),
+      ...changeDdl(after, before, {
+        ...rev,
+        questions: [...rev.questions, ...extra],
+      }).up,
+    ],
   };
+}
+
+/**
+ * A statement that refuses a down while a row of table.column holds a value
+ * the forward migration added to its enum type. It locks the table first, so
+ * no other transaction writes one between the check and the cast (every
+ * runner runs a down in one transaction).
+ *
+ * @param {string} table - The table in the new schema, where down starts.
+ * @param {string} column - The enum column.
+ * @param {string[]} values - The values the forward migration added.
+ * @returns {string} A DO statement.
+ */
+export function addedValueGuard(
+  table: string,
+  column: string,
+  values: string[]
+): string {
+  const list = values.map((v) => literal(v)).join(", ");
+  // RAISE reads % as a placeholder; %% prints one.
+  const message = literal(
+    `Can't reverse this migration: rows of table ${q(table)} hold the value(s) ${values
+      .map((v) => `'${v}'`)
+      .join(", ")} in column ${q(column)}, which this migration added to its enum type. Update those rows to a value the old type has, then run down again.`.replace(
+      /%/g,
+      "%%"
+    )
+  );
+  const body = ` BEGIN LOCK TABLE ${q(table)} IN SHARE MODE; IF EXISTS (SELECT 1 FROM ${q(table)} WHERE ${q(column)}::text IN (${list})) THEN RAISE EXCEPTION ${message}; END IF; END `;
+  // An enum label may hold "$$", so the body is quoted with a tag it lacks.
+  let tag = "$apso_guard$";
+  for (let n = 1; body.includes(tag); n++) tag = `$apso_guard${n}$`;
+  return `DO ${tag}${body}${tag}`;
 }
