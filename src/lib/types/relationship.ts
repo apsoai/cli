@@ -135,6 +135,12 @@ export interface Relationship {
   joinColumnName?: string;
   inverseJoinColumnName?: string;
   inverseReferenceName?: string;
+  /**
+   * Internal: a OneToMany that a ManyToOne implies on its target, not one
+   * the .apsorc declares. A declared ManyToOne with the same key replaces it
+   * (apsoai/cli#308). No template reads this flag.
+   */
+  implied?: true;
 }
 
 export interface RelationshipForTemplate extends Relationship {

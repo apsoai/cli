@@ -1,5 +1,5 @@
 import * as fs from "fs";
-import { parseApsorcV2 } from "../../src/lib/apsorc-parser";
+import { ApsorcType, parseApsorcV2 } from "../../src/lib/apsorc-parser";
 import { createGenerator } from "../../src/lib/generators";
 import { GeneratedFile, TargetLanguage } from "../../src/lib/types";
 
@@ -8,9 +8,23 @@ export async function generateAll(
   language: TargetLanguage,
   apsorcFile: string
 ): Promise<Map<string, string>> {
-  const { entities, relationshipMap } = parseApsorcV2(
+  return generateAllFrom(
+    language,
     JSON.parse(fs.readFileSync(apsorcFile).toString())
   );
+}
+
+/**
+ * Every autogen file `apso generate` writes for an .apsorc object, by path.
+ * @param {TargetLanguage} language - The generator to run.
+ * @param {ApsorcType} apsorc - The .apsorc content.
+ * @returns {Promise<Map<string, string>>} The file contents by path.
+ */
+export async function generateAllFrom(
+  language: TargetLanguage,
+  apsorc: ApsorcType
+): Promise<Map<string, string>> {
+  const { entities, relationshipMap } = parseApsorcV2(apsorc);
   const apiType = "rest";
   const generator = createGenerator({
     language,

@@ -21,7 +21,7 @@ brew install apsoai/tap/apso
 npm install -g @apso/cli
 ```
 
-Requires Node.js 18.0 or higher.
+Requires Node.js 22 or higher.
 
 ## MCP Server (AI editor integration)
 

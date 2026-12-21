@@ -255,3 +255,173 @@ describe("apiRequest retry policy (#125)", () => {
     expect(err.message).toBe("Request timeout");
   });
 });
+
+describe("apiRequest retry policy (#320)", () => {
+  it("[320.1] sends a POST that fails with a network error only once and reports the network error", async () => {
+    mockFetch(async () => {
+      throw new TypeError("fetch failed");
+    });
+
+    const err = await rejection(api.post("/api/services", { name: "orders" }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(0);
+    expect(err.message).toBe("fetch failed");
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("[320.2] sends a PATCH that fails with a network error only once and reports the network error", async () => {
+    mockFetch(async () => {
+      throw new TypeError("fetch failed");
+    });
+
+    const err = await rejection(api.patch("/api/services/svc-1", { name: "orders-v2" }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(0);
+    expect(err.message).toBe("fetch failed");
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("[320.3] retries a GET that fails with a network error up to the retry limit", async () => {
+    mockFetch(async () => {
+      throw new TypeError("fetch failed");
+    });
+
+    const p = rejection(api.get("/api/services"));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(0);
+    expect(err.message).toBe("fetch failed");
+  });
+
+  it("[320.4] sends a POST once when the 5xx response has an object-valued message", async () => {
+    mockFetch(async () => json(503, { message: { code: "E1" } }));
+
+    const p = rejection(api.post("/api/services", { name: "orders" }));
+    // Leave room for retries so a regression shows up as a count, not a hang.
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(503);
+    expect(err.message).toBe("Server error");
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("[320.5] sends a POST once when the 5xx message object cannot convert to a string", async () => {
+    mockFetch(async () => json(500, { message: { toString: 1 } }));
+
+    const p = rejection(api.post("/api/services", { name: "orders" }));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(500);
+    expect(err.message).toBe("Server error");
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("[320.6] reports \"Server error\" for a 5xx response whose message is not a string", async () => {
+    mockFetch(async () => json(502, { message: ["a", "b"] }));
+
+    const p = rejection(api.get("/api/services"));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(502);
+    expect(err.message).toBe("Server error");
+  });
+
+  it("[320.7] creates no second repository when the create-repo POST fails with a connection reset", async () => {
+    mockFetch(async () => {
+      throw new TypeError("read ECONNRESET");
+    });
+
+    const p = rejection(githubApi.createRepo("conn-1", "orders"));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(sent("POST", "/api/github/repos")).toHaveLength(1);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(0);
+    expect(err.message).toBe("read ECONNRESET");
+  });
+
+  it("[320.8] reports the string error field when the 5xx message is not a string", async () => {
+    mockFetch(async () => json(503, { message: { code: "E1" }, error: "Upstream down" }));
+
+    const p = rejection(api.post("/api/services", { name: "orders" }));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(503);
+    expect(err.message).toBe("Upstream down");
+  });
+  it("[320.9] reports the string message before the string error field in a 5xx response", async () => {
+    mockFetch(async () =>
+      json(503, { message: "Service unavailable", error: "Upstream down" })
+    );
+
+    const p = rejection(api.post("/api/services", { name: "orders" }));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(503);
+    expect(err.message).toBe("Service unavailable");
+  });
+
+  it("[320.10] reports \"Server error\" when the 5xx message is not a string and the error field is empty", async () => {
+    mockFetch(async () => json(503, { message: { code: "E1" }, error: "" }));
+
+    const p = rejection(api.post("/api/services", { name: "orders" }));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(503);
+    expect(err.message).toBe("Server error");
+  });
+
+  it("[320.11] retries a DELETE that fails with a network error up to the retry limit", async () => {
+    mockFetch(async () => {
+      throw new TypeError("fetch failed");
+    });
+
+    const p = rejection(api.delete("/api/services/svc-1"));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(0);
+    expect(err.message).toBe("fetch failed");
+  });
+
+  it("[320.12] sends a POST once when the 4xx message object cannot convert to a string", async () => {
+    mockFetch(async () => json(400, { message: { toString: 1 } }));
+
+    const p = rejection(api.post("/api/services", { name: "orders" }));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const err = await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toBe("Request failed");
+  });
+});
