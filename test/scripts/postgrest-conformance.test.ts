@@ -24,12 +24,12 @@ describe("shared read conformance", () => {
     expect(result.count).toBeGreaterThan(45);
   });
   it("[300.2] accepts only recorded language gaps", () => {
-    expect(
-      run(
-        sample +
-          'console.log(JSON.stringify(classify(registry,[{id:"filter-eq",reason:"measured"}],[{...ok,body:[]}])) )'
-      ).knownGaps
-    ).toHaveLength(1);
+    const result = run(
+      sample.replaceAll("filter-eq", "select-columns") +
+        'console.log(JSON.stringify(classify(registry,[{id:"select-columns",reason:"measured"}],[{...ok,body:[]}])) )'
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.knownGaps[0].id).toBe("select-columns");
   });
   it("[300.3] rejects wrong rows and unexpected projected keys", () => {
     const result = run(
@@ -49,11 +49,11 @@ describe("shared read conformance", () => {
   });
   it("[300.5] rejects a passing gap", () => {
     const result = run(
-      sample +
-        'console.log(JSON.stringify(classify(registry,[{id:"filter-eq",reason:"measured"}],[ok])))'
+      sample.replaceAll("filter-eq", "select-columns") +
+        'console.log(JSON.stringify(classify(registry,[{id:"select-columns",reason:"measured"}],[ok])))'
     );
     expect(result.exitCode).toBe(1);
-    expect(result.unexpectedPasses[0].id).toBe("filter-eq");
+    expect(result.unexpectedPasses[0].id).toBe("select-columns");
   });
   it("[300.6] checks both ManyToMany related rows and exact nested keys", () => {
     const result = run(
