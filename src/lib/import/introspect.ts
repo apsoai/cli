@@ -10,6 +10,7 @@
  * not pull the driver until an actual connection is made.
  */
 
+import { isIPv4 } from "node:net";
 import { parse } from "pg-connection-string";
 import {
   IntrospectedColumn,
@@ -53,12 +54,16 @@ const CONFDELTYPE_TO_ACTION: Record<string, OnDeleteAction> = {
   d: "SET DEFAULT",
 };
 
-/** "This machine": localhost, any 127.x loopback address, ::1 or a Unix socket path. */
+/**
+ * "This machine": localhost, an IPv4 address in 127.0.0.0/8, ::1, an empty
+ * host or a Unix socket path. A host name such as 127.db.example.com is remote.
+ */
 const isLocalHost = (host: string): boolean =>
+  host === "" ||
   host === "localhost" ||
   host === "::1" ||
-  /^127\./.test(host) ||
-  host.startsWith("/");
+  host.startsWith("/") ||
+  (isIPv4(host) && host.split(".")[0] === "127");
 
 /**
  * The `ssl` option for a pg client. An `sslmode` or `ssl` in the connection
@@ -80,9 +85,11 @@ export function sslOption(
   } catch {
     return { rejectUnauthorized: false };
   }
+  // An empty sslmode sets nothing in pg, so it does not count as present.
+  const sslmode = (parsed as Record<string, unknown>).sslmode;
   if (
     parsed.ssl !== undefined ||
-    (parsed as Record<string, unknown>).sslmode !== undefined ||
+    (sslmode !== undefined && sslmode !== "") ||
     process.env.PGSSLMODE
   ) {
     return undefined;
@@ -106,6 +113,29 @@ export function withSslHint(message: string, connectionString: string): string {
   if (!message.includes("does not support SSL")) return message;
   const separator = connectionString.includes("?") ? "&" : "?";
   return `${message}. If the server has no SSL, add ${separator}sslmode=disable to the connection string.`;
+}
+
+/**
+ * Make a connection error safe to show: mask each copy of the raw connection
+ * string, add the sslmode hint when SSL was refused, and strip credentials
+ * from any other URL in the message.
+ *
+ * @param {string} message - The connection error message.
+ * @param {string} connectionString - The connection string that failed.
+ * @returns {string} The redacted message.
+ */
+export function connectionError(
+  message: string,
+  connectionString: string
+): string {
+  // Show a URL with its password masked. Hide a string the URL pattern
+  // cannot mask, such as "not a url :s3cr3t@", in full.
+  const masked = redactConnectionString(connectionString);
+  const shown = masked === connectionString ? "****" : masked;
+  const hidden = connectionString
+    ? message.split(connectionString).join(shown)
+    : message;
+  return redactConnectionString(withSslHint(hidden, connectionString));
 }
 
 /** Strip credentials from a connection string for safe display in errors. */
@@ -150,8 +180,9 @@ export class PgIntrospector implements Introspector {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(
-        `Failed to introspect database: ${redactConnectionString(
-          withSslHint(message, this.connectionString)
+        `Failed to introspect database: ${connectionError(
+          message,
+          this.connectionString
         )}`
       );
     } finally {

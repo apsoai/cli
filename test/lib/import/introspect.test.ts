@@ -1,5 +1,12 @@
 /* eslint-disable camelcase -- fixtures mirror raw Postgres catalog row shapes */
-import { expect, describe, test, jest, beforeEach } from "@jest/globals";
+import {
+  expect,
+  describe,
+  test,
+  jest,
+  beforeEach,
+  afterEach,
+} from "@jest/globals";
 import { Client } from "pg";
 import {
   buildSchema,
@@ -39,9 +46,20 @@ async function introspectWith(connection: string) {
 }
 
 describe("PgIntrospector SSL choice", () => {
+  const savedEnv: Record<string, string | undefined> = {};
   beforeEach(() => {
     configs = [];
     serverAnswers("connect ECONNREFUSED");
+    for (const key of ["PGHOST", "PGSSLMODE"]) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+  afterEach(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   });
 
   test("[168.1] introspects a local database that has no SSL", async () => {
@@ -94,7 +112,7 @@ describe("PgIntrospector SSL choice", () => {
     expect(error).toContain(
       "Failed to introspect database: The server does not support SSL connections"
     );
-    expect(error).toContain("?sslmode=disable");
+    expect(error).toContain("sslmode=disable");
     expect(error).toContain(
       "postgresql://postgres:****@db.internal:5432/postgres"
     );
@@ -124,32 +142,54 @@ describe("PgIntrospector SSL choice", () => {
     ],
     ["PGHOST for an empty host", "postgresql:///postgres", { PGHOST: "db.remote.example" }],
   ])("[168.12] the host pg connects to decides: %s", async (_name, connection, env) => {
-    const saved = { ...process.env };
     Object.assign(process.env, env);
-    try {
-      const { ssl } = await introspectWith(connection);
-      expect(ssl).toEqual({ rejectUnauthorized: false });
-    } finally {
-      process.env = saved;
-    }
+    const { ssl } = await introspectWith(connection);
+    expect(ssl).toEqual({ rejectUnauthorized: false });
   });
 
   test("[168.13] PGSSLMODE in the environment wins over the local default", async () => {
-    const saved = { ...process.env };
     process.env.PGSSLMODE = "require";
-    try {
-      const { ssl } = await introspectWith(
-        "postgresql://postgres:postgres@localhost:5432/postgres"
+    const { ssl } = await introspectWith(
+      "postgresql://postgres:postgres@localhost:5432/postgres"
+    );
+    expect(ssl).not.toBe(false);
+  });
+
+  test.each([
+    "postgresql://postgres:s3cr3t@127.db.example.com:5432/postgres",
+    "postgresql://postgres:s3cr3t@127.0.0.1.nip.io:5432/postgres",
+    "postgresql://postgres:s3cr3t@localhost.example.com:5432/postgres",
+  ])("[168.14] a host name that only starts with 127. keeps SSL: %s", async (connection) => {
+    const { ssl } = await introspectWith(connection);
+    expect(ssl).toEqual({ rejectUnauthorized: false });
+  });
+
+  test("[168.15] an empty sslmode keeps SSL on for a remote host", async () => {
+    const { ssl } = await introspectWith(
+      "postgresql://postgres:s3cr3t@db.remote.example:5432/postgres?sslmode="
+    );
+    expect(ssl).toEqual({ rejectUnauthorized: false });
+  });
+
+  test("[168.16] a connection string that the parser rejects keeps SSL on", async () => {
+    const connection = "postgresql://postgres:s3cr3t@[bad/postgres";
+    serverAnswers(`connect failed (${connection})`);
+    const error = await new PgIntrospector(connection)
+      .introspect("public")
+      .then(
+        () => "",
+        (error_: Error) => error_.message
       );
-      expect(ssl).not.toBe(false);
-    } finally {
-      process.env = saved;
-    }
+    expect(configs[0].ssl).toEqual({ rejectUnauthorized: false });
+    expect(error).toContain("Failed to introspect database");
+    expect(error).not.toContain("s3cr3t");
   });
 
   test("[168.11] a malformed connection string does not crash the SSL choice", async () => {
     // The SSL hint is the error path that reads the connection string.
-    serverAnswers("The server does not support SSL connections");
+    serverAnswers(
+      "The server does not support SSL connections (not a url :s3cr3t@)"
+    );
     const error = await new PgIntrospector("not a url :s3cr3t@")
       .introspect("public")
       .then(

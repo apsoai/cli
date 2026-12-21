@@ -84,7 +84,7 @@ Feature: Import connects to Postgres without forcing SSL
   @api @regression @edge-case
   Scenario: [168.11] A malformed connection string does not crash the SSL choice
     Given the connection string "not a url :s3cr3t@"
-    And the server answers "The server does not support SSL connections"
+    And the server answers "The server does not support SSL connections (not a url :s3cr3t@)"
     When apso import supabase introspects the database
     Then the error says "Failed to introspect database"
     And the error says "?sslmode=disable"
@@ -109,3 +109,28 @@ Feature: Import connects to Postgres without forcing SSL
     And the environment sets PGSSLMODE to "require"
     When apso import supabase opens its pg client
     Then the pg client's ssl setting is not false
+
+  @api @critical @security
+  Scenario Outline: [168.14] A host name that only starts with 127. keeps SSL
+    Given the connection string "<connection>"
+    When apso import supabase opens its pg client
+    Then the pg client's ssl setting is an object with rejectUnauthorized false
+
+    Examples:
+      | connection                                                      |
+      | postgresql://postgres:s3cr3t@127.db.example.com:5432/postgres   |
+      | postgresql://postgres:s3cr3t@127.0.0.1.nip.io:5432/postgres     |
+      | postgresql://postgres:s3cr3t@localhost.example.com:5432/postgres |
+
+  @api @critical @security
+  Scenario: [168.15] An empty sslmode keeps SSL on for a remote host
+    Given the connection string "postgresql://postgres:s3cr3t@db.remote.example:5432/postgres?sslmode="
+    When apso import supabase opens its pg client
+    Then the pg client's ssl setting is an object with rejectUnauthorized false
+
+  @api @regression @edge-case
+  Scenario: [168.16] A connection string that the parser rejects keeps SSL on
+    Given the connection string "postgresql://postgres:s3cr3t@[bad/postgres"
+    When apso import supabase opens its pg client
+    Then the ssl option passed to the pg client is an object with rejectUnauthorized false
+    And the error does not contain "s3cr3t"

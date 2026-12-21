@@ -8,7 +8,7 @@
  */
 
 import { SourceReader, TargetWriter } from "./copy-data";
-import { redactConnectionString, sslOption, withSslHint } from "./introspect";
+import { connectionError, sslOption } from "./introspect";
 
 interface PgClient {
   connect(): Promise<void>;
@@ -30,9 +30,7 @@ async function createClient(connectionString: string): Promise<PgClient> {
     await client.connect();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      redactConnectionString(withSslHint(message, connectionString))
-    );
+    throw new Error(connectionError(message, connectionString));
   }
   return client as PgClient;
 }
