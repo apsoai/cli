@@ -139,6 +139,12 @@ class <%= it.entityName %>Service:
         """
         return await self._qb(op).get_one(id, joins=joins)
 
+    async def get_one_projected(self, id: Any, options: QueryOptions) -> Optional[Any]:
+        """Read a scalar projection with the same whole-key and tenant scope."""
+        return await self._qb("get").get_one(
+            id, joins=[j.relation for j in options.joins], options=options,
+        )
+
     async def create_one(self, data: <%= it.entityName %>Create) -> <%= it.entityName %>:
         """
         Create a new <%= it.entityName %>.

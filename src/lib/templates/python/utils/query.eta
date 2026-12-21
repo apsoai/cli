@@ -504,8 +504,8 @@ def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions) -> None:
 
     Plain columns become opts.fields; `alias:col` records an output-key rename
     (#57); embeds `rel(...)` become ParsedJoin eager loads. `col::type` casts
-    and `!inner`/`!left` join-type hints are stripped (the allowlist governs
-    access). `*` selects everything (no explicit field list).
+    are refused, as are JSON paths and aggregates. `!inner`/`!left`
+    join-type hints are stripped (the allowlist governs access). `*` selects everything (no explicit field list).
     """
     if not isinstance(select_raw, str) or select_raw.strip() == "":
         return
@@ -514,6 +514,16 @@ def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions) -> None:
         tok = raw.strip()
         if tok == "":
             continue
+        if "::" in tok:
+            raise QueryParseError("Projection casts are not supported")
+        if "->" in tok:
+            raise QueryParseError("JSON projection paths are not supported")
+        scalar = tok.split(":")[-1].strip()
+        if scalar == "count()" or any(
+            scalar.endswith("." + aggregate + "()")
+            for aggregate in ("sum", "avg", "min", "max", "count")
+        ):
+            raise QueryParseError("Projection aggregates are not supported")
         open_i = tok.find("(")
         if open_i == -1:
             no_cast = tok.split("::")[0]
@@ -950,7 +960,7 @@ class QueryBuilder:
         cols: List[Any] = []
         for name in options.fields or []:
             col = getattr(self.model, name, None)
-            if col is None and self._postgrest_mode:
+            if self._postgrest_mode and name not in self.model.__table__.columns:
                 raise QueryParseError(f"Unknown column '{name}' in query")
             if col is not None and name in self.model.__table__.columns:
                 cols.append(col)
@@ -1094,11 +1104,17 @@ class QueryBuilder:
         self,
         id: Any,
         joins: Optional[List[str]] = None,
+        options: Optional[QueryOptions] = None,
     ) -> Optional[Any]:
         # A dict names every key column (a composite key, or one that is not
         # "id"). The row is matched on the whole key and the scope together.
         key = id if isinstance(id, dict) else {"id": id}
-        query = select(self.model).where(
+        # Only HTTP reads opt into projection; mutation and GraphQL callers
+        # retain ORM instances. The full key and scope are independent of select.
+        projected = options is not None and options.dialect == "postgrest"
+        self._postgrest_mode = projected
+        cols = self._projection(options) if projected else []
+        query = (select(*cols).select_from(self.model) if cols else select(self.model)).where(
             *(getattr(self.model, name) == value for name, value in key.items()),
             *self.scope,
         )
@@ -1106,4 +1122,7 @@ class QueryBuilder:
         query = self._load(query, joins or [])
 
         result = await self.db.execute(query)
+        if cols:
+            rows = self._apply_field_aliases(self._rows(result, options), options)
+            return rows[0] if rows else None
         return result.scalar_one_or_none()

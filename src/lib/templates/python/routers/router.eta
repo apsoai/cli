@@ -153,17 +153,19 @@ async def get_many(
 async def get_one(
     request: Request,
 <%~ keyParams %>    db: AsyncSession = Depends(get_db),
-) -> <%= it.entityName %>Schema:
+    x_crud_dialect: Optional[str] = Header(default=None, alias="X-Crud-Dialect"),
+) -> Union[<%= it.entityName %>Schema, JSONResponse]:
     """
     Retrieve a single <%= it.entityName %> by <%= byKey %>.
 
     Supports query parameters:
     - join=relation (repeatable)
+    - select=col,alias:col returns exactly the selected scalar fields
     """
     service = <%= it.entityName %>Service(db, getattr(request.state, "auth", None))
 
     try:
-        options = parse_query_params(request.query_params)
+        options = parse_query_params(request.query_params, x_crud_dialect)
     except QueryParseError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -171,12 +173,20 @@ async def get_one(
         )
     joins = [j.relation for j in options.joins] if options.joins else None
 
-    item = await service.get_one(<%~ keyValue %>, joins=joins)
-    if not item:
+    try:
+        if options.dialect == "postgrest" and options.fields:
+            item = await service.get_one_projected(<%~ keyValue %>, options)
+        else:
+            item = await service.get_one(<%~ keyValue %>, joins=joins)
+    except QueryParseError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if item is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=<%~ notFound %>,
         )
+    if isinstance(item, dict):
+        return JSONResponse(content=jsonable_encoder(item))
     return item
 
 

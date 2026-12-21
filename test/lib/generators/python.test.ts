@@ -923,10 +923,10 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
 
   test("one row is matched on its whole key and the caller's tenant scope in one query", async () => {
     const query = files.get("utils/query.py")!;
+    expect(query).toContain('key = id if isinstance(id, dict) else {"id": id}');
     expect(query).toContain(
       [
-        '        key = id if isinstance(id, dict) else {"id": id}',
-        "        query = select(self.model).where(",
+        '        query = (select(*cols).select_from(self.model) if cols else select(self.model)).where(',
         "            *(getattr(self.model, name) == value for name, value in key.items()),",
         "            *self.scope,",
         "        )",
