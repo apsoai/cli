@@ -1181,8 +1181,10 @@ async function permissions(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
       }
     }
   }
+  // 206 is a first page: the rows of an appendOnly entity are never deleted,
+  // so the list can be longer than the default page.
   if (readers && readers.length > 0)
-    t.expect(`[R11] ${n}: the "${readers[0]}" role can list`, await call("GET", url, { headers: ctx.user({ tenant: a.value, roles: [readers[0]] }) }), 200);
+    t.expect(`[R11] ${n}: the "${readers[0]}" role can list`, await call("GET", url, { headers: ctx.user({ tenant: a.value, roles: [readers[0]] }) }), 200, 206);
 
   // R12: a grant made by a role that may grant applies in that tenant only.
   const grants = model.entities.find((e) => e.name === model.grants);
@@ -1191,7 +1193,7 @@ async function permissions(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
   const permission = `${entity.name.charAt(0).toLowerCase()}${entity.name.slice(1)}:read`;
   const grant = await call("POST", base + grants.route, { headers: ctx.user({ tenant: a.value, roles: [granter] }), body: { ...payloadFor(grants, 51), ...parentsOf(grants, a), role: NO_ROLE, permission } });
   if (!t.expect(`[R12] ${n}: the "${granter}" role grants ${permission} to a role`, grant, 200, 201)) return;
-  t.expect(`[R12] ${n}: the role can list after the grant`, await call("GET", url, { headers: outsider }), 200);
+  t.expect(`[R12] ${n}: the role can list after the grant`, await call("GET", url, { headers: outsider }), 200, 206);
   t.expect(`[R12] ${n}: the same role in another tenant still cannot`, await call("GET", url, { headers: ctx.user({ tenant: b.value, roles: [NO_ROLE] }) }), 403);
   if (entity.permissions.delete && row)
     t.expect(`[R12] ${n}: the grant adds read only, not delete`, await call("DELETE", `${url}/${row.id}`, { headers: outsider }), 403);

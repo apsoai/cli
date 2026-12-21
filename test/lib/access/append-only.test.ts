@@ -7,7 +7,7 @@ import { Checker } from "../../../src/lib/access/report";
 import { ApsorcType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 
 // apsoai/cli#291: the access cases for an appendOnly entity.
-const schema = (generatedKey: boolean) =>
+const schema = (generatedKey: boolean, permissions?: Record<string, string[]>) =>
   parseApsorcV2({
     version: 2,
     entities: [
@@ -20,6 +20,7 @@ const schema = (generatedKey: boolean) =>
         ...(generatedKey ? {} : { primaryKeyDefault: null }),
         scopeBy: "workspaceId",
         mcp: true,
+        ...(permissions ? { permissions } : {}),
         fields: [
           { name: "action", type: "text" },
           { name: "workspaceId", type: "text" },
@@ -40,14 +41,18 @@ interface Recorded {
   label: string;
   pass: boolean;
   ok?: number[];
+  status?: number;
   text?: string;
 }
+
 
 interface Run {
   recorded: Recorded[];
   /** Every PATCH, PUT and DELETE the cases sent. */
   writes: string[];
   model: ReturnType<typeof buildModel>;
+  /** The rows the stand-in holds at the end. */
+  rows: Record<string, any>[];
 }
 
 const reply = (res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
@@ -65,7 +70,7 @@ const reply = (res: http.ServerResponse, status: number, body: unknown, headers:
  * x-test-user.
  */
 const answer = (
-  state: { rows: Record<string, any>[]; writes: string[]; generatedKey: boolean },
+  state: { rows: Record<string, any>[]; writes: string[]; generatedKey: boolean; page?: number },
   req: http.IncomingMessage,
   res: http.ServerResponse,
   data: string
@@ -90,8 +95,12 @@ const answer = (
     state.writes.push(`${req.method} ${url.pathname}`);
     return send(404, REFUSED);
   }
-  if (req.method === "GET" && !id)
-    return send(200, visible, { "content-range": `0-${Math.max(visible.length - 1, 0)}/${visible.length}` });
+  if (req.method === "GET" && !id) {
+    // A list with no limit is one page; a longer list answers 206.
+    const page = state.page && !url.searchParams.has("limit") ? visible.slice(0, state.page) : visible;
+    const status = page.length < visible.length ? 206 : 200;
+    return send(status, page, { "content-range": `0-${Math.max(page.length - 1, 0)}/${visible.length}` });
+  }
   if (req.method === "GET") {
     const row = visible.find((r) => r.id === id);
     return row ? send(200, row) : send(404, "not found");
@@ -111,9 +120,12 @@ const answer = (
 };
 
 /** Run every access case against the stand-in and record each one. */
-async function runCases(generatedKey: boolean): Promise<Run> {
-  const { entities, relationshipMap } = schema(generatedKey);
-  const state = { rows: [], writes: [] as string[], generatedKey };
+async function runCases(
+  generatedKey: boolean,
+  options: { permissions?: Record<string, string[]>; page?: number } = {}
+): Promise<Run> {
+  const { entities, relationshipMap } = schema(generatedKey, options.permissions);
+  const state = { rows: [] as Record<string, any>[], writes: [] as string[], generatedKey, page: options.page };
   const server = http.createServer((req, res) => {
     let data = "";
     req.on("data", (d) => {
@@ -129,7 +141,7 @@ async function runCases(generatedKey: boolean): Promise<Run> {
     failures: [],
     expect(label, res, ...ok) {
       const pass = ok.includes(res.status);
-      recorded.push({ label, pass, ok, text: res.text });
+      recorded.push({ label, pass, ok, status: res.status, text: res.text });
       return pass;
     },
     assert(label, pass) {
@@ -137,7 +149,7 @@ async function runCases(generatedKey: boolean): Promise<Run> {
       return pass;
     },
   };
-  const model = buildModel(entities, relationshipMap, "typescript", {});
+  const model = buildModel(entities, relationshipMap, "typescript", options.permissions ? {} : undefined);
   try {
     await runAccessCases({
       base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
@@ -145,6 +157,7 @@ async function runCases(generatedKey: boolean): Promise<Run> {
       t: checker,
       key: { "x-api-key": KEY },
       user: (caller = {}) => ({ "x-test-user": JSON.stringify(caller) }),
+      roles: options.permissions !== undefined,
       mcp: async () => ({
         listTools: async () => ["list_audit_events", "get_audit_event", "create_audit_event"],
         callTool: async () => ({ error: "refused" }),
@@ -155,7 +168,7 @@ async function runCases(generatedKey: boolean): Promise<Run> {
       server.close(() => resolve());
     });
   }
-  return { recorded, writes: state.writes, model };
+  return { recorded, writes: state.writes, model, rows: state.rows };
 }
 
 const passed = (run: Run, pattern: RegExp) => run.recorded.filter((r) => pattern.test(r.label) && r.pass);
@@ -232,4 +245,17 @@ describe("[291.13] the access cases for an appendOnly entity with a generated uu
     expect(passed(run, /AuditEvent: a create that names the key of an existing row answers 409/)).toHaveLength(4);
     expect(passed(run, /AuditEvent: the row is unchanged after a create that names its key/)).toHaveLength(4);
   });
+});
+
+describe("[291.10] the permission cases for a scoped appendOnly entity whose rows fill more than one page", () => {
+  test("[291.10] the reader role can list when the list answers 206 with its first page", async () => {
+    // A generated TypeScript list has a default page of 25 rows. This stand-in
+    // holds fewer rows, so its page is 10 to show the same 206.
+    const run = await runCases(false, { permissions: { read: ["member"] }, page: 10 });
+    const list = run.recorded.filter((r) => /AuditEvent: the "member" role can list/.test(r.label));
+    expect(list).toHaveLength(1);
+    // tenantScope keeps the appendOnly rows it creates, so the page is full.
+    expect(run.rows.filter((r) => r.workspaceId === "apso-access-1").length).toBeGreaterThan(10);
+    expect(list[0]).toMatchObject({ status: 206, pass: true });
+  }, 60_000);
 });
