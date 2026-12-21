@@ -624,6 +624,27 @@ describe("adding enum values", () => {
     ]);
   });
 
+  test("[377.3] down fails with the whole label when an added label holds a colon or a dot", async () => {
+    const labels = ["in:progress", "v1.2"];
+    const a = memberSchema([...oldRoles, ...labels]);
+    const reverse = downDdl(before, a, planMigration(before, a));
+    expect(reverse).not.toHaveProperty("irreversible");
+    const { up, down } = reversible(before, a);
+    const guards = down.filter((s) => s.startsWith("DO "));
+    expect(guards).toHaveLength(1);
+    for (const l of labels) expect(guards[0]).toContain(`'${l}'`);
+    const check = async (l: string) => {
+      const db = await built(before);
+      await db.exec(up.join(";\n"));
+      await db.query(`INSERT INTO "member" ("role") VALUES ($1)`, [l]);
+      const failure = await failureOf(db.exec(down.join(";\n")));
+      expect(failure).toEqual(expect.stringContaining(l));
+      expect(await memberRoles(db)).toEqual([l]);
+      await db.close();
+    };
+    await Promise.all(labels.map((l) => check(l)));
+  });
+
   test("[377.10] the guard runs with a quote, a percent sign and a dollar quote in the label", async () => {
     const label = "it's 100% $$x$$";
     const a = memberSchema([...oldRoles, label]);

@@ -31,8 +31,15 @@ const answered = (plan: Plan, kind: Question["kind"]) =>
   plan.questions.filter((x) => x.kind === kind && x.answer);
 /** "field:Contact.phone" -> ["Contact", "phone"]; "enum:Contact.status:archived" -> [..., "archived"]. */
 const subject = (id: string) => {
-  const [entity, rest = ""] = id.slice(id.indexOf(":") + 1).split(".");
-  const [field, value] = rest.split(":");
+  // Entity and field names hold no "." or ":", but an enum label can, so the
+  // value is everything after the field.
+  const body = id.slice(id.indexOf(":") + 1);
+  const dot = body.indexOf(".");
+  const entity = dot < 0 ? body : body.slice(0, dot);
+  const rest = dot < 0 ? "" : body.slice(dot + 1);
+  const colon = rest.indexOf(":");
+  const field = colon < 0 ? rest : rest.slice(0, colon);
+  const value = colon < 0 ? undefined : rest.slice(colon + 1);
   return { entity, field, value };
 };
 
