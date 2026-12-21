@@ -103,6 +103,12 @@ export interface CredentialsFile {
    * CLI version that wrote these credentials
    */
   cliVersion: string;
+
+  /**
+   * "env" when the credentials come from APSO_TOKEN. They exist only in
+   * memory: they are never written, cleared or refreshed.
+   */
+  source?: "env";
 }
 
 /**

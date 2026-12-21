@@ -13,6 +13,8 @@ import * as path from "path";
 const runGoE2e = process.env.APSO_DEV_GO_E2E === "1";
 const repoRoot = path.join(__dirname, "../..");
 const cliBin = path.join(repoRoot, "bin/run");
+// apso init registers a service and needs a login, so the project is made offline (apsoai/cli#261).
+const newTestProject = path.join(repoRoot, "scripts/new-test-project.mjs");
 const distDev = path.join(repoRoot, "dist/commands/dev.js");
 
 const getFreePort = (): Promise<number> =>
@@ -176,7 +178,7 @@ const runCmd = (
       try {
         runCmd(
           process.execPath,
-          [cliBin, "init", "--name", "app-go", "--language", "go", "--skip-platform"],
+          [newTestProject, "--name", "app-go", "--language", "go"],
           tempDir,
           cliEnv
         );

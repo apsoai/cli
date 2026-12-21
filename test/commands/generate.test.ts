@@ -195,6 +195,39 @@ describe("apso generate on a check expression with a missing column", () => {
   });
 });
 
+describe("apso generate without a login", () => {
+  test("[261.10] runs apso generate in an existing project without a login", async () => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const saved = { home: process.env.HOME, config: process.env.APSO_CONFIG_DIR, token: process.env.APSO_TOKEN };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-offline-"));
+    const configDir = path.join(dir, "config");
+    const fetchSpy = jest.spyOn(globalThis, "fetch");
+    try {
+      process.env.HOME = dir;
+      process.env.APSO_CONFIG_DIR = configDir;
+      delete process.env.APSO_TOKEN;
+      const project = path.join(dir, "project");
+      fs.mkdirSync(project);
+      process.chdir(project);
+      writeApsorc(project, "typescript", "src", ["Widget"]);
+
+      // Resolving is exit code 0; a failed generate rejects.
+      await Generate.run(["--skip-format"]);
+
+      expect(fs.existsSync(path.join(project, "src", "autogen", "Widget", "Widget.entity.ts"))).toBe(true);
+      expect(fs.existsSync(path.join(configDir, "credentials.json"))).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      for (const [key, value] of [["HOME", saved.home], ["APSO_CONFIG_DIR", saved.config], ["APSO_TOKEN", saved.token]] as const) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      fetchSpy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
 describe("apso generate Go next-step instructions", () => {
   test("[352.5] lists go mod tidy and swag init in apso generate output for Go", async () => {
     const logged: string[] = [];

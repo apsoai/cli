@@ -184,9 +184,38 @@ export const credentials = {
    * Read stored credentials
    */
   read(): CredentialsFile | null {
+    const envCreds = this.fromEnv();
+    if (envCreds) {
+      return envCreds;
+    }
     return readJsonFile<CredentialsFile>(getCredentialsPath());
   },
 
+  /**
+   * Credentials from APSO_TOKEN, for CI, agents and scripts that cannot run
+   * 'apso login'. A blank or whitespace-only value counts as unset. The token
+   * stays in memory: it is never written to disk and never refreshed. It has
+   * no user id, so telemetry keeps the install id.
+   */
+  fromEnv(): CredentialsFile | null {
+    const token = process.env.APSO_TOKEN?.trim();
+    if (!token) {
+      return null;
+    }
+    return {
+      tokens: {
+        accessToken: token,
+        refreshToken: "",
+        // Not refreshed: the server decides whether the token is valid.
+        expiresAt: "9999-12-31T23:59:59.999Z",
+        tokenType: "Bearer",
+      },
+      user: { id: "", email: "" },
+      updatedAt: new Date().toISOString(),
+      cliVersion,
+      source: "env",
+    };
+  },
   /**
    * Write credentials (with secure file permissions)
    */

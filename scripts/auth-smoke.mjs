@@ -111,6 +111,7 @@ const TARBALLS = {
   "@apso/logging": "APSO_LOGGING_TARBALL",
 };
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "run");
+const NEW_TEST_PROJECT = path.join(path.dirname(fileURLToPath(import.meta.url)), "new-test-project.mjs");
 const PYTHON = process.env.PYTHON || "python3";
 
 // ---------- process helpers ----------
@@ -356,7 +357,8 @@ const VIA = NESTJSX ? "a join" : "a select embed";
 const load = (relation) => (NESTJSX ? `join=${relation}` : `select=*,${relation}(*)`);
 
 function scaffold(dir) {
-  sh(CLI, ["init", "--name", "authapp", "--language", language, "--skip-platform"], { cwd: dir });
+  // Offline: `apso init` registers a service and needs a login (apsoai/cli#261).
+  sh(process.execPath, [NEW_TEST_PROJECT, "--name", "authapp", "--language", language], { cwd: dir });
   const project = path.join(dir, "authapp");
   if (language === "typescript") {
     // Register the hand-written controller that generate() writes for each leg.
