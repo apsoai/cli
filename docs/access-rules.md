@@ -134,3 +134,23 @@ Limits:
 - Sign-in providers that keep sessions in the database (`better-auth`, `custom-db-session`) cannot be signed in to locally. Only the API key rules run.
 - Entities scoped by the caller's user id or email are skipped.
 - Python and Go services run on the database in `DATABASE_URL` and need its tables to exist.
+
+## PostgREST read conformance
+
+Run `npm run build`, then `node scripts/postgrest-smoke.mjs typescript`
+(or `python` or `go`). Set `AUTH_SMOKE_DATABASE_URL` to a local Postgres
+server whose user can create databases. The runner needs psql, Node.js,
+and Go or Python 3.11+ for the respective language. It uses the same template
+fetch conventions and APSO_*_TARBALL overrides as auth-smoke.mjs.
+
+This separate CI job uses one shared read registry and a global fixture with no
+tenant data. It creates and drops an isolated database, seeds all relationships,
+and checks exact rows, projected keys, array order and count headers. Nested
+collection order is canonicalized because embedded arrays have no ordering
+contract. It does not add entries to the access rule coverage table.
+
+`scripts/postgrest-gaps.json` records measured failures per language with a
+case ID and reason. An unlisted failure, passing gap, missing result, duplicate
+case ID or unknown gap ID fails the run. Generation, startup and seed failures
+always fail independently of gap lists. Remove a gap after fixing it.
+Related Go follow-ups are #303 (filters and counts) and #304 (projections and embeds).
