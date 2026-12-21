@@ -43,6 +43,7 @@ import {
   relationScopes,
   removedScopeOptionErrors,
   scopedReferences,
+  toRouteName,
 } from "../guards";
 import { pyString } from "../ddl/migration-file";
 import {
@@ -199,6 +200,57 @@ function pyKeyType(c: ModelColumn): string {
   }
 }
 
+/** Pydantic schema template -> the Python type of the GraphQL field (Strawberry maps it to a GraphQL type). */
+const GRAPHQL_TYPES: Record<string, string> = {
+  text: "str",
+  varchar: "str",
+  string: "str",
+  integer: "int",
+  float: "float",
+  decimal: "Decimal",
+  numeric: "Decimal",
+  boolean: "bool",
+  date: "date",
+  datetime: "datetime",
+  timestamp: "datetime",
+  timestamptz: "datetime",
+  json: "JSON",
+  jsonb: "JSON",
+  uuid: "UUID",
+};
+
+/** A foreign key's Pydantic type (fkIn, fkOut) -> its GraphQL field type. A key onto a bigint id is a string, as REST sends it. */
+const GRAPHQL_KEY_TYPES: Record<string, string> = { UUID: "UUID", BigIntKey: "str", str: "str", int: "int" };
+
+/**
+ * The Python type of the GraphQL field for one column of an entity's Pydantic
+ * schema. GraphQL Int is 32 bits, so a bigint column is the BigInt scalar.
+ */
+function graphqlType(entityName: string, c: any): string {
+  if (c.type === "enum") {
+    const pascal = c.name.charAt(0).toUpperCase() + c.name.slice(1);
+    return `enums.${c.enumType || `${entityName}${pascal}Enum`}`;
+  }
+  if (c.type === "array")
+    return `List[${arrayElementType(c).toLowerCase() === "bigint" ? "BigInt" : c.arrayItemType}]`;
+  if (c.type === "bigint") return "BigInt";
+  const type = GRAPHQL_TYPES[c.schemaTemplate || c.type];
+  if (!type) throw new Error(`The Python GraphQL API does not support field type "${c.type}" (${entityName}.${c.name}).`);
+  return type;
+}
+
+/** One field of a GraphQL type or input. */
+interface GraphqlField {
+  name: string;
+  type: string;
+  /** Output: the value can be null. Input: the caller can leave it out. */
+  optional: boolean;
+}
+
+/** Fields by name where a later declaration replaces an earlier one, as in a Python class body. */
+const lastWins = (fields: GraphqlField[]) =>
+  [...new Map(fields.map((f) => [f.name, f])).values()];
+
 /** The ForeignKey(...) of a DDL foreign key constraint. */
 const pyForeignKey = (fk: ModelConstraint) => {
   const [, targetCol, onDelete, onUpdate] = fk.body.match(
@@ -347,11 +399,11 @@ export class PythonGenerator extends BaseGenerator {
       }
     }
 
-    // Python-specific validation
-    if (config.apiType === "graphql") {
-      warnings.push(
-        "GraphQL support for Python is limited. REST API is recommended."
-      );
+    // GraphQL refuses an empty Query type, and auth entities are not in it.
+    if (config.apiType === "graphql" && config.entities?.length) {
+      const authRoutes = authEntityRoutes(config.entities, config.auth);
+      if (config.entities.every((e) => authRoutes.includes(toRouteName(e.name))))
+        errors.push("apiType graphql needs at least one entity that is not an auth entity");
     }
 
     return this.createValidationResult(errors, warnings);
@@ -617,6 +669,19 @@ export class PythonGenerator extends BaseGenerator {
   }
 
   async generateDto(options: DtoGenerationOptions): Promise<GeneratedFile[]> {
+    const data = this.dtoData(options);
+    const content = await this.renderTemplate("./schemas/schema", data);
+
+    return [
+      {
+        path: `schemas/${data.entityName.toLowerCase()}.py`,
+        content,
+      },
+    ];
+  }
+
+  /** What the Pydantic schema template of one entity gets; the GraphQL types follow the same fields. */
+  private dtoData(options: DtoGenerationOptions) {
     const { entity, relationships, allEntities, apiType } = options;
     const { name: entityName, fields = [] } = entity;
 
@@ -715,15 +780,7 @@ export class PythonGenerator extends BaseGenerator {
       apiType: apiType ?? "rest",
       importEnums: typeExistsInEntity(entity, "enum") !== -1,
     };
-
-    const content = await this.renderTemplate("./schemas/schema", data);
-
-    return [
-      {
-        path: `schemas/${entityName.toLowerCase()}.py`,
-        content,
-      },
-    ];
+    return data;
   }
 
   async generateModule(
@@ -820,12 +877,15 @@ ${downStatements || "    pass"}
 
   async generateIndexModule(
     entities: Entity[],
-    _apiType: string,
-    _opts?: { auth?: AuthConfig }
+    apiType: string,
+    opts?: { auth?: AuthConfig }
   ): Promise<GeneratedFile[]> {
+    const graphql = apiType === "graphql";
+    const limits = { depth: 10, aliases: 50, rootFields: 50 };
     const content = await this.renderTemplate("./index-module", {
       entities,
       permissions: hasPermissions(entities),
+      graphql,
     });
 
     return [
@@ -833,6 +893,21 @@ ${downStatements || "    pass"}
         path: "__init__.py",
         content,
       },
+      ...(graphql
+        ? [
+            {
+              path: "graphql_api.py",
+              content: await this.renderTemplate(
+                "./graphql",
+                { ...this.graphqlData(entities, opts?.auth ?? this.config.auth), limits }
+              ),
+            },
+            {
+              path: "README.md",
+              content: await this.renderTemplate("./graphql-readme", { limits }),
+            },
+          ]
+        : []),
       {
         path: "models/__init__.py",
         content: await this.renderTemplate("./models/init", this.modelsInitData(entities)),
@@ -842,6 +917,90 @@ ${downStatements || "    pass"}
         content: await this.renderTemplate("./models/types", {}),
       },
     ];
+  }
+
+  /**
+   * What the GraphQL module needs (apsoai/cli#317): for each entity that is
+   * not an auth entity, its query and mutation names, the fields of its
+   * Pydantic response, create and update schemas with their GraphQL types,
+   * its key columns, its permission route and its direct tenant fields.
+   * Relation fields are left out, so a GraphQL caller cannot load a relation
+   * that the REST join checks would refuse.
+   */
+  private graphqlData(entities: Entity[], auth?: AuthConfig) {
+    const relationshipMap = this.config.relationshipMap ?? {};
+    const authRoutes = authEntityRoutes(entities, auth);
+    const meta = new Set(["id", "createdAt", "updatedAt", "created_at", "updated_at"]);
+    const list = entities
+      .filter((e) => !authRoutes.includes(toRouteName(e.name)))
+      .map((entity) => {
+        const relationships = relationshipMap[entity.name] || [];
+        const dto = this.dtoData({ entity, relationships, allEntities: entities, apiType: "graphql", auth });
+        const columns = dto.columns.filter((c: any) => !meta.has(c.name));
+        const keys = dto.associations.filter(
+          (a: any) => a.type === "ManyToOne" || (a.type === "OneToOne" && a.joinTable)
+        );
+        // Direct scopeBy fields: the service sets them from the caller, so a create may leave them out.
+        const tenantFields = (entityScope(entity, Boolean(auth), relationshipMap)?.fields ?? []).map((f) => f.field);
+        const id = dto.addDefaultPKProperty
+          ? [{ name: "id", type: dto.primaryKeyType === "uuid" ? "UUID" : dto.primaryKeyType === "bigserial" ? "str" : "int", optional: false }]
+          : [];
+        const output = lastWins([
+          ...id,
+          ...(dto.createdAt ? [{ name: "createdAt", type: "datetime", optional: false }] : []),
+          ...(dto.updatedAt ? [{ name: "updatedAt", type: "datetime", optional: false }] : []),
+          ...columns.map((c: any) => ({ name: c.name, type: graphqlType(entity.name, c), optional: !c.required })),
+          ...keys.map((a: any) => ({ name: a.camelCasedId, type: GRAPHQL_KEY_TYPES[a.fkOut], optional: true })),
+        ]);
+        const create = lastWins([
+          ...(dto.suppliesId ? [{ name: "id", type: "UUID", optional: false }] : []),
+          ...columns.map((c: any) => ({ name: c.name, type: graphqlType(entity.name, c), optional: !c.required })),
+          ...keys.map((a: any) => ({
+            name: a.camelCasedId,
+            type: GRAPHQL_KEY_TYPES[a.fkIn],
+            optional: Boolean(a.nullable) || a.type === "OneToOne",
+          })),
+        ]).map((f) => (tenantFields.includes(f.name) ? { ...f, optional: true } : f));
+        const update = create.filter((f) => f.name !== "id" || !dto.suppliesId).map((f) => ({ ...f, optional: true }));
+        const keyCols = keyColumns(entity, relationships, entities, relationshipMap);
+        const ownKey = hasOwnKey(keyCols);
+        const key = keyCols.map((c, i) => {
+          // A bigint id, and a key column that references one (a String on the object type),
+          // is a string of digits, as REST takes it in the path.
+          const asText = c.type === "bigint" && (!ownKey || output.find((f) => f.name === c.name)?.type === "str");
+          return {
+            name: c.name,
+            param: ownKey ? `key_${i}` : "id",
+            type: c.type === "uuid" ? "UUID" : asText ? "str" : c.type === "bigint" ? "BigInt" : ownKey ? pyKeyType(c) : "int",
+            bigintId: asText,
+          };
+        });
+        const one = camelCase(entity.name);
+        const plural = camelCase(pluralize(entity.name));
+        return {
+          name: entity.name,
+          module: entity.name.toLowerCase(),
+          one,
+          many: plural === one ? `${one}List` : plural,
+          output,
+          create,
+          update,
+          key,
+          ownKey,
+          route: toRouteName(entity.name),
+          permissions: Boolean(entity.permissions),
+          tenant: tenantFields.length > 0,
+        };
+      });
+    const types = list.flatMap((e) => [...e.output, ...e.create].map((f) => f.type));
+    return {
+      entities: list,
+      permissions: list.some((e) => e.permissions),
+      enums: [...new Set(types.flatMap((t) => [...t.matchAll(/enums\.(\w+)/g)].map((m) => m[1])))],
+      bigint: types.some((t) => t.includes("BigInt")) || list.some((e) => e.key.some((k) => k.type === "BigInt")),
+      bigintId: list.some((e) => e.key.some((k) => k.bigintId)),
+      bigintPattern: BIGINT_PATTERN,
+    };
   }
 
   /**

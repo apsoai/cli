@@ -1,15 +1,15 @@
 {
   "name": "@apso/cli",
-  "version": "1.1.0",
+  "version": "1.5.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@apso/cli",
-      "version": "1.1.0",
+      "version": "1.5.0",
       "license": "Apache-2.0",
       "dependencies": {
-        "@apso/schema-tools": "^0.3.1",
+        "@apso/schema-tools": "^0.4.3",
         "@biomejs/biome": "^1.9.4",
         "@electric-sql/pglite": "^0.2.17",
         "@modelcontextprotocol/sdk": "^1.29.0",
@@ -25,6 +25,7 @@
         "inquirer": "^8.2.7",
         "ora": "^5.4.1",
         "pg": "^8.21.0",
+        "pg-connection-string": "^2.14.0",
         "pluralize": "^8.0.0",
         "posthog-node": "^5.21.2",
         "rc": "^1.2.8",
@@ -68,7 +69,7 @@
         "typescript": "^5"
       },
       "engines": {
-        "node": ">=18.0.0"
+        "node": ">=22"
       }
     },
     "node_modules/@ampproject/remapping": {
@@ -151,9 +152,9 @@
       "license": "MIT"
     },
     "node_modules/@apso/schema-tools": {
-      "version": "0.3.1",
-      "resolved": "https://registry.npmjs.org/@apso/schema-tools/-/schema-tools-0.3.1.tgz",
-      "integrity": "sha512-kb3dLF3Px/ZHJA31nDFQU/kG5mFbsr/1JPfWbnjltMjCgRWxhkxwAHScQ+qNgvnvsauHJbgfcsB7+DXOgoCOGw==",
+      "version": "0.4.4",
+      "resolved": "https://registry.npmjs.org/@apso/schema-tools/-/schema-tools-0.4.4.tgz",
+      "integrity": "sha512-7X/0jlarmk/leQVfGmA1Oes6D4uuWWf5pFurpf01wow29vqsFL0oMLPqUXccA/djPj/1B0AP666ucocvs1TFcg==",
       "license": "Apache-2.0",
       "dependencies": {
         "pluralize": "^8.0.0"

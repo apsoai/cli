@@ -83,3 +83,41 @@ describe("MCP schema tools", () => {
     expect(fs.readFileSync(file, "utf-8")).toBe(before);
   });
 });
+
+// apsoai/cli#328: the Background of features/328.feature.
+const booking = (expression: string, name = "booking_dates") => ({
+  version: 2,
+  rootFolder: "src",
+  apiType: "Rest",
+  entities: [
+    { name: "Room", created_at: true, updated_at: true, fields: [{ name: "name", type: "text" }] },
+    {
+      name: "Booking",
+      created_at: true,
+      updated_at: true,
+      fields: [
+        { name: "start_date", type: "date" },
+        { name: "end_date", type: "date" },
+      ],
+      checks: [{ name, expression }],
+    },
+  ],
+  relationships: [{ from: "Booking", to: "Room", type: "ManyToOne" }],
+});
+
+describe("MCP schema tools on check expressions", () => {
+  test("[328.5] refuses an operation that leaves a check expression with a missing column", () => {
+    const file = tempApsorc(booking("end_date >= start_date"));
+    const before = fs.readFileSync(file, "utf-8");
+    const result = applySchemaToolToFile(file, "rename_field", { entity: "Booking", field: "end_date", newName: "finish_date" });
+    expect(result.ok).toBe(false);
+    expect(result.saved).toBe(false);
+    expect(result.message).toContain("CHECK_UNKNOWN_COLUMN");
+    expect(fs.readFileSync(file, "utf-8")).toBe(before);
+
+    const broken = tempApsorc(booking("finish_date >= start_date"));
+    const lint = applySchemaToolToFile(broken, "lint_schema", {});
+    expect(lint.lint.errorCount).toBe(1);
+    expect(lint.lint.report).toContain("CHECK_UNKNOWN_COLUMN");
+  });
+});

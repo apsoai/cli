@@ -7,7 +7,7 @@ import { joinColumnErrors } from "../../../src/lib/utils/relationships/parse";
 import { schemaDdl } from "../../../src/lib/ddl";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
 import { GeneratorConfig, Entity, Relationship, Field } from "../../../src/lib/types";
-import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { ApsorcType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { getScopedEntities } from "../../../src/lib/guards";
 import { generateAllFrom } from "../../helpers/generate-all";
 import {
@@ -1289,6 +1289,42 @@ const lines = (content: string) => content.split("\n").map((l) => l.trim());
 const parseErrors = (content: string) =>
   (ts.createSourceFile("c.ts", content, ts.ScriptTarget.Latest, true) as unknown as { parseDiagnostics: unknown[] }).parseDiagnostics;
 
+const findEmptyFunctionBodies = (
+  content: string
+): { line: number; kind: string }[] => {
+  const sourceFile = ts.createSourceFile(
+    "spec.ts",
+    content,
+    ts.ScriptTarget.Latest,
+    true
+  );
+  const findings: { line: number; kind: string }[] = [];
+
+  const visit = (node: ts.Node) => {
+    if (
+      (ts.isArrowFunction(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isFunctionDeclaration(node) ||
+        ts.isMethodDeclaration(node)) &&
+      node.body &&
+      ts.isBlock(node.body) &&
+      node.body.statements.length === 0
+    ) {
+      findings.push({
+        line:
+          sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile))
+            .line + 1,
+        kind: ts.SyntaxKind[node.kind],
+      });
+    }
+
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  return findings;
+};
+
 describe("nested joins built in memory (cli#158)", () => {
   const user: Entity = { name: "User", fields: [{ name: "email", type: "text" }] };
   const post: Entity = { name: "Post", fields: [{ name: "title", type: "text" }] };
@@ -1373,5 +1409,111 @@ describe("a pointer declared before its back reference (apsoai/cli#308)", () => 
     const py = await generateAllFrom("python", workspaceApsorc(pointerFirst));
     expect(py.get("models/workspace.py")).toBeDefined();
     expect(py.get("models/workspace.py")).not.toContain('back_populates="workspaces"');
+  });
+});
+
+// apsoai/cli#351: controller spec template had an empty arrow function body.
+describe("generated controller specs without empty function bodies (apsoai/cli#351)", () => {
+  test("[351.1] generate a controller spec without an empty arrow function", async () => {
+    const apsorc = {
+      version: 2,
+      rootFolder: "src",
+      apiType: "Rest",
+      language: "typescript",
+      entities: [
+        { name: "Workspace", fields: [{ name: "name", type: "text" }] },
+      ],
+      relationships: [],
+    } as unknown as ApsorcType;
+    const { entities, relationshipMap } = parseApsorcV2(apsorc);
+    const files = await new TypeScriptGenerator(
+      createConfig(entities, relationshipMap)
+    ).generateController({
+      entity: entities[0],
+      relationships: relationshipMap.Workspace || [],
+      relationshipMap,
+      allEntities: entities,
+      apiType: "rest",
+    });
+    const spec = files.find(
+      (f) => f.path === "Workspace/Workspace.controller.spec.ts"
+    )!.content;
+    expect(spec).toContain("getOne: jest.fn(() => ({}))");
+    expect(spec).not.toContain("=> {}");
+    expect(spec).not.toContain("=> { }");
+    expect(findEmptyFunctionBodies(spec)).toEqual([]);
+    expect(parseErrors(spec)).toEqual([]);
+  });
+
+  test("[351.3] fail the CLI spec check when a generated spec file contains an empty function body", () => {
+    expect(findEmptyFunctionBodies("getOne: jest.fn(() => {})")).toHaveLength(
+      1
+    );
+    expect(findEmptyFunctionBodies("function stub() {}")).toHaveLength(1);
+  });
+
+  test("[351.4] detect an empty arrow function body that contains spaces or newlines", () => {
+    const invalidCases = [
+      "jest.fn(() => { })",
+      "jest.fn(() => {\n  \n})",
+      "jest.fn(() => { /* todo */ })",
+    ];
+    for (const source of invalidCases) {
+      expect(findEmptyFunctionBodies(source)).toHaveLength(1);
+    }
+
+    const validCases = ["jest.fn(() => ({}))", "jest.fn(() => [])"];
+    for (const source of validCases) {
+      expect(findEmptyFunctionBodies(source)).toHaveLength(0);
+    }
+  });
+
+  test("[351.5] pass the empty function check on all generated spec files for two entities and one relationship", async () => {
+    const apsorc = {
+      version: 2,
+      rootFolder: "src",
+      apiType: "Rest",
+      language: "typescript",
+      entities: [
+        { name: "Workspace", fields: [{ name: "name", type: "text" }] },
+        { name: "Project", fields: [{ name: "name", type: "text" }] },
+      ],
+      relationships: [
+        { from: "Workspace", to: "Project", type: "OneToMany" },
+      ],
+    } as unknown as ApsorcType;
+    const files = await generateAllFrom("typescript", apsorc);
+    const specPaths = [...files.keys()].filter((p) => p.endsWith(".spec.ts"));
+    expect(specPaths.sort()).toEqual([
+      "Project/Project.controller.spec.ts",
+      "Project/Project.service.spec.ts",
+      "Workspace/Workspace.controller.spec.ts",
+      "Workspace/Workspace.service.spec.ts",
+    ]);
+    for (const specPath of specPaths) {
+      const content = files.get(specPath)!;
+      expect(findEmptyFunctionBodies(content)).toEqual([]);
+      expect(parseErrors(content)).toEqual([]);
+    }
+  });
+
+  test("[351.6] report line numbers for function expressions, methods, and nested functions without object false positives", () => {
+    const source = [
+      "const req = { search: {}, options: {} };",
+      "const helper = function () {};",
+      "const mock = {",
+      "  getOne() { },",
+      "  run() {",
+      "    return () => {",
+      "    };",
+      "  }",
+      "};",
+    ].join("\n");
+    const findings = findEmptyFunctionBodies(source);
+    const findingLines = findings.map((f) => f.line);
+    expect(findings).toHaveLength(3);
+    expect(findingLines).toEqual([2, 4, 6]);
+    expect(findingLines).not.toContain(1);
+    expect(findingLines).not.toContain(5);
   });
 });
