@@ -215,7 +215,8 @@
       "group": "Tenant scope",
       "rule": "When the caller's value for a direct scopeBy field is a list, the caller reads and writes only rows whose field is in the list. A list, count, filter, `or` group or embed returns no other rows. A get, update or delete of another row is refused with 403, and so is a write body that names a value outside the list, a value that is not a string or number, or no value on create or replace. An empty list matches no rows and refuses every single-row request and write. Service callers and bypass roles are not limited.",
       "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
-      "issue": "apsoai/cli#272"
+      "issue": "apsoai/cli#293",
+      "note": "Part 1 of apsoai/cli#272. Wildcard grants and the scope resolver hook are part 2."
     }
   ]
 }

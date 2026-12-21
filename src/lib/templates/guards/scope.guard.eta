@@ -82,7 +82,14 @@ export interface ScopeField {
   parentEntity?: string;
   /** Nested paths: the rest of the path on that entity (e.g., 'workspaceId') */
   parentPath?: string;
+  /** Direct fields: how a list of allowed values compares with the column */
+  kind?: ScopeKind;
+  /** Direct fields: the database computes the column, so a list refuses writes */
+  generated?: boolean;
 }
+
+/** How a list of allowed values compares with a scope column (apsoai/cli#293). */
+export type ScopeKind = 'integer' | 'decimal' | 'text';
 
 /**
  * Entity scope configuration map
@@ -104,6 +111,12 @@ export const ENTITY_SCOPES: Record<string, ScopeConfig> = {
         fkField: '<%= scope.fkField %>',
         parentEntity: '<%= scope.parentEntity %>',
         parentPath: '<%= scope.parentPath %>',
+<% } %>
+<% if (scope.direct && scope.kind) { %>
+        kind: '<%= scope.kind %>',
+<% } %>
+<% if (scope.direct && scope.generated) { %>
+        generated: true,
 <% } %>
       }<%= scopeIndex < entity.scopes.length - 1 ? ',' : '' %>
 <% }) %>
@@ -135,8 +148,13 @@ const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
  * other than undefined, null or '' wins. The elements of a list become
  * strings, and a list that holds null, undefined, an object or an array is
  * read as [], which matches no row. A value that is an object is skipped.
+ *
+ * `kind` is the column's: for an integer column a list keeps only canonical
+ * integers ("1", not "01"), so this check and the SQL $in agree. For a decimal
+ * column a list is [], because Postgres rounds such values and the two
+ * comparisons could disagree. A single value is returned as it is.
  */
-export function scopeValue(request: any, contextKey: string): string | string[] | undefined {
+export function scopeValue(request: any, contextKey: string, kind?: ScopeKind): string | string[] | undefined {
   const candidates = [
     request?.[contextKey],
     request?.user?.[contextKey],
@@ -151,7 +169,9 @@ export function scopeValue(request: any, contextKey: string): string | string[] 
   for (const value of candidates) {
     if (Array.isArray(value)) {
       const usable = value.every((v) => v !== null && v !== undefined && typeof v !== 'object');
-      return usable ? value.map((v) => String(v)) : [];
+      if (!usable || kind === 'decimal') return [];
+      const list = value.map((v) => String(v));
+      return kind === 'integer' ? list.filter((v) => /^-?(0|[1-9][0-9]*)$/.test(v)) : list;
     }
     // An object is a filter condition, not a value: it is skipped, so it can
     // neither stand in for the caller's value nor hide a list read later.
@@ -385,7 +405,7 @@ export class ScopeGuard implements CanActivate {
 
       // Verify all scope conditions
       for (const scope of scopeConfig.scopes) {
-        const expectedValue = scopeValue(request, scope.contextKey);
+        const expectedValue = scopeValue(request, scope.contextKey, scope.kind);
         if (Array.isArray(expectedValue)) {
           // A list: the row's column must hold one of its values. A nested
           // path and an empty list match nothing.
@@ -427,7 +447,7 @@ export class ScopeGuard implements CanActivate {
   private injectScopeValues(request: any, scopeConfig: ScopeConfig): void {
     for (const scope of scopeConfig.scopes) {
       if (scope.direct) {
-        const value = scopeValue(request, scope.contextKey);
+        const value = scopeValue(request, scope.contextKey, scope.kind);
         // A list: the body names the value, and checkListScopes checked it.
         if (Array.isArray(value)) {
           continue;
@@ -465,8 +485,8 @@ export class ScopeGuard implements CanActivate {
   private checkListScopes(request: any, entityType: string, scopeConfig: ScopeConfig, method: string, path: string): void {
     const lists = scopeConfig.scopes
       .filter((scope) => scope.direct)
-      .map((scope) => ({ field: scope.field, allowed: scopeValue(request, scope.contextKey) }))
-      .filter((entry): entry is { field: string; allowed: string[] } => Array.isArray(entry.allowed));
+      .map((scope) => ({ field: scope.field, generated: scope.generated, allowed: scopeValue(request, scope.contextKey, scope.kind) }))
+      .filter((entry): entry is { field: string; generated?: boolean; allowed: string[] } => Array.isArray(entry.allowed));
     if (lists.length === 0) {
       return;
     }
@@ -474,19 +494,25 @@ export class ScopeGuard implements CanActivate {
     if (lists.some((entry) => entry.allowed.length === 0)) {
       throw denied();
     }
+    const name = ROUTE_ENTITIES[entityType];
+    const metadata = name ? this.dataSource.getMetadata(name) : undefined;
+    // The database computes a generated column or key, so the value saved is
+    // not one this check saw: a write is refused. Reads still use the list.
+    if (lists.some((entry) => entry.generated || metadata?.findColumnWithPropertyName(entry.field)?.isGenerated)) {
+      throw denied();
+    }
     const plain = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v);
     const body = request.body;
     if (!plain(body)) {
       throw denied();
     }
-    const bulkRoute = method === 'POST' && /\/bulk\/?$/.test(path);
+    const bulkRoute = this.isBulkRoute(method, path);
     if (bulkRoute && !Array.isArray(body.bulk)) {
       throw denied();
     }
     const rows: any[] = bulkRoute ? body.bulk : [body];
     const fields = lists.map((entry) => entry.field);
-    const name = ROUTE_ENTITIES[entityType];
-    const relations = name ? this.dataSource.getMetadata(name).relations : [];
+    const relations = metadata ? metadata.relations : [];
     for (const row of rows) {
       if (!plain(row)) {
         throw denied();
@@ -516,6 +542,23 @@ export class ScopeGuard implements CanActivate {
         }
       }
     }
+  }
+
+  /** A bulk create: POST .../bulk saves the rows under bulk, not the envelope. */
+  private isBulkRoute(method: string, path: string): boolean {
+    return method === 'POST' && /\/bulk\/?$/.test(path ?? '');
+  }
+
+  /**
+   * The rows a write saves. A bulk create saves only the rows under bulk, so
+   * its envelope is never read for a key column or a foreign key.
+   */
+  private writeRows(body: any, bulkRoute: boolean): any[] {
+    if (!bulkRoute) {
+      return this.bodyItems(body);
+    }
+    const plain = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v);
+    return plain(body) && Array.isArray(body.bulk) ? body.bulk.filter(plain) : [];
   }
 
   /** The rows a write body carries: the body itself and each row of a bulk create. */
@@ -562,7 +605,7 @@ export class ScopeGuard implements CanActivate {
     // A list-scoped field holds the value the body names (apsoai/cli#293), not
     // the caller's, so as a foreign key it must still name a readable row.
     const listFields = (scopeConfig?.scopes ?? [])
-      .filter((s) => s.direct && Array.isArray(scopeValue(request, s.contextKey)))
+      .filter((s) => s.direct && Array.isArray(scopeValue(request, s.contextKey, s.kind)))
       .map((s) => s.field);
     const setByScope = (field: string) => scopeFields.includes(field) && !listFields.includes(field);
     const denied = () => new ForbiddenException('You do not have access to this resource');
@@ -579,7 +622,7 @@ export class ScopeGuard implements CanActivate {
     // Match injectScopeValues when checking a key or a child's new foreign key.
     const createValue = (item: any, property: string) => {
       const scope = scopeConfig?.scopes.find((s) => s.direct && s.field === property);
-      const own = scope && scopeValue(request, scope.contextKey);
+      const own = scope && scopeValue(request, scope.contextKey, scope.kind);
       const listed = Array.isArray(own);
 <% if (it.hasAuth) { %>
       const value = scope && !listed ? own : item[property];
@@ -589,7 +632,10 @@ export class ScopeGuard implements CanActivate {
       return value;
     };
 
-    for (const item of this.bodyItems(request.body)) {
+    // A bulk create saves only its rows: a key column in the envelope cannot
+    // answer 409, nor a foreign key there 403.
+    const bulkRoute = this.isBulkRoute(request.method, request.route?.path || request.path);
+    for (const item of this.writeRows(request.body, bulkRoute)) {
       if (scopeConfig) {
         // A relation whose foreign key is a key column names the row as much
         // as the column does, and TypeORM reads the relation first. It becomes
@@ -671,7 +717,7 @@ export class ScopeGuard implements CanActivate {
         const childLists = limited(targetScope)
           ? targetScope.scopes
               .filter((s) => s.direct && childJoins.some((join) => join.propertyName === s.field))
-              .map((s) => ({ field: s.field, allowed: scopeValue(request, s.contextKey) }))
+              .map((s) => ({ field: s.field, allowed: scopeValue(request, s.contextKey, s.kind) }))
               .filter((entry): entry is { field: string; allowed: string[] } => Array.isArray(entry.allowed))
           : [];
         const kept: any[] = [];
@@ -728,7 +774,7 @@ export class ScopeGuard implements CanActivate {
 <% if (it.hasAuth) { %>
     for (const scope of scopeConfig.scopes) {
       // An empty list is a value: the controller's filter then matches no row.
-      if (scope.direct && scopeValue(request, scope.contextKey) === undefined) {
+      if (scope.direct && scopeValue(request, scope.contextKey, scope.kind) === undefined) {
         throw new ForbiddenException('No tenant in the auth context');
       }
     }

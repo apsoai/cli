@@ -169,3 +169,39 @@ Feature: A scopeBy field can match a list of allowed values in a generated TypeS
       | visit | status |
       | v3    | 403    |
       | v1    | 201    |
+
+  @api @critical @security
+  Scenario: [293.19] An embed onto an entity whose nested scope resolves to a list is refused
+    Given VisitComment has scopeBy "visit.facilityId" and a many-to-one relation to Visit
+    And organization 1 has VisitComment c1 with visitId v1
+    When I GET "/Visits?select=*,visitComments(*)&id=eq.v1"
+    Then the response status is 403
+    And GET "/VisitComments" answers 403
+
+  @api @critical @security
+  Scenario: [293.20] A single-row create cannot pass the list check through a bulk property
+    When I POST "/Visits" with facilityId "f3" and a bulk property with one row with facilityId "f1"
+    Then the response status is 403
+    And no Visit row with facilityId "f3" was added
+
+  @api @critical @security
+  Scenario: [293.21] A collection write cannot move a child row outside the allowed list
+    Given Facility has scopeBy "organizationId" and a one-to-many relation visits to Visit on facilityId
+    And organization 1 has Facility rows "f1" and "f3"
+    When I PATCH "/Facilities/f3" with visits containing v1
+    Then the response status is 403
+    And row v1 still has facilityId "f1"
+
+  @api @regression @edge-case
+  Scenario Outline: [293.22] An embed keeps a parent whose children are all outside the allowed list
+    Given VisitNote has scopeBy ["organizationId", "facilityId"] and a many-to-one relation to Visit
+    And organization 1 has VisitNote n4 with facilityId "f3" and visitId v2
+    And my allowed facilityId list is <list>
+    When I GET "/Visits?select=*,visitNotes(*)&id=eq.v2"
+    Then the response status is <status>
+    And the response <result>
+
+    Examples:
+      | list         | status | result                                    |
+      | ["f1", "f2"] | 200    | contains v2 with an empty visitNotes list |
+      | []           | 200    | has no rows                               |

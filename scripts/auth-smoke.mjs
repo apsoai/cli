@@ -306,14 +306,32 @@ const LIST_SCOPED_FIELDS = [
   { name: "facilityId", type: "text" },
 ];
 const LIST_SCOPED = [
+  // Visit.facilityId is its foreign key to Facility, so a Facility's visits
+  // relation writes it ([293.21]).
+  {
+    name: "Facility",
+    created_at: true,
+    updated_at: true,
+    primaryKeyType: "uuid",
+    scopeBy: "organizationId",
+    fields: [{ name: "name", type: "text" }, { name: "organizationId", type: "integer" }],
+  },
   {
     name: "Visit",
     created_at: true,
     updated_at: true,
     scopeBy: ["organizationId", "facilityId"],
     scopeOptions: { bypassRoles: ["support"] },
-    fields: LIST_SCOPED_FIELDS,
+    fields: LIST_SCOPED_FIELDS.filter((f) => f.name !== "facilityId"),
     indexes: [{ fields: ["organizationId", "facilityId"] }],
+  },
+  // Scoped through its Visit: a list for facilityId is refused there ([293.19]).
+  {
+    name: "VisitComment",
+    created_at: true,
+    updated_at: true,
+    scopeBy: "visit.facilityId",
+    fields: [{ name: "body", type: "text", nullable: true }],
   },
   {
     name: "VisitNote",
@@ -324,7 +342,11 @@ const LIST_SCOPED = [
     indexes: [{ fields: ["organizationId", "facilityId"] }],
   },
 ];
-const LIST_SCOPED_RELATIONSHIPS = [{ from: "Visit", to: "VisitNote", type: "OneToMany" }];
+const LIST_SCOPED_RELATIONSHIPS = [
+  { from: "Facility", to: "Visit", type: "OneToMany" },
+  { from: "Visit", to: "VisitNote", type: "OneToMany" },
+  { from: "Visit", to: "VisitComment", type: "OneToMany" },
+];
 const LIST_SCOPED_NAMES = new Set(LIST_SCOPED.map((e) => e.name));
 
 // Permissions need sign-in. MCP tools do not where the service has an internal address.
@@ -630,6 +652,8 @@ async function bypassScope(base, t, as1, as2, asSupport) {
 async function listScope(base, t, user, support, service) {
   const VISITS = route("Visits");
   const NOTES = route("VisitNotes");
+  const COMMENTS = route("VisitComments");
+  const FACILITIES = route("Facilities");
   const label = (k, text) => `[R30] [293.${k}] ${text}`;
   const seed = async (url, body) => {
     const res = await call("POST", base + url, { headers: service, body });
@@ -639,18 +663,27 @@ async function listScope(base, t, user, support, service) {
   const org2 = await seed(ORGS, { name: "Clinic two" });
   if (!org1 || !org2) return;
   const [o1, o2] = [String(org1.id), String(org2.id)];
-  const facilities = (list) => ({ "x-test-facility-ids": JSON.stringify(list) });
+  // Facilities f1, f2 and f3 of organization 1, by the ids the database gave them.
+  const F = {};
+  for (const name of ["f1", "f2", "f3"]) {
+    const row = await seed(FACILITIES, { name, organizationId: Number(o1) });
+    if (!row) return;
+    F[name] = String(row.id);
+  }
+  const facilities = (list) => ({ "x-test-facility-ids": JSON.stringify(list.map((name) => F[name])) });
   const me = { ...user(o1), ...facilities(["f1", "f2"]) };
-  const visit = (organizationId, facilityId) => seed(VISITS, { title: `Visit ${facilityId}`, organizationId: Number(organizationId), facilityId });
+  const visit = (organizationId, facility) => seed(VISITS, { title: `Visit ${facility}`, organizationId: Number(organizationId), facilityId: F[facility] });
   const v1 = await visit(o1, "f1");
   const v2 = await visit(o1, "f2");
   const v3 = await visit(o1, "f3");
   const v4 = await visit(o2, "f1");
   if (!v1 || !v2 || !v3 || !v4) return;
-  const note = (facilityId, visitId) => ({ title: `Note ${facilityId}`, organizationId: Number(o1), facilityId, visitId });
+  const note = (facility, visitId) => ({ title: `Note ${facility}`, organizationId: Number(o1), facilityId: F[facility], visitId });
   const n1 = await seed(NOTES, note("f1", v1.id));
   const n3 = await seed(NOTES, note("f3", v1.id));
-  if (!n1 || !n3) return;
+  const n4 = await seed(NOTES, note("f3", v2.id));
+  const c1 = await seed(COMMENTS, { body: "Comment", visitId: v1.id });
+  if (!n1 || !n3 || !n4 || !c1) return;
 
   const idsOf = (list) => list.map((r) => String(r.id)).sort();
   const exactly = (res, expected) => res.status === 200 && JSON.stringify(idsOf(rows(res.json))) === JSON.stringify(idsOf(expected));
@@ -664,15 +697,20 @@ async function listScope(base, t, user, support, service) {
   const stored = async (row) => (await get(one(row), service)).json;
   const unchanged = async (row) => {
     const now = await stored(row);
-    return Boolean(now) && now.facilityId === row.facilityId && String(now.organizationId) === String(row.organizationId) && now.title === row.title;
+    return Boolean(now) && String(now.facilityId) === String(row.facilityId) && String(now.organizationId) === String(row.organizationId) && now.title === row.title;
   };
   const allVisits = async () => rows((await get(`${VISITS}?limit=100`, service)).json);
+  const embed = (relation, row, headers = me) => get(`${VISITS}?select=*,${relation}(*)&id=eq.${row.id}`, headers);
 
   // Reads.
   const listed = await counted(VISITS);
   t.assert(label(1, "a list returns only rows whose facilityId is in the caller's list, and counts only them"), exactly(listed, [v1, v2]) && total(listed) === "2", shown(listed));
   t.expect(label(3, "a get of a row whose facilityId is outside the list is refused"), await get(one(v3)), 403);
-  for (const [query, expected] of [["facilityId=eq.f3", []], ["or=(facilityId.eq.f3,facilityId.eq.f1)", [v1]], ["facilityId=in.(f1,f2,f3)", [v1, v2]]]) {
+  for (const [query, expected] of [
+    [`facilityId=eq.${F.f3}`, []],
+    [`or=(facilityId.eq.${F.f3},facilityId.eq.${F.f1})`, [v1]],
+    [`facilityId=in.(${F.f1},${F.f2},${F.f3})`, [v1, v2]],
+  ]) {
     const res = await get(`${VISITS}?${query}`);
     t.assert(label(7, `?${query} returns only rows in the list`), exactly(res, expected), shown(res));
   }
@@ -680,14 +718,21 @@ async function listScope(base, t, user, support, service) {
   const nothing = await counted(VISITS, empty);
   t.assert(label(8, "an empty list lists no rows and counts none"), exactly(nothing, []) && total(nothing) === "0", shown(nothing));
   t.expect(label(8, "an empty list: a get is refused"), await get(one(v1), empty), 403);
-  t.expect(label(8, "an empty list: a create is refused"), await call("POST", base + VISITS, { headers: empty, body: { title: "Empty", facilityId: "f1" } }), 403);
+  t.expect(label(8, "an empty list: a create is refused"), await call("POST", base + VISITS, { headers: empty, body: { title: "Empty", facilityId: F.f1 } }), 403);
   t.expect(label(8, "an empty list: an update is refused"), await call("PATCH", base + one(v1), { headers: empty, body: { title: "Empty" } }), 403);
   t.expect(label(8, "an empty list: a delete is refused"), await call("DELETE", base + one(v1), { headers: empty }), 403);
   t.expect(label(9, "a row in the list but in another organization is refused"), await get(one(v4)), 403);
   t.assert(label(9, "a row in the list but in another organization is not listed"), listed.status === 200 && !has(listed, v4), shown(listed));
-  const embedded = await get(`${VISITS}?select=*,visitNotes(*)&id=eq.${v1.id}`);
+  const embedded = await embed("visitNotes", v1);
   const loaded = rows(embedded.json).find((r) => String(r.id) === String(v1.id));
   t.assert(label(13, "an embed onto an entity scoped by the same list loads only rows in the list"), embedded.status === 200 && Boolean(loaded) && JSON.stringify(idsOf(loaded.visitNotes ?? [])) === JSON.stringify(idsOf([n1])), shown(embedded));
+  t.expect(label(19, "an embed onto an entity whose nested scope resolves to the list is refused"), await embed("visitComments", v1), 403);
+  t.expect(label(19, "a list of an entity whose nested scope resolves to the list is refused"), await get(COMMENTS), 403);
+  const kept = await embed("visitNotes", v2);
+  const parent = rows(kept.json).find((r) => String(r.id) === String(v2.id));
+  t.assert(label(22, "an embed keeps a parent whose children are all outside the list"), kept.status === 200 && Boolean(parent) && Array.isArray(parent.visitNotes) && parent.visitNotes.length === 0, shown(kept));
+  const none = await embed("visitNotes", v2, empty);
+  t.assert(label(22, "an embed with an empty list returns no rows"), exactly(none, []), shown(none));
 
   // A single scope value behaves as before: no header, Project scoped by organizationId alone.
   const plain = user(o1);
@@ -704,21 +749,22 @@ async function listScope(base, t, user, support, service) {
   // Writes refused, and nothing changes.
   const before = (await allVisits()).length;
   const notes = async () => rows((await get(`${NOTES}?limit=100`, service)).json).length;
-  t.expect(label(5, "a create naming a facilityId outside the list is refused"), await call("POST", base + VISITS, { headers: me, body: { title: "Outside", facilityId: "f3" } }), 403);
+  t.expect(label(5, "a create naming a facilityId outside the list is refused"), await call("POST", base + VISITS, { headers: me, body: { title: "Outside", facilityId: F.f3 } }), 403);
   t.expect(label(6, "a create naming no facilityId is refused"), await call("POST", base + VISITS, { headers: me, body: { title: "None" } }), 403);
-  for (const [what, bulk] of [["one row outside the list", [{ title: "In", facilityId: "f1" }, { title: "Out", facilityId: "f3" }]], ["one row with no facilityId", [{ title: "In", facilityId: "f1" }, { title: "None" }]]]) {
+  for (const [what, bulk] of [["one row outside the list", [{ title: "In", facilityId: F.f1 }, { title: "Out", facilityId: F.f3 }]], ["one row with no facilityId", [{ title: "In", facilityId: F.f1 }, { title: "None" }]]]) {
     t.expect(label(15, `a bulk create with ${what} is refused`), await call("POST", `${base}${VISITS}/bulk`, { headers: me, body: { bulk } }), 403);
   }
-  t.expect(label(5, "a create naming a facilityId outside the list is refused when the body also carries a bulk array"), await call("POST", base + VISITS, { headers: me, body: { title: "Outside", facilityId: "f3", bulk: [{ title: "In", facilityId: "f1" }] } }), 403);
+  t.expect(label(20, "a single-row create outside the list is refused when the body also carries a bulk row inside it"), await call("POST", base + VISITS, { headers: me, body: { title: "Outside", facilityId: F.f3, bulk: [{ title: "In", facilityId: F.f1 }] } }), 403);
   t.assert(label(5, "no Visit row was added by a refused create"), (await allVisits()).length === before);
-  t.expect(label(12, "an update moving a row outside the list is refused when the body also carries a bulk array"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: "f3", bulk: [] } }), 403);
-  t.expect(label(12, "an update moving a row outside the list is refused"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: "f3" } }), 403);
+  t.expect(label(12, "an update moving a row outside the list is refused when the body also carries a bulk array"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: F.f3, bulk: [] } }), 403);
+  t.expect(label(12, "an update moving a row outside the list is refused"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: F.f3 } }), 403);
   t.expect(label(16, "a replace naming no facilityId is refused"), await call("PUT", base + one(v1), { headers: me, body: { title: "Replaced" } }), 403);
-  for (const value of [null, ["f1"], {}]) {
+  for (const value of [null, [F.f1], {}]) {
     t.expect(label(17, `an update with facilityId ${JSON.stringify(value)} is refused`), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: value } }), 403);
   }
+  t.expect(label(21, "a facility update that moves a visit outside the list is refused"), await call("PATCH", `${base}${FACILITIES}/${F.f3}`, { headers: me, body: { visits: [{ id: v1.id }] } }), 403);
   t.assert(label(12, "the refused updates left the row unchanged"), await unchanged(v1));
-  for (const [method, body] of [["PATCH", { title: "Taken" }], ["PUT", { title: "Taken", facilityId: "f1" }], ["DELETE", undefined]]) {
+  for (const [method, body] of [["PATCH", { title: "Taken" }], ["PUT", { title: "Taken", facilityId: F.f1 }], ["DELETE", undefined]]) {
     t.expect(label(4, `${method} of a row outside the list is refused`), await call(method, base + one(v3), { headers: me, body }), 403);
   }
   t.assert(label(4, "the refused writes left the row outside the list unchanged"), await unchanged(v3));
@@ -728,19 +774,21 @@ async function listScope(base, t, user, support, service) {
   t.expect(label(18, "a foreign key to a row inside the list is allowed"), await call("POST", base + NOTES, { headers: me, body: note("f1", v1.id) }), 201);
 
   // Writes allowed.
-  const created = await call("POST", base + VISITS, { headers: me, body: { title: "Mine", facilityId: "f2", organizationId: Number(o2) } });
+  const created = await call("POST", base + VISITS, { headers: me, body: { title: "Mine", facilityId: F.f2, organizationId: Number(o2) } });
   if (t.expect(label(2, "a create naming a facilityId in the list is allowed"), created, 201)) {
     const row = await stored(created.json);
-    t.assert(label(2, "the row stores the body's facilityId and the caller's organizationId"), row?.facilityId === "f2" && String(row?.organizationId) === o1, JSON.stringify(row));
+    t.assert(label(2, "the row stores the body's facilityId and the caller's organizationId"), String(row?.facilityId) === F.f2 && String(row?.organizationId) === o1, JSON.stringify(row));
   }
-  // v1's notes go first: a row a note points at cannot be deleted.
-  for (const row of rows((await get(`${NOTES}?limit=100`, service)).json)) await call("DELETE", `${base}${NOTES}/${row.id}`, { headers: service });
+  // v1's notes and comments go first: a row another row points at cannot be deleted.
+  for (const url of [NOTES, COMMENTS]) {
+    for (const row of rows((await get(`${url}?limit=100`, service)).json)) await call("DELETE", `${base}${url}/${row.id}`, { headers: service });
+  }
   t.expect(label(14, "a get of a row in the list is allowed"), await get(one(v1)), 200);
   t.expect(label(14, "an update naming no facilityId is allowed"), await call("PATCH", base + one(v1), { headers: me, body: { title: "Checked" } }), 200);
   const checked = await stored(v1);
-  t.assert(label(14, "the update kept the row's facilityId and organizationId"), checked?.facilityId === "f1" && String(checked?.organizationId) === o1 && checked?.title === "Checked", JSON.stringify(checked));
-  t.expect(label(14, "an update to another facilityId in the list is allowed"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: "f2" } }), 200);
-  t.assert(label(14, "the row moved to that facilityId"), (await stored(v1))?.facilityId === "f2");
+  t.assert(label(14, "the update kept the row's facilityId and organizationId"), String(checked?.facilityId) === F.f1 && String(checked?.organizationId) === o1 && checked?.title === "Checked", JSON.stringify(checked));
+  t.expect(label(14, "an update to another facilityId in the list is allowed"), await call("PATCH", base + one(v1), { headers: me, body: { facilityId: F.f2 } }), 200);
+  t.assert(label(14, "the row moved to that facilityId"), String((await stored(v1))?.facilityId) === F.f2);
   t.expect(label(14, "a delete of a row in the list is allowed"), await call("DELETE", base + one(v1), { headers: me }), 200, 204);
 }
 
