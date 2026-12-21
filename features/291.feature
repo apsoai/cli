@@ -57,7 +57,7 @@ Feature: appendOnly entities in .apsorc
     Given "AuditEvent" sets "appendOnly" to true and has no "updated_at"
     When I run "apso schema lint --json"
     Then the output has no finding with the rule "MISSING_TIMESTAMPS" for "AuditEvent"
-    And package.json pins "@apso/schema-tools" to "^0.4.2"
+    And package.json pins "@apso/schema-tools" to "^0.4.3"
     And npm-shrinkwrap.json and bun.lock install the same @apso/schema-tools version, 0.4.0 or later
 
   @api @regression @edge-case

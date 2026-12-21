@@ -156,9 +156,11 @@ export default class Dev extends BaseCommand {
   }
 
   /**
-   * Go: if pglite, start the pglite-server sidecar first, then go run.
+   * Go: generate missing Swagger docs, start pglite if needed, then go run.
    */
   private async runGo(databaseType: string): Promise<void> {
+    await this.ensureGoDocs();
+
     if (databaseType === "pglite") {
       this.log("Starting PGlite sidecar...");
       await this.ensureNodeModules();
@@ -168,6 +170,43 @@ export default class Dev extends BaseCommand {
 
     this.log("Starting Go dev server...");
     await this.spawnAndWait("go", ["run", "cmd/main.go"], this.devEnv);
+  }
+
+  /**
+   * Generate docs/docs.go for Go projects when missing.
+   * cmd/main.go imports app/docs, so this must run before sidecar startup.
+   *
+   * @returns {Promise<void>} Resolves when docs exist or swag finishes.
+   */
+  private async ensureGoDocs(): Promise<void> {
+    if (fs.existsSync(path.join("docs", "docs.go"))) {
+      return;
+    }
+
+    const hasSwag = Boolean(shell.which("swag"));
+    const cmd = hasSwag ? "swag" : "go";
+    const args = hasSwag
+      ? ["init", "-g", "cmd/main.go", "-o", "docs"]
+      : [
+          "run",
+          "github.com/swaggo/swag/cmd/swag@latest",
+          "init",
+          "-g",
+          "cmd/main.go",
+          "-o",
+          "docs",
+        ];
+    const displayCmd = `${cmd} ${args.join(" ")}`;
+
+    this.log(`Swagger docs (docs/docs.go) not found. Command: ${displayCmd}`);
+    try {
+      await this.spawnAndWait(cmd, args);
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.error(
+        `Failed to generate Swagger docs (${msg}). Run: ${displayCmd}`
+      );
+    }
   }
 
   /**
@@ -333,8 +372,12 @@ export default class Dev extends BaseCommand {
       });
       this.children.push(child);
 
-      child.on("close", (code) => {
+      child.on("close", (code, signal) => {
         this.children = this.children.filter((c) => c !== child);
+        if (signal) {
+          reject(new Error(`${cmd} terminated by signal ${signal}`));
+          return;
+        }
         if (code !== 0 && code !== null) {
           reject(new Error(`${cmd} exited with code ${code}`));
           return;
@@ -343,7 +386,8 @@ export default class Dev extends BaseCommand {
       });
 
       child.on("error", (err) => {
-        this.error(`Failed to start ${cmd}: ${err.message}`);
+        this.children = this.children.filter((c) => c !== child);
+        reject(new Error(`Failed to start ${cmd}: ${err.message}`));
       });
     });
   }

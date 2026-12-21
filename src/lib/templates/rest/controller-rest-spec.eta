@@ -33,7 +33,7 @@ describe('<%= it.ctrlName%>', () => {
       provide: <%= it.svcName %>,
       useFactory: () => ({
         createOne: jest.fn(() => []),
-        getOne: jest.fn(() => { }),
+        getOne: jest.fn(() => ({})),
       })
     }
     const module: TestingModule = await Test.createTestingModule({

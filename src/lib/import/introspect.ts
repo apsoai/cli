@@ -10,6 +10,8 @@
  * not pull the driver until an actual connection is made.
  */
 
+import { isIPv4 } from "node:net";
+import { parse } from "pg-connection-string";
 import {
   IntrospectedColumn,
   IntrospectedEnum,
@@ -52,6 +54,90 @@ const CONFDELTYPE_TO_ACTION: Record<string, OnDeleteAction> = {
   d: "SET DEFAULT",
 };
 
+/**
+ * "This machine": localhost, an IPv4 address in 127.0.0.0/8, ::1, an empty
+ * host or a Unix socket path. A host name such as 127.db.example.com is remote.
+ */
+const isLocalHost = (host: string): boolean =>
+  host === "" ||
+  host === "localhost" ||
+  host === "::1" ||
+  host.startsWith("/") ||
+  (isIPv4(host) && host.split(".")[0] === "127");
+
+/**
+ * The `ssl` option for a pg client. An `sslmode` or `ssl` in the connection
+ * string, or PGSSLMODE in the environment, decides (pg reads them), so this
+ * returns undefined then. Otherwise SSL is off when the host pg connects to
+ * (parsed with pg's own parser, then PGHOST, then localhost) is loopback or a
+ * Unix socket, and on (without certificate checks, as Supabase needs) for
+ * every other host.
+ *
+ * @param {string} connectionString - The Postgres connection string.
+ * @returns {false | object | undefined} The value for pg's `ssl` option.
+ */
+export function sslOption(
+  connectionString: string
+): false | { rejectUnauthorized: false } | undefined {
+  let parsed: ReturnType<typeof parse>;
+  try {
+    parsed = parse(connectionString);
+  } catch {
+    return { rejectUnauthorized: false };
+  }
+  // An empty sslmode sets nothing in pg, so it does not count as present.
+  const sslmode = (parsed as Record<string, unknown>).sslmode;
+  if (
+    parsed.ssl !== undefined ||
+    (sslmode !== undefined && sslmode !== "") ||
+    process.env.PGSSLMODE
+  ) {
+    return undefined;
+  }
+  // The same fallbacks pg's ConnectionParameters applies to an empty host.
+  const host = (parsed.host || process.env.PGHOST || "localhost").replace(
+    /^\[|]$/g,
+    ""
+  );
+  return isLocalHost(host) ? false : { rejectUnauthorized: false };
+}
+
+/**
+ * Add the fix to a "server does not support SSL" message.
+ *
+ * @param {string} message - The connection error message.
+ * @param {string} connectionString - The connection string that failed.
+ * @returns {string} The message, with the sslmode hint when SSL was refused.
+ */
+export function withSslHint(message: string, connectionString: string): string {
+  if (!message.includes("does not support SSL")) return message;
+  const separator = connectionString.includes("?") ? "&" : "?";
+  return `${message}. If the server has no SSL, add ${separator}sslmode=disable to the connection string.`;
+}
+
+/**
+ * Make a connection error safe to show: mask each copy of the raw connection
+ * string, add the sslmode hint when SSL was refused, and strip credentials
+ * from any other URL in the message.
+ *
+ * @param {string} message - The connection error message.
+ * @param {string} connectionString - The connection string that failed.
+ * @returns {string} The redacted message.
+ */
+export function connectionError(
+  message: string,
+  connectionString: string
+): string {
+  // Show a URL with its password masked. Hide a string the URL pattern
+  // cannot mask, such as "not a url :s3cr3t@", in full.
+  const masked = redactConnectionString(connectionString);
+  const shown = masked === connectionString ? "****" : masked;
+  const hidden = connectionString
+    ? message.split(connectionString).join(shown)
+    : message;
+  return redactConnectionString(withSslHint(hidden, connectionString));
+}
+
 /** Strip credentials from a connection string for safe display in errors. */
 export function redactConnectionString(input: string): string {
   return input.replace(/(\/\/[^/:@]+:)[^@]*(@)/, "$1****$2");
@@ -64,7 +150,7 @@ interface QueryClient {
 
 /**
  * Reads schema metadata from a Postgres database via a connection string.
- * SSL is enabled by default (Supabase requires it).
+ * SSL is off for local hosts and on for remote ones (see sslOption).
  */
 export class PgIntrospector implements Introspector {
   private readonly connectionString: string;
@@ -79,7 +165,7 @@ export class PgIntrospector implements Introspector {
     const Client = (pg as any).Client ?? (pg as any).default?.Client;
     const client = new Client({
       connectionString: this.connectionString,
-      ssl: { rejectUnauthorized: false },
+      ssl: sslOption(this.connectionString),
     });
     await client.connect();
     return client as QueryClient;
@@ -94,7 +180,10 @@ export class PgIntrospector implements Introspector {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(
-        `Failed to introspect database: ${redactConnectionString(message)}`
+        `Failed to introspect database: ${connectionError(
+          message,
+          this.connectionString
+        )}`
       );
     } finally {
       if (client) await client.end();
@@ -233,7 +322,8 @@ export function valueLists(sql: string): string {
   return sql.replace(
     /\((\w+)\)::text (=|<>) (ANY|ALL) \(\(ARRAY\[((?:'(?:[^']|'')*'::character varying(?:, )?)+)]\)::text\[]\)/g,
     (_all, column, op, quantifier, list) =>
-      (op === "=" && quantifier === "ANY") || (op === "<>" && quantifier === "ALL")
+      (op === "=" && quantifier === "ANY") ||
+      (op === "<>" && quantifier === "ALL")
         ? `${column} ${op === "=" ? "IN" : "NOT IN"} (${list.replace(
             /::character varying/g,
             ""
@@ -353,7 +443,18 @@ export function buildSchema(schema: string, raw: RawRows): IntrospectedSchema {
   // keys. Postgres keeps a key's name unique per table, not per schema.
   const fkByConstraint = new Map<
     string,
-    { name: string; table: string; columns: string[]; refTable: string; refSchema?: string; refColumns: string[]; confdeltype: string; onUpdate?: OnDeleteAction; deferrable?: IntrospectedFk["deferrable"]; notValid: boolean }
+    {
+      name: string;
+      table: string;
+      columns: string[];
+      refTable: string;
+      refSchema?: string;
+      refColumns: string[];
+      confdeltype: string;
+      onUpdate?: OnDeleteAction;
+      deferrable?: IntrospectedFk["deferrable"];
+      notValid: boolean;
+    }
   >();
   for (const row of raw.fkRows) {
     const id = JSON.stringify([row.table_name, row.conname]);
@@ -389,7 +490,8 @@ export function buildSchema(schema: string, raw: RawRows): IntrospectedSchema {
     list.push({
       name: fk.name,
       ...(fk.notValid && { notValid: true }),
-      ...(fk.onUpdate && fk.onUpdate !== "NO ACTION" && { onUpdate: fk.onUpdate }),
+      ...(fk.onUpdate &&
+        fk.onUpdate !== "NO ACTION" && { onUpdate: fk.onUpdate }),
       ...(fk.deferrable && { deferrable: fk.deferrable }),
       columns: fk.columns,
       referencedTable: fk.refTable,

@@ -230,8 +230,9 @@ export interface CheckResult {
 const COUNT_ROWS = `
 const fs = require("fs");
 const { PGlite } = require("@electric-sql/pglite");
+const { uuid_ossp } = require("@electric-sql/pglite/contrib/uuid_ossp");
 (async () => {
-  const db = new PGlite(process.env.PGLITE_DATA_DIR);
+  const db = new PGlite(process.env.PGLITE_DATA_DIR, { extensions: { uuid_ossp } });
   if (process.argv[1]) await db.exec(fs.readFileSync(process.argv[1], "utf8"));
   const cols = (await db.query("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name <> 'migrations'")).rows;
   const out = {};
@@ -252,8 +253,9 @@ const { PGlite } = require("@electric-sql/pglite");
 const RUN_CHECKS = `
 const fs = require("fs");
 const { PGlite } = require("@electric-sql/pglite");
+const { uuid_ossp } = require("@electric-sql/pglite/contrib/uuid_ossp");
 (async () => {
-  const db = new PGlite(process.env.PGLITE_DATA_DIR);
+  const db = new PGlite(process.env.PGLITE_DATA_DIR, { extensions: { uuid_ossp } });
   const failed = [];
   for (const r of await db.exec(fs.readFileSync(process.argv[1], "utf8")))
     for (const row of r.rows) if ("ok" in row && row.ok !== true) failed.push(row.label || JSON.stringify(row));
@@ -487,6 +489,8 @@ async function verifySqlMigration(
   { seedFile, checkFile, acceptLoss = [] }: { seedFile?: string; checkFile?: string; acceptLoss?: string[] }
 ): Promise<CheckResult> {
   const { PGlite } = await import("@electric-sql/pglite");
+  // eslint-disable-next-line @typescript-eslint/no-var-requires, camelcase, node/no-missing-require
+  const { uuid_ossp } = require("@electric-sql/pglite/contrib/uuid_ossp");
   const steps: Step[] = [];
   const done = (s: Step) => {
     steps.push(s);
@@ -511,7 +515,8 @@ async function verifySqlMigration(
       }
     );
   const exec = async (name: string, statements: string) => {
-    const db = new PGlite(dataDir);
+    // eslint-disable-next-line camelcase
+    const db = new PGlite(dataDir, { extensions: { uuid_ossp } });
     try {
       await db.exec(statements);
       return done({ name, ok: true });
@@ -522,8 +527,10 @@ async function verifySqlMigration(
     }
   };
   const drift = async (name: string, apsorcFile: string) => {
-    const db = new PGlite(dataDir);
-    const fresh = new PGlite();
+    // eslint-disable-next-line camelcase
+    const db = new PGlite(dataDir, { extensions: { uuid_ossp } });
+    // eslint-disable-next-line camelcase
+    const fresh = new PGlite({ extensions: { uuid_ossp } });
     try {
       await fresh.exec(ddlOf(apsorcFile));
       const diff = catalogDiff(await readCatalog(fresh), await readCatalog(db));
