@@ -153,4 +153,4 @@ contract. It does not add entries to the access rule coverage table.
 case ID and reason. An unlisted failure, passing gap, missing result, duplicate
 case ID or unknown gap ID fails the run. Generation, startup and seed failures
 always fail independently of gap lists. Remove a gap after fixing it.
-TypeScript projection fixes are tracked by #303 and Go projection fixes by #304.
+Related Go follow-ups are #303 (filters and counts) and #304 (projections and embeds).
