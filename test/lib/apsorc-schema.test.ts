@@ -1,7 +1,9 @@
-import { expect, describe, test } from "@jest/globals";
+import { expect, describe, test, jest } from "@jest/globals";
 import Ajv from "ajv";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
+import SchemaValidate from "../../src/commands/schema/validate";
 import { introspectClient } from "../../src/lib/import/introspect";
 import { pgToApsorc } from "../../src/lib/import/pg-to-apsorc";
 
@@ -60,5 +62,46 @@ describe("apsorc.schema.json", () => {
     expect(
       problems({ version: 2, entities: [{ name: "A", notASetting: true }] })
     ).not.toEqual([]);
+  });
+});
+describe("service identity keys (apsoai/cli#261)", () => {
+  const apsorc = {
+    version: 2,
+    serviceName: "my-api",
+    serviceId: "42",
+    workspaceId: "7",
+    rootFolder: "src",
+    language: "typescript",
+    apiType: "Rest",
+    entities: [
+      { name: "Widget", created_at: true, updated_at: true, fields: [{ name: "title", type: "text" }] },
+    ],
+    relationships: [],
+  };
+
+  test("[261.11] accepts the identity keys in apsorc.schema.json and in apso schema validate", async () => {
+    expect(problems(apsorc)).toEqual([]);
+
+    const logged: string[] = [];
+    const logSpy = jest.spyOn(SchemaValidate.prototype, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    const cwd = process.cwd();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apsorc-identity-schema-"));
+    try {
+      fs.writeFileSync(path.join(dir, ".apsorc"), JSON.stringify(apsorc, null, 2));
+      process.chdir(dir);
+      // Resolving is exit code 0; a failed validation rejects.
+      await SchemaValidate.run(["--local"]);
+      expect(logged.join("\n")).toContain("Validation passed.");
+    } finally {
+      process.chdir(cwd);
+      logSpy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("[261.11] rejects a non-string serviceId in apsorc.schema.json", () => {
+    expect(problems({ ...apsorc, serviceId: 42 })).not.toEqual([]);
   });
 });

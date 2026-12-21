@@ -238,7 +238,8 @@ function buildUrl(
  */
 async function refreshAccessToken(): Promise<boolean> {
   const creds = credentials.read();
-  if (!creds) {
+  // APSO_TOKEN has no refresh token and must never be written or cleared.
+  if (!creds || creds.source === "env") {
     return false;
   }
 
@@ -403,6 +404,14 @@ export async function apiRequest<T>(
             : fallbackError;
       } catch {
         errorData = fallbackError;
+      }
+
+      // APSO_TOKEN is not refreshed: a 401 means the server rejected it.
+      if (response.status === 401 && !skipAuth && credentials.read()?.source === "env") {
+        throw new ApiClientError(
+          "The server rejected APSO_TOKEN (401). Check the token, or unset APSO_TOKEN and run 'apso login'.",
+          401
+        );
       }
 
       // Handle 401 - try refresh once

@@ -18,6 +18,11 @@ import {
   initGitRepo,
 } from "../lib/utils/template";
 import { installCoAuthorHook } from "../lib/utils/git-hooks";
+import {
+  ApsorcIdentity,
+  apsorcIdentityWarning,
+  writeApsorcIdentity,
+} from "../lib/utils/apsorc-identity";
 
 export default class Init extends BaseCommand {
   static description = "Create a new Apso project or clone an existing one";
@@ -25,7 +30,7 @@ export default class Init extends BaseCommand {
   static examples = [
     `$ apso init`,
     `$ apso init --name my-app --language typescript`,
-    `$ apso init --name my-app --language python --skip-platform`,
+    `$ APSO_TOKEN=<token> apso init --name my-app --language python`,
   ];
 
   static flags = {
@@ -37,10 +42,6 @@ export default class Init extends BaseCommand {
       char: "l",
       description: "Target language (typescript, python, go)",
       options: ["typescript", "python", "go"],
-    }),
-    "skip-platform": Flags.boolean({
-      description: "Skip platform linking (offline mode)",
-      default: false,
     }),
     schema: Flags.string({
       description:
@@ -81,15 +82,20 @@ export default class Init extends BaseCommand {
       );
     }
 
-    const isAuthenticated = !flags["skip-platform"] && credentials.isValid();
+    // Every new service is registered with Apso, so init needs a login. Check
+    // before any API call or directory creation.
+    if (!credentials.isValid()) {
+      this.error(
+        "apso init registers every new service with Apso. Run 'apso login' first, or set APSO_TOKEN for CI and scripts."
+      );
+    }
 
-    await (isAuthenticated ? this.runAuthenticated(flags) : this.runOffline(flags));
+    await this.runAuthenticated(flags);
   }
 
   private async runAuthenticated(flags: {
     name?: string;
     language?: string;
-    "skip-platform": boolean;
     schema?: string;
   }): Promise<void> {
     // Headless: init is the guided human path; require the essentials up-front so
@@ -205,6 +211,11 @@ export default class Init extends BaseCommand {
       linkedAt: new Date().toISOString(),
     };
     projectLink.write(link, projectPath);
+    this.writeIdentity(projectPath, {
+      serviceName: service.slug,
+      serviceId: service.id,
+      workspaceId: workspace.id,
+    });
 
     this.installCoAuthorHook(projectPath);
 
@@ -272,6 +283,14 @@ export default class Init extends BaseCommand {
       this.error("Invalid project name: path traversal detected");
     }
 
+    // Check before the service is registered, so a name clash leaves no
+    // orphan service on the platform.
+    if (fs.existsSync(projectPath)) {
+      this.error(
+        `Directory "${projectName}" already exists. Choose another --name or remove the directory first.`
+      );
+    }
+
     // Select workspace: active workspace (apso use), else prompt (interactive),
     // else error headless.
     const workspaces = await workspacesApi.list();
@@ -332,6 +351,11 @@ export default class Init extends BaseCommand {
       linkedAt: new Date().toISOString(),
     };
     projectLink.write(link, projectPath);
+    this.writeIdentity(projectPath, {
+      serviceName: service.slug,
+      serviceId: service.id,
+      workspaceId: ws.id,
+    });
 
     await this.postSetup(projectPath, language!);
 
@@ -350,84 +374,21 @@ export default class Init extends BaseCommand {
     );
   }
 
-  private async runOffline(flags: {
-    name?: string;
-    language?: string;
-    "skip-platform": boolean;
-    schema?: string;
-  }): Promise<void> {
-    // Prompt for name if not provided
-    let projectName = flags.name;
-    if (!projectName) {
-      const response = await inquirer.prompt([
-        {
-          type: "input",
-          name: "projectName",
-          message: "Enter your project name:",
-          validate: (input: string) => {
-            if (!input.trim()) {
-              return "Project name is required";
-            }
-            if (!PROJECT_NAME_PATTERN.test(input)) {
-              return "Project name must start with a letter and contain only letters, numbers, hyphens, and underscores";
-            }
-            return true;
-          },
-        },
-      ]);
-      projectName = response.projectName;
+  /**
+   * Write the registered service's identity into the new project's .apsorc.
+   * The service is registered and linked either way, so a file that cannot be
+   * written gives a warning with the keys to add by hand, not a failure.
+   *
+   * @param {string} projectPath - The new project's folder.
+   * @param {ApsorcIdentity} identity - The registered service's name and ids.
+   * @returns {void}
+   */
+  private writeIdentity(projectPath: string, identity: ApsorcIdentity): void {
+    if (!writeApsorcIdentity(projectPath, identity)) {
+      this.warn(apsorcIdentityWarning(identity));
     }
-
-    if (!projectName || !PROJECT_NAME_PATTERN.test(projectName)) {
-      this.error(
-        "Project name must start with a letter and contain only letters, numbers, hyphens, and underscores"
-      );
-    }
-
-    // Prompt for language if not provided
-    let language = flags.language as TargetLanguage | undefined;
-    if (!language) {
-      const response = await inquirer.prompt([
-        {
-          type: "list",
-          name: "language",
-          message: "Select your target language:",
-          choices: [
-            { name: "TypeScript", value: "typescript" },
-            { name: "Python", value: "python" },
-            { name: "Go", value: "go" },
-          ],
-          default: "typescript",
-        },
-      ]);
-      language = response.language as TargetLanguage;
-    }
-
-    const projectPath = path.join(process.cwd(), projectName);
-    const resolvedPath = path.resolve(projectPath);
-    if (!resolvedPath.startsWith(path.resolve(process.cwd()))) {
-      this.error("Invalid project name: path traversal detected");
-    }
-
-    // Clone template and init git
-    cloneTemplate(projectPath, language!, this.log.bind(this));
-    this.useSchema(flags.schema, projectPath);
-    initGitRepo(projectPath);
-
-    await this.postSetup(projectPath, language!);
-
-    this.log(`\nProject created at ${projectPath}`);
-    this.log(`Language: ${language}`);
-    this.log(
-      'Run "apso login" to link this project to the Apso platform.'
-    );
   }
 
-  /**
-   * Best-effort install of the Apso commit co-author hook. Never throws, never
-   * fails the command. No `.apsorc` may exist yet at init time, so we only
-   * respect the `APSO_NO_COAUTHOR=1` env opt-out (handled inside the installer).
-   */
   /**
    * Replace the template's starter schema with the one --schema names.
    *
@@ -441,6 +402,11 @@ export default class Init extends BaseCommand {
     this.log(`Using ${schema} as the project's .apsorc`);
   }
 
+  /**
+   * Best-effort install of the Apso commit co-author hook. Never throws, never
+   * fails the command. No `.apsorc` may exist yet at init time, so we only
+   * respect the `APSO_NO_COAUTHOR=1` env opt-out (handled inside the installer).
+   */
   private installCoAuthorHook(projectPath: string): void {
     try {
       const result = installCoAuthorHook(projectPath);

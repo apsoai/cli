@@ -16,7 +16,7 @@ Feature: Generate TypeScript controller specs without empty arrow functions
 
   @e2e @critical @positive
   Scenario: [351.2] Pass npm run lint on a generated project with two entities and one relationship
-    Given a project directory made by "apso init --name app-ts --language typescript --skip-platform"
+    Given a project directory made by scripts/new-test-project.mjs with "--name app-ts --language typescript"
     And its .apsorc defines entities "Workspace" and "Project" with a "OneToMany" relationship from "Workspace" to "Project"
     When I run "apso generate", "npm install", and "npm run lint" in that project
     Then "npm run lint" exits with code 0

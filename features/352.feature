@@ -15,7 +15,7 @@ Feature: Generate missing Swagger docs on apso dev and list swag init for Go
 
   @e2e @critical @positive
   Scenario: [352.2] Serve GET /health with status 200 on a new Go project
-    Given a new Go project created with "apso init --name app-go --language go --skip-platform"
+    Given a project directory made by scripts/new-test-project.mjs with "--name app-go --language go"
     And an entity is added to ".apsorc"
     And "apso generate" and "go mod tidy" exited 0
     And "docs/docs.go" does not exist

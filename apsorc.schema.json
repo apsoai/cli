@@ -9,6 +9,18 @@
       "type": "integer",
       "const": 2
     },
+    "serviceName": {
+      "description": "Slug of the Apso service this project is registered as. apso init and apso link write it.",
+      "type": "string"
+    },
+    "serviceId": {
+      "description": "Id of the Apso service this project is registered as. apso init and apso link write it.",
+      "type": "string"
+    },
+    "workspaceId": {
+      "description": "Id of the Apso workspace that owns the service. apso init and apso link write it.",
+      "type": "string"
+    },
     "rootFolder": {
       "description": "The root folder for generated source code.",
       "type": "string",

@@ -5,7 +5,8 @@
 # Drives the CLI exactly as a new user would, then proves the scaffolded
 # project actually compiles:
 #   1. build the CLI from this checkout
-#   2. `apso init` a fresh project (offline, --skip-platform)
+#   2. create a fresh project from the template with scripts/new-test-project.mjs
+#      (offline: `apso init` registers a service and needs a login)
 #   3. `apso generate` from the scaffolded .apsorc (if present) — no
 #      --language flag on purpose: this also regression-tests that a fresh
 #      scaffold resolves its language headlessly instead of prompting
@@ -45,7 +46,7 @@ npm run build
 
 echo "==> Scaffolding a fresh $LANGUAGE project"
 cd "$WORKDIR"
-"$CLI_ROOT/bin/run" init --name smoke-app --language "$LANGUAGE" --skip-platform
+node "$CLI_ROOT/scripts/new-test-project.mjs" --name smoke-app --language "$LANGUAGE"
 cd smoke-app
 
 if [ -n "${APSORC_FIXTURE:-}" ]; then
