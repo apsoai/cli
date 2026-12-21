@@ -5,6 +5,7 @@ import * as path from "path";
 import SchemaValidate, { accessRuleErrors, localSchemaCheck } from "../../../src/commands/schema/validate";
 import { parseApsorcV2, ApsorcType } from "../../../src/lib/apsorc-parser";
 import { TargetLanguage } from "../../../src/lib/types";
+import { createGenerator } from "../../../src/lib/generators";
 
 const JWT = { provider: "jwt", jwt: { issuer: "https://issuer.test" } };
 
@@ -141,6 +142,33 @@ describe("apso schema validate: the rules apso generate enforces", () => {
       const parsed = parseApsorcV2({ version: 2, entities: [], relationships: [] } as unknown as ApsorcType);
       const errors = await accessRuleErrors({ ...parsed, rootFolder: "src", apiType: "Graphql", language: "typescript" });
       expect(errors.join(" ")).toMatch(/graphql/i);
+    });
+
+    test("[318.24] apso schema validate and apso generate agree when top-level http is false", async () => {
+      const parsed = parseApsorcV2({
+        version: 2,
+        entities: [
+          { name: "Specie", fields: [{ name: "name", type: "text" }] },
+          { name: "Species", fields: [{ name: "name", type: "text" }] },
+        ],
+        relationships: [],
+      } as unknown as ApsorcType);
+      // parseApsorc gives the top-level flag with the entities.
+      const errors = await accessRuleErrors({ ...parsed, http: false, rootFolder: "src", apiType: "Graphql", language: "go" });
+      // What apso generate checks: the same .apsorc with its top-level http flag.
+      const config = {
+        language: "go" as TargetLanguage,
+        rootFolder: "src",
+        apiType: "graphql",
+        entities: parsed.entities,
+        relationshipMap: parsed.relationshipMap,
+        http: false,
+      };
+      expect(errors).toEqual(createGenerator(config).validateConfig(config).errors);
+      expect(errors.filter((e) => e.includes("GraphQL name"))).toEqual([]);
+      // With http on, the two entities collide, and validate says so too.
+      const exposed = await accessRuleErrors({ ...parsed, rootFolder: "src", apiType: "Graphql", language: "go" });
+      expect(exposed).toEqual([expect.stringContaining("GraphQL name")]);
     });
   });
 });

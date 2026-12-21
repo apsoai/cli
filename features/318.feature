@@ -79,6 +79,7 @@ Feature: Guarded GraphQL service for Go
     And an Invoice exists in organization 1
     When I POST "/api/graphql" with mutation "deleteInvoice" for that Invoice as a member of organization 1
     Then "errors[0].message" starts with "Missing permission"
+    And "data" is not null
     And "data.deleteInvoice" is null
     And the Invoice still exists
 
@@ -171,3 +172,59 @@ Feature: Guarded GraphQL service for Go
     When I POST "/api/graphql" with 21 aliased "projects" fields as an owner of organization 1
     Then the response status is 400
     And "errors[0].message" contains "at most 20 root fields"
+  @e2e @critical @negative
+  Scenario: [318.22] A body with data after the JSON object is refused before a service call
+    Given a Go GraphQL service from the auth-smoke schema is running on Postgres
+    And a Project "Alpha" exists in organization 1
+    When I POST "/api/graphql" with a valid "deleteProject" mutation for "Alpha" followed by the text "garbage" as an owner of organization 1
+    Then the response status is 400
+    And the Project "Alpha" still exists
+
+  @e2e @regression @edge-case
+  Scenario: [318.23] The root field limit counts only the operation that runs, with its fragments
+    Given a Go GraphQL service from the auth-smoke schema is running on Postgres
+    When I POST "/api/graphql" with two named operations of 11 root fields each and operationName "A" as an owner of organization 1
+    Then the response status is 200
+    And the response has no "errors"
+    When I POST "/api/graphql" with one operation of 21 root fields in a named fragment and an inline fragment as an owner of organization 1
+    Then the response status is 400
+    And "errors[0].message" contains "at most 20 root fields"
+
+  @api @regression @edge-case
+  Scenario: [318.24] apso schema validate and apso generate agree when top-level http is false
+    Given an .apsorc with language "go", apiType "Graphql", top-level http false and the entities "Specie" and "Species"
+    When accessRuleErrors runs on the parsed .apsorc
+    Then the errors list has the same entries as validateConfig for the generate configuration
+    And no error names a GraphQL name collision
+
+  @api @regression @edge-case
+  Scenario: [318.25] The name check reserves no update input for an entity with no update mutation
+    Given an .apsorc with apiType "Graphql", the entity "Signal" with no fields and the entity "SignalUpdateInput" with the text field "note"
+    When validateConfig runs for the Go generator
+    Then the errors list has no entry that contains "SignalUpdateInput"
+    And "gqlapi/schema.go" defines the mutation "createSignal" with no argument
+    And "gqlapi/schema.go" does not define "SignalCreateInput"
+  @e2e @regression @edge-case
+  Scenario: [318.26] A Go GraphQL service with no exposed entity has no GraphQL route
+    Given an .apsorc with language "go", apiType "Graphql" and top-level http false
+    When I run "apso generate --language go"
+    Then the output has no file under "gqlapi/"
+    And a warning contains "GraphQL has no entity to serve"
+    And "go build ./..." exits with code 0
+
+  @api @regression @negative
+  Scenario: [318.27] An entity name that gives a reserved GraphQL type name is refused
+    Given an .apsorc with apiType "Graphql" and the entity "Query"
+    When validateConfig runs for the Go generator
+    Then the errors list has an entry that contains "Query"
+    And the Go generator writes no file
+
+  @e2e @critical @security
+  Scenario: [318.28] A database grant allows a GraphQL mutation only in its own tenant
+    Given a Go GraphQL service from the auth-smoke schema is running on Postgres
+    And an owner of organization 1 grants members the permission "invoice:delete"
+    And an Invoice exists in organization 1
+    When I POST "/api/graphql" with mutation "deleteInvoice" for that Invoice as a member of organization 2
+    Then "errors[0].message" starts with "Missing permission"
+    When I POST "/api/graphql" with mutation "deleteInvoice" for that Invoice as a member of organization 1
+    Then "data.deleteInvoice" is true

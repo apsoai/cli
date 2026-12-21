@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -40,10 +41,11 @@ const (
 	maxBodyBytes = 1 << 20
 )
 
-// Handler answers POST /graphql. The body is JSON with query, and optionally
-// variables and operationName. A body that is not JSON or has no query is a
-// 400, and so is a document with more than maxRootFields root fields (aliases
-// count). Otherwise the answer is 200 with data and errors.
+// Handler answers POST /graphql. The body is one JSON object with query, and
+// optionally variables and operationName. A body that is not JSON, has data
+// after the object or has no query is a 400, and so is an operation with more
+// than maxRootFields root fields (aliases and fragments count). Otherwise the
+// answer is 200 with data and errors.
 func Handler(db *gorm.DB) gin.HandlerFunc {
 	schema, err := newSchema(db)
 	if err != nil {
@@ -56,11 +58,12 @@ func Handler(db *gorm.DB) gin.HandlerFunc {
 			OperationName string                 `json:"operationName"`
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes)
-		if err := json.NewDecoder(c.Request.Body).Decode(&body); err != nil || strings.TrimSpace(body.Query) == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"errors": []gin.H{{"message": "The body must be a JSON object with a query"}}})
+		dec := json.NewDecoder(c.Request.Body)
+		if err := dec.Decode(&body); err != nil || strings.TrimSpace(body.Query) == "" || dec.Decode(&struct{}{}) != io.EOF {
+			c.JSON(http.StatusBadRequest, gin.H{"errors": []gin.H{{"message": "The body must be one JSON object with a query"}}})
 			return
 		}
-		if n := rootFields(body.Query); n > maxRootFields {
+		if n := rootFields(body.Query, body.OperationName); n > maxRootFields {
 			c.JSON(http.StatusBadRequest, gin.H{"errors": []gin.H{{"message": fmt.Sprintf("A request may have at most %d root fields; this one has %d", maxRootFields, n)}}})
 			return
 		}
@@ -75,9 +78,11 @@ func Handler(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
-// rootFields counts the root fields of every operation in a document, through
-// fragments. A document that does not parse counts 0: graphql.Do reports it.
-func rootFields(query string) int {
+// rootFields counts the root fields of the operation that runs: the one
+// operationName names, or the only one. Fields in inline fragments and
+// fragment spreads count, each fragment once. A document that does not parse,
+// or names no operation that runs, counts 0: graphql.Do reports it.
+func rootFields(query, operationName string) int {
 	doc, err := parser.Parse(parser.ParseParams{Source: query})
 	if err != nil {
 		return 0
@@ -88,13 +93,22 @@ func rootFields(query string) int {
 			fragments[f.Name.Value] = f
 		}
 	}
-	n := 0
+	var run *ast.OperationDefinition
+	operations := 0
 	for _, d := range doc.Definitions {
-		if op, ok := d.(*ast.OperationDefinition); ok {
-			n += countFields(op.SelectionSet, fragments, map[string]bool{})
+		op, ok := d.(*ast.OperationDefinition)
+		if !ok {
+			continue
+		}
+		operations++
+		if operationName == "" || (op.Name != nil && op.Name.Value == operationName) {
+			run = op
 		}
 	}
-	return n
+	if run == nil || (operationName == "" && operations > 1) {
+		return 0
+	}
+	return countFields(run.SelectionSet, fragments, map[string]bool{})
 }
 
 func countFields(set *ast.SelectionSet, fragments map[string]*ast.FragmentDefinition, seen map[string]bool) int {
@@ -327,7 +341,7 @@ func newSchema(db *gorm.DB) (graphql.Schema, error) {
 <% } -%>
 		<%= keyArgs %> := graphql.FieldConfigArgument{
 <% e.key.forEach((k) => { -%>
-			<%~ JSON.stringify(k.name) %>: &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.ID)},
+			<%~ JSON.stringify(k.name) %>: &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.String)},
 <% }) -%>
 		}
 <% if (e.createFields.length > 0) { -%>
@@ -444,8 +458,9 @@ func newSchema(db *gorm.DB) (graphql.Schema, error) {
 			},
 		}
 <% } -%>
+		// A refused delete gives null here and leaves the rest of data.
 		mutation[<%~ JSON.stringify('delete' + e.name) %>] = &graphql.Field{
-			Type: graphql.NewNonNull(graphql.Boolean),
+			Type: graphql.Boolean,
 			Args: <%= keyArgs %>,
 			Resolve: func(p graphql.ResolveParams) (interface{}, error) {
 				if err := middleware.Authorize(p.Context, db, <%~ JSON.stringify(e.route) %>, "delete"); err != nil {

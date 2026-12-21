@@ -1,9 +1,10 @@
-import { expect, describe, test, beforeAll } from "@jest/globals";
+import { expect, describe, test, beforeAll, jest } from "@jest/globals";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { execFileSync } from "child_process";
+import Generate from "../../../src/commands/generate";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { GeneratorConfig, Entity, Relationship } from "../../../src/lib/types";
 import { generateAll, generateAllFrom } from "../../helpers/generate-all";
@@ -1522,8 +1523,30 @@ const entry = (schema: string, map: string, name: string) => {
 // The field list of one GraphQL object type.
 const objectType = (schema: string, name: string) => {
   const start = schema.indexOf(`Name: "${name}",\n`);
-  return start < 0 ? "" : schema.slice(start, schema.indexOf("\n\t})", start));
+  return start < 0 ? "" : schema.slice(start, schema.indexOf("\n\t\t})", start));
 };
+
+test.each([
+  ["Project", "Object", "Field"],
+  ["NoteCreateInput", "InputObject", "InputObjectFieldConfig"],
+])("objectType extracts only the fields of %s", (name, type, field) => {
+  const fields = `Name: "${name}",
+\t\t\tFields: graphql.${type === "Object" ? "Fields" : "InputObjectConfigFieldMap"}{
+\t\t\t\t"orgId": &graphql.${field}{Type: graphql.NewNonNull(graphql.Int)},
+\t\t\t},`;
+  const schema = `
+\t\tfirst := graphql.New${type}(graphql.${type}Config{
+\t\t\t${fields}
+\t\t})
+\t\tnext := graphql.NewInputObject(graphql.InputObjectConfig{
+\t\t\tName: "NoteUpdateInput",
+\t\t\tFields: graphql.InputObjectConfigFieldMap{
+\t\t\t\t"orgId": &graphql.InputObjectFieldConfig{Type: graphql.Int},
+\t\t\t},
+\t\t})
+\t})`;
+  expect(objectType(schema, name)).toBe(fields);
+});
 
 // Writes generated files into a Go module, runs go mod tidy and go build, and returns go.mod after tidy.
 const goBuild = (files: Map<string, string>) => {
@@ -1637,7 +1660,8 @@ describe("GraphQL for Go (cli#318)", () => {
     const files = await generateAllFrom("go", twoEntities, { apiType: "rest", auth: jwtAuth as any });
     expect([...files.keys()].filter((f) => f.startsWith("gqlapi/"))).toEqual([]);
     expect(files.get("routes/routes.go")!.toLowerCase()).not.toContain("graphql");
-    // sha256 of each file generate wrote for this .apsorc at origin/main 7945ddb.
+    // sha256 of each file generate wrote for this .apsorc at origin/main 7945ddb,
+    // and again at 9d0b8da (v1.5.0), which gives the same files.
     // A later change that edits the REST output on purpose updates this list.
     const hashes = Object.fromEntries(
       [...files]
@@ -1747,6 +1771,129 @@ describe("GraphQL for Go (cli#318)", () => {
     expect(schema).not.toContain("PingUpdateInput");
   });
 
+  test("[318.25] the name check reserves no update input for an entity with no update mutation", async () => {
+    const apsorc = {
+      version: 2,
+      rootFolder: "src",
+      entities: [
+        { name: "Signal", fields: [] },
+        { name: "SignalUpdateInput", fields: [{ name: "note", type: "text" }] },
+      ],
+      relationships: [],
+    } as any;
+    const { entities, relationshipMap } = parseApsorcV2(apsorc);
+    const result = generator.validateConfig({ ...createConfig(entities), relationshipMap, apiType: "graphql" });
+    expect(result.errors.filter((e) => e.includes("SignalUpdateInput"))).toEqual([]);
+    const schema = await schemaOf(graphqlNoAuth(apsorc));
+    const create = entry(schema, "mutation", "createSignal");
+    expect(create).not.toBe("");
+    expect(create).not.toContain("Args:");
+    expect(schema).not.toContain("SignalCreateInput");
+    expect(schema).not.toContain(`mutation["updateSignal"]`);
+    expect(schema).toContain(`mutation["updateSignalUpdateInput"] = `);
+  });
+
+  test("the name check still refuses a create input name that the template writes", () => {
+    const result = generator.validateConfig({
+      ...createConfig([
+        { name: "Signal", fields: [{ name: "level", type: "text" }] },
+        { name: "SignalCreateInput", fields: [{ name: "note", type: "text" }] },
+      ]),
+      apiType: "graphql",
+    });
+    expect(result.errors).toEqual([expect.stringContaining('"SignalCreateInput"')]);
+  });
+
+  test.each(["Query", "Mutation", "JSON", "ID", "__Schema"])(
+    "[318.27] validateConfig refuses the entity %s, whose name is a reserved GraphQL type name",
+    (name) => {
+      const result = generator.validateConfig({
+        ...createConfig([{ name, fields: [{ name: "label", type: "text" }] }]),
+        apiType: "graphql",
+      });
+      expect(result.valid).toBe(false);
+      expect(result.errors).toEqual([expect.stringContaining(name)]);
+      // REST has no GraphQL type names, so the same entity is fine there.
+      expect(generator.validateConfig(createConfig([{ name, fields: [{ name: "label", type: "text" }] }])).errors).toEqual([]);
+    }
+  );
+
+  test("[318.27] apso generate writes no file when an entity is named Query", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-graphql-query-"));
+    const cwd = process.cwd();
+    try {
+      fs.writeFileSync(
+        path.join(dir, ".apsorc"),
+        JSON.stringify({
+          version: 2,
+          rootFolder: "src",
+          language: "go",
+          apiType: "Graphql",
+          entities: [{ name: "Query", fields: [{ name: "label", type: "text" }] }],
+          relationships: [],
+        })
+      );
+      process.chdir(dir);
+      jest.spyOn(console, "log").mockReturnValue();
+      jest.spyOn(console, "error").mockReturnValue();
+      await expect(Generate.run(["--language", "go"])).rejects.toThrow(/Query/);
+      expect(fs.readdirSync(dir)).toEqual([".apsorc"]);
+    } finally {
+      process.chdir(cwd);
+      jest.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("[318.26] a Go GraphQL service with no exposed entity has no GraphQL route, and validateConfig warns", async () => {
+    const apsorc = {
+      version: 2,
+      rootFolder: "src",
+      http: false,
+      entities: [{ name: "Organization", fields: [{ name: "name", type: "text" }] }],
+      relationships: [],
+    } as any;
+    const files = await generateAllFrom("go", apsorc, { apiType: "graphql", http: false });
+    expect([...files.keys()].filter((f) => f.startsWith("gqlapi/"))).toEqual([]);
+    expect(files.get("routes/routes.go")!.toLowerCase()).not.toContain("graphql");
+    const result = generator.validateConfig({ ...createConfig(apsorc.entities), apiType: "graphql", http: false });
+    expect(result.errors).toEqual([]);
+    expect(result.warnings).toEqual([expect.stringContaining("GraphQL has no entity to serve")]);
+    // REST and an exposed entity give no such warning.
+    expect(generator.validateConfig({ ...createConfig(apsorc.entities), apiType: "graphql" }).warnings).toEqual([]);
+    expect(generator.validateConfig({ ...createConfig(apsorc.entities), http: false }).warnings).toEqual([]);
+  });
+
+  test("[318.9] a delete mutation returns a nullable Boolean, so a refused delete leaves data", async () => {
+    const del = entry(await schemaOf(graphql(twoEntities)), "mutation", "deleteProject");
+    expect(del).toContain("Type: graphql.Boolean,");
+    expect(del).not.toContain("NewNonNull(graphql.Boolean)");
+  });
+
+  test("[318.18] every key argument is String! and is parsed before a service call", async () => {
+    const schema = await schemaOf(graphql(twoEntities));
+    expect(schema).toContain(`"id": &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.String)}`);
+    expect(schema).not.toContain("ArgumentConfig{Type: graphql.NewNonNull(graphql.ID)}");
+    const one = entry(schema, "query", "project");
+    expect(one.indexOf("projectKey(p.Args)")).toBeGreaterThan(-1);
+    expect(one.indexOf("projectKey(p.Args)")).toBeLessThan(one.indexOf("projectService.FindOne("));
+    expect(schema).toContain(`errors.New("Invalid id: " + strconv.Quote(id) + " is not a whole number")`);
+  });
+
+  test("[318.22] the handler refuses a body with data after the JSON object", async () => {
+    const schema = await schemaOf(graphql(twoEntities));
+    expect(schema).toContain("dec.Decode(&struct{}{}) != io.EOF");
+  });
+
+  test("[318.23] the root field count reads only the operation that runs, through its fragments", async () => {
+    const schema = await schemaOf(graphql(twoEntities));
+    expect(schema).toContain("rootFields(body.Query, body.OperationName)");
+    const count = schema.slice(schema.indexOf("func rootFields("), schema.indexOf("func countFields("));
+    expect(count).toContain("op.Name.Value == operationName");
+    expect(schema).toContain("case *ast.InlineFragment:");
+    expect(schema).toContain("case *ast.FragmentSpread:");
+  });
+
   const goAvailable = (() => {
     try {
       execFileSync("go", ["version"], { stdio: "ignore" });
@@ -1774,6 +1921,20 @@ describe("GraphQL for Go (cli#318)", () => {
     async (_name, fixture) => {
       const files = await graphqlNoAuth(JSON.parse(fs.readFileSync(fixture).toString()));
       expect(files.has("gqlapi/schema.go")).toBe(true);
+      goBuild(files);
+    },
+    300_000
+  );
+
+  maybe(
+    "[318.26] a Go service with apiType graphql and no exposed entity compiles with go build",
+    async () => {
+      const files = await generateAllFrom(
+        "go",
+        { version: 2, rootFolder: "src", http: false, entities: [{ name: "Organization", fields: [{ name: "name", type: "text" }] }], relationships: [] } as any,
+        { apiType: "graphql", http: false }
+      );
+      expect(files.has("gqlapi/schema.go")).toBe(false);
       goBuild(files);
     },
     300_000

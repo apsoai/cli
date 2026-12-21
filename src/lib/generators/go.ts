@@ -153,8 +153,9 @@ const graphqlScalar = (goType: string): string => {
   return "graphql.String";
 };
 
-/** Type names the GraphQL schema itself uses. */
+/** Type names the GraphQL schema itself uses. A name that starts with "__" is reserved too. */
 const graphqlReservedTypes = new Set(["Query", "Mutation", "JSON", "String", "Int", "Float", "Boolean", "ID"]);
+const graphqlReservedType = (name: string): boolean => graphqlReservedTypes.has(name) || name.startsWith("__");
 
 /**
  * The GraphQL type of a column: its scalar, or a list of the element's.
@@ -187,36 +188,50 @@ const graphqlNumeric = (columns: any[]): string[] =>
 
 /**
  * The GraphQL operation and type names of an entity. When the plural is the
- * singular (Species), the list query is <camel>List.
+ * singular (Species), the list query is <camel>List. The template writes no
+ * create input for an entity whose create DTO has no field, and no update
+ * mutation or update input for an entity with no column to update, so those
+ * names are left out when shape says so.
  * @param {string} name - The entity name
+ * @param {object} shape - Whether the entity has create and update input fields; both by default
  * @returns {object} The query, mutation and type names
  */
-export function graphqlNames(name: string) {
+export function graphqlNames(name: string, shape?: GraphqlShape) {
+  const { create, update } = shape ?? { create: true, update: true };
   const one = camelCase(name);
   const plural = camelCase(pluralize(name));
   return {
     queries: [plural === one ? `${one}List` : plural, one],
-    mutations: [`create${name}`, `update${name}`, `delete${name}`],
-    types: [name, `${name}CreateInput`, `${name}UpdateInput`],
+    mutations: [`create${name}`, ...(update ? [`update${name}`] : []), `delete${name}`],
+    types: [name, ...(create ? [`${name}CreateInput`] : []), ...(update ? [`${name}UpdateInput`] : [])],
   };
 }
+
+/** Whether an entity's GraphQL schema has a create input and an update mutation. */
+export type GraphqlShape = { create: boolean; update: boolean };
 
 /**
  * Errors for a GraphQL schema that could not be built: two entities that give
  * one operation or type name, an entity named like a built-in type, and a
  * field name GraphQL cannot carry. Entities with http false have no
- * operations, so they are left out.
+ * operations, so they are left out, and only the names the template writes
+ * are checked.
  * @param {Entity[]} entities - The .apsorc entities
  * @param {boolean} http - The top-level http flag
+ * @param {Function} shapeOf - Whether an entity has a create input and an update mutation; both when left out
  * @returns {string[]} The errors
  */
-export function graphqlNameErrors(entities: Entity[], http?: boolean): string[] {
+export function graphqlNameErrors(
+  entities: Entity[],
+  http?: boolean,
+  shapeOf?: (entity: Entity) => GraphqlShape
+): string[] {
   const errors: string[] = [];
   const exposed = entities.filter((e) => e.name && (e.http ?? http ?? true));
   for (const kind of ["queries", "mutations", "types"] as const) {
     const owner = new Map<string, string>();
     for (const e of exposed)
-      for (const name of new Set(graphqlNames(e.name)[kind])) {
+      for (const name of new Set(graphqlNames(e.name, shapeOf?.(e))[kind])) {
         const other = owner.get(name);
         if (other && other !== e.name)
           errors.push(
@@ -226,8 +241,8 @@ export function graphqlNameErrors(entities: Entity[], http?: boolean): string[] 
       }
   }
   for (const e of exposed) {
-    if (graphqlReservedTypes.has(e.name))
-      errors.push(`${e.name}: the GraphQL schema uses the type name "${e.name}" itself. Rename the entity.`);
+    if (graphqlReservedType(e.name))
+      errors.push(`${e.name}: the GraphQL schema reserves the type name "${e.name}". Rename the entity.`);
     for (const f of e.fields ?? []) {
       if (f.name && !/^[A-Z_a-z]\w*$/.test(f.name))
         errors.push(`${e.name}.${f.name}: a GraphQL field name has only letters, digits and "_". Rename the field.`);
@@ -338,8 +353,7 @@ export class GoGenerator extends BaseGenerator {
       }
     }
 
-    if (String(config.apiType).toLowerCase() === "graphql")
-      errors.push(...graphqlNameErrors(config.entities, config.http));
+    if (String(config.apiType).toLowerCase() === "graphql") this.validateGraphql(config, errors, warnings);
 
     return this.createValidationResult(errors, warnings);
   }
@@ -911,6 +925,39 @@ ${modelRefs}
   }
 
   /**
+   * The GraphQL checks of validateConfig: a warning when no entity is
+   * exposed (no /graphql route is written), and the name errors.
+   * @param {GeneratorConfig} config - The configuration validateConfig checks
+   * @param {string[]} errors - The errors, added to
+   * @param {string[]} warnings - The warnings, added to
+   * @returns {void}
+   */
+  private validateGraphql(config: GeneratorConfig, errors: string[], warnings: string[]): void {
+    if (!config.entities.some((e) => e.http ?? config.http ?? true))
+      warnings.push(
+        'GraphQL has no entity to serve: every entity has "http": false, so apso generate writes no /graphql route.'
+      );
+    errors.push(...graphqlNameErrors(config.entities, config.http, (e) => this.graphqlShape(e, config)));
+  }
+
+  /**
+   * Whether the GraphQL schema of an entity has a create input and an update
+   * mutation, as the template writes them. An entity this cannot read (a
+   * schema another check refuses) counts as having both.
+   * @param {Entity} entity - The entity
+   * @param {GeneratorConfig} config - The configuration validateConfig checks
+   * @returns {GraphqlShape} The shape
+   */
+  private graphqlShape(entity: Entity, config: GeneratorConfig): GraphqlShape {
+    try {
+      const e = this.graphqlEntity(entity, config.entities, config.auth, config.relationshipMap);
+      return { create: e.createFields.length > 0, update: e.updateFields.length > 0 };
+    } catch {
+      return { create: true, update: true };
+    }
+  }
+
+  /**
    * One entity of the GraphQL schema: its names, its route for the access
    * check, how its key is read, and its fields. The object type has the
    * columns and the foreign key ids only, never a relation (cli#318), and the
@@ -918,10 +965,16 @@ ${modelRefs}
    * @param {Entity} entity - The entity
    * @param {Entity[]} allEntities - Every entity in .apsorc
    * @param {AuthConfig} auth - The auth block, if any
+   * @param {RelationshipMap} relationshipMap - The relationships; the generator's own by default
    * @returns {object} The template data
    */
-  private graphqlEntity(entity: Entity, allEntities: Entity[], auth?: AuthConfig) {
-    const relationships = (this.config.relationshipMap ?? {})[entity.name] || [];
+  private graphqlEntity(
+    entity: Entity,
+    allEntities: Entity[],
+    auth?: AuthConfig,
+    relationshipMap = this.config.relationshipMap
+  ) {
+    const relationships = (relationshipMap ?? {})[entity.name] || [];
     const columns = this.getGoFieldsForTemplate(entity.fields ?? [], entity);
     const owned = this.goAssociations(entity, relationships, allEntities).filter((a) => a.owns);
     const { ownKey, key, hasId, suppliesId } = this.goKey(entity, relationships, allEntities);
