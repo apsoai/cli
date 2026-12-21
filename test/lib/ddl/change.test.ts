@@ -150,7 +150,46 @@ const ticketStatus = (values: string[], length?: number) =>
     relationships: [],
   }) as unknown as ApsorcType;
 
+/** Runs the change from before to after on PGlite with one row whose status was removed (apsoai/cli#296). */
+const migrateStatus = async (before: ApsorcType, after: ApsorcType, removed: string, answer: string) => {
+  const plan = planMigration(before, after);
+  const id = `enum:Ticket.status:${removed}`;
+  expect(plan.questions.map((x) => x.id)).toContain(id);
+  for (const x of plan.questions) if (x.id === id) x.answer = answer;
+  const db = await pglite();
+  await db.exec(schemaDdl(parseApsorcV2(before)).join(";\n"));
+  await db.query(`INSERT INTO "ticket" ("status") VALUES ($1)`, [removed]);
+  await db.exec(changeDdl(before, after, plan).up.join(";\n"));
+  const rows = await db.query<{ status: string }>(`SELECT "status" FROM "ticket"`);
+  return { db, rows: rows.rows.map((r) => r.status) };
+};
+
 describe("a removed value of a text field with values", () => {
+
+  test("[296.23] a removed value is mapped before a narrower column length is applied", async () => {
+    const before = ticketStatus(["pending_approval", "open", "closed"], 25);
+    const after = ticketStatus(["open", "closed"], 10);
+    const { db, rows } = await migrateStatus(before, after, "pending_approval", "closed");
+    expect(rows).toEqual(["closed"]);
+    const fresh = await pglite();
+    await fresh.exec(schemaDdl(parseApsorcV2(after)).join(";\n"));
+    expect(catalogDiff(await readCatalog(fresh), await readCatalog(db))).toEqual([]);
+    await db.close();
+    await fresh.close();
+  });
+
+  test.each([
+    [25, ["pending.approval", "open"], "pending.approval", 25, ["open", "closed"], "closed"],
+    [10, ["a:b", "open"], "a:b", 10, ["open", "closed"], "open"],
+    [1, ["a", "b"], "a", 20, ["approved", "b"], "approved"],
+  ])(
+    "[296.25] length %i values %j: %s is mapped with length %i values %j to %s",
+    async (oldLength, oldValues, removed, newLength, newValues, answer) => {
+      const { db, rows } = await migrateStatus(ticketStatus(oldValues, oldLength), ticketStatus(newValues, newLength), removed, answer);
+      expect(rows).toEqual([answer]);
+      await db.close();
+    }
+  );
   test("the answered mapping moves rows before the new check is added, and the reverse maps back", async () => {
     const before = ticketStatus(["open", "pending", "closed"]);
     const after = ticketStatus(["open", "closed"]);

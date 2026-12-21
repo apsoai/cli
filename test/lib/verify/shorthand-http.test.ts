@@ -47,7 +47,7 @@ const rows = (res: Res): { status: string; quantity: number }[] => {
 
 (project ? describe : describe.skip)("field shorthands over HTTP", () => {
   test(
-    "[296.13] [296.14] a create outside values and an update above max get 400 and change no row",
+    "a create outside values and an update above max get 400 and change no row",
     async () => {
       const copy = fs.mkdtempSync(path.join(os.tmpdir(), "apso-shorthand-http-"));
       try {
@@ -84,11 +84,11 @@ const rows = (res: Res): { status: string; quantity: number }[] => {
         });
         expect(result.steps.filter((s) => !s.ok)).toEqual([]);
 
-        // [296.13]
+        // The create outside values.
         expect(seen.badCreate.status).toBe(400);
         expect(seen.badCreate.body).toContain("status");
         expect(rows(seen.afterBadCreate)).toEqual([]);
-        // [296.14]
+        // The update above max.
         expect(seen.create.status).toBe(201);
         expect(seen.badUpdate.status).toBe(400);
         expect(JSON.parse(seen.afterBadUpdate.body).quantity).toBe(5);

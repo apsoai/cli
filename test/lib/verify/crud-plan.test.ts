@@ -22,13 +22,15 @@ describe("sampleValue", () => {
   });
 
   // apsoai/cli#296: the smoke row passes the field shorthands' check constraints.
-  test("keeps to values, min, max, minLength and maxLength", () => {
-    expect(sampleValue({ name: "a", type: "varchar" as never, values: ["open", "closed"] })).toBe("open");
-    expect(sampleValue({ name: "a", type: "text", minLength: 8 })).toBe("smokexxx");
-    expect(sampleValue({ name: "a", type: "text", maxLength: 2 })).toBe("sm");
-    expect(sampleValue({ name: "a", type: "integer", min: 10 })).toBe(10);
-    expect(sampleValue({ name: "a", type: "integer", max: -3 })).toBe(-3);
-    expect(sampleValue({ name: "a", type: "decimal", min: 0, max: 1 })).toBe(1);
+  test.each([
+    [{ name: "status", type: "varchar", values: ["open", "closed"] }, "open"],
+    [{ name: "quantity", type: "integer", min: 5, max: 10 }, 5],
+    [{ name: "quantity", type: "integer", min: -10, max: -2 }, -2],
+    [{ name: "ratio", type: "float", min: 2, max: 3 }, 2],
+    [{ name: "code", type: "varchar", minLength: 8 }, "smokexxx"],
+    [{ name: "code", type: "varchar", maxLength: 2 }, "sm"],
+  ])("[296.20] a required field %j gets the sample %j", (field, value) => {
+    expect(sampleValue(field as never)).toBe(value);
   });
 
   test("returns undefined for a type it can't fill", () => {

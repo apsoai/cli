@@ -98,6 +98,26 @@ describe("MCP schema tools", () => {
     expect(fs.readFileSync(file, "utf-8")).toBe(before);
   });
 
+  test("[296.22] update_field keeps the values of a text field when it changes another setting", () => {
+    const file = tempApsorc(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }]));
+    const result = applySchemaToolToFile(file, "update_field", { entity: "Ticket", field: "status", changes: { nullable: true } });
+    expect(result.saved).toBe(true);
+    const saved = JSON.parse(String(fs.readFileSync(file)));
+    const status = saved.entities[0].fields.find((f: { name: string }) => f.name === "status");
+    expect(status.nullable).toBe(true);
+    expect(status.values).toEqual(["open", "closed"]);
+  });
+
+  test("a change that swaps one field shorthand error for another is refused, though the count stays the same", () => {
+    const file = tempApsorc(ticketApsorc([{ name: "title", type: "text", min: 1 }]));
+    const before = fs.readFileSync(file, "utf-8");
+    // The error on Ticket.title goes, and the same error on Ticket.heading comes.
+    const result = applySchemaToolToFile(file, "rename_field", { entity: "Ticket", field: "title", newName: "heading" });
+    expect(result.saved).toBe(false);
+    expect(result.ok).toBe(false);
+    expect(fs.readFileSync(file, "utf-8")).toBe(before);
+  });
+
   test("a write that adds a field shorthand error is refused and the file is untouched", () => {
     const file = tempApsorc(ticketApsorc([{ name: "quantity", type: "integer", min: 0 }]));
     const before = fs.readFileSync(file, "utf-8");

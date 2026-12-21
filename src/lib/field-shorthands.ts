@@ -9,7 +9,8 @@
  */
 import { LintIssue, LintResult, lintSchema, Schema } from "@apso/schema-tools";
 import { Check } from "./types/constraints";
-import { literal, q } from "./ddl";
+import { literal, q, schemaModel, tableName } from "./ddl";
+import { parseRelationships } from "./utils/relationships";
 import { normalizeFieldType } from "./utils/field";
 
 export type ShorthandKind = "text" | "numeric" | "enum";
@@ -87,6 +88,9 @@ const isValues = (v: unknown): v is string[] =>
 
 type Problem = { rule: string; message: string };
 
+/** The length of a string as Postgres char_length counts it: in code points. */
+const codePoints = (s: string) => [...s].length;
+
 /**
  * The problems of one field's shorthands, other than its checkName. A field
  * with any of them gets no CHECK and no validator.
@@ -110,8 +114,11 @@ const valueProblems = (f: ShorthandField): Problem[] => {
   if (out.length > 0) return out;
 
   if (kind === "numeric") {
+    const integer = normalizeFieldType(f.type) === "integer";
     for (const k of numericOnly)
       if (!isFiniteNumber(f[k])) type(`"${k}" must be a finite number, not ${JSON.stringify(f[k])}.`);
+      else if (integer && !Number.isInteger(f[k]))
+        type(`"${k}" must be a whole number on an integer field, not ${f[k]}.`);
     if (out.length === 0 && isFiniteNumber(f.min) && isFiniteNumber(f.max) && f.min > f.max)
       out.push({ rule: "FIELD_SHORTHAND_RANGE", message: `"min" (${f.min}) is greater than "max" (${f.max}).` });
   }
@@ -133,6 +140,21 @@ const valueProblems = (f: ShorthandField): Problem[] => {
         rule: "FIELD_SHORTHAND_RANGE",
         message: `"minLength" (${f.minLength}) is greater than "maxLength" (${f.maxLength}).`,
       });
+    else if (isValues(f.values)) {
+      // Postgres char_length and class-validator Length count code points.
+      const tooShort = isLength(f.minLength) ? f.values.filter((v) => codePoints(v) < (f.minLength as number)) : [];
+      const tooLong = isLength(f.maxLength) ? f.values.filter((v) => codePoints(v) > (f.maxLength as number)) : [];
+      if (tooShort.length > 0)
+        out.push({
+          rule: "FIELD_SHORTHAND_RANGE",
+          message: `"values" entry ${JSON.stringify(tooShort[0])} is shorter than "minLength" (${f.minLength}), so it could never be stored.`,
+        });
+      if (tooLong.length > 0)
+        out.push({
+          rule: "FIELD_SHORTHAND_RANGE",
+          message: `"values" entry ${JSON.stringify(tooLong[0])} is longer than "maxLength" (${f.maxLength}), so it could never be stored.`,
+        });
+    }
   }
   return out;
 };
@@ -212,6 +234,30 @@ export const shorthandValidators = (field: unknown): string[] => {
 
 const byteLength = (s: string) => Buffer.byteLength(s, "utf8");
 
+/** True for a field the ID_FIELD rule of @apso/schema-tools reports: Apso ignores it. */
+const ignoredIdField = (f: ShorthandField & { primary?: unknown }) =>
+  typeof f.name === "string" && f.name.toLowerCase() === "id" && !f.primary;
+
+/**
+ * Every constraint name schemaModel gives each table: primary key, unique
+ * constraints, foreign keys, "checks" entries and field shorthand checks,
+ * named or derived. Undefined when the schema is too broken to model; the
+ * other lint rules report that.
+ */
+const constraintNamesByTable = (schema: Schema): Map<string, string[]> | undefined => {
+  try {
+    const model = schemaModel({
+      entities: (schema.entities ?? []) as never,
+      relationshipMap: parseRelationships((schema.relationships ?? []) as never),
+    });
+    const out = new Map<string, string[]>();
+    for (const c of model.constraints) out.set(c.table, [...(out.get(c.table) ?? []), c.name]);
+    return out;
+  } catch {
+    return undefined;
+  }
+};
+
 /**
  * Every field shorthand error in a schema: FIELD_SHORTHAND_TYPE,
  * FIELD_SHORTHAND_NAME, FIELD_SHORTHAND_EMPTY_VALUES and FIELD_SHORTHAND_RANGE.
@@ -222,6 +268,16 @@ const byteLength = (s: string) => Buffer.byteLength(s, "utf8");
 export const fieldShorthandIssues = (schema: Schema): LintIssue[] => {
   const issues: LintIssue[] = [];
   const entities = (schema?.entities ?? []) as unknown as ShorthandEntity[];
+  let names: Map<string, string[]> | undefined | null = null;
+  const namesOf = (entity: ShorthandEntity): string[] => {
+    if (names === null) names = constraintNamesByTable(schema);
+    if (!names) return [];
+    try {
+      return names.get(tableName(entity as never)) ?? [];
+    } catch {
+      return [];
+    }
+  };
   for (const entity of entities) {
     if (!entity || !Array.isArray(entity.fields)) continue;
     const issue = (f: ShorthandField, p: Problem) =>
@@ -239,6 +295,11 @@ export const fieldShorthandIssues = (schema: Schema): LintIssue[] => {
     const fieldNames = new Map<string, string>();
     for (const f of entity.fields) {
       if (!f || typeof f !== "object") continue;
+      if (hasShorthand(f) && ignoredIdField(f))
+        issue(f, {
+          rule: "FIELD_SHORTHAND_TYPE",
+          message: `a field named "${f.name}" that is not "primary" is ignored (ID_FIELD), so its shorthands would make no rule. Remove them, or set "primary": true.`,
+        });
       for (const p of hasShorthand(f) ? valueProblems(f) : []) issue(f, p);
       if (!has(f, "checkName")) continue;
       const name = f.checkName;
@@ -253,7 +314,14 @@ export const fieldShorthandIssues = (schema: Schema): LintIssue[] => {
         nameProblem(`"checkName" "${name}" is also the name of a "checks" entry on ${entity.name}.`);
       else if (fieldNames.has(name))
         nameProblem(`"checkName" "${name}" is also the checkName of ${entity.name}.${fieldNames.get(name)}.`);
-      else fieldNames.set(name, f.name);
+      else {
+        fieldNames.set(name, f.name);
+        // A primary key, unique, foreign key or derived CHK_ name of the same table.
+        const taken = fieldShorthandExpression(f) ? 1 : 0;
+        const same = namesOf(entity).filter((n) => n === name).length;
+        if (same > taken)
+          nameProblem(`"checkName" "${name}" is also the name of another constraint on the ${entity.name} table.`);
+      }
     }
   }
   return issues;
@@ -273,6 +341,13 @@ export const lintApsorcSchema = (schema: Schema): LintResult => {
   return { issues, errorCount, warningCount: issues.length - errorCount };
 };
 
-/** The number of FIELD_SHORTHAND_* errors in a lint result. */
-export const shorthandErrorCount = (result: LintResult): number =>
-  result.issues.filter((i) => i.severity === "error" && i.rule.startsWith("FIELD_SHORTHAND_")).length;
+/** The FIELD_SHORTHAND_* errors of a lint result, as "code entity.field" keys. */
+export const shorthandErrorKeys = (result: LintResult): Set<string> =>
+  new Set(
+    result.issues
+      .filter((i) => i.severity === "error" && i.rule.startsWith("FIELD_SHORTHAND_"))
+      .map((i) => `${i.rule} ${i.entity ?? ""}.${i.field ?? ""}`)
+  );
+
+/** The field settings a shorthand uses. */
+export const SHORTHAND_KEYS = ["values", "min", "max", "minLength", "maxLength", "checkName"] as const;

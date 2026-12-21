@@ -1,8 +1,5 @@
 <%~ includeFile('./header.eta') %>
 
-<% if (it.shorthandRules && it.shorthandRules.length) { -%>
-import { ValidationPipe } from '@nestjs/common';
-<% } -%>
 import { ApiHideProperty, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
     IsString,
@@ -186,33 +183,6 @@ export class <%= it.entityName %>Update {
 <% }) -%>
 }
 
-<% if (it.shorthandRules && it.shorthandRules.length) { -%>
-/**
- * The field shorthand rules (values, min, max, minLength, maxLength) alone.
- * The controller checks every create, update and replace body against this
- * class, so a value outside a rule gets 400 before the database sees it. A
- * field left out of the body, or null, is not checked here.
- */
-export class <%= it.entityName %>ShorthandRules {
-<% it.shorthandRules.forEach((field) => { -%>
-    @IsOptional()
-<%~ shorthand(field) -%>
-    <%= field.name %>?: <%= field.dataType %>;
-
-<% }) -%>
-}
-
-/** The same rules for each row of a bulk create. */
-export class <%= it.entityName %>BulkShorthandRules {
-    @ValidateNested({ each: true })
-    @Type(() => <%= it.entityName %>ShorthandRules)
-    bulk: <%= it.entityName %>ShorthandRules[];
-}
-
-export const <%= it.entityName %>ShorthandRulesPipe = new ValidationPipe({ expectedType: <%= it.entityName %>ShorthandRules });
-export const <%= it.entityName %>BulkShorthandRulesPipe = new ValidationPipe({ expectedType: <%= it.entityName %>BulkShorthandRules });
-
-<% } -%>
 export class <%= it.entityName %> {
 <% if (it.addDefaultPKProperty) { %>
     @ApiProperty()

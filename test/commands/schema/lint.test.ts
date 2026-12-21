@@ -5,6 +5,7 @@ import SchemaLint, { lintApsorc } from "../../../src/commands/schema/lint";
 import { ApsorcType } from "../../../src/lib/apsorc-parser";
 import { expect, jest, describe, test, beforeEach, afterEach } from "@jest/globals";
 import { fieldShorthandChecks } from "../../../src/lib/field-shorthands";
+import { constraintName } from "../../../src/lib/ddl";
 import { ticketApsorc, ticketProject } from "../../helpers/ticket-apsorc";
 
 const apsorc = {
@@ -172,7 +173,7 @@ describe("apso schema lint on field shorthands", () => {
     fs.rmSync(dir, { recursive: true, force: true });
     jest.restoreAllMocks();
   });
-  const lint = async (fields: unknown[], entity: Record<string, unknown> = {}) => {
+  const lint = async (fields: unknown[], entity: Record<string, unknown> = {}, args: string[] = []) => {
     dir = ticketProject(ticketApsorc(fields, entity));
     const configPath = path.join(dir, ".apsorc");
     const before = fs.readFileSync(configPath);
@@ -181,11 +182,12 @@ describe("apso schema lint on field shorthands", () => {
     jest.spyOn(SchemaLint.prototype, "log").mockImplementation((...args: unknown[]) => {
       logged.push(args.map(String).join(" "));
     });
-    const error = await SchemaLint.run([]).then(
+    const error = await SchemaLint.run(args).then(
       () => null,
       (error_: unknown) => error_
     );
-    return { error, output: logged.join("\n"), unchanged: fs.readFileSync(configPath).equals(before) };
+    const backups = fs.readdirSync(dir).filter((f) => f !== ".apsorc");
+    return { error, output: logged.join("\n"), unchanged: fs.readFileSync(configPath).equals(before), backups };
   };
 
   test("[296.8] min on a text field exits 1 with FIELD_SHORTHAND_TYPE and leaves .apsorc unchanged", async () => {
@@ -240,5 +242,37 @@ describe("apso schema lint on field shorthands", () => {
     const { error, output } = await lint(fields, entity);
     expect(error).toMatchObject({ oclif: { exit: 1 } });
     expect(output).toContain("FIELD_SHORTHAND_NAME");
+  });
+
+  test.each([
+    [{ name: "quantity", type: "integer", min: 0.5 }, "FIELD_SHORTHAND_TYPE"],
+    [{ name: "status", type: "varchar", values: ["long", "a"], maxLength: 1 }, "FIELD_SHORTHAND_RANGE"],
+    [{ name: "status", type: "varchar", values: ["a", "bb"], minLength: 2 }, "FIELD_SHORTHAND_RANGE"],
+  ])("[296.19] settings no value can meet exit 1: %j gives %s", async (field, code) => {
+    const { error, output } = await lint([field]);
+    expect(error).toMatchObject({ oclif: { exit: 1 } });
+    expect(output).toContain(code);
+    expect(output).toContain(`Ticket.${field.name}`);
+  });
+
+  test("[296.21] lint --fix keeps the file when it would remove an id field that has a shorthand", async () => {
+    const { error, output, unchanged, backups } = await lint([{ name: "id", type: "integer", min: 0 }, { name: "title", type: "text" }], {}, ["--fix"]);
+    expect(error).toMatchObject({ oclif: { exit: 1 } });
+    expect(output).toContain("FIELD_SHORTHAND_TYPE");
+    expect(output).toContain("Ticket.id");
+    expect(unchanged).toBe(true);
+    expect(backups).toEqual([]);
+  });
+
+  test("a checkName equal to the table's derived primary key name exits 1 with FIELD_SHORTHAND_NAME", async () => {
+    const pk = constraintName.primaryKey("ticket", ["id"]);
+    const { error, output } = await lint([{ name: "status", type: "varchar", values: ["open"], checkName: pk }]);
+    expect(error).toMatchObject({ oclif: { exit: 1 } });
+    expect(output).toContain("FIELD_SHORTHAND_NAME");
+  });
+
+  test("a values entry counts its length in code points", async () => {
+    const { error } = await lint([{ name: "mark", type: "varchar", values: ["ü", "😀"], maxLength: 1 }]);
+    expect(error).toBeNull();
   });
 });

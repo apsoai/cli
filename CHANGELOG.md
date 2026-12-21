@@ -14,8 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checkName`. Each field with a shorthand gets one CHECK constraint in the
   TypeScript entity, the migrations, the Python model and the Go schema sync.
   TypeScript create and update requests get `@IsIn`, `@Min`, `@Max`,
-  `@Length`, `@MinLength` or `@MaxLength`, so a value outside the rule
-  gets a 400. `apso schema lint`, `apso schema validate`, `apso generate`
+  `@Length`, `@MinLength` or `@MaxLength`, and the create, update and
+  replace routes of that entity check the body with a ValidationPipe, so a
+  value outside the rule gets a 400 even in a service scaffolded before the
+  template's global pipe. `apso test smoke` picks sample values that meet the
+  rules, and `apso migrate` maps a removed text value before a narrower
+  column length is applied. `apso schema lint`, `apso schema validate`, `apso generate`
   and the MCP tools report FIELD_SHORTHAND_TYPE, FIELD_SHORTHAND_NAME,
   FIELD_SHORTHAND_EMPTY_VALUES and FIELD_SHORTHAND_RANGE. `values` on an enum
   field is unchanged. A `values` list on a text field was ignored before and

@@ -1623,32 +1623,31 @@ test("an entity named like a class-validator rule imports that rule under anothe
     }
   });
 
-  test("[296.13] [296.14] the create, update, replace and bulk bodies go through the shorthand rules pipe", async () => {
-    const dir = ticketProject(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }, { name: "note", type: "text" }]));
+  test("[296.24] the create, update and replace routes of an entity with a shorthand get a body pipe; other entities keep @Body()", async () => {
+    const apsorc = ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }]);
+    apsorc.entities.push({ name: "Note", created_at: true, updated_at: true, fields: [{ name: "body", type: "text" }] } as never);
+    const dir = ticketProject(apsorc);
     try {
       const files = await generateAll("typescript", path.join(dir, ".apsorc"));
       const controller = files.get("Ticket/Ticket.controller.ts")!;
       const dto = files.get("Ticket/dtos/Ticket.dto.ts")!;
-      expect(controller.match(/@Body\(TicketShorthandRulesPipe\)/g)).toHaveLength(3);
-      expect(controller).toContain("@Body(TicketBulkShorthandRulesPipe) dto: CreateManyDto<TicketCreate>");
-      const rules = dto.slice(dto.indexOf("export class TicketShorthandRules"), dto.indexOf("export class TicketBulkShorthandRules"));
-      expect(rules).toContain('@IsIn(["open", "closed"])');
-      expect(rules).not.toContain("note");
-      expect(dto).toContain("export const TicketShorthandRulesPipe = new ValidationPipe({ expectedType: TicketShorthandRules });");
-      expect(dto).toContain("import { ValidationPipe } from '@nestjs/common';");
+      const note = files.get("Note/Note.controller.ts")!;
+      expect(controller).toContain("import { ValidationPipe as ApsoBodyPipe } from '@nestjs/common';");
+      const pipe = "@Body(new ApsoBodyPipe({ whitelist: true, transform: true }))";
+      for (const method of ["create", "update", "replace"]) {
+        const body = controller.slice(controller.indexOf(`    ${method}(\n`));
+        expect(body.slice(0, body.indexOf(") {"))).toContain(pipe);
+      }
+      expect(controller.match(/new ApsoBodyPipe\(/g)).toHaveLength(3);
+      expect(controller).toContain("@Body() dto: CreateManyDto<TicketCreate>");
+      expect(note).not.toContain("ApsoBodyPipe");
+      expect(note).toContain("@Body() dto: NoteCreate");
+      expect(dto).not.toContain("ValidationPipe");
       for (const source of [controller, dto])
         expect(ts.transpileModule(source, { reportDiagnostics: true, compilerOptions: { experimentalDecorators: true } }).diagnostics).toEqual([]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  test("an entity with no shorthand keeps the plain @Body() and no rules class", async () => {
-    const { dto, files } = await generate([{ name: "title", type: "text" }]);
-    expect(files.get("Ticket/Ticket.controller.ts")).not.toContain("ShorthandRules");
-    expect(files.get("Ticket/Ticket.controller.ts")).toContain("@Body() dto: TicketCreate");
-    expect(dto).not.toContain("ShorthandRules");
-    expect(dto).not.toContain("ValidationPipe");
   });
 
   test("the DTO imports only the validators a field uses", async () => {

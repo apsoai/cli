@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import { z } from "zod";
 import { formatLintReport, runSchemaTool, Schema, schemaTools } from "@apso/schema-tools";
-import { lintApsorcSchema, shorthandErrorCount } from "./field-shorthands";
+import { lintApsorcSchema, SHORTHAND_KEYS, shorthandErrorKeys, shorthandKind } from "./field-shorthands";
 import { findConfigPath } from "./apsorc-parser";
 
 export interface SchemaToolFileResult {
@@ -14,29 +14,66 @@ export interface SchemaToolFileResult {
   lint: { errorCount: number; warningCount: number; report: string };
 }
 
+type ApsorcFile = Schema & { version?: number };
+type AnyField = Record<string, unknown> & { name?: unknown; type?: unknown };
+const fieldsOfEntity = (schema: Schema, entity: string): AnyField[] => {
+  const e = (schema.entities ?? []).find((x) => x?.name === entity) as { fields?: AnyField[] } | undefined;
+  return Array.isArray(e?.fields) ? e!.fields! : [];
+};
+
+/**
+ * @apso/schema-tools knows no field shorthands, and its update_field deletes
+ * "values" from every field that is not an enum. Put back each shorthand
+ * setting the tool removed from a field that keeps its name and shorthand
+ * kind, unless the change names that setting.
+ */
+const keepShorthands = (before: Schema, after: Schema, input: unknown): Schema => {
+  if (after === before) return after;
+  const changes = (input as { changes?: Record<string, unknown> })?.changes ?? {};
+  let copy: Schema | undefined;
+  for (const entity of before.entities ?? []) {
+    for (const old of fieldsOfEntity(before, entity?.name as string)) {
+      const now = fieldsOfEntity(after, entity.name).find((f) => f.name === old.name);
+      if (!now || shorthandKind(now.type) !== shorthandKind(old.type)) continue;
+      const lost = SHORTHAND_KEYS.filter(
+        (k) => old[k] !== undefined && now[k] === undefined && !Object.prototype.hasOwnProperty.call(changes, k)
+      );
+      if (lost.length === 0) continue;
+      copy ??= JSON.parse(JSON.stringify(after)) as Schema;
+      const target = fieldsOfEntity(copy, entity.name).find((f) => f.name === old.name)!;
+      for (const k of lost) target[k] = JSON.parse(JSON.stringify(old[k]));
+    }
+  }
+  return copy ?? after;
+};
+
 /**
  * Run one @apso/schema-tools operation on an .apsorc file: read it, apply the
  * operation, write it back when the operation changed the schema, and return
  * the lint result. An operation that would add a lint error is rejected by
- * the tool and the file is left untouched.
+ * the tool and the file is left untouched. The CLI's field shorthand rules
+ * (apsoai/cli#296) are checked here too, since the package does not know them.
  */
 export function applySchemaToolToFile(configPath: string, name: string, input: unknown): SchemaToolFileResult {
   // eslint-disable-next-line unicorn/prefer-json-parse-buffer -- JSON.parse's TS type requires a string
-  const apsorc = JSON.parse(fs.readFileSync(configPath, "utf-8")) as Schema & { version?: number };
+  const apsorc = JSON.parse(fs.readFileSync(configPath, "utf-8")) as ApsorcFile;
   if (apsorc.version !== 2) {
     throw new Error("The schema tools support version 2 .apsorc files only.");
   }
-  const before = shorthandErrorCount(lintApsorcSchema(apsorc));
+  const lintBefore = lintApsorcSchema(apsorc);
+  const before = shorthandErrorKeys(lintBefore);
   const result = runSchemaTool(apsorc, name, input);
-  const lint = lintApsorcSchema(result.schema);
-  // @apso/schema-tools does not know the field shorthand rules, so a change
-  // that adds a FIELD_SHORTHAND_* error is refused here and nothing is written.
-  const shorthandError = result.schema !== apsorc && shorthandErrorCount(lint) > before;
+  const schema = keepShorthands(apsorc, result.schema, input);
+  const lint = schema === apsorc ? lintBefore : lintApsorcSchema(schema);
+  // A change that adds a FIELD_SHORTHAND_* error, compared as a set of
+  // code, entity and field, is refused and nothing is written.
+  const added = [...shorthandErrorKeys(lint)].filter((k) => !before.has(k));
+  const shorthandError = schema !== apsorc && added.length > 0;
   const ok = result.ok && !shorthandError;
-  const saved = ok && result.schema !== apsorc;
-  if (saved) fs.writeFileSync(configPath, `${JSON.stringify(result.schema, null, 2)}\n`, "utf-8");
+  const saved = ok && schema !== apsorc;
+  if (saved) fs.writeFileSync(configPath, `${JSON.stringify(schema, null, 2)}\n`, "utf-8");
   // The lint result describes the file as it now is.
-  const kept = shorthandError ? lintApsorcSchema(apsorc) : lint;
+  const kept = saved ? lint : lintBefore;
   // lint_schema from @apso/schema-tools knows only its own rules, so its
   // message and data are replaced with the CLI lint, field shorthands included.
   const isLint = name === "lint_schema" && result.ok;

@@ -27,9 +27,10 @@ const DTO_EXCLUDED = new Set(["id", "createdAt", "updatedAt"]);
 
 /**
  * The request DTO fields that carry field shorthand rules (apsoai/cli#296):
- * not left out of the DTOs, not generated, not an enum. The DTO file's
- * <Entity>ShorthandRules class lists them, and the controller checks the
- * create, update and replace bodies against it.
+ * not left out of the DTOs, not generated, not an enum. When an entity has
+ * one, its controller checks the create, update and replace bodies with a
+ * ValidationPipe, since a service scaffolded before the template's global
+ * pipe (template commit 502a436) has none.
  *
  * @param {Entity} entity - An .apsorc entity.
  * @returns {Field[]} The fields with request rules.
@@ -609,9 +610,6 @@ export class TypeScriptGenerator extends BaseGenerator {
       updatedAt,
       columns: validatedColumns,
       shorthandImports,
-      shorthandRules: requestRuleFields(entity).map((f) =>
-        validatedColumns.find((col: any) => col.name === f.name)
-      ),
       associations: relationshipsTemplate,
       createDtoName,
       updateDtoName,
