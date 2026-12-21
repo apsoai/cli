@@ -34,7 +34,7 @@ describe("writeApsorcIdentity", () => {
     expect(parsed.serviceName).toBe("my-api");
     expect(parsed.serviceId).toBe("42");
     expect(parsed.workspaceId).toBe("7");
-    expect(text.match(/"serviceName"/g)).toHaveLength(1);
+    expect(text.split('"serviceName"')).toHaveLength(2);
     expect(Object.keys(parsed)).toEqual([
       "version",
       "serviceName",
@@ -46,10 +46,12 @@ describe("writeApsorcIdentity", () => {
     const topLevelKeys = text
       .split("\n")
       .filter((line) =>
-        /^\s*"(version|serviceName|serviceId|workspaceId|entities)":/.test(line)
+        ["version", "serviceName", "serviceId", "workspaceId", "entities"].some(
+          (key) => line.trimStart().startsWith(`"${key}":`)
+        )
       );
     expect(topLevelKeys).toHaveLength(5);
-    for (const line of topLevelKeys) expect(line).toMatch(/^ {4}"/);
+    for (const line of topLevelKeys) expect(line).toMatch(/^ {4}\S/);
     expect(parsed.entities).toEqual(entities);
   });
 
