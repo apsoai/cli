@@ -44,6 +44,9 @@
  *   - `apso generate` refuses a schema it cannot enforce
  *   - apso generate writes the access marker (.apso/manifest.json) and git
  *     does not ignore it
+ *   - a service generated with "apiType": "graphql" (Python: apsoai/cli#317,
+ *     TypeScript: apsoai/cli#316) holds each query and mutation to the same
+ *     key, sign-in, permission and tenant rules as the REST route for it
  *   - the request log (TypeScript, @apso/logging) has one line per request
  *     with the caller, the request id and why a guard refused, from the
  *     server entry point and from the Lambda handler
@@ -2013,9 +2016,203 @@ async function graphqlCase(name, p, boot) {
   return t.failures;
 }
 
+// ---------- TypeScript GraphQL (apsoai/cli#316) ----------
+// A TypeScript service generated with "apiType": "graphql" serves POST /graphql
+// (no /api prefix) with the nestjs-query operations: project, projects,
+// createOneProject, updateOneProject and deleteOneProject. Each one meets the
+// same API key, sign-in, permission and tenant rules as the REST route for it.
+// A refused operation is an error with extensions.code UNAUTHENTICATED or
+// FORBIDDEN, and the HTTP status stays 200. The cases name the scenarios of
+// features/316.feature.
+//
+// `apso init` clones the template tag in src/lib/utils/template.ts. When that
+// tag does not boot the GraphQL app module yet (apsoai/service-template-ts#63),
+// this leg clones the template at AUTH_SMOKE_TS_GRAPHQL_REF (default main)
+// into its own project next to the scaffold.
+function graphqlTsProject(work, project) {
+  if (fs.existsSync(path.join(project, "src", "app-module.loader.ts"))) return project;
+  const dir = path.join(work, "graphqlapp");
+  if (!fs.existsSync(dir)) {
+    const ref = process.env.AUTH_SMOKE_TS_GRAPHQL_REF || "main";
+    sh("git", ["clone", "--depth=1", `--branch=${ref}`, "https://github.com/apsoai/service-template-ts.git", dir]);
+    fs.rmSync(path.join(dir, ".git"), { recursive: true, force: true });
+    // The access marker cases ask git whether the marker is ignored.
+    sh("git", ["init", "-q"], { cwd: dir });
+  }
+  return dir;
+}
+
+/** The nodes of a nestjs-query connection field in a GraphQL answer. */
+const nodes = (r, field) => (r.json?.data?.[field]?.edges ?? []).map((e) => e.node);
+
+async function graphqlTsCase(name, p, boot, project) {
+  const t = checker(name);
+  if (!fs.existsSync(path.join(project, "src", "app-module.loader.ts"))) {
+    t.assert("[R0] graphql [316.1]: the project's template boots the GraphQL app module (apsoai/service-template-ts#63)", false, "src/app-module.loader.ts is missing: set AUTH_SMOKE_PROJECT to a copy of the template's main branch");
+    return t.failures;
+  }
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const as = (org, roles = ["member"], extra = {}) => ({ authorization: `Bearer ${mint({ ...p.claims(org), "app_metadata": { "org_id": org, roles }, ...extra })}` });
+  const service = key(KEY);
+  const gql = (headers, query) => call("POST", `${base}/graphql`, { headers, body: { query } });
+  const [code, clean, show] = [gqlCode, gqlClean, gqlShow];
+  const refused = (r, expected) => r.status === 200 && code(r) === expected;
+
+  // [316.1] The started service's schema: a query and three mutations per entity, no many-row mutation.
+  const schema = await gql(service, "{ __schema { queryType { fields { name } } mutationType { fields { name } } } }");
+  const queries = new Set((schema.json?.data?.__schema?.queryType?.fields ?? []).map((f) => f.name));
+  const mutations = (schema.json?.data?.__schema?.mutationType?.fields ?? []).map((f) => f.name);
+  t.assert(
+    "[R0] graphql [316.1]: the schema has the one-row and list queries for each entity",
+    ["organization", "organizations", "project", "projects", "task", "tasks", "invoice", "invoices"].every((f) => queries.has(f)),
+    show(schema)
+  );
+  t.assert(
+    "[R0] graphql [316.1]: the schema has the create, update and delete mutations for each entity",
+    ["Organization", "Project", "Task", "Invoice"].every((e) => ["createOne", "updateOne", "deleteOne"].every((op) => mutations.includes(op + e))),
+    show(schema)
+  );
+  t.assert("[R0] graphql [316.1]: the schema has no many-row mutation", !mutations.some((m) => /^(createMany|updateMany|deleteMany)/.test(m)), mutations.join(", "));
+
+  const o1 = await gql(service, 'mutation { createOneOrganization(input: { organization: { name: "Acme" } }) { id } }');
+  const o2 = await gql(service, 'mutation { createOneOrganization(input: { organization: { name: "Beta" } }) { id } }');
+  if (!t.assert("[R13] graphql [316.3]: a service caller creates organizations", clean(o1) && clean(o2), show(o1))) return t.failures;
+  const [id1, id2] = [o1.json.data.createOneOrganization.id, o2.json.data.createOneOrganization.id];
+  const ana = as(String(id1));
+  const ben = as(String(id2));
+
+  // [316.3] A signed-in caller reads an entity through a GraphQL query.
+  const made = await gql(ana, 'mutation { createOneProject(input: { project: { title: "Roadmap" } }) { id organizationId } }');
+  if (!t.assert("[R8] graphql [316.3]: a user creates a project with no tenant in the input, and it gets the caller's tenant", clean(made) && made.json.data.createOneProject.organizationId === id1, show(made)))
+    return t.failures;
+  const roadmap = made.json.data.createOneProject.id;
+  const read = await gql(ana, "{ projects { edges { node { id title organizationId } } } }");
+  t.assert(
+    "[R6] graphql [316.3]: a signed-in user reads its project through a query",
+    clean(read) && nodes(read, "projects").some((x) => x.id === roadmap && x.title === "Roadmap" && x.organizationId === id1),
+    show(read)
+  );
+
+  // [316.4] A GraphQL query with no credentials is refused.
+  const unauthenticated = (r) => refused(r, "UNAUTHENTICATED") && r.json.data === null;
+  const anonymous = await gql({}, "{ projects { edges { node { id } } } }");
+  t.assert("[R1] graphql [316.4]: a query with no credentials is UNAUTHENTICATED with no data", unauthenticated(anonymous), show(anonymous));
+  const wrongKey = await gql(key("wrong-key"), "{ projects { edges { node { id } } } }");
+  t.assert("[R5] graphql [316.4]: a query with a wrong x-api-key is UNAUTHENTICATED with no data", unauthenticated(wrongKey), show(wrongKey));
+  const now = Math.floor(Date.now() / 1000);
+  const expired = await gql(as(String(id1), ["member"], { iat: now - 1000, exp: now - 60 }), "{ projects { edges { node { id } } } }");
+  t.assert("[R2] graphql [316.4]: a query with an expired token is UNAUTHENTICATED with no data", unauthenticated(expired), show(expired));
+
+  // [316.5] A caller cannot read or change another tenant's rows.
+  const one = await gql(ben, `{ project(id: ${roadmap}) { id } }`);
+  t.assert("[R6] graphql [316.5]: another tenant cannot read the project", refused(one, "FORBIDDEN") && (one.json.data?.project ?? null) === null, show(one));
+  const theirs = await gql(ben, "{ projects { edges { node { id } } } }");
+  t.assert("[R6] graphql [316.5]: another tenant's list excludes the project", clean(theirs) && !nodes(theirs, "projects").some((x) => x.id === roadmap), show(theirs));
+  const filtered = await gql(ben, `{ projects(filter: { organizationId: { eq: ${id1} } }) { edges { node { id } } } }`);
+  t.assert("[R7] graphql [316.5]: a filter on another tenant's id returns no rows", clean(filtered) && nodes(filtered, "projects").length === 0, show(filtered));
+  const widened = await gql(ben, `{ projects(filter: { or: [{ organizationId: { eq: ${id1} } }, { id: { gt: 0 } }] }) { edges { node { id } } } }`);
+  t.assert("[R7] graphql: an or group in the filter does not widen the list past the tenant", clean(widened) && !nodes(widened, "projects").some((x) => x.id === roadmap), show(widened));
+  const noTenant = await gql(as(), "{ projects { edges { node { id } } } }");
+  t.assert("[R9] graphql: a user with no tenant is refused a tenant-scoped list", refused(noTenant, "FORBIDDEN"), show(noTenant));
+  const taken = await gql(ben, `mutation { updateOneProject(input: { id: ${roadmap}, update: { title: "Taken" } }) { id } }`);
+  t.assert("[R6] graphql [316.5]: another tenant cannot update the project", refused(taken, "FORBIDDEN"), show(taken));
+  const gone = await gql(ben, `mutation { deleteOneProject(input: { id: ${roadmap} }) { id } }`);
+  t.assert("[R6] graphql [316.5]: another tenant cannot delete the project", refused(gone, "FORBIDDEN"), show(gone));
+  const still = await gql(ana, `{ project(id: ${roadmap}) { title } }`);
+  t.assert("[R6] graphql [316.5]: the project keeps its title for its own tenant", clean(still) && still.json.data.project?.title === "Roadmap", show(still));
+
+  // [316.6] A mutation keeps the caller's tenant whatever the input says.
+  const spoof = await gql(ana, `mutation { createOneProject(input: { project: { title: "Spoof", organizationId: ${id2} } }) { id organizationId } }`);
+  t.assert("[R8] graphql [316.6]: a create input cannot pick another tenant", clean(spoof) && spoof.json.data.createOneProject.organizationId === id1, show(spoof));
+  if (clean(spoof)) {
+    const moved = await gql(ana, `mutation { updateOneProject(input: { id: ${spoof.json.data.createOneProject.id}, update: { organizationId: ${id2} } }) { organizationId } }`);
+    t.assert("[R8] graphql [316.6]: an update input cannot move the project to another tenant", clean(moved) && moved.json.data.updateOneProject.organizationId === id1, show(moved));
+    // [316.14] counts this tenant's projects, so the spoof goes.
+    const removed = await gql(ana, `mutation { deleteOneProject(input: { id: ${spoof.json.data.createOneProject.id} }) { id } }`);
+    t.assert("[R6] graphql [316.6]: a user deletes its own project", clean(removed), show(removed));
+  }
+
+  // [316.7] A caller without the required role cannot run a GraphQL mutation.
+  const invoices = async () => nodes(await gql(service, "{ invoices(paging: { first: 100 }) { edges { node { id number } } } }"), "invoices");
+  const member = as(String(id1), ["member"]);
+  const denied = await gql(member, 'mutation { createOneInvoice(input: { invoice: { number: "INV-1" } }) { id } }');
+  t.assert(
+    "[R11] graphql [316.7]: a member cannot create an invoice",
+    refused(denied, "FORBIDDEN") && denied.json.errors[0].message.startsWith("Missing permission"),
+    show(denied)
+  );
+  const stored = await invoices();
+  t.assert("[R11] graphql [316.7]: the refused create stores no invoice", !stored.some((x) => x.number === "INV-1"));
+  const admitted = await gql(as(String(id1), ["admin"]), 'mutation { createOneInvoice(input: { invoice: { number: "INV-1" } }) { id } }');
+  t.assert("[R11] graphql [316.7]: an admin creates the invoice", clean(admitted) && admitted.json.data.createOneInvoice.id !== undefined && admitted.json.data.createOneInvoice.id !== null, show(admitted));
+  const byKey = await gql(service, 'mutation { createOneInvoice(input: { invoice: { number: "INV-2" } }) { id } }');
+  t.assert("[R13] graphql [316.7]: a service caller creates an invoice", clean(byKey), show(byKey));
+
+  // [316.13] Each GraphQL operation is held to its entity's permission rule.
+  const invoice = admitted.json?.data?.createOneInvoice?.id;
+  if (invoice !== undefined && invoice !== null) {
+    for (const [op, operation] of [
+      ["read", "{ invoices { edges { node { id } } } }"],
+      ["update", `mutation { updateOneInvoice(input: { id: ${invoice}, update: { number: "X" } }) { id } }`],
+      ["delete", `mutation { deleteOneInvoice(input: { id: ${invoice} }) { id } }`],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop -- read, update and delete run in order on one row
+      const no = await gql(member, operation);
+      t.assert(`[R11] graphql [316.13]: a member cannot ${op} an invoice`, refused(no, "FORBIDDEN"), show(no));
+      // eslint-disable-next-line no-await-in-loop -- the delete must run last
+      const yes = await gql(service, operation);
+      t.assert(`[R13] graphql [316.13]: a service caller can ${op} an invoice`, clean(yes), show(yes));
+    }
+  }
+
+  // [316.8] A write cannot name a parent row in another tenant through a nested scopeBy.
+  const other = await gql(ben, 'mutation { createOneProject(input: { project: { title: "Theirs" } }) { id } }');
+  if (t.assert("[R6] graphql [316.8]: another tenant creates a project", clean(other), show(other))) {
+    const theirProject = other.json.data.createOneProject.id;
+    const sneak = await gql(ana, `mutation { createOneTask(input: { task: { title: "T", projectId: ${theirProject} } }) { id } }`);
+    t.assert("[R8] graphql [316.8]: a task cannot be created under another tenant's project", refused(sneak, "FORBIDDEN"), show(sneak));
+    const tasks = await gql(service, "{ tasks(paging: { first: 100 }) { edges { node { id title projectId } } } }");
+    t.assert("[R8] graphql [316.8]: the refused create stores no task", clean(tasks) && !nodes(tasks, "tasks").some((x) => x.title === "T"), show(tasks));
+    const mine = await gql(ana, `mutation { createOneTask(input: { task: { title: "Mine", projectId: ${roadmap} } }) { id projectId } }`);
+    if (t.assert("[R6] graphql [316.8]: a user creates a task under its own project", clean(mine), show(mine))) {
+      const mineId = mine.json.data.createOneTask.id;
+      const move = await gql(ana, `mutation { updateOneTask(input: { id: ${mineId}, update: { projectId: ${theirProject} } }) { id } }`);
+      t.assert("[R8] graphql [316.8]: a task cannot be moved under another tenant's project", refused(move, "FORBIDDEN"), show(move));
+      const kept = await gql(ana, `{ task(id: ${mineId}) { projectId } }`);
+      t.assert("[R8] graphql [316.8]: the task keeps its project", clean(kept) && kept.json.data.task.projectId === roadmap, show(kept));
+      const benTasks = await gql(ben, "{ tasks { edges { node { id } } } }");
+      t.assert("[R6] graphql [316.8]: another tenant's task list excludes the task", clean(benTasks) && !nodes(benTasks, "tasks").some((x) => x.id === mineId), show(benTasks));
+    }
+  }
+
+  // [316.14] Root fields in one request keep their own scope and filter.
+  const backlog = await gql(ana, 'mutation { createOneProject(input: { project: { title: "Backlog" } }) { id } }');
+  t.assert("[R6] graphql [316.14]: a user creates a second project", clean(backlog), show(backlog));
+  const many = await gql(
+    as(String(id1), ["admin"]),
+    '{ a: projects { edges { node { id } } } b: projects(filter: { title: { eq: "Backlog" } }) { edges { node { id } } } c: invoices { edges { node { id } } } }'
+  );
+  t.assert(
+    "[R6] graphql [316.14]: three root fields in one request each keep their own filter and the tenant's",
+    clean(many) && many.json.data.a.edges.length === 2 && many.json.data.b.edges.length === 1,
+    show(many)
+  );
+  return t.failures;
+}
+
 if (language === "python") {
   const jwtProvider = cases.jwt;
   cases.graphql = { auth: jwtProvider.auth, schema: GRAPHQL_SCHEMA, claims: jwtProvider.claims, run: (name, p, boot) => graphqlCase(name, p, boot) };
+}
+if (language === "typescript") {
+  const jwtProvider = cases.jwt;
+  cases.graphql = {
+    auth: jwtProvider.auth,
+    schema: GRAPHQL_SCHEMA,
+    claims: jwtProvider.claims,
+    project: graphqlTsProject,
+    run: (name, p, boot, project) => graphqlTsCase(name, p, boot, project),
+  };
 }
 
 // AUTH_SMOKE_PROJECT: a directory to scaffold into once and reuse, so the
@@ -2049,6 +2246,8 @@ try {
     console.log(`==> ${language} / ${name}`);
     // The process id keeps two runs on one Postgres server off each other's databases.
     const db = `auth_smoke_${language}_${name.replace(/\W/g, "_")}_${process.pid}`;
+    // A case may need a project of its own (the TypeScript GraphQL leg).
+    const caseProject = p.project ? p.project(work, project) : project;
     let server;
     // (Re)start the service on an empty database with these APSO_* settings.
     const boot = async (env = {}) => {
@@ -2058,20 +2257,20 @@ try {
       }
       psql("postgres", `drop database if exists ${db} with (force)`);
       psql("postgres", `create database ${db}`);
-      server = await start(project, db, env);
+      server = await start(caseProject, db, env);
       return server;
     };
     try {
-      generate(project, p.auth, p.schema);
+      generate(caseProject, p.auth, p.schema);
       {
         // The marker the hosted platform reads from the pushed source.
         const t = checker(name);
-        const manifest = JSON.parse(fs.readFileSync(path.join(project, ".apso", "manifest.json"), "utf8"));
+        const manifest = JSON.parse(fs.readFileSync(path.join(caseProject, ".apso", "manifest.json"), "utf8"));
         t.assert("[R20] apso generate writes the access marker", manifest.accessContract === 1 && /^\d+\.\d+\.\d+/.test(manifest.cliVersion), JSON.stringify(manifest));
-        t.assert("[R20] the access marker is not git-ignored", spawnSync("git", ["check-ignore", "-q", ".apso/manifest.json"], { cwd: project }).status === 1);
+        t.assert("[R20] the access marker is not git-ignored", spawnSync("git", ["check-ignore", "-q", ".apso/manifest.json"], { cwd: caseProject }).status === 1);
         failures.push(...t.failures);
       }
-      const f = p.run ? await p.run(name, p, boot, project) : p.auth ? await jwtCase(name, p, boot) : await keyCase(name, boot, project, db);
+      const f = p.run ? await p.run(name, p, boot, caseProject) : p.auth ? await jwtCase(name, p, boot) : await keyCase(name, boot, project, db);
       if (f.length > 0) console.log(server.log().slice(-2000));
       failures.push(...f);
     } catch (e) {

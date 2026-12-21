@@ -1,0 +1,53 @@
+<%~ includeFile('../header.eta') %>
+
+import { ExecutionContext } from '@nestjs/common';
+<% if (it.graphql) { %>
+import { GqlExecutionContext } from '@nestjs/graphql';
+import { GRAPHQL_OPERATIONS, GraphqlOperation } from './graphql-operations';
+<% } %>
+
+/**
+ * The HTTP request a guard checks<% if (it.graphql) { %>: the route's, or for a GraphQL resolver
+ * the request in its GraphQL context. Every root field of one GraphQL request
+ * shares it, so a guard keeps a field's own state in that field's args<% } %>.
+ */
+export function requestOf(context: ExecutionContext): any {
+<% if (it.graphql) { %>
+  if (context.getType<string>() === 'graphql') {
+    return GqlExecutionContext.create(context).getContext().req;
+  }
+<% } %>
+  return context.switchToHttp().getRequest();
+}
+<% if (it.graphql) { %>
+
+/** A GraphQL root field the guards check, with the args of this call only. */
+export interface GraphqlCall extends GraphqlOperation {
+  field: string;
+  args: Record<string, any>;
+}
+
+/**
+ * The generated GraphQL operation a resolver call runs, from its field name.
+ * Undefined for a REST route, and for a field the CLI did not generate (a
+ * hand-written resolver), which the guards check as REST checks a
+ * hand-written route.
+ */
+export function graphqlCallOf(context: ExecutionContext): GraphqlCall | undefined {
+  if (context.getType<string>() !== 'graphql') {
+    return undefined;
+  }
+  const gql = GqlExecutionContext.create(context);
+  const info = gql.getInfo();
+  // Only a root field is an operation; a field of a returned row is not.
+  if (!info || info.path?.prev !== undefined) {
+    return undefined;
+  }
+  const field: string = info.fieldName;
+  const operation = Object.prototype.hasOwnProperty.call(GRAPHQL_OPERATIONS, field) ? GRAPHQL_OPERATIONS[field] : undefined;
+  if (!operation) {
+    return undefined;
+  }
+  return { ...operation, field, args: gql.getArgs() };
+}
+<% } %>

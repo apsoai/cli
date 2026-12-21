@@ -12,6 +12,7 @@ import { Reflector } from '@nestjs/core';
 import { DataSource, In, IsNull } from 'typeorm';
 <% } %>
 import { IS_PUBLIC_KEY } from './auth.guard';
+import { requestOf<% if (it.graphql) { %>, graphqlCallOf<% } %> } from './request';
 
 type Operation = 'read' | 'create' | 'update' | 'delete';
 
@@ -100,14 +101,24 @@ export class PermissionGuard implements CanActivate {
       return true;
     }
 
-    const request = context.switchToHttp().getRequest();
+    const request = requestOf(context);
     // A service caller (valid API key) is not limited by role.
     if (request.auth?.serviceId) {
       return true;
     }
+<% if (it.graphql) { %>
+    // A GraphQL operation names its entity and operation by its field
+    // (projects is a read, createOneProject a create); a route by its path and method.
+    const graphql = context.getType<string>() === 'graphql';
+    const call = graphqlCallOf(context);
+    const path: string = graphql ? '' : request.route?.path || request.path;
+    const entity = call ? call.route : path.match(/^\/([^\/]+)/)?.[1]?.toLowerCase();
+    const operation: Operation | undefined = call ? call.operation : graphql ? undefined : OPERATIONS[request.method];
+<% } else { %>
     const path: string = request.route?.path || request.path;
     const entity = path.match(/^\/([^\/]+)/)?.[1]?.toLowerCase();
     const operation = OPERATIONS[request.method];
+<% } %>
     const rule =
       this.reflector.getAllAndOverride<Rule>(PERMISSION_KEY, [
         context.getHandler(),

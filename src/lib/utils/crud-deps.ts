@@ -93,6 +93,22 @@ export function addMissingDeps(
   return missing;
 }
 
+/**
+ * Packages a TypeScript GraphQL service's generated modules, DTOs and guards
+ * import (apiType graphql). The service template from apsoai/service-template-ts#63
+ * declares the same ranges; a project made from an older template gets them here.
+ */
+export const TS_GRAPHQL_DEPS: Record<string, string> = {
+  "@apollo/server": "^4.10.0",
+  "@nestjs/apollo": "^12.0.11",
+  "@nestjs/graphql": "^12.0.11",
+  "@ptc-org/nestjs-query-core": "^7.1.0",
+  "@ptc-org/nestjs-query-graphql": "^7.1.0",
+  "@ptc-org/nestjs-query-typeorm": "^7.1.0",
+  graphql: "^16.14.2",
+  "graphql-scalars": "^1.22.4",
+};
+
 /** MCP library the generated controllers import when an entity sets `mcp`. 0.3.0 is the first that serves /mcp/internal next to /mcp. */
 export const MCP_DEP: Record<string, string> = { "@apso/mcp": "^0.3.0" };
 

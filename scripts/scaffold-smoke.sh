@@ -94,8 +94,14 @@ case "$LANGUAGE" in
     # setting rootDir to src, which trips TS6059 under a bare tsc run. rootDir
     # only shapes emit layout and this is --noEmit, so widening it is safe.
     npx tsc --noEmit --rootDir .
-    echo "==> Smoke testing the endpoints on PGlite"
-    "$CLI_ROOT/bin/run" test smoke
+    # apso test smoke calls the REST routes; a GraphQL service serves POST
+    # /graphql instead, and scripts/auth-smoke.mjs (typescript graphql) runs it.
+    if node -e 'process.exit(/^graphql$/i.test(JSON.parse(require("fs").readFileSync(".apsorc", "utf8")).apiType || "") ? 0 : 1)'; then
+      echo "==> Skipping apso test smoke: .apsorc sets apiType graphql"
+    else
+      echo "==> Smoke testing the endpoints on PGlite"
+      "$CLI_ROOT/bin/run" test smoke
+    fi
     echo "==> Generating and verifying a migration for an added field"
     cp .apsorc "$WORKDIR/deployed.apsorc"
     node -e '

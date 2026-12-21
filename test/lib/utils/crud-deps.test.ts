@@ -217,10 +217,10 @@ describe("writeAccessManifest", () => {
 });
 
 describe("GraphQL", () => {
-  test("TypeScript generation refuses apiType graphql: no guard runs on resolvers", () => {
+  test("[316.2] TypeScript generation accepts apiType graphql: the guards check resolvers", () => {
     const config = { rootFolder: "src", entities: [{ name: "A", fields: [] }], relationshipMap: {}, apiType: "graphql", language: "typescript" as const };
     const result = new TypeScriptGenerator(config).validateConfig(config);
-    expect(result.valid).toBe(false);
-    expect(result.errors.join("\n")).toContain('"apiType": "Rest"');
+    expect(result.errors).toEqual([]);
+    expect(result.valid).toBe(true);
   });
 });

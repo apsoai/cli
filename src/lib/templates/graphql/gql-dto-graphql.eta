@@ -1,67 +1,60 @@
 <%~ includeFile('./header.eta') %>
 /* eslint @typescript-eslint/no-unused-vars: "off" */
 
-import {
-    Column,
-    Entity,
-<%~ it.associations.map((assoc) => `${assoc.type},`).filter((v, i, s) => s.indexOf(v) === i).join("\r\n") %>
-    PrimaryColumn
-} from "typeorm";
-
-import {
-  IsOptional,
-  IsString,
-  MaxLength,
-  IsNotEmpty,
-  IsEmail,
-  IsBoolean,
-  ValidateNested,
-} from 'class-validator';
-import { Type } from 'class-transformer';
-
-import { ObjectType, Field, Int, GraphQLISODateTime, ID } from '@nestjs/graphql';
-import { JSONResolver } from 'graphql-scalars';
-import { CrudValidationGroups } from '@apso/crud';
+import { Field, Float, GraphQLISODateTime, ID, InputType, Int, ObjectType } from '@nestjs/graphql';
+import { FilterableField, IDField } from '@ptc-org/nestjs-query-graphql';
+import { GraphQLJSON } from 'graphql-scalars';
 <% if (it.importEnums) { %>
 import * as enums from '../../enums';
 <% } %>
 
-<% it.entitiesToImport.forEach((assocName) => { %>
-import {<%= assocName %>DTO} from '../../<%= assocName %>/dtos/<%= assocName %>.dto';
-<% }) %>
-
-import { FilterableField, IDField, Relation, UnPagedRelation} from '@nestjs-query/query-graphql';
-
-const { CREATE, UPDATE } = CrudValidationGroups;
-
-@ObjectType()
-<% it.associations.forEach((assoc) => { %>
-    <% if (assoc.type === 'OneToMany' || assoc.type === 'OneToOne') { %>
-        @Relation('<%= assoc.name %>', () => <%= assoc.name %>DTO, { disableRemove: true })
-    <% } else if (assoc.type === 'ManyToOne' || assoc.type === 'ManyToMany') { %>
-        @UnPagedRelation('<%= assoc.name %>', () => <%= assoc.name %>DTO, { disableRemove: true })
-    <% } %>
-<% }) %>
+/**
+ * <%= it.name %> as a GraphQL query returns it: its columns and the id of each
+ * row it points to. A relation is not a field, so a query cannot load rows
+ * that the tenant check did not see.
+ */
+@ObjectType('<%= it.name %>')
 export class <%= it.name %>DTO {
-
-<% if (it.createPrimaryKey) { %>
-    @IDField(() => Int)
-    id!: number;
-<% } %>
-
+  @IDField(() => <%= it.id.graphql %>)
+  <%= it.id.name %>!: <%= it.id.ts %>;
 <% if (it.createdAt) { %>
-    @Field(() => GraphQLISODateTime)
-    created_at: Date;
-<% } %>
 
+  @FilterableField(() => GraphQLISODateTime)
+  created_at!: Date;
+<% } %>
 <% if (it.updatedAt) { %>
-    @Field(() => GraphQLISODateTime)
-    updated_at: Date;
+
+  @FilterableField(() => GraphQLISODateTime)
+  updated_at!: Date;
 <% } %>
+<% it.fields.forEach((field) => { %>
 
-<% it.columns.forEach((field) => { %>
+  @<%= field.filterable ? 'FilterableField' : 'Field' %>(() => <%= field.graphql %>, { nullable: <%= field.nullable %> })
+  <%= field.name %><%= field.nullable ? '?' : '!' %>: <%= field.ts %>;
+<% }) %>
+}
 
-<%~ includeFile(`./graphql/dto/dto-col-${field.type}`, { field, isGql: true }) %>
+/** The input of createOne<%= it.name %>. The database sets the id and timestamps. */
+@InputType('Create<%= it.name %>')
+export class Create<%= it.name %>Input {
+<% if (it.id.writable) { %>
+  @Field(() => <%= it.id.graphql %>, { nullable: true })
+  <%= it.id.name %>?: <%= it.id.ts %>;
 
-<% }); %>
+<% } %>
+<% it.fields.filter((field) => field.writable).forEach((field) => { %>
+  @Field(() => <%= field.graphql %>, { nullable: <%= !field.required %> })
+  <%= field.name %><%= field.required ? '!' : '?' %>: <%= field.ts %>;
+
+<% }) %>
+}
+
+/** The input of updateOne<%= it.name %>: only the fields it sets change. */
+@InputType('Update<%= it.name %>')
+export class Update<%= it.name %>Input {
+<% it.fields.filter((field) => field.writable).forEach((field) => { %>
+  @Field(() => <%= field.graphql %>, { nullable: true })
+  <%= field.name %>?: <%= field.ts %>;
+
+<% }) %>
 }

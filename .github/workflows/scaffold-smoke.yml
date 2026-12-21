@@ -35,6 +35,9 @@ jobs:
           # Multi-FK prod schema that once failed the in-browser build.
           - language: typescript
             fixture: test/fixtures/inventory-multi-fk.apsorc
+          # A GraphQL service: modules, DTOs and guards compile (apsoai/cli#316).
+          - language: typescript
+            fixture: test/fixtures/graphql-ts.apsorc
     name: scaffold-and-compile (${{ matrix.language }}${{ matrix.fixture && ' + fixture' || '' }})
     steps:
       - uses: actions/checkout@v4
