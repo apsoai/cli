@@ -1236,7 +1236,10 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
     }
 <% if (it.hasAuth) { %>
     if (operation === 'update') {
-      this.injectScopeValues(request, scopeConfig, body);
+      this.injectScopeValues(request, {
+        ...scopeConfig,
+        scopes: scopeConfig.scopes.filter((scope) => !keyFields.includes(scope.field)),
+      }, body);
     }
 <% } %>
 

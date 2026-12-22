@@ -3312,6 +3312,31 @@ if (language === "typescript") {
       return t.failures;
     },
   };
+  cases["graphql-scoped-key"] = {
+    auth: jwtProvider.auth,
+    claims: jwtProvider.claims,
+    schema: {
+      apiType: "graphql",
+      entities: [{
+        name: "Profile",
+        scopeBy: "userId",
+        fields: [{ name: "userId", type: "text", primary: true }, { name: "displayName", type: "text" }],
+      }],
+      relationships: [],
+    },
+    async run(name, p, boot) {
+      const t = checker(name);
+      const { base } = await boot({ APSO_API_KEY: KEY });
+      const headers = { authorization: `Bearer ${mint({ ...p.claims("1"), sub: "profile-owner" })}` };
+      const gql = (query) => call("POST", `${base}/graphql`, { headers, body: { query } });
+      const made = await gql('mutation { createOneProfile(input: { profile: { displayName: "Original" } }) { userId } }');
+      if (!t.assert("[R8] the signed-in user creates a profile under its own primary key", gqlClean(made) && made.json.data.createOneProfile.userId === "profile-owner", gqlShow(made))) return t.failures;
+      const updated = await gql('mutation { updateOneProfile(input: { id: "profile-owner", update: { displayName: "Updated" } }) { userId displayName } }');
+      const row = updated.json?.data?.updateOneProfile;
+      t.assert("[R8] the user updates its own profile and keeps its primary key", gqlClean(updated) && row?.userId === "profile-owner" && row.displayName === "Updated", gqlShow(updated));
+      return t.failures;
+    },
+  };
 }
 
 // ---------- GraphQL (apsoai/cli#318, Go) ----------
