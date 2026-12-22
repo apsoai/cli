@@ -37,16 +37,92 @@ export const removeStaleGeneratedFiles = (
     if (entry.isDirectory()) {
       removed.push(...removeStaleGeneratedFiles(fullPath, keep));
       if (fs.readdirSync(fullPath).length === 0) fs.rmdirSync(fullPath);
-    } else if (
-      entry.isFile() &&
-      !keep.has(fullPath) &&
-      fs.readFileSync(fullPath, "utf8").includes(APSO_HEADER)
-    ) {
+    } else if (isStaleGeneratedFile(entry, fullPath, keep)) {
       fs.unlinkSync(fullPath);
       removed.push(fullPath);
     }
   }
   return removed;
+};
+
+const isStaleGeneratedFile = (
+  entry: fs.Dirent,
+  fullPath: string,
+  keep: Set<string>
+): boolean =>
+  entry.isFile() &&
+  !keep.has(fullPath) &&
+  fs.readFileSync(fullPath, "utf8").includes(APSO_HEADER);
+
+/**
+ * The files that removeStaleGeneratedFiles(dir, keep) would delete, without
+ * deleting them.
+ */
+export const findStaleGeneratedFiles = (
+  dir: string,
+  keep: Set<string>
+): string[] => {
+  if (!fs.existsSync(dir)) return [];
+  const found: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...findStaleGeneratedFiles(fullPath, keep));
+    } else if (isStaleGeneratedFile(entry, fullPath, keep)) {
+      found.push(fullPath);
+    }
+  }
+  return found;
+};
+
+// Files that tools other than Apso create next to generated code.
+const IGNORED_DIRS = new Set(["__pycache__"]);
+const IGNORED_FILES = new Set([".DS_Store"]);
+const IGNORED_EXTENSIONS = new Set([".pyc", ".pyo"]);
+
+/**
+ * List the files under `dir` as absolute, sorted paths. Skips symbolic
+ * links, `__pycache__/`, `*.pyc`, `*.pyo` and `.DS_Store`.
+ */
+export const listGeneratedDirFiles = (dir: string): string[] => {
+  if (!fs.existsSync(dir)) return [];
+  const found: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) {
+      if (!IGNORED_DIRS.has(entry.name))
+        found.push(...listGeneratedDirFiles(fullPath));
+    } else if (
+      entry.isFile() &&
+      !IGNORED_FILES.has(entry.name) &&
+      !IGNORED_EXTENSIONS.has(path.extname(entry.name))
+    ) {
+      found.push(fullPath);
+    }
+  }
+  return found.sort();
+};
+
+/**
+ * Delete a file, then each parent directory that is left empty, up to but
+ * not including `stopAt`.
+ */
+export const removeFileAndEmptyParents = (
+  file: string,
+  stopAt: string
+): void => {
+  fs.rmSync(file, { force: true });
+  let dir = path.dirname(file);
+  const root = path.resolve(stopAt);
+  while (
+    path.resolve(dir).startsWith(root + path.sep) &&
+    fs.existsSync(dir) &&
+    fs.readdirSync(dir).length === 0
+  ) {
+    fs.rmdirSync(dir);
+    dir = path.dirname(dir);
+  }
 };
 
 export const createDirectoryContents = (
