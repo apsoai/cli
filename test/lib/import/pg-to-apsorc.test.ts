@@ -915,15 +915,15 @@ describe("key types and enum names an import keeps", () => {
   });
 });
 
-describe("import CHECK constraints", () => {
-  function imported(checks: IntrospectedTable["checks"]) {
-    const out = pgToApsorc(schema([table("items", {
-      columns: [col("status", "varchar"), col("label", "text"), col("qty", "int4"), col("price", "numeric")],
-      checks,
-    })]));
-    return { entity: findEntity(out, "items"), warnings: out.report.warnings };
-  }
+function imported(checks: IntrospectedTable["checks"]) {
+  const out = pgToApsorc(schema([table("items", {
+    columns: [col("status", "varchar"), col("label", "text"), col("qty", "int4"), col("price", "numeric")],
+    checks,
+  })]));
+  return { entity: findEntity(out, "items"), warnings: out.report.warnings };
+}
 
+describe("import CHECK constraints", () => {
   test("preserves each shorthand's source name and SQL string contents", () => {
     const { entity } = imported([
       { name: "states", expression: "(status IN ('a,b', 'it''s'))" },

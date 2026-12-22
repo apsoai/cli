@@ -122,13 +122,13 @@ function importFieldCheck(
   // valueLists rewrites varchar lists to IN. Text lists retain their
   // ARRAY spelling, and Postgres reduces a singleton IN to equality.
   const list = sql.match(/^("[^"]+"|[\w$]+) IN \(('(?:[^']|'')*'(?:, '(?:[^']|'')*')*)\)$/s)
-    ?? sql.match(/^("[^"]+"|[\w$]+) = ANY \(ARRAY\[('(?:[^']|'')*'::text(?:, '(?:[^']|'')*'::text)*)\]\)$/s)
+    ?? sql.match(/^("[^"]+"|[\w$]+) = ANY \(ARRAY\[('(?:[^']|'')*'::text(?:, '(?:[^']|'')*'::text)*)]\)$/s)
     ?? sql.match(/^("[^"]+"|[\w$]+) = ('(?:[^']|'')*')::text$/s)
     ?? sql.match(/^\(("[^"]+"|[\w$]+)\)::text = ('(?:[^']|'')*')::text$/s);
   if (list) {
     const field = column(list[1]);
     if (!field || shorthandKind(field.type) !== "text") return false;
-    const values = Array.from(list[2].matchAll(/'((?:[^']|'')*)'/g), (m) => m[1].replace(/''/g, "'"));
+    const values = [...list[2].matchAll(/'((?:[^']|'')*)'/g)].map((m) => m[1].replace(/''/g, "'"));
     if (!fieldShorthandExpression({ ...field, values })) return false;
     Object.assign(field, { values, checkName: check.name });
     return true;

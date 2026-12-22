@@ -76,7 +76,7 @@ describe("import round trip", () => {
     const before = apsorc as unknown as ApsorcType;
     const after = pgToApsorc(await introspectClient(rebuilt, "public")).apsorc as unknown as ApsorcType;
     const migration = changeDdl(before, after, planMigration(before, after));
-    expect(migration.up.filter((sql) => /CONSTRAINT|CHECK/i.test(sql))).toEqual([]);
+    expect(migration.up.filter((sql) => /constraint|check/i.test(sql))).toEqual([]);
     const diff = catalogDiff(await readCatalog(original), await readCatalog(rebuilt));
     await Promise.all([original.close(), rebuilt.close()]);
     expect(diff).toMatchSnapshot();
