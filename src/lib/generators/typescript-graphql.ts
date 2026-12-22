@@ -1,6 +1,6 @@
 import pluralize from "pluralize";
-import { ComputedField, Entity } from "../types";
-import { toRouteName } from "../guards";
+import { ComputedField, Entity, RelationshipMap } from "../types";
+import { getScopedEntities, toRouteName } from "../guards";
 
 /**
  * The names @ptc-org/nestjs-query-graphql gives an entity's operations when
@@ -66,13 +66,17 @@ const RESERVED_TYPE_NAMES = new Set([
   "DateTime",
 ]);
 
+// nestjs-query uses these keys for filter groups.
+const RESERVED_FILTER_NAMES = new Set(["and", "or"]);
+
 /**
  * The reasons a TypeScript GraphQL schema cannot be built for these entities.
  *
  * @param {Entity[]} entities - The entities that get resolvers.
+ * @param {RelationshipMap} relationshipMap - The parsed relationships.
  * @returns {string[]} One message per problem.
  */
-export function graphqlSchemaErrors(entities: Entity[]): string[] {
+export function graphqlSchemaErrors(entities: Entity[], relationshipMap?: RelationshipMap): string[] {
   const errors: string[] = [];
   const seen = new Map<string, string>();
   for (const entity of entities) {
@@ -94,6 +98,14 @@ export function graphqlSchemaErrors(entities: Entity[]): string[] {
       errors.push(
         `Entity '${entity.name}': a GraphQL service addresses a row by one id, and ${entity.name} has a composite primary key (${primary.map((f) => f.name).join(", ")}). Use apiType rest for it.`
       );
+  }
+  for (const entity of getScopedEntities(entities, relationshipMap)) {
+    for (const scope of entity.scopes) {
+      const field = scope.direct ? scope.field : scope.fkField;
+      if (field && RESERVED_FILTER_NAMES.has(field)) {
+        errors.push(`${entity.name}.scopeBy: GraphQL reserves filter name "${field}". Rename the scope field or use apiType rest.`);
+      }
+    }
   }
   return errors;
 }

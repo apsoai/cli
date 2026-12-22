@@ -226,7 +226,7 @@ export class TypeScriptGenerator extends BaseGenerator {
           errors.push(
             "apiType graphql needs at least one entity that is not an auth entity"
           );
-        errors.push(...graphqlSchemaErrors(served));
+        errors.push(...graphqlSchemaErrors(served, config.relationshipMap));
       } catch (error) {
         errors.push((error as Error).message);
       }
