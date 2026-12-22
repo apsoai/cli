@@ -12,7 +12,7 @@ const root = path.resolve(__dirname, "../..");
 const REVOKE_PATH = "/api/auth/cli/logout";
 const REVOKE_URL = `https://api.test${REVOKE_PATH}`;
 const WARNING = "Platform session not revoked. Local credentials cleared.";
-const ENV_KEYS = ["APSO_CONFIG_DIR", "APSO_TOKEN", "APSO_API_URL", "APSO_WEB_URL", "APSO_WORKSPACE_ID"];
+const ENV_KEYS = ["APSO_CONFIG_DIR", "APSO_CACHE_DIR", "APSO_TOKEN", "APSO_API_URL", "APSO_WEB_URL", "APSO_WORKSPACE_ID"];
 
 type Call = {
   url: string;
@@ -112,6 +112,7 @@ describe("apso logout (#358)", () => {
 
     configDir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-logout-"));
     process.env.APSO_CONFIG_DIR = configDir;
+    process.env.APSO_CACHE_DIR = path.join(configDir, "cache");
     process.env.APSO_API_URL = "https://api.test";
     signIn();
 
