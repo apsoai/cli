@@ -1336,6 +1336,37 @@ async function scopedRepositoryCase(name, provider, boot) {
   return t.failures;
 }
 
+async function agentRoleCase(name, p, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const organizations = await Promise.all(["Grant tenant", "Other tenant"].map((name) =>
+    call("POST", base + ORGS, { headers: key(KEY), body: { name } })
+  ));
+  const seeded = organizations.map((res, i) => t.expect(`[R33] seed organization ${i + 1}`, res, 201, 200));
+  if (!seeded.every(Boolean)) return t.failures;
+  const [tenant, otherTenant] = organizations.map(({ json }) => String(json.id));
+  const as = (roles, org = tenant, extra = {}) => ({
+    authorization: `Bearer ${mint({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }, p.signWith)}`,
+  });
+  const invoices = base + route("Invoices");
+  const owner = as(["owner"]);
+  const agent = (role, org = tenant) => as([role], org, { aud: `${base}/mcp` });
+  const row = await call("POST", invoices, { headers: owner, body: { total: 100, organizationId: Number(tenant) } });
+  if (t.expect("[R33] owner creates an invoice", row, 201, 200)) {
+    const patch = (headers) => call("PATCH", `${invoices}/${row.json.id}`, { headers, body: { total: 120 } });
+    t.expect("[R33] listed owner's agent updates", await patch(agent("owner")), 200);
+    t.expect("[R33] admin updates directly", await patch(as(["admin"])), 200);
+    t.expect("[R33] admin's agent needs a grant", await patch(agent("admin")), 403);
+    const grant = await call("POST", base + route("RolePermissions"), {
+      headers: owner, body: { role: "admin", permission: "agent:invoice:update" },
+    });
+    t.expect("[R33] owner grants agent updates", grant, 201, 200);
+    t.expect("[R33] admin's agent updates in the granting tenant", await patch(agent("admin")), 200);
+    t.expect("[R33] admin's agent in another tenant is refused", await patch(agent("admin", otherTenant)), 403);
+  }
+  return t.failures;
+}
+
 async function jwtCase(name, p, boot, project) {
   const t = checker(name);
   // The Supabase-shaped case also runs with an API key set; the others run with keys off.
@@ -1372,24 +1403,6 @@ async function jwtCase(name, p, boot, project) {
   if (name === "jwt") {
     const as = (roles, org = "1", extra = {}) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }));
     await rolePermissions(base, t, as(["owner"]), as(["member"]), as(["member"], "2"), as(["member"], "1", { permissions: ["invoice:delete", "invoice:approve"] }), (permissions) => as(["member"], "1", { permissions }));
-    if (language === "typescript") {
-      const invoices = base + route("Invoices");
-      const owner = as(["owner"]);
-      const agent = (role, org = "1") => as([role], org, { aud: `${base}/mcp` });
-      const row = await call("POST", invoices, { headers: owner, body: { total: 100, organizationId: 1 } });
-      if (t.expect("[R33] owner creates an invoice", row, 201, 200)) {
-        const patch = (headers) => call("PATCH", `${invoices}/${row.json.id}`, { headers, body: { total: 120 } });
-        t.expect("[R33] listed owner's agent updates", await patch(agent("owner")), 200);
-        t.expect("[R33] admin updates directly", await patch(as(["admin"])), 200);
-        t.expect("[R33] admin's agent needs a grant", await patch(agent("admin")), 403);
-        const grant = await call("POST", base + route("RolePermissions"), {
-          headers: owner, body: { role: "admin", permission: "agent:invoice:update" },
-        });
-        t.expect("[R33] owner grants agent updates", grant, 201, 200);
-        t.expect("[R33] admin's agent updates in the granting tenant", await patch(agent("admin")), 200);
-        t.expect("[R33] admin's agent in another tenant is refused", await patch(agent("admin", "2")), 403);
-      }
-    }
     await mcpTools(base, t, as(["owner"]), as(["member"]), as(["owner"], "2"), as(["owner"], "1", { aud: `${base}/mcp` }));
     if (language === "typescript") await customRoutes(base, t, (roles, org) => as(roles, org), bearer(sign(p.claims(undefined))), key(KEY), project);
   }
@@ -2854,6 +2867,7 @@ cases["better-auth"] = {
   },
 };
 // The auth entities case above, on the same provider.
+if (language === "typescript") cases["agent-roles"] = { ...cases.jwt, run: agentRoleCase };
 cases["auth-entities"] = { ...SESSION_AUTH, auth: BETTER_AUTH };
 
 // ---------- Python GraphQL (apsoai/cli#317) ----------
