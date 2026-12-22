@@ -143,6 +143,14 @@ func (h *<%= it.entityName %>Handler) FindAll(c *gin.Context) {
   span := "*"
   if len(rows) > 0 { span = fmt.Sprintf("%d-%d", offset, offset+len(rows)-1) }
   c.Header("Content-Range", span+"/"+denominator)
+		if len(opts.Projection) > 0 {
+			projected := make([]map[string]interface{}, len(rows))
+			for i, row := range rows {
+				projected[i] = utils.Project(dto.<%= it.entityName %>Columns(row), opts.Projection)
+			}
+			c.JSON(http.StatusOK, projected)
+			return
+		}
 		c.JSON(http.StatusOK, rows)
 		return
 	}
@@ -174,6 +182,8 @@ func (h *<%= it.entityName %>Handler) FindAll(c *gin.Context) {
 <% it.key.forEach((k) => { %>
 // @Param        <%= k.name %>   path      <%= k.swaggerType %>  true  "<%= it.entityName %> <%= k.name %>"
 <% }) %>
+// @Param        select   query    string  false  "PostgREST projection: col,alias:col"
+// @Failure      400  {object}  map[string]string
 // @Success      200  {object}  dto.<%= it.entityName %>Response
 // @Failure      404  {object}  map[string]string
 // @Failure      500  {object}  map[string]string
@@ -184,8 +194,17 @@ func (h *<%= it.entityName %>Handler) FindOne(c *gin.Context) {
 		return
 	}
 
-	result, err := h.service.FindOne(c.Request.Context(), key)
+	fields, _, err := utils.ParsePostgrestSelect(c.Query("select"))
 	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	result, err := h.service.FindOneSelected(c.Request.Context(), key, fields)
+	if err != nil {
+		if qe, ok := utils.AsQueryError(err); ok {
+			c.JSON(qe.Status(), gin.H{"error": qe.Error()})
+			return
+		}
 <% if (it.scope || it.references) { %>
 		if scopeError(c, err) {
 			return
@@ -195,6 +214,10 @@ func (h *<%= it.entityName %>Handler) FindOne(c *gin.Context) {
 		return
 	}
 
+	if len(fields) > 0 {
+		c.JSON(http.StatusOK, utils.Project(dto.<%= it.entityName %>Columns(*result), fields))
+		return
+	}
 	c.JSON(http.StatusOK, result)
 }
 

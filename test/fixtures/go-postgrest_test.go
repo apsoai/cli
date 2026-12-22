@@ -17,28 +17,7 @@ import (
 
 func check(t *testing.T, query, prefer string, names []string, contentRange string, status int, errorName string) {
 	t.Helper()
-	db, err := gorm.Open(postgres.Open(os.Getenv("TEST_DATABASE_URL")), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sql, _ := db.DB()
-	defer sql.Close()
-	sql.SetMaxOpenConns(1)
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	handlers.NewGadgetHandler(services.NewGadgetService(db)).RegisterRoutes(r.Group("/api"))
-	// Encode values as a client would, including quotes and spaces.
-	values, err := url.ParseQuery(query)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest("GET", "/api/gadgets?"+values.Encode(), nil)
-	req.Header.Set("X-Crud-Dialect", "postgrest")
-	if prefer != "" {
-		req.Header.Set("Prefer", prefer)
-	}
-	rec := httptest.NewRecorder()
-	r.ServeHTTP(rec, req)
+	rec := request(t, "", query, prefer)
 	if rec.Code != status {
 		t.Fatalf("status %d body %s", rec.Code, rec.Body)
 	}
@@ -69,6 +48,33 @@ func check(t *testing.T, query, prefer string, names []string, contentRange stri
 	if rec.Header().Get("Preference-Applied") != applied {
 		t.Fatal(rec.Header())
 	}
+}
+
+func request(t *testing.T, suffix, query, prefer string) *httptest.ResponseRecorder {
+	t.Helper()
+	db, err := gorm.Open(postgres.Open(os.Getenv("TEST_DATABASE_URL")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql, _ := db.DB()
+	defer sql.Close()
+	sql.SetMaxOpenConns(1)
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	handlers.NewGadgetHandler(services.NewGadgetService(db)).RegisterRoutes(r.Group("/api"))
+	// Encode values as a client would, including quotes and spaces.
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/api/gadgets"+suffix+"?"+values.Encode(), nil)
+	req.Header.Set("X-Crud-Dialect", "postgrest")
+	if prefer != "" {
+		req.Header.Set("Prefer", prefer)
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
 }
 func Test303_1(t *testing.T) {
 	check(t, "order=id.asc&limit=2&offset=2", "count=exact", []string{"Charlie", "Delta, comma"}, "2-3/7", 200, "")
@@ -141,4 +147,75 @@ func Test303_19(t *testing.T) {
 }
 func Test303_20(t *testing.T) {
 	check(t, "order=id.asc", "count=exact", []string{"Alpha", "Beta", "Charlie", "Delta, comma", "Echo", "Zeta", "eta"}, "0-6/7", 200, "")
+}
+
+func projected(t *testing.T, suffix, query, expected string) {
+	t.Helper()
+	rec := request(t, suffix, query, "")
+	var got, want interface{}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &got) != nil || json.Unmarshal([]byte(expected), &want) != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s %s: got %d %s, want %s", suffix, query, rec.Code, rec.Body, expected)
+	}
+}
+func Test397_1(t *testing.T) {
+	projected(t, "", "select=name,sku&order=id.asc&limit=2", `[{"name":"Alpha","sku":null},{"name":"Beta","sku":"B-1"}]`)
+}
+func Test397_2(t *testing.T) {
+	projected(t, "", "select=id,label:name,enabled:active&id=eq.2", `[{"id":2,"label":"Beta","enabled":false}]`)
+}
+func Test397_3(t *testing.T) { projected(t, "/2", "select=label:name,qty", `{"label":"Beta","qty":5}`) }
+func Test397_4(t *testing.T) {
+	projected(t, "", "select=name&limit=1&order=id.asc", `[{"name":"Alpha"}]`)
+	projected(t, "/1", "select=name", `{"name":"Alpha"}`)
+	for _, suffix := range []string{"", "/1"} {
+		rec := request(t, suffix, "", "")
+		for _, key := range []string{"id", "createdAt", "updatedAt", "categoryId"} {
+			if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"`+key+`":`) {
+				t.Fatal(rec.Body)
+			}
+		}
+	}
+}
+func Test397_5(t *testing.T) {
+	check(t, "meta->>color=eq.red", "", nil, "", 400, "JSON path")
+	for _, suffix := range []string{"", "/1"} {
+		for sel, feature := range map[string]string{"qty::text": "cast", "meta->>color": "json path", "total:qty.sum()": "aggregate", "count()": "aggregate", "nope": "nope"} {
+			rec := request(t, suffix, "select="+sel, "")
+			if rec.Code != 400 || !strings.Contains(strings.ToLower(rec.Body.String()), feature) {
+				t.Fatalf("%s %s: %d %s", suffix, sel, rec.Code, rec.Body)
+			}
+		}
+	}
+}
+
+func Test397_6(t *testing.T) {
+	data, err := os.ReadFile("projection.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		ID, Query, Prefer string
+		Expected          struct {
+			Status  int
+			Body    interface{}
+			Headers map[string]string
+		}
+	}
+	if err := json.Unmarshal(data, &cases); err != nil || len(cases) == 0 {
+		t.Fatalf("invalid projection cases: %v", err)
+	}
+	for _, c := range cases {
+		t.Run(c.ID, func(t *testing.T) {
+			rec := request(t, "", c.Query, c.Prefer)
+			var body interface{}
+			if rec.Code != c.Expected.Status || (rec.Code == 200 && (json.Unmarshal(rec.Body.Bytes(), &body) != nil || !reflect.DeepEqual(body, c.Expected.Body))) {
+				t.Fatalf("%d %s, expected %v", rec.Code, rec.Body, c.Expected)
+			}
+			for key, want := range c.Expected.Headers {
+				if rec.Header().Get(key) != want {
+					t.Errorf("%s: got %q, want %q", key, rec.Header().Get(key), want)
+				}
+			}
+		})
+	}
 }

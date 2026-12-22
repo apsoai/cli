@@ -75,6 +75,12 @@ const (
 	DialectPostgrest Dialect = "postgrest"
 )
 
+// SelectedColumn keeps the JSON output name separate from the database column.
+type SelectedColumn struct {
+	Column string
+	Output string
+}
+
 // QueryOptions holds the parsed query parameters for list endpoints.
 type QueryOptions struct {
 	CountExact bool // request the filtered root total for a bare list
@@ -82,6 +88,7 @@ type QueryOptions struct {
 	OrFilters  []ParsedFilter
 	Sorts      []ParsedSort
 	Fields     []string
+	Projection []SelectedColumn
 	Joins      []ParsedJoin
 	Limit      int
 	Page       int

@@ -54,6 +54,8 @@ beforeAll(async () => {
       root
     )
   );
+  fixture.entities[0].created_at = true;
+  fixture.entities[0].updated_at = true;
   for (const [file, content] of await generateAllFrom("go", fixture)) {
     const target = path.join(dir, "autogen", file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -119,12 +121,12 @@ beforeAll(async () => {
       root
     )
   );
-  const seedSql = `CREATE TABLE gadget (id serial PRIMARY KEY, name text, qty integer, active boolean, price numeric, sku text, released date, "categoryId" integer); INSERT INTO gadget(name,qty,active,sku) VALUES ${seed
+  const seedSql = `CREATE TABLE gadget (id serial PRIMARY KEY, created_at timestamp default '2024-01-01', updated_at timestamp default '2024-01-01', name text, qty integer, active boolean, price numeric, sku text, released date, "categoryId" integer); INSERT INTO gadget(name,qty,active,price,released,"categoryId",sku) VALUES ${seed
     .map(
       (row: any) =>
-        `('${row.name}',${row.qty},${row.active},${
-          row.sku ? `'${row.sku}'` : "NULL"
-        })`
+        `('${row.name}',${row.qty},${row.active},${row.price},'${
+          row.released
+        }',1,${row.sku ? `'${row.sku}'` : "NULL"})`
     )
     .join(",")};`;
   await sql(database, seedSql);
@@ -148,14 +150,20 @@ afterAll(async () => {
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
-const scenario = (id: number): void => {
+const scenario = (id: number, issue = 303): void => {
   try {
-    execFileSync(
+    const output = execFileSync(
       path.join(dir, "scenarios"),
-      [`-test.run=^Test303_${id}$`, "-test.v"],
-      { env: { ...process.env, TEST_DATABASE_URL: database }, encoding: "utf8" }
+      [`-test.run=^Test${issue}_${id}$`, "-test.v"],
+      {
+        cwd: dir,
+        env: { ...process.env, TEST_DATABASE_URL: database },
+        encoding: "utf8",
+      }
     );
+    expect(output).toContain(`--- PASS: Test${issue}_${id}`);
   } catch (error: any) {
+    if (error.stdout === undefined) throw error;
     throw new Error(String(error.stdout) + String(error.stderr));
   }
 };
@@ -231,4 +239,36 @@ test("[303.19] exercises the generated HTTP handler", () => {
 }, 30_000);
 test("[303.20] exercises the generated HTTP handler", () => {
   scenario(20);
+}, 30_000);
+
+test.each<[number, string]>([
+  [1, "returns only selected list fields"],
+  [2, "renames columns without losing values"],
+  [3, "projects a read by ID"],
+  [4, "omits unselected IDs and timestamps and preserves full reads"],
+  [5, "names unsupported features in HTTP 400 responses"],
+])("[397.%i] %s", (id) => scenario(id, 397), 30_000);
+
+test("[397] matches the shared scalar projection cases", () => {
+  const cases = run(
+    "node",
+    [
+      "--input-type=module",
+      "-e",
+      `
+    import {cases} from './scripts/postgrest-cases.mjs';
+    const selected = cases.filter(c => /^(filter-|group-|select-|page-|order-(?!related)|unsupported-(cast|json-select|json-filter|aggregate)$)/.test(c.id));
+    // The HTTP fixture also exercises both generated timestamp fields.
+    for (const row of selected.find(c => c.id === "select-star").expected.body) {
+      row.created_at = row.updated_at = "2024-01-01T00:00:00Z";
+    }
+    console.log(JSON.stringify(selected.map(c => ({
+      id:c.id, query:new URLSearchParams(c.query).toString(), prefer:c.headers?.Prefer, expected:c.expected
+    }))));
+  `,
+    ],
+    root
+  );
+  fs.writeFileSync(path.join(dir, "projection.json"), cases);
+  scenario(6, 397);
 }, 30_000);

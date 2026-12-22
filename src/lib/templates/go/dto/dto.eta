@@ -71,6 +71,37 @@ type <%= it.entityName %>Response struct {
 <% }) -%>
 }
 
+// <%= it.entityName %>Columns exposes scalar DTO values by database name, including selected nulls.
+func <%= it.entityName %>Columns(row <%= it.entityName %>Response) map[string]interface{} {
+	values := map[string]interface{}{
+<% if (it.addDefaultPKProperty) { -%>
+		"id": row.ID,
+<% } -%>
+<% it.columns.forEach((column) => { -%>
+		"<%= column.name %>": row.<%= column.pascalName %>,
+<% }); -%>
+<% if (it.createdAt) { -%>
+		"created_at": row.CreatedAt,
+<% } -%>
+<% if (it.updatedAt) { -%>
+		"updated_at": row.UpdatedAt,
+<% } -%>
+<% it.associations.filter(a => a.owns).forEach((assoc) => { -%>
+		"<%= assoc.fkColumn %>": row.<%= assoc.fkField %>,
+<% }) -%>
+	}
+<% it.columns.filter(c => c.type === 'date').forEach((column) => { -%>
+<% if (!column.required) { -%>
+	if row.<%= column.pascalName %> != nil {
+		values["<%= column.name %>"] = row.<%= column.pascalName %>.Format("2006-01-02")
+	}
+<% } else { -%>
+	values["<%= column.name %>"] = row.<%= column.pascalName %>.Format("2006-01-02")
+<% } -%>
+<% }); -%>
+	return values
+}
+
 // <%= it.entityName %>Create represents the create DTO for <%= it.entityName %>
 type <%= it.entityName %>Create struct {
 <% if (it.suppliesId) { -%>

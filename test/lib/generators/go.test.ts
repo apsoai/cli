@@ -931,9 +931,9 @@ describe("GoGenerator", () => {
       expect(query).toContain("buildGroupExpr");
     });
 
-    test("select alias rename => col AS alias (#57)", () => {
-      expect(query).toContain("parsePostgrestSelect");
-      expect(query).toContain(`"%s AS %s"`);
+    test("select aliases stay separate from database columns (#57)", () => {
+      expect(query).toContain("ParsePostgrestSelect");
+      expect(query).toContain("out[field.Output] = values[field.Column]");
     });
 
     test("order carries nullsfirst/nullslast", () => {
@@ -1491,10 +1491,10 @@ const authSmokeSchema = {
 // REST baseline for [318.5] from 7945ddb, updated for #303 in the entity
 // handlers, entity services, utils/query.go and utils/types.go.
 const restBaseline: Record<string, string> = {
-  "dto/organization.go": "3162056c566b383bbf17164bd252bad271046720eae0c33aaf0a5e49ae6fc2bb",
-  "dto/project.go": "129d958922036629767890eed5052a6aac118fc545b562fabbbda66c36ce94df",
-  "handlers/organization.go": "1ed43ee06de338fd590fe9960ae06465afd3c1c7da839d7f3007cf41017d18ed",
-  "handlers/project.go": "b1bfdb666897fe4bf54e59094641699c20f62fd0147bfbf18729ff5dd8a20993",
+  "dto/organization.go": "a3ccd9d4139ce363421c8c13590e5357d28dbafc3e85d444f471abe8f56550c3",
+  "dto/project.go": "3d301762d04a2dffb03f8f29f70d0768e4e0d7a6a746ae0a40b3e74b88e738c0",
+  "handlers/organization.go": "4ede9c18d6c6a22894879f393219cd8a1b809e7b1ee78437529aa9b7fcc85693",
+  "handlers/project.go": "5400ee6df6c4c65d5670792e54fbe2a27b26db05cb9c389a6060266e3a008ef7",
   "handlers/scope.go": "3faed48be237556600a69f40d3b62a6efb7ad0408ecaff5a6f9d93f1292065e1",
   "models/bigint.go": "d9c1867b6641f1dd52586edc0fe389fc02fdfb81d220cb40715fdef471267cc2",
   "models/organization.go": "43e634644a82a5223c95387cc3c0164e2b28864b00d0f0adbd6675619cfc2484",
@@ -1502,11 +1502,11 @@ const restBaseline: Record<string, string> = {
   "models/registry.go": "c2562728ad1fe4d0b2aaa3eb32a0a32ba1c1c610b34dd66174615a42b0502f94",
   "models/schema.go": "ce7a0dce3ce7f0859c533650e29f925572bb75d4c66dc28131cf17ef1ed0b9e5",
   "routes/routes.go": "dfe8dfc38570fe5fccd3c0421d53ab4635d2ce029e687deb5f86098f2ac5d0b7",
-  "services/organization.go": "ee8747f51c9502452a65b3ac8eaf1bbd4c45ed2c6ce21089ba5dba893bdf0594",
-  "services/project.go": "91bd8832be6a0842fd387a16457a9adab7c205917ad8757b2dad467e0c3c2dfc",
+  "services/organization.go": "912cb69750517884f217ae05bfe54ed880250577d73962d3fc29c85ca8409890",
+  "services/project.go": "151295aaf3185fb62bc0ade979d2637f21a3dc85acad5607527cd36c96515971",
   "services/scope.go": "6afeccf36751858c43a021693cfaf248332a855c3b50644259697a237de281d2",
-  "utils/query.go": "67575989bccf137cfda0eb7d60450fb07846c7cc302dbfd39c373e02dc910fb9",
-  "utils/types.go": "cb7cc307fc1ca11803c6bea230c1814d0498210f2049db4277c53f15c9f25566"
+  "utils/query.go": "7fa00ffcc9e672f361ade37e0eab3f5c75b0a9f645d7dd2bed60f2861c0ce39f",
+  "utils/types.go": "76ec672c3c538ef05eca5cb0af8f85f6217a30770dad1e45429dfa83316ad9e0"
 };
 
 const graphqlNoAuth = (apsorc: any) => generateAllFrom("go", apsorc, { apiType: "graphql" });

@@ -183,6 +183,11 @@ func (s *<%= it.entityName %>Service) FindAllBareWithCount(ctx context.Context, 
 
 // FindOne retrieves a single <%= it.entityName %> by <%= it.byKey %>
 func (s *<%= it.entityName %>Service) FindOne(ctx context.Context, <%= keyArg %>) (*dto.<%= it.entityName %>Response, error) {
+	return s.FindOneSelected(ctx, <%= it.ownKey ? 'key' : 'id' %>, nil)
+}
+
+// FindOneSelected applies the same column allowlist as list reads.
+func (s *<%= it.entityName %>Service) FindOneSelected(ctx context.Context, <%= keyArg %>, fields []utils.SelectedColumn) (*dto.<%= it.entityName %>Response, error) {
 	var item models.<%= it.entityName %>
 
 	query := s.db.WithContext(ctx)
@@ -195,6 +200,11 @@ func (s *<%= it.entityName %>Service) FindOne(ctx context.Context, <%= keyArg %>
 		return nil, scopeErr
 	}
 <% } %>
+
+	query, err := utils.ApplyProjection(query, fields, AllowedFields<%= it.entityName %>)
+	if err != nil {
+		return nil, err
+	}
 
 	if err := <%~ first('query') %>.Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

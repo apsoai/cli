@@ -286,11 +286,11 @@ func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 
 	// select=a,b (+ alias:col rename)
 	if sel := params.Get("select"); sel != "" {
-		fields, joins, err := parsePostgrestSelect(sel)
+		fields, joins, err := ParsePostgrestSelect(sel)
 		if err != nil {
 			return opts, err
 		}
-		opts.Fields = fields
+		opts.Projection = fields
 		opts.Joins = joins
 	}
 
@@ -362,11 +362,19 @@ func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 	return opts, nil
 }
 
-// parsePostgrestSelect parses select=col,alias:col,rel(cols). Plain columns
-// (with optional `alias:col` rename #57 and `::cast` stripped) become the field
-// list; `rel(...)` embeds become join preloads.
-func parsePostgrestSelect(sel string) ([]string, []ParsedJoin, error) {
-	var fields []string
+var aggregateSelect = regexp.MustCompile(`(?i)(^|[.,:([:space:]])(count|sum|avg|min|max)[[:space:]]*\(`)
+
+// ParsePostgrestSelect separates scalar output columns from relation preloads.
+func ParsePostgrestSelect(sel string) ([]SelectedColumn, []ParsedJoin, error) {
+	switch {
+	case strings.Contains(sel, "::"):
+		return nil, nil, queryErr("Unsupported PostgREST cast in select")
+	case strings.Contains(sel, "->") || strings.Contains(sel, "#>"):
+		return nil, nil, queryErr("Unsupported PostgREST JSON path in select")
+	case aggregateSelect.MatchString(sel):
+		return nil, nil, queryErr("Unsupported PostgREST aggregate in select")
+	}
+	var fields []SelectedColumn
 	var joins []ParsedJoin
 	for _, raw := range splitTopLevel(sel) {
 		tok := strings.TrimSpace(raw)
@@ -375,22 +383,15 @@ func parsePostgrestSelect(sel string) ([]string, []ParsedJoin, error) {
 		}
 		open := strings.IndexByte(tok, '(')
 		if open == -1 {
-			// plain column: drop `::type` cast, take column from `alias:col`.
-			noCast := strings.SplitN(tok, "::", 2)[0]
-			parts := strings.Split(noCast, ":")
-			col := strings.TrimSpace(parts[len(parts)-1])
-			if col == "*" || col == "" {
-				continue
+			output, col, aliased := strings.Cut(tok, ":")
+			if !aliased {
+				col = output
 			}
-			if len(parts) > 1 {
-				alias := strings.TrimSpace(parts[0])
-				if alias != "" && alias != col {
-					// `col AS alias` output rename (#57).
-					fields = append(fields, fmt.Sprintf("%s AS %s", col, alias))
-					continue
-				}
+			col, output = strings.TrimSpace(col), strings.TrimSpace(output)
+			if col == "" || output == "" || strings.Contains(col, ":") || (aliased && col == "*") {
+				return nil, nil, queryErr("Invalid column in select: %s", tok)
 			}
-			fields = append(fields, col)
+			fields = append(fields, SelectedColumn{Column: col, Output: output})
 		} else {
 			// embed: `[alias:]relation[!hint](innerSelect)`
 			head := tok[:open]
@@ -413,12 +414,15 @@ func parsePostgrestSelect(sel string) ([]string, []ParsedJoin, error) {
 				if c == "" || c == "*" || strings.Contains(c, "(") {
 					continue
 				}
-				c = strings.SplitN(c, "::", 2)[0]
 				sp := strings.Split(c, ":")
 				j.Fields = append(j.Fields, strings.TrimSpace(sp[len(sp)-1]))
 			}
 			joins = append(joins, j)
 		}
+	}
+	// Keep wildcard embeds on the existing preloaded DTO path.
+	if len(joins) > 0 && len(fields) == 1 && fields[0].Column == "*" {
+		fields = nil
 	}
 	return fields, joins, nil
 }
@@ -528,6 +532,9 @@ func parsePostgrestGroup(raw, conj string) (FilterGroup, error) {
 // into a ParsedFilter with an internal $-operator. `like`/`ilike` translate the
 // PostgREST `*` wildcard to SQL `%`.
 func parsePostgrestCondition(field, spec string) (*ParsedFilter, error) {
+	if strings.Contains(field, "->") || strings.Contains(field, "#>") {
+		return nil, queryErr("Unsupported PostgREST JSON path in filter")
+	}
 	dot := strings.IndexByte(spec, '.')
 	if dot == -1 {
 		return nil, queryErr("Invalid filter for '%s': expected op.value", field)
@@ -682,6 +689,41 @@ func splitTopLevel(s string) []string {
 	return out
 }
 
+// Project applies aliases only after the model has been converted to a response.
+func Project(values map[string]interface{}, fields []SelectedColumn) map[string]interface{} {
+	out := make(map[string]interface{}, len(fields))
+	for _, field := range fields {
+		if field.Column == "*" {
+			for name, value := range values {
+				out[name] = value
+			}
+		} else {
+			out[field.Output] = values[field.Column]
+		}
+	}
+	return out
+}
+
+// ApplyProjection selects source names so GORM can scan into the model.
+func ApplyProjection(query *gorm.DB, fields []SelectedColumn, allowed map[string]bool) (*gorm.DB, error) {
+	var columns []string
+	all := false
+	for _, field := range fields {
+		if field.Column == "*" {
+			all = true
+			continue
+		}
+		if !allowed[field.Column] {
+			return query, queryErr("Unknown column '%s' in select", field.Column)
+		}
+		columns = append(columns, field.Column)
+	}
+	if all || len(columns) == 0 {
+		return query, nil
+	}
+	return query.Select(columns), nil
+}
+
 // ApplyQuery applies filters, sorts, and pagination from QueryOptions to a
 // GORM query. The allowedFields map restricts which column names can be used
 // in filters and sorts to prevent injection.
@@ -767,21 +809,16 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 		query = query.Order(clause)
 	}
 
-	// Field selection. PostgREST select may carry a `col AS alias` rename (#57);
-	// the allowlist check uses the underlying column, the SELECT keeps the alias.
-	if len(opts.Fields) > 0 {
+	if len(opts.Projection) > 0 {
+		var err error
+		query, err = ApplyProjection(query, opts.Projection, allowedFields)
+		if err != nil {
+			return query, 0, 1, err
+		}
+	} else if len(opts.Fields) > 0 {
 		var safe []string
-		for _, f := range opts.Fields {
-			col := f
-			alias := ""
-			if i := strings.Index(strings.ToUpper(f), " AS "); i != -1 {
-				col = strings.TrimSpace(f[:i])
-				alias = strings.TrimSpace(f[i+4:])
-			}
-			if allowedFields[col] && alias != "" {
-				safe = append(safe, quoteColumn(col)+" AS "+quoteColumn(alias))
-			} else if allowedFields[col] {
-				// gorm quotes a bare column name itself.
+		for _, col := range opts.Fields {
+			if allowedFields[col] {
 				safe = append(safe, col)
 			} else if postgrest {
 				return query, 0, 1, queryErr("Unknown column '%s' in select", col)

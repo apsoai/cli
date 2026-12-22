@@ -65,200 +65,24 @@
   ],
   "go": [
     {
-      "id": "filter-eq",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-neq",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-gt",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-gte",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-lt",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-lte",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-like",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-ilike",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-in",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-in-quoted",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
-      "id": "filter-null",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-not-null",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
-      "id": "filter-not-is-null",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-not-eq",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-not-in",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-not-gt",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
-      "id": "filter-not-gte",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
-      "id": "filter-not-lt",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
-      "id": "filter-not-lte",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
-      "id": "filter-not-like",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-not-ilike",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-boolean",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-false",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-decimal",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-date",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-columns",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "filter-repeated",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "group-or",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "group-and",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "group-nested",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "group-in",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "group-column",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "group-negated",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
-      "id": "group-quoted",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
-      "id": "select-columns",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "select-no-primary-key",
-      "reason": "body[0]: unexpected keys categoryId,id"
-    },
-    {
-      "id": "select-star",
-      "reason": "body[0]: missing keys sku"
-    },
-    {
-      "id": "select-alias",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "order-multiple",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "order-default",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "order-nulls-first",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "order-nulls-last",
-      "reason": "body[0]: unexpected keys categoryId"
-    },
-    {
-      "id": "page-no-count",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
-      "id": "page-count",
-      "reason": "Filtering and range headers pass; projection still returns unselected categoryId"
-    },
-    {
       "id": "embed-to-one",
-      "reason": "body[0]: unexpected keys categoryId,id"
+      "reason": "Scalar projection does not include the requested embedded relation"
     },
     {
       "id": "embed-to-many",
-      "reason": "body[0]: unexpected keys categoryId,id"
+      "reason": "Scalar projection does not include the requested embedded relation"
     },
     {
       "id": "embed-nested",
-      "reason": "body[0]: unexpected keys categoryId,id"
+      "reason": "Scalar projection does not include the requested embedded relation"
     },
     {
       "id": "embed-many-to-many",
-      "reason": "body[0]: unexpected keys categoryId,id"
+      "reason": "Scalar projection does not include the requested embedded relation"
     },
     {
       "id": "embed-by-id",
-      "reason": "body: unexpected keys active,categoryId,id,price,qty,released"
+      "reason": "Scalar projection does not include the requested embedded relation"
     },
     {
       "id": "embed-filter",
@@ -273,16 +97,12 @@
       "reason": "Expected HTTP 200, observed 400 {'error': \"Unknown column 'category(name)' in order\"}"
     },
     {
-      "id": "unsupported-cast",
-      "reason": "Expected HTTP 400, observed 200 [{'id': 1, 'qty': 1, 'categoryId': 0}, {'id': 2, 'qty': 5, 'categoryId': 0}, {'id': 3, 'qty': 10, 'categoryId': 0}, {'id': 4, 'qty': 20, 'categoryId':"
-    },
-    {
       "id": "unsupported-embed-alias",
-      "reason": "Expected HTTP 400, observed 200 [{'id': 0, 'name': 'Alpha', 'categoryId': 0}, {'id': 0, 'name': 'Beta', 'categoryId': 0}, {'id': 0, 'name': 'Charlie', 'categoryId': 0}, {'id': 0, 'na"
+      "reason": "Expected HTTP 400 for unsupported embed syntax, observed 200"
     },
     {
       "id": "unsupported-embed-empty",
-      "reason": "Expected HTTP 400, observed 200 [{'id': 0, 'name': 'Alpha', 'categoryId': 0}, {'id': 0, 'name': 'Beta', 'categoryId': 0}, {'id': 0, 'name': 'Charlie', 'categoryId': 0}, {'id': 0, 'na"
+      "reason": "Expected HTTP 400 for unsupported embed syntax, observed 200"
     },
     {
       "id": "unsupported-spread",
@@ -291,10 +111,6 @@
     {
       "id": "unsupported-unknown-relation",
       "reason": "Expected HTTP 400, observed 500 {'error': 'Nope: unsupported relations for schema Gadget'}"
-    },
-    {
-      "id": "unsupported-aggregate",
-      "reason": "Expected HTTP 400, observed 500 {'error': 'Qty: unsupported relations for schema Gadget'}"
     }
   ]
 }
