@@ -93,6 +93,23 @@ class <%= it.entityName %>Service:
                 pass
             payload[field] = value
         return payload
+
+    def _require_tenant(self, rows: List[dict], *, create: bool = False) -> None:
+        """Require tenant values on create and refuse to clear them on update."""
+        for row in rows:
+            for field in <%~ JSON.stringify([...new Set([...it.scope.fields.map((f) => f.field), ...it.scope.nested.map((n) => n.field)])]) %>:
+                value = row.get(field)
+<% if (it.grantTenantField) { -%>
+                # A null tenant on this grant applies to every tenant.
+                if field == <%~ JSON.stringify(it.grantTenantField) %> and value is None:
+                    if <%= it.entityName %>.<%= it.grantTenantField %>.property.columns[0].nullable:
+                        continue
+<% } -%>
+                if (create or field in row) and value in (None, ""):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{field} is required",
+                    )
 <% } else { %>
 
     def _qb(self, op: str) -> QueryBuilder:
@@ -151,6 +168,7 @@ class <%= it.entityName %>Service:
         payload = data.model_dump(exclude_unset=True<% if (it.nestedParents.length) { %>, exclude={<%~ it.nestedParents.map((r) => JSON.stringify(r.relationshipName)).join(", ") %>}<% } %>)
 <% if (it.scope) { %>
         payload = self._with_tenant(payload)
+        self._require_tenant([payload], create=True)
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, [payload])
 <% } %>
@@ -184,6 +202,7 @@ class <%= it.entityName %>Service:
         payloads = [item.model_dump(exclude_unset=True) for item in data]
 <% if (it.scope) { %>
         payloads = [self._with_tenant(payload) for payload in payloads]
+        self._require_tenant(payloads, create=True)
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, payloads)
 <% } %>
@@ -222,6 +241,7 @@ class <%= it.entityName %>Service:
         # A scoped row cannot move to another tenant.
         for field in self._scope_values("update"):
             update_data.pop(field, None)
+        self._require_tenant([update_data])
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, [update_data])
 <% } %>
@@ -257,6 +277,7 @@ class <%= it.entityName %>Service:
 <% if (it.scope) { %>
         for field in self._scope_values("update"):
             replace_data.pop(field, None)
+        self._require_tenant([replace_data])
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, [replace_data])
 <% } %>

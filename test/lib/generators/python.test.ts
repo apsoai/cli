@@ -6,7 +6,7 @@ import { generateAll, generateAllFrom } from "../../helpers/generate-all";
 import * as fs from "fs";
 import * as os from "os";
 import { spawnSync } from "child_process";
-import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { ApiType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
 import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
 
@@ -1021,6 +1021,59 @@ function pythonTable(content: string, name: string) {
   const line = content.split("\n").find((l) => l.startsWith(`${name}: dict = json.loads(`))!;
   return JSON.parse(JSON.parse(line.slice(line.indexOf("(") + 1, line.lastIndexOf(")"))));
 }
+
+test("[404] validate the final tenant values on every generated write", async () => {
+  const auth = {
+    provider: "jwt",
+    jwt: { issuer: "https://issuer.example.com/" },
+    claims: { workspaceId: "org_id" },
+    permissionEntity: "AccessGrant",
+  } as const;
+  const files = await generateAllFrom("python", {
+    version: 2,
+    rootFolder: "app",
+    apiType: ApiType.Rest,
+    entities: [
+      { name: "Project", scopeBy: "orgId", fields: [{ name: "orgId", type: "integer", nullable: true }] },
+      {
+        name: "Task",
+        scopeBy: ["orgId", "project.orgId"],
+        scopeOptions: { bypassRoles: ["support"] },
+        fields: [{ name: "orgId", type: "integer", nullable: true }],
+      },
+      { name: "Invoice", fields: [{ name: "amount", type: "integer" }] },
+      {
+        name: "AccessGrant",
+        scopeBy: "orgId",
+        permissions: { create: ["owner"], update: ["owner"], delete: ["owner"] },
+        fields: [
+          { name: "orgId", type: "integer", nullable: true },
+          { name: "role", type: "text" },
+          { name: "permission", type: "text" },
+        ],
+      },
+    ],
+    relationships: [{ from: "Project", to: "Task", type: "OneToMany", nullable: true }],
+  }, { auth });
+  const task = files.get("services/task.py");
+  expect(task).toContain('for field in ["orgId","projectId"]:');
+  expect(task).toMatch(
+    /payload = self\._with_tenant\(payload\)\s+self\._require_tenant\(\[payload\], create=True\)\s+await check_parents/
+  );
+  expect(task).toMatch(
+    /payloads = \[self\._with_tenant\(payload\) for payload in payloads\]\s+self\._require_tenant\(payloads, create=True\)\s+await check_parents/
+  );
+  for (const payload of ["update_data", "replace_data"]) {
+    expect(task).toMatch(new RegExp(
+      `${payload}\\.pop\\(field, None\\)\\s+self\\._require_tenant\\(\\[${payload}\\]\\)\\s+await check_parents`
+    ));
+  }
+  expect(task).not.toContain(".property.columns[0].nullable");
+  const grant = files.get("services/accessgrant.py");
+  expect(grant).toContain('if field == "orgId" and value is None:');
+  expect(grant).toContain("if AccessGrant.orgId.property.columns[0].nullable:");
+  expect(files.get("services/invoice.py")).not.toContain("_require_tenant");
+});
 
 describe("tenant scope for custom routes and extension queries", () => {
   const jwtAuth = { provider: "jwt", jwt: { issuer: "https://issuer.example.com/" }, claims: { workspaceId: "org_id" } } as any;

@@ -715,6 +715,10 @@ export class PythonGenerator extends BaseGenerator {
     const buildsNestedRow = nestedParents.length > 0 || Object.values(relationshipMap).some((rs) =>
       rs.some((r) => r.type === "ManyToOne" && r.cascadeInsert && r.name === entityName)
     );
+    const scope = entityScope(entity, Boolean(options.auth), relationshipMap);
+    const grants = scope && entity.permissions
+      ? getPermissionConfig(options.allEntities, relationshipMap, options.auth)?.grants
+      : undefined;
 
     const data = {
       entityName,
@@ -726,11 +730,8 @@ export class PythonGenerator extends BaseGenerator {
       nestedImports: [...new Set(nestedParents.map((r) => r.name))],
       buildsNestedRow,
       appendOnly: isAppendOnly(entity),
-      scope: entityScope(
-        entity,
-        Boolean(options.auth),
-        options.relationshipMap ?? this.config.relationshipMap ?? {}
-      ),
+      scope,
+      grantTenantField: grants?.entity === entityName ? grants.tenantField : undefined,
       // Foreign keys a write must check: those onto tenant-scoped entities.
       references: Object.entries(
         scopedReferences(

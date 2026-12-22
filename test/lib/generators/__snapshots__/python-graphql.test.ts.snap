@@ -190,8 +190,8 @@ exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is 
 
 exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/organization.py 1`] = `"82ab31cb54278b7b2760a5b96b6dcf549d1d0b31e699ad495cddb716174d764e"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/project.py 1`] = `"e0a4718c50e7331abb7ecfd419e3984f548aa1d6fb4f06ee026e7f0f50e24333"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/project.py 1`] = `"9f78bc6c09d0de0f193e820b1a8653b5b81e7470165339b202a0d24aeccd33c3"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/rolepermission.py 1`] = `"5f203733e6a01bd03cd0e73d1c35cd009b83cbee7319d69d034d02beaf6e112d"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/rolepermission.py 1`] = `"64152b71e3883b0320f747cee5e168c8958f967df8a5b0bb77546351cb200cae"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/task.py 1`] = `"b3e5a1f075d9109c85edb6748ef6785f8852b51234d968d4da5653133c40508a"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/task.py 1`] = `"79212fb8dbbfb9e8fa8283d1a42113b18d2644d9a23f9499c30b3e33b50676e1"`;
