@@ -106,7 +106,7 @@ function generate(project, schema) {
   });
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
   sh(CLI, ["schema", "validate"], { cwd: project });
-  sh(CLI, ["generate", "--language", language], { cwd: project });
+  sh(CLI, ["generate", "--language", language, "--adopt"], { cwd: project });
   if (language === "typescript") {
     // APSO_*_TARBALL test unreleased builds of the libraries (npm pack output).
     // Each is also an override, so a copy another package depends on is the same build.

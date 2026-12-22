@@ -483,13 +483,18 @@ export class InvoiceActionsController {}
 /** What the last apso generate printed. */
 let lastGenerateOutput = "";
 
-function generate(project, auth, schema = { entities: entities(auth), relationships: relationships(auth) }) {
+function generateArgs(project, fresh) {
+  const adopt = fresh && !fs.existsSync(path.join(project, ".apso", "autogen.lock"));
+  return ["generate", "--language", language, ...(adopt ? ["--adopt"] : [])];
+}
+
+function generate(project, auth, schema = { entities: entities(auth), relationships: relationships(auth) }, fresh) {
   const rcPath = path.join(project, ".apsorc");
   const rc = JSON.parse(fs.readFileSync(rcPath, "utf8"));
   // A leg's schema may set apiType (the Python and Go GraphQL legs); every other leg is REST.
   Object.assign(rc, { version: 2, apiType: "rest", ...schema, auth });
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
-  lastGenerateOutput = sh(CLI, ["generate", "--language", language], { cwd: project });
+  lastGenerateOutput = sh(CLI, generateArgs(project, fresh), { cwd: project });
   mutate(project, language); // the break-each-rule job only (AUTH_SMOKE_MUTATION)
   if (language === "typescript") {
     const guarded = schema.entities.some((e) => e.name === "Invoice" && e.permissions && e.mcp);
@@ -948,7 +953,7 @@ async function serveToolMarker(project) {
 }
 
 /** `apso generate` must fail for a schema it cannot enforce, and say why. */
-function buildTimeCases(project) {
+function buildTimeCases(project, fresh) {
   const t = checker("generate");
   const jwtAuth = { provider: "jwt", jwt: { issuer: "https://issuer.apso.test" }, claims: { workspaceId: "org_id" } };
   const org = { name: "Organization", fields: [{ name: "name", type: "text" }] };
@@ -969,7 +974,7 @@ function buildTimeCases(project) {
   {
     // A tenant scope with no tenant claim is a warning: generate and validate succeed and say which provider.
     fs.writeFileSync(rcPath, JSON.stringify({ ...rc, version: 2, language, auth: { provider: "auth0", jwt: { issuer: "https://issuer.apso.test/", audience: "api" } }, entities: [org, doc({ scopeBy: "organizationId" })], relationships: [{ from: "Organization", to: "Doc", type: "OneToMany" }] }, null, 2));
-    for (const [what, args] of [["generate", ["generate", "--language", language]], ["schema validate", ["schema", "validate", "--local"]]]) {
+    for (const [what, args] of [["generate", generateArgs(project, fresh)], ["schema validate", ["schema", "validate", "--local"]]]) {
       const r = spawnSync(CLI, args, { cwd: project, encoding: "utf8" });
       const out = `${r.stdout}${r.stderr}`.replace(/[\s›]+/g, " ");
       t.assert(`[R27] apso ${what} succeeds and warns when a provider has no tenant claim for a tenant scope`, r.status === 0 && /auth provider "auth0" \(https:\/\/issuer\.apso\.test\/\) has no tenant claim, but Doc is tenant-scoped/.test(out), `exit ${r.status}: ${out.slice(-400)}`);
@@ -2489,7 +2494,7 @@ try {
   }
   if (only.length === 0 || only.includes("generate")) {
     console.log(`==> ${language} / generate`);
-    failures.push(...(await serveToolMarker(project)), ...buildTimeCases(project));
+    failures.push(...(await serveToolMarker(project)), ...buildTimeCases(project, fresh));
   }
   for (const [name, p] of Object.entries(cases)) {
     if (only.length > 0 && !only.includes(name)) continue;
@@ -2509,7 +2514,7 @@ try {
       return server;
     };
     try {
-      generate(project, p.auth, p.schema);
+      generate(project, p.auth, p.schema, fresh);
       {
         // The marker the hosted platform reads from the pushed source.
         const t = checker(name);

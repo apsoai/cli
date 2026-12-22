@@ -57,7 +57,7 @@ if [ -n "${APSORC_FIXTURE:-}" ]; then
   # the one-entity seed below.
   echo "==> Using fixture schema $APSORC_FIXTURE"
   cp "$CLI_ROOT/$APSORC_FIXTURE" .apsorc
-  "$CLI_ROOT/bin/run" generate --language "$LANGUAGE" || {
+  "$CLI_ROOT/bin/run" generate --language "$LANGUAGE" --adopt || {
     echo "FAIL: apso generate errored on $APSORC_FIXTURE"
     exit 1
   }
@@ -82,7 +82,7 @@ elif [ -f .apsorc ]; then
   '
 
   echo "==> Generating code from .apsorc"
-  "$CLI_ROOT/bin/run" generate || {
+  "$CLI_ROOT/bin/run" generate --adopt || {
     echo "FAIL: apso generate errored on a fresh scaffold"
     exit 1
   }
