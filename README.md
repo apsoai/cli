@@ -157,7 +157,14 @@ Set `MCP_RESOURCE_URL` to the public URL of `/mcp` when the service runs behind 
 
 ## Append-only entities
 
-Set `"appendOnly": true` on an entity whose rows are added and read but never changed or removed, such as an audit log. The TypeScript API then serves list, get and create only. PATCH, PUT and DELETE answer 404, `"mcp": true` gives read and create tools only, and a create that names an existing key answers 409. `apso generate` rejects `permissions.update` and `permissions.delete` on the entity. It rejects update or delete in `mcp`. It also rejects `CASCADE`, `SET NULL`, and `SET DEFAULT` on a foreign key's `ON DELETE` or `ON UPDATE` action. Go and Python generation refuse `appendOnly`.
+Set `"appendOnly": true` on an entity such as an audit log. Its generated
+TypeScript, Python, or Go API lets callers list, read, and add rows. The API
+omits PATCH, PUT, and DELETE routes. A duplicate key on insert returns 409.
+The `"mcp": true` setting gives read and create tools only.
+
+`apso generate` rejects update and delete permissions or MCP tools for an
+append-only entity. It also rejects `CASCADE`, `SET NULL`, and `SET DEFAULT` on
+its foreign key `ON DELETE` or `ON UPDATE` actions.
 
 ## Commands
 

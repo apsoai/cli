@@ -20,6 +20,7 @@ import { timestampNullableOf, timestampTypeOf } from "../types/entity";
 import { onDeleteOf } from "../types/relationship";
 import {
   authEntityNames,
+  appendOnlyErrors,
   hidesRelation,
   entityScope,
   getPermissionConfig,
@@ -198,18 +199,18 @@ const graphqlNumeric = (columns: any[]): string[] =>
  * @returns {object} The query, mutation and type names
  */
 export function graphqlNames(name: string, shape?: GraphqlShape) {
-  const { create, update } = shape ?? { create: true, update: true };
+  const { create, update, appendOnly = false } = shape ?? { create: true, update: true };
   const one = camelCase(name);
   const plural = camelCase(pluralize(name));
   return {
     queries: [plural === one ? `${one}List` : plural, one],
-    mutations: [`create${name}`, ...(update ? [`update${name}`] : []), `delete${name}`],
+    mutations: [`create${name}`, ...(update ? [`update${name}`] : []), ...(appendOnly ? [] : [`delete${name}`])],
     types: [name, ...(create ? [`${name}CreateInput`] : []), ...(update ? [`${name}UpdateInput`] : [])],
   };
 }
 
 /** Whether an entity's GraphQL schema has a create input and an update mutation. */
-export type GraphqlShape = { create: boolean; update: boolean };
+export type GraphqlShape = { create: boolean; update: boolean; appendOnly?: boolean };
 
 /**
  * Errors for a GraphQL schema that could not be built: two entities that give
@@ -288,19 +289,7 @@ export class GoGenerator extends BaseGenerator {
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
-    // A Go service would still serve update and delete routes for an
-    // appendOnly entity, so generation stops instead of ignoring the flag.
-    for (const e of config.entities ?? []) {
-      try {
-        if (isAppendOnly(e)) {
-          errors.push(`${e.name}.appendOnly is supported for TypeScript services only`);
-          break;
-        }
-      } catch (error) {
-        errors.push((error as Error).message);
-        break;
-      }
-    }
+    errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
     for (const e of config.entities ?? [])
       for (const f of e.fields ?? [])
         if (f.generated)
@@ -663,6 +652,7 @@ export class GoGenerator extends BaseGenerator {
       primaryKeySwaggerType: this.getPrimaryKeySwaggerType(primaryKeyType),
       ...this.goKey(entity, relationships, options.allEntities),
       associations: [...new Set(relationshipsForTemplate)],
+      appendOnly: isAppendOnly(entity),
       scope: entityScope(entity, Boolean(options.auth), this.config.relationshipMap ?? {}),
       // A write that names a row the caller cannot read is answered like a scope error.
       references:
@@ -710,6 +700,7 @@ export class GoGenerator extends BaseGenerator {
       createdAt,
       updatedAt,
       columns,
+      appendOnly: isAppendOnly(entity),
       // Auth entities are for service callers only, so no other entity's
       // response carries one.
       associations: goRelationships.map((r: any) => ({
@@ -762,6 +753,7 @@ export class GoGenerator extends BaseGenerator {
       createdAt,
       updatedAt,
       columns,
+      appendOnly: isAppendOnly(entity),
       associations: goRelationships,
       apiType: apiType ?? "rest",
       importTime:
@@ -965,7 +957,7 @@ ${modelRefs}
   private graphqlShape(entity: Entity, config: GeneratorConfig): GraphqlShape {
     try {
       const e = this.graphqlEntity(entity, config.entities, config.auth, config.relationshipMap);
-      return { create: e.createFields.length > 0, update: e.updateFields.length > 0 };
+      return { create: e.createFields.length > 0, update: e.updateFields.length > 0, appendOnly: e.appendOnly };
     } catch {
       return { create: true, update: true };
     }
@@ -989,6 +981,7 @@ ${modelRefs}
     relationshipMap = this.config.relationshipMap
   ) {
     const relationships = (relationshipMap ?? {})[entity.name] || [];
+    const appendOnly = isAppendOnly(entity);
     const columns = this.getGoFieldsForTemplate(entity.fields ?? [], entity);
     const owned = this.goAssociations(entity, relationships, allEntities).filter((a) => a.owns);
     const { ownKey, key, hasId, suppliesId } = this.goKey(entity, relationships, allEntities);
@@ -1036,7 +1029,8 @@ ${modelRefs}
       createScoped: createColumns
         .filter((c: any) => c.mustSend && scoped.has(c.name))
         .map((c: any) => c.pascalName),
-      updateFields: [
+      appendOnly,
+      updateFields: appendOnly ? [] : [
         ...updateColumns.map((c: any) => ({ name: c.name, type: graphqlColumnType(c) })),
         ...updateKeys.map((a) => ({ name: `${a.camelReferenceName}Id`, type: graphqlKeyType(a) })),
       ],

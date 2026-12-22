@@ -34,6 +34,7 @@ import { camelCase } from "../utils/casing";
 import { getEventEmittingEntities } from "../events";
 import {
   authEntityRoutes,
+  appendOnlyErrors,
   hidesRelation,
   entityScope,
   getPermissionConfig,
@@ -328,19 +329,7 @@ export class PythonGenerator extends BaseGenerator {
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...joinColumnErrors(config.relationshipMap, "Python"));
-    // A Python service would still serve update and delete routes for an
-    // appendOnly entity, so generation stops instead of ignoring the flag.
-    for (const e of config.entities ?? []) {
-      try {
-        if (isAppendOnly(e)) {
-          errors.push(`${e.name}.appendOnly is supported for TypeScript services only`);
-          break;
-        }
-      } catch (error) {
-        errors.push((error as Error).message);
-        break;
-      }
-    }
+    errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
     for (const e of config.entities ?? [])
       if (e.sqlIndexes?.length)
         errors.push(
@@ -621,6 +610,7 @@ export class PythonGenerator extends BaseGenerator {
       primaryKeyType,
       ...this.keyData(entity, relationships, options.allEntities),
       associations: [...new Set(relationshipsForTemplate)],
+      appendOnly: isAppendOnly(entity),
       // Operations exposed as MCP tools, and the names the tools get.
       ...mcpToolNames(entity, options.auth),
     };
@@ -655,6 +645,7 @@ export class PythonGenerator extends BaseGenerator {
       primaryKeyType,
       keyFields: this.keyData(entity, relationships, options.allEntities).keyFields,
       associations: [...new Set(relationshipsForTemplate)],
+      appendOnly: isAppendOnly(entity),
       scope: entityScope(
         entity,
         Boolean(options.auth),
@@ -758,6 +749,7 @@ export class PythonGenerator extends BaseGenerator {
       createdAt,
       updatedAt,
       columns,
+      appendOnly: isAppendOnly(entity),
       // Auth entities are for service callers only, so no other entity's
       // response carries one.
       associations: relationshipsTemplate.map((r: any) => {
@@ -999,6 +991,7 @@ ${downStatements || "    pass"}
           output,
           create,
           update,
+          appendOnly: dto.appendOnly,
           key,
           ownKey,
           route: toRouteName(entity.name),

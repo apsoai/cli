@@ -64,6 +64,7 @@ type <%= it.entityName %>Create struct {
 <% }) -%>
 }
 
+<% if (!it.appendOnly) { -%>
 // <%= it.entityName %>Update represents the update DTO for <%= it.entityName %>
 type <%= it.entityName %>Update struct {
 <% it.columns.forEach((column) => { -%>
@@ -76,6 +77,7 @@ type <%= it.entityName %>Update struct {
 <% }) -%>
 }
 
+<% } -%>
 // <%= it.entityName %>PaginatedResponse wraps paginated results for <%= it.entityName %>
 type <%= it.entityName %>PaginatedResponse struct {
 	Data      []<%= it.entityName %>Response `json:"data"`

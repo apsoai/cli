@@ -34,9 +34,11 @@ func (h *<%= it.entityName %>Handler) RegisterRoutes(r *gin.RouterGroup) {
 		group.GET("", h.FindAll)
 		group.GET("<%= it.keyPath %>", h.FindOne)
 		group.POST("", h.Create)
+<% if (!it.appendOnly) { -%>
 		group.PUT("<%= it.keyPath %>", h.Update)
 		group.PATCH("<%= it.keyPath %>", h.Update)
 		group.DELETE("<%= it.keyPath %>", h.Delete)
+<% } -%>
 	}
 }
 
@@ -225,6 +227,7 @@ func (h *<%= it.entityName %>Handler) Create(c *gin.Context) {
 	c.JSON(http.StatusCreated, result)
 }
 
+<% if (!it.appendOnly) { -%>
 // Update godoc
 // @Summary      Update a <%= it.entityName %>
 // @Description  Update an existing <%= it.entityName %>
@@ -306,3 +309,4 @@ func (h *<%= it.entityName %>Handler) Delete(c *gin.Context) {
 
 	c.Status(http.StatusNoContent)
 }
+<% } -%>

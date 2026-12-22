@@ -165,11 +165,9 @@ export interface Entity {
    * Rows of this entity can be added and read but never changed or removed:
    * the generated API serves list, get and create only. It has no update,
    * replace or delete route, no update DTO and no update or delete MCP tool,
-   * and a create that names the key of an existing row answers 409. A
-   * foreign key from it may not use ON DELETE CASCADE, SET NULL or SET
-   * DEFAULT. Only the TypeScript generator supports it; Go and Python refuse
-   * it. Only the boolean true turns it on; any value that is not a boolean
-   * is an error.
+   * and a duplicate key on insert returns 409. A foreign key from it cannot
+   * use CASCADE, SET NULL or SET DEFAULT for ON DELETE or ON UPDATE.
+   * Only the boolean true turns it on. A non-boolean value is an error.
    */
   appendOnly?: boolean;
 

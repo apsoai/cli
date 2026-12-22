@@ -7,7 +7,7 @@ import * as ts from "typescript";
 import { ApsorcType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { createGenerator } from "../../../src/lib/generators";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
-import { GeneratorConfig, TargetLanguage } from "../../../src/lib/types";
+import { GeneratorConfig } from "../../../src/lib/types";
 import { generateAllFrom } from "../../helpers/generate-all";
 
 // apsoai/cli#291: an appendOnly entity serves list, get and create only.
@@ -348,18 +348,67 @@ describe("a relation to an appendOnly entity from another entity", () => {
 });
 
 describe("an appendOnly entity in a Go or Python service", () => {
-  test.each([["go"], ["python"]])("[291.12] %s generation refuses it", (language) => {
+  test.each(["go", "python"] as const)("[292.1] %s accepts a valid schema", (language) => {
     const { entities, relationshipMap } = parseApsorcV2(fixture());
     const config: GeneratorConfig = {
-      language: language as TargetLanguage,
+      language,
       rootFolder: ".",
       apiType: "rest",
       entities,
       relationshipMap,
     };
-    expect(createGenerator(config).validateConfig(config).errors).toContain(
-      "AuditEvent.appendOnly is supported for TypeScript services only"
-    );
+    expect(createGenerator(config).validateConfig(config).errors).toEqual([]);
+  });
+
+  test("[292.2] Python keeps reads and inserts and omits writes in its router, services and schemas", async () => {
+    const files = await generateAllFrom("python", fixture());
+    const route = files.get("routers/auditevent.py")!;
+    const service = files.get("services/auditevent.py")!;
+    const schema = files.get("schemas/auditevent.py")!;
+    expect(route.match(/@router\.get\(/g)).toHaveLength(2);
+    expect(route.match(/@router\.post\(/g)).toHaveLength(2);
+    expect(route).not.toMatch(/@router\.(patch|put|delete)\(/);
+    expect(service).toContain("self.db.add(item)");
+    expect(service).toContain("self.db.add_all(items)");
+    expect(service).not.toMatch(/async def (update_one|replace_one|delete_one)\(/);
+    expect(schema).not.toMatch(/class AuditEvent(Update|Replace)/);
+    expect(files.get("routers/workspace.py")).toMatch(/@router\.delete\(/);
+  });
+
+  test("[292.3] Go keeps reads and inserts and omits writes in its handlers, services and DTOs", async () => {
+    const files = await generateAllFrom("go", fixture());
+    const handler = files.get("handlers/audit_event.go")!;
+    const service = files.get("services/audit_event.go")!;
+    const dto = files.get("dto/audit_event.go")!;
+    expect(handler.match(/group\.GET\(/g)).toHaveLength(2);
+    expect(handler).toContain('group.POST("", h.Create)');
+    expect(handler).not.toMatch(/group\.(PATCH|PUT|DELETE)\(|Handler\) (Update|Delete)\(/);
+    expect(service).toContain(".Create(&item)");
+    expect(service).not.toMatch(/Service\) (Update|Delete)\(/);
+    expect(dto).not.toContain("type AuditEventUpdate struct");
+    expect(files.get("handlers/workspace.go")).toMatch(/group\.DELETE\(/);
+  });
+
+  test("[292.4] the Python and Go MCP surfaces list read and create tools only for append-only entities", async () => {
+    const python = await generateAllFrom("python", fixture());
+    const go = await generateAllFrom("go", fixture());
+    for (const output of [python.get("routers/auditevent.py"), go.get("routes/mcp.go")]) {
+      expect(output).toContain("list_audit_events");
+      expect(output).toContain("get_audit_event");
+      expect(output).toContain("create_audit_event");
+      expect(output).not.toMatch(/(update|delete)_audit_event/);
+    }
+  });
+
+  test("[292.5] the Python and Go GraphQL surfaces omit update and delete mutations", async () => {
+    const python = await generateAllFrom("python", fixture(), { apiType: "graphql" });
+    const go = await generateAllFrom("go", fixture(), { apiType: "graphql" });
+    for (const schema of [python.get("graphql_api.py"), go.get("gqlapi/schema.go")]) {
+      expect(schema).toContain("createAuditEvent");
+      expect(schema).not.toMatch(/(update|delete)AuditEvent|AuditEventUpdateInput/);
+      expect(schema).toContain("updateWorkspace");
+      expect(schema).toContain("deleteWorkspace");
+    }
   });
 });
 

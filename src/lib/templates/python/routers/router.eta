@@ -16,8 +16,10 @@ from ..models.<%= it.entityName.toLowerCase() %> import <%= it.entityName -%>
 from ..schemas.<%= it.entityName.toLowerCase() %> import (
     <%= it.entityName %> as <%= it.entityName %>Schema,
     <%= it.entityName %>Create,
+<% if (!it.appendOnly) { -%>
     <%= it.entityName %>Replace,
     <%= it.entityName %>Update,
+<% } -%>
     <%= it.entityName %>List,
 )
 from ..services.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>Service
@@ -219,6 +221,7 @@ async def create_many(
     return await service.create_many(data)
 
 
+<% if (!it.appendOnly) { -%>
 @router.patch(
     "<%~ keyPath %>",
     response_model=<%= it.entityName %>Schema,
@@ -290,3 +293,4 @@ async def delete_one(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=<%~ notFound %>,
         )
+<% } -%>

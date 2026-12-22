@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, test } from "@jest/globals";
+import { afterEach, beforeEach, describe, expect, jest, test } from "@jest/globals";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -12,10 +12,16 @@ type Apsorc = { language: string; auth?: unknown; entities: Record<string, any>[
 
 const cwd = process.cwd();
 let dir: string;
+let exitCode: typeof process.exitCode;
+beforeEach(() => {
+  exitCode = process.exitCode;
+  process.exitCode = undefined;
+});
 afterEach(() => {
   process.chdir(cwd);
   if (dir) fs.rmSync(dir, { recursive: true, force: true });
   jest.restoreAllMocks();
+  process.exitCode = exitCode;
 });
 
 /** A project folder with the fixture .apsorc, changed by `change`. */
@@ -99,14 +105,16 @@ describe("apso generate on an appendOnly entity", () => {
     expect(fs.existsSync(path.join(dir, "src", "autogen"))).toBe(false);
   });
 
-  test.each([["go"], ["python"]])("[291.12] %s generation fails with exit 1", async (language) => {
+  test.each([["go"], ["python"]])("[292.6] %s rejects an appendOnly foreign key that can delete rows", async (language) => {
     jest.spyOn(console, "log").mockReturnValue();
     project((apsorc) => {
       apsorc.language = language;
+      Object.assign(apsorc.relationships[1] as object, { cascadeDelete: true });
     });
     const error = await failure(Generate.run(["--skip-format", "--language", language]));
-    expect(error?.message).toContain("AuditEvent.appendOnly is supported for TypeScript services only");
+    expect(error?.message).toContain("AuditEvent.appendOnly: the foreign key to Workspace uses ON DELETE CASCADE");
     expect(error?.oclif?.exit).toBe(1);
+    expect(fs.existsSync(path.join(dir, "src", "autogen"))).toBe(false);
   });
 });
 

@@ -124,7 +124,7 @@ export interface AccessEntity {
   /**
    * .apsorc appendOnly: the service has no update, replace or delete route
    * for it, so the cases send it creates and reads only, and prove that
-   * PATCH, PUT and DELETE answer 404.
+   * PATCH, PUT and DELETE are unsupported.
    */
   appendOnly?: boolean;
 }
@@ -714,7 +714,7 @@ async function tenantScope(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
   t.assert(`[R6] ${n}: a caller lists its own row and not the other tenant's`, plain.status === 200 && own.some((r) => String(r.id) === String(mine.id)) && !own.some((r) => String(r.id) === String(other.id)), `${plain.status} ${plain.text.slice(0, 200)}`);
   const ownCount = typeof plain.json?.total === "number" ? plain.json.total : own.length;
   t.expect(`[R6] ${n}: read another tenant's row by id`, await call("GET", `${url}/${other.id}`, { headers: asA }), 403, 404);
-  // An appendOnly entity has no write routes; appendOnlyCases proves they answer 404.
+  // appendOnlyCases checks the unsupported write methods.
   if (!entity.appendOnly) {
     t.expect(`[R6] ${n}: update another tenant's row`, await call("PATCH", `${url}/${other.id}`, { headers: asA, body: payloadFor(entity, 7) }), 403, 404);
     t.expect(`[R6] ${n}: replace another tenant's row`, await call("PUT", `${url}/${other.id}`, { headers: asA, body: payloadFor(entity, 7) }), 403, 404, 405);
@@ -1310,7 +1310,7 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
 
 /**
  * An appendOnly entity's rows are added and read, never changed or removed:
- * PATCH, PUT and DELETE on a row answer 404 to a service caller and to a
+ * PATCH, PUT and DELETE on a row are refused for a service caller and a
  * signed-in user, the row is the same afterwards, and a create that names
  * the key of an existing row answers 409.
  * @param {AccessContext} ctx - The service, its schema and how to call it
@@ -1320,31 +1320,33 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
  * @returns {Promise<void>} Resolves when the cases have run
  */
 async function appendOnlyCases(ctx: AccessContext, entity: AccessEntity, a: Tenant, asA?: Headers): Promise<void> {
-  const { base, t, key } = ctx;
+  const { base, t, key, model: { language } } = ctx;
   const row = a.rows[entity.name];
   if (!row) return;
   const url = `${base}${entity.route}/${row.id}`;
   const n = entity.name;
   const callers: [string, Headers][] = [["the API key", key], ...(asA ? [["a user token", asA] as [string, Headers]] : [])];
+  const absent = language === "python" ? 405 : 404;
   for (const [who, headers] of callers) {
-    t.expect(`[R0] ${n}: PATCH ${entity.route}/<id> with ${who} answers 404 (appendOnly)`, await call("PATCH", url, { headers, body: payloadFor(entity, 71) }), 404);
-    t.expect(`[R0] ${n}: PUT ${entity.route}/<id> with ${who} answers 404 (appendOnly)`, await call("PUT", url, { headers, body: payloadFor(entity, 72) }), 404);
-    t.expect(`[R0] ${n}: DELETE ${entity.route}/<id> with ${who} answers 404 (appendOnly)`, await call("DELETE", url, { headers }), 404);
+    t.expect(`[R0] ${n}: PATCH ${entity.route}/<id> with ${who} answers ${absent} (appendOnly)`, await call("PATCH", url, { headers, body: payloadFor(entity, 71) }), absent);
+    t.expect(`[R0] ${n}: PUT ${entity.route}/<id> with ${who} answers ${absent} (appendOnly)`, await call("PUT", url, { headers, body: payloadFor(entity, 72) }), absent);
+    t.expect(`[R0] ${n}: DELETE ${entity.route}/<id> with ${who} answers ${absent} (appendOnly)`, await call("DELETE", url, { headers }), absent);
   }
   const watched = [...new Set([...Object.keys(entity.payload), ...(entity.scope ? [entity.scope.field] : [])])];
   const same = (res: Res) => res.status === 200 && watched.every((k) => JSON.stringify(res.json?.[k]) === JSON.stringify(row[k]));
   const after = await call("GET", url, { headers: key });
   t.assert(`[R0] ${n}: the row is unchanged after PATCH, PUT and DELETE (appendOnly)`, same(after), `${after.status} ${after.text.slice(0, 200)}`);
-  if (entity.keys) return;
+  if (entity.keys || (language !== "typescript" && !entity.suppliesId)) return;
   // A create may only add rows: one that names an existing key answers 409
   // and never writes over that row, whether the caller chooses the key (a
   // uuid with no default) or the database generates it.
   const body: Row = { ...payloadFor(entity, 73), ...parentsOf(entity, a), id: row.id };
   if (entity.scope) body[entity.scope.field] = row[entity.scope.field];
   for (const [who, headers] of callers) {
-    for (const bulk of [false, true]) {
+    for (const bulk of language === "go" ? [false] : [false, true]) {
       const route = base + entity.route + (bulk ? "/bulk" : "");
-      const created = await call("POST", route, { headers, body: bulk ? { bulk: [body] } : body });
+      const bulkBody = language === "python" ? [body] : { bulk: [body] };
+      const created = await call("POST", route, { headers, body: bulk ? bulkBody : body });
       const caller = `${bulk ? "bulk POST" : "POST"} with ${who}`;
       t.expect(`[R0] ${n}: a create that names the key of an existing row answers 409 (${caller}, appendOnly)`, created, 409);
       const kept = await call("GET", url, { headers: key });

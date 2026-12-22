@@ -1217,13 +1217,11 @@ is tracked separately.
 
 ## Append-only entities (appendOnly)
 Set \`appendOnly: true\` on an entity whose rows are added and read, never changed
-or removed, such as an audit log. The generated API serves list, get and create
-only: PATCH, PUT and DELETE answer 404, there is no update DTO, \`mcp: true\`
-exposes read and create only, and a create that names an existing key answers
-409. \`apso generate\` fails when the entity sets \`permissions.update\` or
-\`permissions.delete\`, lists update or delete in \`mcp\`, or has a foreign key with
-ON DELETE CASCADE, SET NULL or SET DEFAULT. TypeScript services only: Go and
-Python generation fail on it. Leave \`updated_at\` off.
+or removed, such as an audit log. TypeScript, Python and Go APIs serve list, get
+and create only. There is no update DTO. \`mcp: true\` exposes read and create.
+A duplicate key on insert returns 409. \`apso generate\` refuses update or delete
+permissions and MCP tools for this entity. It also refuses CASCADE, SET NULL or
+SET DEFAULT for foreign key ON DELETE or ON UPDATE actions. Leave \`updated_at\` off.
 
 ## Relationship Types
 - OneToMany: parent has many children
