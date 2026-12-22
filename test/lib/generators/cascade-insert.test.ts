@@ -16,7 +16,9 @@ import { generateAll } from "../../helpers/generate-all";
 // apsoai/cli#309: the opt-in "cascadeInsert" relationship key.
 
 const ROOT = path.resolve(__dirname, "../../..");
-const BASELINE = path.join(ROOT, "test/fixtures/cascade-insert-baseline");
+const baseline: Record<string, string> = JSON.parse(
+  fs.readFileSync(path.join(ROOT, "test/fixtures/cascade-insert-baseline.json"), "utf8")
+);
 
 const author = { name: "Author", created_at: true, updated_at: true, fields: [{ name: "name", type: "text" }] };
 const book = { name: "Book", created_at: true, updated_at: true, fields: [{ name: "title", type: "text" }] };
@@ -61,8 +63,10 @@ const M2O = { from: "Book", to: "Author", type: "ManyToOne", cascadeInsert: true
 const O2M = { from: "Author", to: "Book", type: "OneToMany", cascadeInsert: true, index: true };
 
 const cwd = process.cwd();
+const exitCode = process.exitCode;
 afterEach(() => {
   process.chdir(cwd);
+  process.exitCode = exitCode;
   jest.restoreAllMocks();
 });
 
@@ -150,8 +154,8 @@ describe("cascadeInsert on a TypeScript service", () => {
   ])("[309.3] generates the same entity and DTO as before when the relationship %s", async (_label, setting) => {
     const plain = { from: "Book", to: "Author", type: "ManyToOne", index: true };
     const files = await generated([{ ...plain, ...setting }]);
-    expect(files.get("Book/Book.entity.ts")).toBe(fs.readFileSync(path.join(BASELINE, "Book.entity.ts.txt"), "utf8"));
-    expect(files.get("Book/dtos/Book.dto.ts")).toBe(fs.readFileSync(path.join(BASELINE, "Book.dto.ts.txt"), "utf8"));
+    expect(files.get("Book/Book.entity.ts")).toBe(baseline["Book.entity.ts"]);
+    expect(files.get("Book/dtos/Book.dto.ts")).toBe(baseline["Book.dto.ts"]);
   });
 
   test("[309.4] [309.7] the create DTO validates the nested Author and needs authorId only when no author is sent", async () => {
