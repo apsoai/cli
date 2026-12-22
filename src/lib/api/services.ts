@@ -12,6 +12,7 @@
  */
 
 import { api } from "./client";
+import { credentials } from "../config";
 import {
   UserProfile,
   Workspace,
@@ -113,11 +114,30 @@ export const authApi = {
   },
 
   /**
-   * The BFF has no CLI logout route; logout is local (the logout command
-   * clears stored credentials). Best-effort, never throws.
+   * Revoke the stored token on the platform. The access and refresh tokens have
+   * the same value, so one call ends both. Rejects when the platform does not
+   * confirm the revoke; the logout command then clears the local credentials.
+   * @param stored - the credentials selected for logout
+   * @returns nothing, when the platform confirms the revoke or no login is stored
    */
-  async logout(): Promise<void> {
-    // no-op: logout clears local credentials elsewhere; best-effort, never throws.
+  async logout(stored = credentials.readStored()): Promise<void> {
+    if (!stored) {
+      return;
+    }
+
+    // skipAuth prevents a token refresh and the use of APSO_TOKEN.
+    const result = await api.post<{ success?: boolean }>(
+      "/api/auth/cli/logout",
+      undefined,
+      {
+        skipAuth: true,
+        headers: { Authorization: `Bearer ${stored.tokens.accessToken}` },
+        timeout: 10_000,
+      }
+    );
+    if (result?.success !== true) {
+      throw new Error("The platform did not confirm the logout.");
+    }
   },
 };
 
