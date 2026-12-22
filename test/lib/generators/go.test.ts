@@ -1488,13 +1488,13 @@ const authSmokeSchema = {
   ],
 } as any;
 
-// sha256 of every file but the two middleware files that apso generate wrote
-// at origin/main (7945ddb) for the REST .apsorc in [318.5].
+// REST baseline for [318.5] from 7945ddb, updated for #303 in the entity
+// handlers, entity services, utils/query.go and utils/types.go.
 const restBaseline: Record<string, string> = {
   "dto/organization.go": "3162056c566b383bbf17164bd252bad271046720eae0c33aaf0a5e49ae6fc2bb",
   "dto/project.go": "129d958922036629767890eed5052a6aac118fc545b562fabbbda66c36ce94df",
-  "handlers/organization.go": "4b223222f11c611c34edcfd1f5cb28bc5ad9da0e162b2052d578fbc402cb872c",
-  "handlers/project.go": "3d020cbd1c0a82f4ddb8d5abd64f49107a84284f6193db1789c9c62130a4731d",
+  "handlers/organization.go": "1ed43ee06de338fd590fe9960ae06465afd3c1c7da839d7f3007cf41017d18ed",
+  "handlers/project.go": "b1bfdb666897fe4bf54e59094641699c20f62fd0147bfbf18729ff5dd8a20993",
   "handlers/scope.go": "3faed48be237556600a69f40d3b62a6efb7ad0408ecaff5a6f9d93f1292065e1",
   "models/bigint.go": "d9c1867b6641f1dd52586edc0fe389fc02fdfb81d220cb40715fdef471267cc2",
   "models/organization.go": "43e634644a82a5223c95387cc3c0164e2b28864b00d0f0adbd6675619cfc2484",
@@ -1502,11 +1502,11 @@ const restBaseline: Record<string, string> = {
   "models/registry.go": "c2562728ad1fe4d0b2aaa3eb32a0a32ba1c1c610b34dd66174615a42b0502f94",
   "models/schema.go": "ce7a0dce3ce7f0859c533650e29f925572bb75d4c66dc28131cf17ef1ed0b9e5",
   "routes/routes.go": "dfe8dfc38570fe5fccd3c0421d53ab4635d2ce029e687deb5f86098f2ac5d0b7",
-  "services/organization.go": "dfa360e56f8f62568157adfbb15fa8513818255c74e350e0819d76149043a689",
-  "services/project.go": "5ff224d6b081f7ae2ca67d40fb57d2c4796390e0b9f150f11972655b9a5a9716",
+  "services/organization.go": "ee8747f51c9502452a65b3ac8eaf1bbd4c45ed2c6ce21089ba5dba893bdf0594",
+  "services/project.go": "91bd8832be6a0842fd387a16457a9adab7c205917ad8757b2dad467e0c3c2dfc",
   "services/scope.go": "6afeccf36751858c43a021693cfaf248332a855c3b50644259697a237de281d2",
-  "utils/query.go": "56da05160c640e81aa1879ac68b802b15a820242c577c9dda34d09b5ed67fe6c",
-  "utils/types.go": "91fe362f5d35bda8cb9a5c49331b32f3ee03314e3b6c5c63c7175d566064111d"
+  "utils/query.go": "67575989bccf137cfda0eb7d60450fb07846c7cc302dbfd39c373e02dc910fb9",
+  "utils/types.go": "cb7cc307fc1ca11803c6bea230c1814d0498210f2049db4277c53f15c9f25566"
 };
 
 const graphqlNoAuth = (apsorc: any) => generateAllFrom("go", apsorc, { apiType: "graphql" });
@@ -1663,12 +1663,10 @@ describe("GraphQL for Go (cli#318)", () => {
     expect(result.errors).toEqual([]);
   });
 
-  test("[318.5] REST output has no GraphQL and matches origin/main except middleware/auth.go and middleware/permission.go", async () => {
+  test("[318.5] REST output has no GraphQL and matches the release baseline except middleware/auth.go and middleware/permission.go", async () => {
     const files = await generateAllFrom("go", twoEntities, { apiType: "rest", auth: jwtAuth as any });
     expect([...files.keys()].filter((f) => f.startsWith("gqlapi/"))).toEqual([]);
     expect(files.get("routes/routes.go")!.toLowerCase()).not.toContain("graphql");
-    // sha256 of each file generate wrote for this .apsorc at origin/main 7945ddb,
-    // and again at 9d0b8da (v1.5.0), which gives the same files.
     // A later change that edits the REST output on purpose updates this list.
     const hashes = Object.fromEntries(
       [...files]

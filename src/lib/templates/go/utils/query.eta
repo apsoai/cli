@@ -1,5 +1,4 @@
 <%~ includeFile('../../header.eta', it) %>
-
 package utils
 
 import (
@@ -264,6 +263,7 @@ var postgrestOpMap = map[string]string{
 // value in %...%.
 var postgrestNotMap = map[string]string{
 	"eq": "$ne", "neq": "$eq", "in": "$notin",
+	"gt": "$lte", "gte": "$lt", "lt": "$gte", "lte": "$gt",
 	"like": "$nlike", "ilike": "$nilike",
 }
 
@@ -278,6 +278,11 @@ var deferredPostgrestOps = map[string]bool{
 func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 	opts := DefaultQueryOptions()
 	opts.Dialect = DialectPostgrest
+	for _, key := range []string{"not.and", "not.or"} {
+		if _, ok := params[key]; ok {
+			return opts, queryErr("Unsupported PostgREST operator %s", key)
+		}
+	}
 
 	// select=a,b (+ alias:col rename)
 	if sel := params.Get("select"); sel != "" {
@@ -493,7 +498,20 @@ func parsePostgrestGroup(raw, conj string) (FilterGroup, error) {
 			if dot == -1 {
 				return FilterGroup{}, queryErr("Invalid condition in %s= group: %s", label, part)
 			}
-			f, err := parsePostgrestCondition(part[:dot], part[dot+1:])
+			spec := part[dot+1:]
+			// Group values use syntax quotes, unlike standalone equality values.
+			if valueDot := strings.IndexByte(spec, '.'); valueDot >= 0 {
+				prefix := spec[:valueDot+1]
+				value := spec[valueDot+1:]
+				if strings.HasPrefix(spec, "not.") {
+					if next := strings.IndexByte(value, '.'); next >= 0 {
+						prefix += value[:next+1]
+						value = value[next+1:]
+					}
+				}
+				spec = prefix + unquoteValue(value)
+			}
+			f, err := parsePostgrestCondition(part[:dot], spec)
 			if err != nil {
 				return FilterGroup{}, err
 			}
@@ -539,6 +557,12 @@ func parsePostgrestCondition(field, spec string) (*ParsedFilter, error) {
 	case "is":
 		lit := strings.ToLower(rest)
 		switch lit {
+		case "not_null":
+			operator := "$notnull"
+			if negated {
+				operator = "$isnull"
+			}
+			return &ParsedFilter{Field: field, Operator: operator}, nil
 		case "null", "unknown":
 			operator := "$isnull"
 			if negated {
@@ -555,9 +579,9 @@ func parsePostgrestCondition(field, spec string) (*ParsedFilter, error) {
 			return nil, queryErr("Invalid 'is' value for '%s': %s", field, rest)
 		}
 	case "in":
-		operator := "$in"
+		operator := "$pgin"
 		if negated {
-			operator = "$notin"
+			operator = "$pgnotin"
 		}
 		return &ParsedFilter{Field: field, Operator: operator, Value: parsePostgrestInList(rest)}, nil
 	case "like", "ilike":
@@ -585,58 +609,75 @@ func parsePostgrestCondition(field, spec string) (*ParsedFilter, error) {
 
 // parsePostgrestInList parses in.(1,2,3) / in.("a,b",c) into a comma-joined
 // value string (the internal $in operator re-splits on comma via splitValue).
+// Preserve list syntax until SQL binding, so quoted commas remain data.
 func parsePostgrestInList(rest string) string {
 	inner := strings.TrimSpace(rest)
 	if strings.HasPrefix(inner, "(") && strings.HasSuffix(inner, ")") {
 		inner = inner[1 : len(inner)-1]
 	}
-	if inner == "" {
-		return ""
-	}
-	var out []string
-	var cur strings.Builder
-	quoted := false
-	for _, ch := range inner {
-		switch {
-		case ch == '"':
-			quoted = !quoted
-		case ch == ',' && !quoted:
-			out = append(out, strings.TrimSpace(cur.String()))
-			cur.Reset()
-		default:
-			cur.WriteRune(ch)
-		}
-	}
-	out = append(out, strings.TrimSpace(cur.String()))
-	return strings.Join(out, ",")
+	return inner
 }
 
-// splitTopLevel splits on commas that are NOT inside parentheses.
+func unquoteValue(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		value = value[1 : len(value)-1]
+		var out strings.Builder
+		escaped := false
+		for _, ch := range value {
+			if escaped {
+				out.WriteRune(ch)
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else {
+				out.WriteRune(ch)
+			}
+		}
+		if escaped {
+			out.WriteRune('\\')
+		}
+		return out.String()
+	}
+	return value
+}
+
+// splitTopLevel preserves quoted and escaped data while tracking group depth.
 func splitTopLevel(s string) []string {
 	var out []string
 	depth := 0
-	var cur strings.Builder
-	for _, ch := range s {
+	quoted, escaped := false, false
+	start := 0
+	for i, ch := range s {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			quoted = !quoted
+			continue
+		}
+		if quoted {
+			continue
+		}
 		switch ch {
 		case '(':
 			depth++
-			cur.WriteRune(ch)
 		case ')':
 			depth--
-			cur.WriteRune(ch)
 		case ',':
 			if depth == 0 {
-				out = append(out, cur.String())
-				cur.Reset()
-			} else {
-				cur.WriteRune(ch)
+				out = append(out, s[start:i])
+				start = i + 1
 			}
-		default:
-			cur.WriteRune(ch)
 		}
 	}
-	if strings.TrimSpace(cur.String()) != "" {
-		out = append(out, cur.String())
+	if start < len(s) {
+		out = append(out, s[start:])
 	}
 	return out
 }
@@ -656,9 +697,7 @@ func ApplyQuery(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) (
 //     rather than a silently-dropped clause (apso #60);
 //   - ?or=()/?and=() groups are applied (apso #56);
 //   - order carries NULLS FIRST/LAST;
-//   - limit/offset window a BARE array — no COUNT round-trip (apso #58), and
-//     total/pageCount are returned as 0/1 (the handler ignores them for the
-//     bare response).
+//   - limit/offset window a bare array. CountExact requests its filtered total.
 func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) (*gorm.DB, int64, int, error) {
 	query := db
 	postgrest := opts.Dialect == DialectPostgrest
@@ -705,13 +744,9 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 		}
 	}
 
-	// Count before pagination — skipped for the bare (PostgREST) response,
-	// which never emits a total (#58).
+	// Validate every query option before executing the count.
 	var total int64
-	if !opts.Bare {
-		countQuery := query.Session(&gorm.Session{})
-		countQuery.Count(&total)
-	}
+	countQuery := query.Session(&gorm.Session{Initialized: true})
 
 	// Sorting
 	for _, s := range opts.Sorts {
@@ -770,6 +805,15 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 		}
 	}
 
+	// Count the root WHERE and scope, without projection, preloads, or ordering.
+	if !opts.Bare || opts.CountExact {
+		countQuery = countQuery.Session(&gorm.Session{})
+		countQuery.Statement.Preloads = nil
+		if err := countQuery.Count(&total).Error; err != nil {
+			return query, 0, 1, err
+		}
+	}
+
 	// Pagination
 	if postgrest {
 		// PostgREST: LIMIT + explicit OFFSET row skip, windowing the bare array.
@@ -777,7 +821,7 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 			query = query.Offset(opts.Offset)
 		}
 		query = query.Limit(opts.Limit)
-		return query, 0, 1, nil
+		return query, total, 1, nil
 	}
 
 	offset := (opts.Page - 1) * opts.Limit
@@ -959,6 +1003,16 @@ func applyOperator(query *gorm.DB, field, op, value string, useOr bool) *gorm.DB
 		return where(fmt.Sprintf("%s NOT LIKE ?", field), value)
 	case "$nilike":
 		return where(fmt.Sprintf("%s NOT ILIKE ?", field), value)
+	case "$pgin", "$pgnotin":
+		values := splitTopLevel(value)
+		for i := range values {
+			values[i] = unquoteValue(values[i])
+		}
+		sqlOp := "IN"
+		if op == "$pgnotin" {
+			sqlOp = "NOT IN"
+		}
+		return where(fmt.Sprintf("%s %s ?", field, sqlOp), coerceValues(values))
 	case "$in":
 		return where(fmt.Sprintf("%s IN ?", field), coerceValues(splitValue(value)))
 	case "$notin":

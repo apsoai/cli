@@ -1,5 +1,4 @@
 <%~ includeFile('../../header.eta', it) %>
-
 package utils
 
 import (
@@ -78,13 +77,14 @@ const (
 
 // QueryOptions holds the parsed query parameters for list endpoints.
 type QueryOptions struct {
-	Filters   []ParsedFilter
-	OrFilters []ParsedFilter
-	Sorts     []ParsedSort
-	Fields    []string
-	Joins     []ParsedJoin
-	Limit     int
-	Page      int
+	CountExact bool // request the filtered root total for a bare list
+	Filters    []ParsedFilter
+	OrFilters  []ParsedFilter
+	Sorts      []ParsedSort
+	Fields     []string
+	Joins      []ParsedJoin
+	Limit      int
+	Page       int
 
 	// Dialect is the detected request dialect. Defaults to DialectNestjsx so
 	// existing (nestjsx) requests are byte-identical.
