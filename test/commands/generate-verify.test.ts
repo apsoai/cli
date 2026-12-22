@@ -70,7 +70,7 @@ beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-verify-"));
   process.chdir(dir);
   jest.spyOn(console, "log").mockReturnValue();
-  jest.spyOn(Generate.prototype, "logToStderr").mockImplementation(() => undefined);
+  jest.spyOn(Generate.prototype, "logToStderr").mockReturnValue();
   writeSchema();
   fs.writeFileSync("package.json", "{}");
 });

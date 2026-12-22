@@ -48,7 +48,7 @@ describe("apso generate compile check (#395)", () => {
     dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-compile-")));
     process.chdir(dir);
     jest.spyOn(console, "log").mockReturnValue();
-    jest.spyOn(Generate.prototype, "logToStderr").mockImplementation(() => undefined);
+    jest.spyOn(Generate.prototype, "logToStderr").mockReturnValue();
   });
 
   afterEach(() => {
