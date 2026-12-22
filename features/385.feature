@@ -54,3 +54,13 @@ Feature: Complete registered service setup when identity writes fail
     And the warning tells me to check file write access and available disk space
     And the warning tells me to inspect the schema before adding the identity keys by hand
     And the output contains "Linked to workspace"
+
+  @api @regression @negative @edge-case
+  Scenario: [385.5] Preserve missing and invalid schema handling
+    Given project directories with a missing, malformed, array or null .apsorc
+    When writeApsorcIdentity writes serviceName "my-api", serviceId "42" and workspaceId "7"
+    Then each call returns false
+    And no missing file is created
+    And existing schema bytes are unchanged
+    And the recovery warning names ".apsorc"
+    And the recovery warning contains "my-api", "42" and "7"

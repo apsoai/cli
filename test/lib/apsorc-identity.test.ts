@@ -2,7 +2,7 @@ import { describe, expect, jest, test } from "@jest/globals";
 import fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { writeApsorcIdentity } from "../../src/lib/utils/apsorc-identity";
+import { apsorcIdentityWarning, writeApsorcIdentity } from "../../src/lib/utils/apsorc-identity";
 
 // apsoai/cli#261: init and link write the registered service's identity into .apsorc.
 const ids = { serviceName: "my-api", serviceId: "42", workspaceId: "7" };
@@ -101,4 +101,21 @@ describe("identity persistence after registration", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+  test("[385.5] preserves missing and invalid schemas and supplies recovery identity", () => {
+    for (const contents of [undefined, "not json", "[]", "null"]) {
+      const dir = tmp(contents);
+      const file = path.join(dir, ".apsorc");
+      try {
+        expect(writeApsorcIdentity(dir, ids)).toBe(false);
+        if (contents === undefined) expect(fs.existsSync(file)).toBe(false);
+        else expect(fs.readFileSync(file, "utf8")).toBe(contents);
+        const warning = apsorcIdentityWarning(ids);
+        for (const value of [".apsorc", "my-api", "42", "7"])
+          expect(warning).toContain(value);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
 });

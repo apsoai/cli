@@ -399,14 +399,18 @@ describe("identity write recovery", () => {
   test("[385.3] completes initialization and warns when the identity write is denied", async () => {
     process.env.APSO_TOKEN = "tok-385";
     const write = fs.writeFileSync;
+    let failures = 0;
     const identityFile = path.join(process.cwd(), "my-api", ".apsorc");
     jest
       .spyOn(fs, "writeFileSync")
       .mockImplementation((file, data, options) => {
         if (
-          String(file) === identityFile &&
-          String(data).includes('"serviceId"')
+          path.resolve(String(file)) === identityFile &&
+          String(data).includes('"serviceName"') &&
+          String(data).includes('"serviceId"') &&
+          String(data).includes('"workspaceId"')
         ) {
+          failures++;
           throw Object.assign(new Error("permission denied"), {
             code: "EACCES",
           });
@@ -418,6 +422,7 @@ describe("identity write recovery", () => {
 
     expect(error).toBeNull();
     expect(process.exitCode).toBeUndefined();
+    expect(failures).toBe(1);
     expect(createSpy).toHaveBeenCalledTimes(1);
     expect(createSpy).toHaveBeenCalledWith("7", { name: "my-api" });
     expect(

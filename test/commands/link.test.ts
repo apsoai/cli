@@ -147,13 +147,17 @@ describe("identity write recovery", () => {
         service({ id: "99", slug: "new-api", name: "New API" })
       );
     const write = fs.writeFileSync;
+    let failures = 0;
     jest
       .spyOn(fs, "writeFileSync")
       .mockImplementation((file, data, options) => {
         if (
           path.resolve(String(file)) === path.resolve(".apsorc") &&
-          String(data).includes('"serviceId"')
+          String(data).includes('"serviceName"') &&
+          String(data).includes('"serviceId"') &&
+          String(data).includes('"workspaceId"')
         ) {
+          failures++;
           throw Object.assign(new Error("permission denied"), {
             code: "EACCES",
           });
@@ -164,6 +168,7 @@ describe("identity write recovery", () => {
     await Link.run(["--workspace", "my-team", "--create", "New API"], root);
 
     expect(process.exitCode).toBeUndefined();
+    expect(failures).toBe(1);
     expect(create).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledWith("7", { name: "New API" });
     expect(
