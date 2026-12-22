@@ -6,7 +6,7 @@ import {
   jest,
   test,
 } from "@jest/globals";
-import * as fs from "fs";
+import fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import inquirer from "inquirer";
@@ -74,6 +74,7 @@ const restoreTty = (
 };
 
 let work: string;
+let originalExitCode: typeof process.exitCode;
 let configDir: string;
 let credentialsPath: string;
 let listSpy: jest.SpiedFunction<typeof workspacesApi.list>;
@@ -101,6 +102,8 @@ const fakeClone = (projectPath: string): void => {
 };
 
 beforeEach(() => {
+  originalExitCode = process.exitCode;
+  process.exitCode = undefined;
   work = fs.mkdtempSync(path.join(os.tmpdir(), "apso-init-"));
   configDir = path.join(work, "config");
   credentialsPath = path.join(configDir, "credentials.json");
@@ -160,6 +163,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  process.exitCode = originalExitCode;
   jest.restoreAllMocks();
   process.chdir(cwd);
   for (const key of Object.keys(process.env))
@@ -389,5 +393,67 @@ describe("apso init without valid credentials", () => {
     expect(error).not.toBeNull();
     expect(error?.message).toContain("my-api");
     expect(createSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("identity write recovery", () => {
+  test("[385.4] completes initialization and warns when the identity write is denied", async () => {
+    process.env.APSO_TOKEN = "tok-261";
+    const write = fs.writeFileSync;
+    let failures = 0;
+    const identityFile = path.join(process.cwd(), "my-api", ".apsorc");
+    jest
+      .spyOn(fs, "writeFileSync")
+      .mockImplementation((file, data, options) => {
+        if (
+          path.resolve(String(file)) === identityFile &&
+          String(data).includes('"serviceName"') &&
+          String(data).includes('"serviceId"') &&
+          String(data).includes('"workspaceId"')
+        ) {
+          failures++;
+          throw Object.assign(new Error("permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return write(file, data, options);
+      });
+
+    const error = await run(["--name", "my-api", "--language", "typescript"]);
+
+    expect(error).toBeNull();
+    expect(process.exitCode).toBeUndefined();
+    expect(failures).toBe(1);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy).toHaveBeenCalledWith("7", { name: "my-api" });
+    expect(
+      readJson(path.join(process.cwd(), "my-api", ".apso", "link.json"))
+        .serviceId
+    ).toBe("42");
+    const warning = jest
+      .mocked(Init.prototype.warn)
+      .mock.calls.flat()
+      .map(String)
+      .join("\n");
+    for (const value of [
+      "serviceName",
+      "my-api",
+      "serviceId",
+      "42",
+      "workspaceId",
+      "7",
+      ".apsorc",
+      "write access",
+      "disk space",
+      "complete",
+      "restore",
+      "registered and linked",
+      "could not be written",
+      "by hand",
+    ])
+      expect(warning).toContain(value);
+    expect(
+      jest.mocked(Init.prototype.log).mock.calls.flat().join("\n")
+    ).toContain("Project created at");
   });
 });
