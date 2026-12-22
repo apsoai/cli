@@ -955,6 +955,9 @@ describe("generated columns", () => {
         { name: "total", type: "integer", generated: "quantity * 2" },
         { name: "busy", type: "boolean", generated: "quantity > 10" },
         { name: "summary", type: "jsonb" as Field["type"], nullable: true, generated: "jsonb_build_object('q', quantity)" },
+        { name: "recorded_at", type: "timestamp" },
+        { name: "created_at", type: "timestamp", generated: "recorded_at" },
+        { name: "updated_at", type: "timestamptz", generated: "recorded_at AT TIME ZONE 'UTC'" },
       ],
     };
     const generator = new TypeScriptGenerator(createConfig([entity]));
@@ -965,19 +968,24 @@ describe("generated columns", () => {
     // A boolean gets no DEFAULT false: Postgres refuses a default on a generated column.
     expect(content).toContain(`@Column({ generatedType: 'STORED', asExpression: "quantity > 10", insert: false, update: false, type: 'boolean', nullable: false })`);
     expect(content).toContain(`@Column('jsonb', { generatedType: 'STORED', asExpression: "jsonb_build_object('q', quantity)", insert: false, update: false, nullable: true })`);
+    expect(content).toContain(`@Column({ generatedType: 'STORED', asExpression: "recorded_at", insert: false, update: false, type: 'timestamp', nullable: false })`);
+    expect(content).toContain(`@Column({ generatedType: 'STORED', asExpression: "recorded_at AT TIME ZONE 'UTC'", insert: false, update: false, type: 'timestamptz', nullable: false })`);
     const dtoFiles = await generator.generateDto(options);
     const [create, update, read] = dtoFiles.find((f) => f.path.includes("dto"))!.content.split(/export class /).slice(1);
     expect(create).toMatch(/quantity\??: number;/);
     expect(create).not.toContain("total");
     expect(update).not.toContain("total");
     expect(read).toMatch(/total\??: number;/);
+    expect(create + update).not.toMatch(/created_at|updated_at/);
+    expect(read).toContain("created_at: Date;");
+    expect(read).toContain("updated_at: Date;");
     // A value sent for one is dropped, so the response never echoes it as stored.
     const controllerOf = async (e: Entity) => {
       const files = await new TypeScriptGenerator(createConfig([e])).generateController({ ...options, entity: e, allEntities: [e], relationshipMap: {} });
       return files.find((f) => f.path.endsWith(".controller.ts"))!.content;
     };
     const controller = await controllerOf(entity);
-    expect(controller).toContain(`const GENERATED = ["total","busy","summary"];`);
+    expect(controller).toContain(`const GENERATED = ["total","busy","summary","created_at","updated_at"];`);
     expect(controller).toContain("this.base.updateOneBase(req, writable(dto) as unknown as Line)");
     expect(await controllerOf({ ...entity, fields: [entity.fields![0]] })).not.toContain("writable");
   });

@@ -550,7 +550,7 @@ export function pgToApsorc(schema: IntrospectedSchema): {
     const stampDefault: Partial<Record<TimestampColumn, boolean>> = {};
     for (const name of ["created_at", "updated_at"] as const) {
       const col = table.columns.find((c) => c.name === name);
-      if (col && TIMESTAMP_UDTS.has(col.udtName)) {
+      if (col && !col.generated && TIMESTAMP_UDTS.has(col.udtName)) {
         entity[name] = true;
         autoTimestamps.add(name);
         stampTypes[name] = col.udtName as TimestampType;

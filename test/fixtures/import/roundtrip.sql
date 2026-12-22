@@ -86,6 +86,13 @@ CREATE TABLE legacy_events (
   created_at timestamp NOT NULL DEFAULT now(),
   updated_at timestamp NOT NULL DEFAULT now()
 );
+-- A stored timestamp expression is a field even when its name is an automatic timestamp name.
+CREATE TABLE timestamp_projections (
+  id serial PRIMARY KEY,
+  recorded_at timestamp NOT NULL,
+  created_at timestamp GENERATED ALWAYS AS (recorded_at) STORED,
+  updated_at timestamptz GENERATED ALWAYS AS (recorded_at AT TIME ZONE 'UTC') STORED
+);
 -- A check added NOT VALID, and an updated_at that has no default: migrations
 -- must keep both as they are.
 ALTER TABLE enrollments ADD CONSTRAINT enrollments_minutes_cap CHECK (minutes <= 100000) NOT VALID;
