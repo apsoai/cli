@@ -2071,3 +2071,30 @@ test("[296.4] the Go schema sync creates the check constraint under its checkNam
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Gin binds field shorthands before create and update reach the service", async () => {
+  const entity: Entity = { name: "Task", fields: [
+    { name: "state", type: "text", nullable: true, values: ["open", "in progress"] },
+    { name: "score", type: "integer", min: 0, max: 5 },
+    { name: "title", type: "text", minLength: 2, maxLength: 8 },
+    { name: "price", type: "decimal", nullable: true, min: -1.2, max: 3.5 },
+    { name: "label", type: "text", nullable: true, values: ["O'Brien", "a,b"] },
+  ] };
+  const generator = new GoGenerator(createConfig([entity]));
+  const options = { entity, relationships: [], relationshipMap: {}, allEntities: [entity], apiType: "rest" };
+  const [{ content: dto }] = await generator.generateDto(options);
+  const [{ content: handler }] = await generator.generateController(options);
+  expect(dto.split("type TaskCreate")[0]).not.toContain('binding:"');
+  expect(dto).toContain(`case "O'Brien", "a,b":`);
+  for (const mode of ["Create", "Update"]) {
+    const body = dto.split(`type Task${mode} struct {`)[1].split("}")[0];
+    const prefix = mode === "Update" ? "omitempty," : "";
+    expect(body).toContain(`State *string \`json:"state,omitempty" binding:"omitempty,oneof=open 'in progress'"`);
+    expect(body).toContain(`binding:"${prefix}gte=0,lte=5"`);
+    expect(body).toContain(`binding:"${prefix}min=2,max=8"`);
+    expect(body).toContain('binding:"omitempty,gte=-1.2,lte=3.5"');
+    expect(body).toContain('binding:"omitempty,apsoValues_4_Task_label"');
+    const action = handler.split(`var input dto.Task${mode}`)[1].split(`h.service.${mode}`)[0];
+    expect(action).toMatch(/ShouldBindJSON\(&input\); err != nil {\s*c\.JSON\(http\.StatusBadRequest,.*\s*return/);
+  }
+});

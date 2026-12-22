@@ -1,7 +1,7 @@
 <%~ includeFile('../header.eta', it) %>
 
 from __future__ import annotations
-from typing import Annotated, Optional, List, Any
+from typing import Annotated, Literal, Optional, List, Any
 from datetime import datetime, date
 from decimal import Decimal
 from uuid import UUID
@@ -61,7 +61,11 @@ class <%= it.entityName %>Create(BaseModel):
     id: UUID
 <% } -%>
 <% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).forEach((field) => { -%>
+<% if (field.requestAnnotation) { -%>
+    <%= field.name %>: <%~ !field.required ? `Optional[${field.requestAnnotation}] = None` : field.requestAnnotation %>
+<% } else { -%>
 <%~ includeFile(`./schema-col-${field.schemaTemplate || field.type}`, { field, entityName: it.entityName, forCreate: true }) %>
+<% } -%>
 <% }); -%>
 <% /* Add foreign key fields for ManyToOne relationships */ -%>
 <% it.associations.filter(a => a.type === 'ManyToOne' || (a.type === 'OneToOne' && a.joinTable)).forEach((assoc) => { -%>
@@ -95,7 +99,11 @@ class <%= it.entityName %>Replace(<%= it.entityName %>Create):
 class <%= it.entityName %>Update(BaseModel):
     """Schema for updating an existing <%= it.entityName %>"""
 <% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).forEach((field) => { -%>
+<% if (field.requestAnnotation) { -%>
+    <%= field.name %>: Optional[<%~ field.requestAnnotation %>] = None
+<% } else { -%>
 <%~ includeFile(`./schema-col-${field.schemaTemplate || field.type}`, { field, entityName: it.entityName, forUpdate: true }) %>
+<% } -%>
 <% }); -%>
 <% /* Add foreign key fields for ManyToOne relationships */ -%>
 <% it.associations.filter(a => a.type === 'ManyToOne' || (a.type === 'OneToOne' && a.joinTable)).forEach((assoc) => { -%>

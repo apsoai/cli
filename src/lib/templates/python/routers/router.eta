@@ -7,6 +7,9 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,7 +41,24 @@ const keyValue = it.ownKey ? `{${it.key.map((k) => `${JSON.stringify(k.name)}: $
 const byKey = it.ownKey ? `its key (${it.key.map((k) => k.name).join(', ')})` : 'id';
 const notFound = it.ownKey ? `"${it.entityName} not found"` : `f"${it.entityName} with id {id} not found"`;
 %>
+class _RequestRoute(APIRoute):
+    """Keep FastAPI's validation details while returning HTTP 400."""
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def validated(request: Request):
+            try:
+                return await handle(request)
+            except RequestValidationError as exc:
+                response = await request_validation_exception_handler(request, exc)
+                response.status_code = status.HTTP_400_BAD_REQUEST
+                return response
+
+        return validated
+
+
 router = APIRouter(
+    route_class=_RequestRoute,
     prefix="/<%= it.pluralEntityName.toLowerCase() %>",
     tags=["<%= it.pluralEntityName %>"],
 )

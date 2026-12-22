@@ -1,3 +1,4 @@
+import { validShorthands } from "../field-shorthands";
 import * as path from "path";
 import * as Eta from "eta";
 import { BaseGenerator } from "./base";
@@ -101,6 +102,33 @@ const goFieldTypes: Record<string, [string, string]> = {
   "json-plain": ["map[string]interface{}", "json"],
   array: ["", "array"],
 };
+
+/* Gin validates non-nil pointers, including zero and empty strings. */
+function shorthandBinding(field: Field, entity: string) {
+  const rules = validShorthands(field);
+  if (!rules) return;
+  const tags: string[] = [];
+  let custom;
+  if (rules.values) {
+    // oneof splits on whitespace and strips apostrophes. Some labels cannot
+    // round-trip through its grammar or the validator's delimiter escapes.
+    if (rules.values.some((v) => /[',|]|0x2C|0x7C/.test(v))) {
+      const name = `apsoValues_${entity.length}_${entity}_${field.name}`;
+      custom = { name, values: [...new Set(rules.values)] };
+      tags.push(name);
+    } else {
+      const values = rules.values.map((v) => /\s/.test(v) ? `'${v}'` : v);
+      tags.push(`oneof=${values.join(" ")}`);
+    }
+  }
+  if (rules.min !== undefined) tags.push(`gte=${rules.min}`);
+  if (rules.max !== undefined) tags.push(`lte=${rules.max}`);
+  if (rules.minLength !== undefined) tags.push(`min=${rules.minLength}`);
+  if (rules.maxLength !== undefined) tags.push(`max=${rules.maxLength}`);
+  const tag = (optional: boolean) =>
+    JSON.stringify([...(optional ? ["omitempty"] : []), ...tags].join(",")).replace(/`/g, "\\x60");
+  return { tag, custom };
+}
 
 /**
  * A gorm struct tag value from its settings. gorm splits on ";" (a "\;"
@@ -728,7 +756,10 @@ export class GoGenerator extends BaseGenerator {
       entityScope(entity, Boolean(options.auth))?.fields.map((f) => f.field)
     );
 
-    const columns = this.getGoFieldsForTemplate(fields, entity);
+    const columns = this.getGoFieldsForTemplate(fields, entity).map((column) => ({
+      ...column,
+      binding: shorthandBinding(column, entityName),
+    }));
     const goRelationships = this.goAssociations(
       entity,
       relationships,

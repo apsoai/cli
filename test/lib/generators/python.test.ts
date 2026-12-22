@@ -1031,3 +1031,28 @@ describe("field shorthands", () => {
     );
   });
 });
+
+test("Pydantic validates field shorthands on writes and generated routes return 400", async () => {
+  const entity: Entity = { name: "Email", fields: [
+    { name: "state", type: "text", nullable: true, values: ["open", "in progress"] },
+    { name: "score", type: "integer", min: 0, max: 5 },
+    { name: "title", type: "text", minLength: 2, maxLength: 8 },
+    { name: "price", type: "decimal", nullable: true, min: -1.2, max: 3.5 },
+  ] };
+  const { schema } = await renderEmail(entity.fields);
+  for (const mode of ["Create", "Update"]) {
+    const body = schema.split(`class Email${mode}(`)[1].split("class ")[0];
+    expect(body).toContain('state: Optional[Literal["open", "in progress"]] = None');
+    expect(body).toContain("Annotated[int, Field(ge=0, le=5)]");
+    expect(body).toContain("Annotated[str, Field(min_length=2, max_length=8)]");
+    expect(body).toContain("Optional[Annotated[Decimal, Field(ge=-1.2, le=3.5)]] = None");
+  }
+  expect(schema).toContain("score: Optional[Annotated[int, Field(ge=0, le=5)]] = None");
+  expect(schema.split("class Email(BaseModel)")[1]).not.toContain("Literal[");
+  const generator = new PythonGenerator(createConfig([entity]));
+  const [{ content }] = await generator.generateController({
+    entity, relationships: [], relationshipMap: {}, allEntities: [entity], apiType: "rest",
+  });
+  expect(content).toContain("route_class=_RequestRoute");
+  expect(content).toMatch(/except RequestValidationError as exc:.*response\.status_code = status\.HTTP_400_BAD_REQUEST/s);
+});

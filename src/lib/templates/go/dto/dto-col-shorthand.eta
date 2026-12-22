@@ -1,0 +1,10 @@
+<%
+const c = it.column;
+const create = it.mode === 'create';
+const optional = !create || !c.mustSend;
+const checks = [];
+if (create && c.noSlash) checks.push("excludesall=/");
+if (c.length && ["string", "varchar"].includes(c.type)) checks.push("max=" + c.length);
+if (checks.length || !optional) checks.unshift(optional ? "omitempty" : "required");
+-%>
+	<%= c.pascalName %> *<%= c.goType %> `json:"<%= c.name %>,omitempty" binding:<%~ c.binding.tag(optional) %><% if (checks.length) { %> validate:"<%= checks.join(",") %>"<% } %>`

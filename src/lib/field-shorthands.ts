@@ -160,7 +160,7 @@ const valueProblems = (f: ShorthandField): Problem[] => {
 };
 
 /** The field's shorthands when they are all valid; undefined otherwise. */
-const validShorthands = (f: ShorthandField) => {
+export const validShorthands = (f: ShorthandField) => {
   if (!f || typeof f.name !== "string" || !hasShorthand(f)) return;
   if (valueProblems(f).length > 0) return;
   const kind = shorthandKind(f.type);

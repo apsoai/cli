@@ -1,3 +1,4 @@
+import { validShorthands } from "../field-shorthands";
 import * as path from "path";
 import * as Eta from "eta";
 import { BaseGenerator } from "./base";
@@ -85,6 +86,24 @@ const arrayElementTypes: Record<string, [string, string]> = {
   timestamp: ["DateTime", "datetime"],
   timestamptz: ["DateTime(timezone=True)", "datetime"],
 };
+
+/* Pydantic request annotation, leaving response and database types unchanged. */
+function shorthandAnnotation(field: Field) {
+  const rules = validShorthands(field);
+  if (!rules) return;
+  const types: Record<string, string> = { integer: "int", float: "float", decimal: "Decimal", numeric: "Decimal" };
+  const type = rules.values
+    ? `Literal[${rules.values.map((value) => JSON.stringify(value)).join(", ")}]`
+    : types[field.type] || "str";
+  const bounds = [];
+  if (rules.min !== undefined) bounds.push(`ge=${rules.min}`);
+  if (rules.max !== undefined) bounds.push(`le=${rules.max}`);
+  if (rules.minLength !== undefined) bounds.push(`min_length=${rules.minLength}`);
+  const limit = ["varchar", "string"].includes(field.type) ? field.length ?? 255 : Number.POSITIVE_INFINITY;
+  const max = Math.min(limit, rules.maxLength ?? Number.POSITIVE_INFINITY);
+  if (Number.isFinite(max)) bounds.push(`max_length=${max}`);
+  return bounds.length > 0 ? `Annotated[${type}, Field(${bounds.join(", ")})]` : type;
+}
 
 // Field type -> Pydantic schema template, where the type has none of its own.
 const schemaTemplates: Record<string, string> = {
@@ -698,6 +717,7 @@ export class PythonGenerator extends BaseGenerator {
       const spec = columnSpec(table, c);
       return {
         ...c,
+        requestAnnotation: shorthandAnnotation(c),
         schemaTemplate: schemaTemplates[c.type] || c.type,
         // NOT NULL with no default: the create schema requires it.
         required: spec.notNull && spec.default === undefined,
