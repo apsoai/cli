@@ -81,6 +81,13 @@ type SelectedColumn struct {
 	Output string
 }
 
+// Embed retains each relation's own select list, including nested relations.
+type Embed struct {
+	Relation string
+	Fields   []SelectedColumn
+	Children []Embed
+}
+
 // QueryOptions holds the parsed query parameters for list endpoints.
 type QueryOptions struct {
 	CountExact bool // request the filtered root total for a bare list
@@ -89,6 +96,7 @@ type QueryOptions struct {
 	Sorts      []ParsedSort
 	Fields     []string
 	Projection []SelectedColumn
+	Embeds     []Embed
 	Joins      []ParsedJoin
 	Limit      int
 	Page       int

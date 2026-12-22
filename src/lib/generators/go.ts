@@ -777,6 +777,7 @@ export class GoGenerator extends BaseGenerator {
       associations: goRelationships.map((r: any) => ({
         ...r,
         hidden: hidesRelation(entityName, r.name, allEntities, options.auth),
+        readRoute: options.auth ? kebabCase(pluralize(r.name)) : "",
       })),
       scope: this.goScope(entity, Boolean(options.auth), allEntities),
       references: this.goReferences(entity, goRelationships, allEntities, options.auth),

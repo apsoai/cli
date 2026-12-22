@@ -41,26 +41,6 @@
   ],
   "go": [
     {
-      "id": "embed-to-one",
-      "reason": "Scalar projection does not include the requested embedded relation"
-    },
-    {
-      "id": "embed-to-many",
-      "reason": "Scalar projection does not include the requested embedded relation"
-    },
-    {
-      "id": "embed-nested",
-      "reason": "Scalar projection does not include the requested embedded relation"
-    },
-    {
-      "id": "embed-many-to-many",
-      "reason": "Scalar projection does not include the requested embedded relation"
-    },
-    {
-      "id": "embed-by-id",
-      "reason": "Scalar projection does not include the requested embedded relation"
-    },
-    {
       "id": "embed-filter",
       "reason": "Expected HTTP 200, observed 400 {'error': \"Unknown column 'notes.name' in query\"}"
     },
@@ -71,22 +51,6 @@
     {
       "id": "order-related",
       "reason": "Expected HTTP 200, observed 400 {'error': \"Unknown column 'category(name)' in order\"}"
-    },
-    {
-      "id": "unsupported-embed-alias",
-      "reason": "Expected HTTP 400 for unsupported embed syntax, observed 200"
-    },
-    {
-      "id": "unsupported-embed-empty",
-      "reason": "Expected HTTP 400 for unsupported embed syntax, observed 200"
-    },
-    {
-      "id": "unsupported-spread",
-      "reason": "Expected HTTP 400, observed 500 {'error': ': unsupported relations for schema Gadget'}"
-    },
-    {
-      "id": "unsupported-unknown-relation",
-      "reason": "Expected HTTP 400, observed 500 {'error': 'Nope: unsupported relations for schema Gadget'}"
     }
   ]
 }

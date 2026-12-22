@@ -2,6 +2,8 @@ package handlers_test
 
 import (
 	"app/autogen/handlers"
+	"app/autogen/middleware"
+	"app/autogen/models"
 	"app/autogen/services"
 	"encoding/json"
 	"github.com/gin-gonic/gin"
@@ -52,6 +54,10 @@ func check(t *testing.T, query, prefer string, names []string, contentRange stri
 
 func request(t *testing.T, suffix, query, prefer string) *httptest.ResponseRecorder {
 	t.Helper()
+	return requestAs(t, suffix, query, prefer, []string{"reader"})
+}
+func requestAs(t *testing.T, suffix, query, prefer string, roles []string) *httptest.ResponseRecorder {
+	t.Helper()
 	db, err := gorm.Open(postgres.Open(os.Getenv("TEST_DATABASE_URL")), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +66,9 @@ func request(t *testing.T, suffix, query, prefer string) *httptest.ResponseRecor
 	defer sql.Close()
 	sql.SetMaxOpenConns(1)
 	gin.SetMode(gin.TestMode)
+	models.UseNames(db)
 	r := gin.New()
+	r.Use(middleware.FixtureCaller(roles))
 	handlers.NewGadgetHandler(services.NewGadgetService(db)).RegisterRoutes(r.Group("/api"))
 	// Encode values as a client would, including quotes and spaces.
 	values, err := url.ParseQuery(query)
@@ -194,8 +202,8 @@ func Test397_6(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cases []struct {
-		ID, Query, Prefer string
-		Expected          struct {
+		ID, Path, Query, Prefer string
+		Expected                struct {
 			Status  int
 			Body    interface{}
 			Headers map[string]string
@@ -206,7 +214,7 @@ func Test397_6(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.ID, func(t *testing.T) {
-			rec := request(t, "", c.Query, c.Prefer)
+			rec := request(t, c.Path, c.Query, c.Prefer)
 			var body interface{}
 			if rec.Code != c.Expected.Status || (rec.Code == 200 && (json.Unmarshal(rec.Body.Bytes(), &body) != nil || !reflect.DeepEqual(body, c.Expected.Body))) {
 				t.Fatalf("%d %s, expected %v", rec.Code, rec.Body, c.Expected)
@@ -217,5 +225,46 @@ func Test397_6(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func Test398_1(t *testing.T) {
+	projected(t, "/1", "select=category(*)", `{"category":{"id":1,"name":"Tools"}}`)
+	projected(t, "", "name=eq.Alpha&select=name,category(name)", `[{"name":"Alpha","category":{"name":"Tools"}}]`)
+}
+func Test398_2(t *testing.T) {
+	projected(t, "", "name=eq.Alpha&select=name,notes(name,steps(name))", `[{"name":"Alpha","notes":[{"name":"first","steps":[{"name":"detail"}]},{"name":"second","steps":[]}]}]`)
+	projected(t, "", "name=eq.Alpha&select=name,tags(name)", `[{"name":"Alpha","tags":[{"name":"red"},{"name":"blue"}]}]`)
+}
+func Test398_3(t *testing.T) {
+	projected(t, "", "select=name,notes(name)&order=id.asc&limit=2", `[{"name":"Alpha","notes":[{"name":"first"},{"name":"second"}]},{"name":"Beta","notes":[]}]`)
+	projected(t, "", "name=eq.Alpha&select=label:name,notes(title:name)", `[{"label":"Alpha","notes":[{"title":"first"},{"title":"second"}]}]`)
+	projected(t, "", "name=eq.Beta&select=notes(name)", `[{"notes":[]}]`)
+}
+func Test398_4(t *testing.T) {
+	projected(t, "/1", "select=name,category(name),notes(steps(name))", `{"name":"Alpha","category":{"name":"Tools"},"notes":[{"steps":[{"name":"detail"}]},{"steps":[]}]}`)
+}
+func Test398_5(t *testing.T) {
+	for _, suffix := range []string{"", "/1"} {
+		for query, name := range map[string]string{
+			"select=nope(name)": "nope", "select=notes(nope(id))": "nope", "select=notes(missing)": "missing",
+			"select=items:notes(name)": "alias", "select=...category(name)": "spread", "select=notes()": "empty",
+			"select=notes(name)&notes.order=name.desc": "order", "select=notes(name)&notes.limit=1": "limit", "select=notes(name)&notes.offset=1": "offset",
+		} {
+			rec := request(t, suffix, query, "")
+			if rec.Code != 400 || !strings.Contains(strings.ToLower(rec.Body.String()), name) {
+				t.Fatalf("%s %s: %d %s", suffix, query, rec.Code, rec.Body)
+			}
+		}
+	}
+}
+func Test398_6(t *testing.T) {
+	for _, suffix := range []string{"", "/1"} {
+		for _, query := range []string{"select=name,category(name)", "select=name,notes(steps(name))"} {
+			rec := requestAs(t, suffix, query, "", nil)
+			if rec.Code != 403 {
+				t.Fatalf("%s %s: %d %s", suffix, query, rec.Code, rec.Body)
+			}
+		}
 	}
 }

@@ -114,7 +114,7 @@ func DetectDialect(params url.Values, dialectHeader string) (Dialect, error) {
 		switch {
 		case nestjsxKeys[key]:
 			nestjsx = true
-		case postgrestKeys[key]:
+		case postgrestKeys[key] || embedModifier.MatchString(key):
 			postgrest = true
 		case neutralKeys[key]:
 			continue
@@ -236,10 +236,7 @@ func parseNestjsxParams(params url.Values) QueryOptions {
 //   - limit / offset        pagination -> bare JSON array response (#58)
 //
 // Deferred (apso #54), rejected clearly: cs, cd, ov, fts and other advanced
-// operators. Resource embedding (select=rel(cols)) columns are parsed as a
-// join preload where the Go path supports it; embedded ON-clause filters are
-// NOT applied here (the GORM Preload path has no embed-level predicate) — an
-// `rel.col=` filter is treated as a root filter. See the PR notes.
+// operators. Embedded filters are not supported.
 // ---------------------------------------------------------------------------
 
 // postgrestReserved are query keys that are NOT column filters.
@@ -284,15 +281,11 @@ func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 		}
 	}
 
-	// select=a,b (+ alias:col rename)
-	if sel := params.Get("select"); sel != "" {
-		fields, joins, err := ParsePostgrestSelect(sel)
-		if err != nil {
-			return opts, err
-		}
-		opts.Projection = fields
-		opts.Joins = joins
+	fields, embeds, err := ParseReadSelect(params)
+	if err != nil {
+		return opts, err
 	}
+	opts.Projection, opts.Embeds = fields, embeds
 
 	// order=col.dir[.nullsX],...
 	if ord := params.Get("order"); ord != "" {
@@ -364,8 +357,20 @@ func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 
 var aggregateSelect = regexp.MustCompile(`(?i)(^|[.,:([:space:]])(count|sum|avg|min|max)[[:space:]]*\(`)
 
+var embedModifier = regexp.MustCompile(`\.(order|limit|offset)$`)
+
+// ParseReadSelect handles the select options shared by list and ID reads.
+func ParseReadSelect(params url.Values) ([]SelectedColumn, []Embed, error) {
+	for key := range params {
+		if embedModifier.MatchString(key) {
+			return nil, nil, queryErr("Unsupported PostgREST embedded modifier %s", key)
+		}
+	}
+	return ParsePostgrestSelect(params.Get("select"))
+}
+
 // ParsePostgrestSelect separates scalar output columns from relation preloads.
-func ParsePostgrestSelect(sel string) ([]SelectedColumn, []ParsedJoin, error) {
+func ParsePostgrestSelect(sel string) ([]SelectedColumn, []Embed, error) {
 	switch {
 	case strings.Contains(sel, "::"):
 		return nil, nil, queryErr("Unsupported PostgREST cast in select")
@@ -375,7 +380,7 @@ func ParsePostgrestSelect(sel string) ([]SelectedColumn, []ParsedJoin, error) {
 		return nil, nil, queryErr("Unsupported PostgREST aggregate in select")
 	}
 	var fields []SelectedColumn
-	var joins []ParsedJoin
+	var embeds []Embed
 	for _, raw := range splitTopLevel(sel) {
 		tok := strings.TrimSpace(raw)
 		if tok == "" {
@@ -393,38 +398,26 @@ func ParsePostgrestSelect(sel string) ([]SelectedColumn, []ParsedJoin, error) {
 			}
 			fields = append(fields, SelectedColumn{Column: col, Output: output})
 		} else {
-			// embed: `[alias:]relation[!hint](innerSelect)`
-			head := tok[:open]
-			relPart := head
-			if strings.Contains(head, ":") {
-				hp := strings.Split(head, ":")
-				relPart = hp[len(hp)-1]
-			}
-			rel := strings.TrimSpace(strings.Split(relPart, "!")[0])
-			if rel == "" {
+			rel := strings.TrimSpace(tok[:open])
+			switch {
+			case strings.HasPrefix(rel, "..."):
+				return nil, nil, queryErr("Unsupported PostgREST spread in select")
+			case strings.Contains(rel, ":"):
+				return nil, nil, queryErr("Unsupported PostgREST embed alias in select")
+			case rel == "" || !strings.HasSuffix(tok, ")"):
 				return nil, nil, queryErr("Invalid embed in select: %s", tok)
 			}
-			inner := ""
-			if close := strings.LastIndexByte(tok, ')'); close > open {
-				inner = tok[open+1 : close]
+			cols, children, err := ParsePostgrestSelect(tok[open+1:len(tok)-1])
+			if err != nil {
+				return nil, nil, err
 			}
-			j := ParsedJoin{Relation: rel}
-			for _, sub := range splitTopLevel(inner) {
-				c := strings.TrimSpace(sub)
-				if c == "" || c == "*" || strings.Contains(c, "(") {
-					continue
-				}
-				sp := strings.Split(c, ":")
-				j.Fields = append(j.Fields, strings.TrimSpace(sp[len(sp)-1]))
+			if len(cols) == 0 && len(children) == 0 {
+				return nil, nil, queryErr("Unsupported PostgREST empty embed: %s", rel)
 			}
-			joins = append(joins, j)
+			embeds = append(embeds, Embed{Relation: rel, Fields: cols, Children: children})
 		}
 	}
-	// Keep wildcard embeds on the existing preloaded DTO path.
-	if len(joins) > 0 && len(fields) == 1 && fields[0].Column == "*" {
-		fields = nil
-	}
-	return fields, joins, nil
+	return fields, embeds, nil
 }
 
 // parsePostgrestOrder parses order=col.dir[.nullsfirst|nullslast],... .
@@ -704,6 +697,52 @@ func Project(values map[string]interface{}, fields []SelectedColumn) map[string]
 	return out
 }
 
+// RelationResolver follows generated associations without accepting arbitrary GORM paths.
+type RelationResolver func(name string) (route string, allowed map[string]bool, next RelationResolver)
+
+func preloadRelation(query *gorm.DB, path string) (*gorm.DB, error) {
+	loads, refused := middleware.RelationLoads(query.Statement.Context, modelName(query), path)
+	if refused != "" {
+		return query, &QueryError{Forbidden: true, Msg: fmt.Sprintf("The relation %q cannot be loaded from %s: its rows are tenant-scoped", refused, modelName(query))}
+	}
+	for _, load := range loads {
+		query = query.Preload(preloadName(load.Path), load.Conds...)
+	}
+	return query, nil
+}
+
+// ApplyEmbeds checks every hop before executing the read, even for empty results.
+// Keep model keys for GORM to match rows. Project the requested DTO fields afterwards.
+func ApplyEmbeds(query *gorm.DB, fields []SelectedColumn, embeds []Embed, allowed map[string]bool, resolve RelationResolver, prefix string) (*gorm.DB, error) {
+	for _, field := range fields {
+		if field.Column != "*" && !allowed[field.Column] {
+			return query, queryErr("Unknown column '%s%s' in select", prefix, field.Column)
+		}
+	}
+	for _, embed := range embeds {
+		path := prefix + embed.Relation
+		route, columns, next := resolve(embed.Relation)
+		if next == nil {
+			return query, queryErr("Unknown relation '%s' in select", path)
+		}
+		if route != "" {
+			if err := middleware.Authorize(query.Statement.Context, query.Session(&gorm.Session{NewDB:true}), route, "read"); err != nil {
+				return query, &QueryError{Forbidden:true, Msg:err.Error()}
+			}
+		}
+		var err error
+		query, err = preloadRelation(query, path)
+		if err != nil {
+			return query, err
+		}
+		query, err = ApplyEmbeds(query, embed.Fields, embed.Children, columns, next, path+".")
+		if err != nil {
+			return query, err
+		}
+	}
+	return query, nil
+}
+
 // ApplyProjection selects source names so GORM can scan into the model.
 func ApplyProjection(query *gorm.DB, fields []SelectedColumn, allowed map[string]bool) (*gorm.DB, error) {
 	var columns []string
@@ -829,16 +868,11 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 		}
 	}
 
-	// Joins (Preloads)
 	for _, j := range opts.Joins {
-		// Every relation a request loads (join or select embed) is checked for the caller.
-		loads, refused := middleware.RelationLoads(query.Statement.Context, modelName(query), j.Relation)
-		if refused != "" {
-			return query, 0, 1, &QueryError{Forbidden: true, Msg: fmt.Sprintf("The relation %q cannot be loaded from %s: its rows are tenant-scoped", refused, modelName(query))}
-		}
-		// Each step of the path, so a tenant-scoped step loads the caller's rows only.
-		for _, load := range loads {
-			query = query.Preload(preloadName(load.Path), load.Conds...)
+		var err error
+		query, err = preloadRelation(query, j.Relation)
+		if err != nil {
+			return query, 0, 1, err
 		}
 	}
 

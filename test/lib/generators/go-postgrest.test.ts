@@ -56,11 +56,28 @@ beforeAll(async () => {
   );
   fixture.entities[0].created_at = true;
   fixture.entities[0].updated_at = true;
-  for (const [file, content] of await generateAllFrom("go", fixture)) {
+  for (const entity of fixture.entities) {
+    if (["Category", "Step"].includes(entity.name))
+      entity.permissions = { read: ["reader"] };
+  }
+  const generated = await generateAllFrom("go", fixture, {
+    auth: { provider: "better-auth", url: "http://localhost/api/auth" } as any,
+  });
+  for (const [file, content] of generated) {
     const target = path.join(dir, "autogen", file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, content);
   }
+  // Attach a test caller through the generated middleware's context helper.
+  fs.writeFileSync(
+    path.join(dir, "autogen/middleware/fixture.go"),
+    `package middleware
+import "github.com/gin-gonic/gin"
+func FixtureCaller(roles []string) gin.HandlerFunc {
+  return func(c *gin.Context) { setAuth(c, &AuthContext{UserID:"1", Roles:roles}) }
+}
+`
+  );
   fs.copyFileSync(
     path.join(root, "test/fixtures/go-postgrest_test.go"),
     path.join(dir, "autogen/handlers/postgrest_test.go")
@@ -129,7 +146,17 @@ beforeAll(async () => {
         }',1,${row.sku ? `'${row.sku}'` : "NULL"})`
     )
     .join(",")};`;
-  await sql(database, seedSql);
+  await sql(database, seedSql + `
+    CREATE TABLE category (id serial PRIMARY KEY, name text);
+    INSERT INTO category(name) VALUES ('Tools');
+    CREATE TABLE note (id serial PRIMARY KEY, name text, "gadgetId" integer);
+    INSERT INTO note(name,"gadgetId") VALUES ('first',1), ('second',1);
+    CREATE TABLE step (id serial PRIMARY KEY, name text, "noteId" integer);
+    INSERT INTO step(name,"noteId") VALUES ('detail',1);
+    CREATE TABLE tag (id serial PRIMARY KEY, name text);
+    INSERT INTO tag(name) VALUES ('red'), ('blue');
+    CREATE TABLE gadget_tags_tag ("gadgetId" integer, "tagId" integer);
+    INSERT INTO gadget_tags_tag VALUES (1,1), (1,2);`);
   run("go", [
     "test",
     "-c",
@@ -249,7 +276,7 @@ test.each<[number, string]>([
   [5, "names unsupported features in HTTP 400 responses"],
 ])("[397.%i] %s", (id) => scenario(id, 397), 30_000);
 
-test("[397] matches the shared scalar projection cases", () => {
+test("[397, 398] matches the shared projection and embed cases", () => {
   const cases = run(
     "node",
     [
@@ -258,12 +285,13 @@ test("[397] matches the shared scalar projection cases", () => {
       `
     import {cases} from './scripts/postgrest-cases.mjs';
     const selected = cases.filter(c => /^(filter-|group-|select-|page-|order-(?!related)|unsupported-(cast|json-select|json-filter|aggregate)$)/.test(c.id));
+    selected.push(...cases.filter(c => /^(embed-(to-one|to-many|many-to-many|nested|by-id)|unsupported-(embed-alias|embed-order|embed-empty|spread|unknown-relation))$/.test(c.id)));
     // The HTTP fixture also exercises both generated timestamp fields.
     for (const row of selected.find(c => c.id === "select-star").expected.body) {
       row.created_at = row.updated_at = "2024-01-01T00:00:00Z";
     }
     console.log(JSON.stringify(selected.map(c => ({
-      id:c.id, query:new URLSearchParams(c.query).toString(), prefer:c.headers?.Prefer, expected:c.expected
+      id:c.id, path:c.path, query:new URLSearchParams(c.query).toString(), prefer:c.headers?.Prefer, expected:c.expected
     }))));
   `,
     ],
@@ -272,3 +300,12 @@ test("[397] matches the shared scalar projection cases", () => {
   fs.writeFileSync(path.join(dir, "projection.json"), cases);
   scenario(6, 397);
 }, 30_000);
+
+test.each<[number, string]>([
+  [1, "many-to-one projection"],
+  [2, "to-many and nested projection"],
+  [3, "hidden root keys"],
+  [4, "ID reads"],
+  [5, "invalid and unsupported embeds"],
+  [6, "relation read permissions"],
+])("[398.%i] %s", (id) => scenario(id, 398), 30_000);

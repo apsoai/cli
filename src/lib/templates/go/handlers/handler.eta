@@ -143,10 +143,10 @@ func (h *<%= it.entityName %>Handler) FindAll(c *gin.Context) {
   span := "*"
   if len(rows) > 0 { span = fmt.Sprintf("%d-%d", offset, offset+len(rows)-1) }
   c.Header("Content-Range", span+"/"+denominator)
-		if len(opts.Projection) > 0 {
+		if len(opts.Projection) > 0 || len(opts.Embeds) > 0 {
 			projected := make([]map[string]interface{}, len(rows))
 			for i, row := range rows {
-				projected[i] = utils.Project(dto.<%= it.entityName %>Columns(row), opts.Projection)
+				projected[i] = services.Project<%= it.entityName %>(row, opts.Projection, opts.Embeds)
 			}
 			c.JSON(http.StatusOK, projected)
 			return
@@ -194,12 +194,12 @@ func (h *<%= it.entityName %>Handler) FindOne(c *gin.Context) {
 		return
 	}
 
-	fields, _, err := utils.ParsePostgrestSelect(c.Query("select"))
+	fields, embeds, err := utils.ParseReadSelect(c.Request.URL.Query())
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	result, err := h.service.FindOneSelected(c.Request.Context(), key, fields)
+	result, err := h.service.FindOneWithEmbeds(c.Request.Context(), key, fields, embeds)
 	if err != nil {
 		if qe, ok := utils.AsQueryError(err); ok {
 			c.JSON(qe.Status(), gin.H{"error": qe.Error()})
@@ -214,8 +214,8 @@ func (h *<%= it.entityName %>Handler) FindOne(c *gin.Context) {
 		return
 	}
 
-	if len(fields) > 0 {
-		c.JSON(http.StatusOK, utils.Project(dto.<%= it.entityName %>Columns(*result), fields))
+	if len(fields) > 0 || len(embeds) > 0 {
+		c.JSON(http.StatusOK, services.Project<%= it.entityName %>(*result, fields, embeds))
 		return
 	}
 	c.JSON(http.StatusOK, result)

@@ -4,6 +4,7 @@
 // How a method names one row: the id, or every key column and its value when
 // the key is the entity's own (several columns, or one not named "id"). The
 // row is matched on the whole key, on top of the caller's tenant scope.
+const embeds = it.associations.filter(a => !a.hidden && (a.type !== 'ManyToMany' || a.join));
 const keyArg = it.ownKey ? 'key map[string]interface{}' : 'id string';
 const first = (q) => it.ownKey
   ? `${q}.Where(key).First(&item)`
@@ -51,6 +52,43 @@ var AllowedFields<%= it.entityName %> = map[string]bool{
 <% it.associations.filter(a => a.owns).forEach((assoc) => { %>
 	"<%= assoc.fkColumn %>": true,
 <% }) %>
+}
+
+func resolve<%= it.entityName %>Relation(name string) (string, map[string]bool, utils.RelationResolver) {
+	switch name {
+<% embeds.forEach((a) => { -%>
+	case "<%= a.jsonName %>":
+		return "<%= a.readRoute %>", AllowedFields<%= a.name %>, resolve<%= a.name %>Relation
+<% }) -%>
+	}
+	return "", nil, nil
+}
+
+// Project<%= it.entityName %> applies the select list independently at each level.
+func Project<%= it.entityName %>(row dto.<%= it.entityName %>Response, fields []utils.SelectedColumn, embeds []utils.Embed) map[string]interface{} {
+	out := utils.Project(dto.<%= it.entityName %>Columns(row), fields)
+<% if (embeds.length) { -%>
+	for _, embed := range embeds {
+		switch embed.Relation {
+<% embeds.forEach((a) => { -%>
+		case "<%= a.jsonName %>":
+<% if (a.type === 'ManyToOne' || a.type === 'OneToOne') { -%>
+			out[embed.Relation] = nil
+			if related := row.<%= a.fieldName %>; related != nil {
+				out[embed.Relation] = Project<%= a.name %>(*related, embed.Fields, embed.Children)
+			}
+<% } else { -%>
+			items := make([]map[string]interface{}, len(row.<%= a.fieldName %>))
+			for i, related := range row.<%= a.fieldName %> {
+				items[i] = Project<%= a.name %>(related, embed.Fields, embed.Children)
+			}
+			out[embed.Relation] = items
+<% } -%>
+<% }) -%>
+		}
+	}
+<% } -%>
+	return out
 }
 
 type <%= it.entityName %>Service struct {
@@ -168,6 +206,14 @@ func (s *<%= it.entityName %>Service) FindAllBareWithCount(ctx context.Context, 
 	}
 <% } %>
 
+	if len(opts.Embeds) > 0 {
+		var err error
+		query, err = utils.ApplyEmbeds(query, opts.Projection, opts.Embeds, AllowedFields<%= it.entityName %>, resolve<%= it.entityName %>Relation, "")
+		if err != nil {
+			return nil, 0, err
+		}
+		opts.Projection = nil // retain preload keys until the handler projects the DTO
+	}
 	query, total, _, err := utils.ApplyQueryE(query, opts, AllowedFields<%= it.entityName %>)
 	if err != nil {
 		return nil, 0, err
@@ -191,6 +237,10 @@ func (s *<%= it.entityName %>Service) FindOne(ctx context.Context, <%= keyArg %>
 
 // FindOneSelected applies the same column allowlist as list reads.
 func (s *<%= it.entityName %>Service) FindOneSelected(ctx context.Context, <%= keyArg %>, fields []utils.SelectedColumn) (*dto.<%= it.entityName %>Response, error) {
+	return s.FindOneWithEmbeds(ctx, <%= it.ownKey ? 'key' : 'id' %>, fields, nil)
+}
+
+func (s *<%= it.entityName %>Service) FindOneWithEmbeds(ctx context.Context, <%= keyArg %>, fields []utils.SelectedColumn, embeds []utils.Embed) (*dto.<%= it.entityName %>Response, error) {
 	var item models.<%= it.entityName %>
 
 	query := s.db.WithContext(ctx)
@@ -204,7 +254,12 @@ func (s *<%= it.entityName %>Service) FindOneSelected(ctx context.Context, <%= k
 	}
 <% } %>
 
-	query, err := utils.ApplyProjection(query, fields, AllowedFields<%= it.entityName %>)
+	var err error
+	if len(embeds) > 0 {
+		query, err = utils.ApplyEmbeds(query.Model(&item), fields, embeds, AllowedFields<%= it.entityName %>, resolve<%= it.entityName %>Relation, "")
+	} else {
+		query, err = utils.ApplyProjection(query, fields, AllowedFields<%= it.entityName %>)
+	}
 	if err != nil {
 		return nil, err
 	}
