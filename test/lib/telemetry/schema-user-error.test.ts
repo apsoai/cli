@@ -82,12 +82,20 @@ describe("schema user errors", () => {
     expect(isUserError(error)).toBe(true);
   });
 
-  test.each<[string, TargetLanguage]>([
-    ["349.7", "typescript"],
-    ["349.8", "python"],
-    ["349.9", "go"],
-  ])("[%s] classifies permissions without auth in %s", async (_id, language) => {
-    const error = await permissionsError(language);
+  test("[349.7] classifies permissions without auth in TypeScript generation", async () => {
+    const error = await permissionsError("typescript");
+    expect(error.message).toBe(permissionsMessage);
+    expect(isUserError(error)).toBe(true);
+  });
+
+  test("[349.8] classifies permissions without auth in Python generation", async () => {
+    const error = await permissionsError("python");
+    expect(error.message).toBe(permissionsMessage);
+    expect(isUserError(error)).toBe(true);
+  });
+
+  test("[349.9] classifies permissions without auth in Go generation", async () => {
+    const error = await permissionsError("go");
     expect(error.message).toBe(permissionsMessage);
     expect(isUserError(error)).toBe(true);
   });
