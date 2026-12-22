@@ -40,10 +40,10 @@ class ValidationError extends Error {
 export async function accessRuleErrors(
   parsed: Pick<
     ParsedApsorc,
-    "rootFolder" | "apiType" | "entities" | "relationshipMap" | "auth" | "language"
+    "rootFolder" | "apiType" | "entities" | "relationshipMap" | "auth" | "language" | "http"
   >
 ): Promise<string[]> {
-  const { entities, relationshipMap, auth } = parsed;
+  const { entities, relationshipMap, auth, http } = parsed;
   const config: GeneratorConfig = {
     language: parsed.language ?? "typescript",
     rootFolder: parsed.rootFolder,
@@ -51,6 +51,8 @@ export async function accessRuleErrors(
     entities,
     relationshipMap,
     auth,
+    // The top-level http flag, as apso generate passes it: an entity it hides has no GraphQL names.
+    http,
   };
   const generator = createGenerator(config);
   // What generate checks before it writes anything (for example a GraphQL API type).

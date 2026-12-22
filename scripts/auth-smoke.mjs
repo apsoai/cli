@@ -41,6 +41,8 @@
  *     nestjsx parameter is a 400, a list is a JSON array with a Content-Range
  *     header whose count covers the caller's rows only, and the MCP list tool
  *     takes the same arguments. Python and Go run both syntaxes.
+ *   - Go with apiType "Graphql" (apsoai/cli#318): POST /api/graphql meets the
+ *     same sign-in, permission, auth-entity and tenant checks as REST
  *   - `apso generate` refuses a schema it cannot enforce
  *   - apso generate writes the access marker (.apso/manifest.json) and git
  *     does not ignore it
@@ -478,13 +480,16 @@ const NO_INVOICE_ACTIONS = `import { Controller } from '@nestjs/common';
 export class InvoiceActionsController {}
 `;
 
+/** What the last apso generate printed. */
+let lastGenerateOutput = "";
+
 function generate(project, auth, schema = { entities: entities(auth), relationships: relationships(auth) }) {
   const rcPath = path.join(project, ".apsorc");
   const rc = JSON.parse(fs.readFileSync(rcPath, "utf8"));
-  // A leg's schema may set apiType (the Python GraphQL leg); every other leg is REST.
+  // A leg's schema may set apiType (the Python and Go GraphQL legs); every other leg is REST.
   Object.assign(rc, { version: 2, apiType: "rest", ...schema, auth });
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
-  sh(CLI, ["generate", "--language", language], { cwd: project });
+  lastGenerateOutput = sh(CLI, ["generate", "--language", language], { cwd: project });
   mutate(project, language); // the break-each-rule job only (AUTH_SMOKE_MUTATION)
   if (language === "typescript") {
     const guarded = schema.entities.some((e) => e.name === "Invoice" && e.permissions && e.mcp);
@@ -2253,6 +2258,211 @@ async function graphqlCase(name, p, boot) {
 if (language === "python") {
   const jwtProvider = cases.jwt;
   cases.graphql = { auth: jwtProvider.auth, schema: GRAPHQL_SCHEMA, claims: jwtProvider.claims, run: (name, p, boot) => graphqlCase(name, p, boot) };
+}
+
+// ---------- GraphQL (apsoai/cli#318, Go) ----------
+// The same schema with apiType "Graphql": every check goes through POST
+// /api/graphql. Each case names its rule and the scenario in
+// features/318.feature it proves.
+
+/** POST a GraphQL request; a string body is sent as it is. */
+async function graphqlCall(base, headers, body) {
+  try {
+    const res = await fetch(`${base}/api/graphql`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = undefined;
+    }
+    return { status: res.status, text, json };
+  } catch (e) {
+    return { status: 0, text: String(e), json: undefined };
+  }
+}
+const gqlError = (res) => res.json?.errors?.[0]?.message ?? "";
+const gqlData = (res) => res.json?.data ?? {};
+
+/** [318.6] to [318.11], [318.16] to [318.21] on the generic jwt provider. */
+async function goGraphqlCase(name, p, boot, project) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const bearer = (token) => ({ authorization: `Bearer ${token}` });
+  // A user of organization org with these roles; org undefined is a token with no tenant.
+  const as = (roles, org) => bearer(mint({ ...p.claims(org), app_metadata: org === undefined ? {} : { org_id: org, roles } }));
+  const q = (headers, query, variables) => graphqlCall(base, headers, { query, variables });
+
+  t.assert(
+    "[R1] [318.6] the GraphQL service builds with go build, and go.mod requires github.com/graphql-go/graphql",
+    /github\.com\/graphql-go\/graphql v/.test(fs.readFileSync(path.join(project, "go.mod"), "utf8"))
+  );
+  const noCredential = await q({}, "{ projects { id } }");
+  t.assert("[R1] [318.8] a GraphQL query with no credentials gets 401 and no data", noCredential.status === 401 && noCredential.json?.data === undefined, `${noCredential.status} ${noCredential.text.slice(0, 200)}`);
+  t.expect("[R5] [318.8] a GraphQL query with a wrong API key gets 401", await q(key("sk_wrong"), "{ projects { id } }"), 401);
+
+  const org1 = await call("POST", base + ORGS, { headers: key(KEY), body: { name: "Acme" } });
+  const org2 = await call("POST", base + ORGS, { headers: key(KEY), body: { name: "Beta" } });
+  if (!t.expect("[R13] key caller creates organization 1", org1, 200, 201) || !t.expect("[R13] key caller creates organization 2", org2, 200, 201)) return t.failures;
+  const [id1, id2] = [String(org1.json.id), String(org2.json.id)];
+  const owner1 = as(["owner"], id1);
+  const owner2 = as(["owner"], id2);
+  const member1 = as(["member"], id1);
+  const projectCount = async () => rows((await call("GET", `${base}${PROJECTS}?limit=200`, { headers: key(KEY) })).json).length;
+  const projectById = async (id) => call("GET", `${base}${PROJECTS}/${id}`, { headers: key(KEY) });
+
+  // [318.7] A signed-in caller reads its tenant's rows.
+  const alpha = await q(owner1, `mutation { createProject(input: {title: "Alpha"}) { id title organizationId } }`);
+  const aid = gqlData(alpha).createProject?.id;
+  if (!t.assert("[R6,R8] [318.7] an owner of organization 1 creates Project Alpha through GraphQL, in organization 1", aid && String(gqlData(alpha).createProject.organizationId) === id1, alpha.text.slice(0, 300))) return t.failures;
+  const mine = await q(owner1, "{ projects { id title } }");
+  t.assert("[R2,R6] [318.7] an owner of organization 1 lists projects: 200, Alpha is there, no errors", mine.status === 200 && !mine.json?.errors && (gqlData(mine).projects ?? []).some((r) => r.title === "Alpha"), mine.text.slice(0, 300));
+
+  // [318.10] Another tenant's rows.
+  const theirs = await q(owner2, "{ projects { id title } }");
+  t.assert("[R6] [318.10] an owner of organization 2 lists projects without Alpha", theirs.status === 200 && Array.isArray(gqlData(theirs).projects) && !gqlData(theirs).projects.some((r) => r.title === "Alpha"), theirs.text.slice(0, 300));
+  const theirOne = await q(owner2, `{ project(id: "${aid}") { id title } }`);
+  t.assert("[R6] [318.10] an owner of organization 2 reading Alpha by id gets an error ending in not found", gqlError(theirOne).endsWith("not found") && gqlData(theirOne).project == null, theirOne.text.slice(0, 300));
+
+  // [318.16] Another tenant's row cannot be changed or deleted.
+  const update = await q(owner2, `mutation { updateProject(id: "${aid}", input: {title: "Beta"}) { id title } }`);
+  t.assert("[R6] [318.16] an owner of organization 2 cannot update Alpha: not found", gqlError(update).endsWith("not found"), update.text.slice(0, 300));
+  const remove = await q(owner2, `mutation { deleteProject(id: "${aid}") }`);
+  t.assert("[R6] [318.16] an owner of organization 2 cannot delete Alpha: not found", gqlError(remove).endsWith("not found"), remove.text.slice(0, 300));
+  const still = await projectById(aid);
+  t.assert("[R6] [318.16] Alpha still exists with title Alpha", still.status === 200 && still.json?.title === "Alpha", `${still.status} ${still.text.slice(0, 200)}`);
+
+  // [318.11] A create takes the caller's tenant, whatever the input says.
+  const note = await q(owner2, `mutation { createNote(input: {body: "x", orgId: ${id1}}) { id orgId } }`);
+  t.assert("[R8] [318.11] createNote with orgId 1 as an owner of organization 2 stores organization 2", String(gqlData(note).createNote?.orgId) === id2, note.text.slice(0, 300));
+
+  // [318.17] No tenant claim on a scopeBy entity.
+  const noTenant = await q(as(["owner"], undefined), "{ projects { id } }");
+  t.assert('[R9] [318.17] a user token with no tenant gets "no tenant in the auth context" and no projects', gqlError(noTenant) === "no tenant in the auth context" && gqlData(noTenant).projects == null, noTenant.text.slice(0, 300));
+
+  // [318.9] A role outside the permission list cannot run the mutation.
+  const invoice = await call("POST", `${base}${route("Invoices")}`, { headers: key(KEY), body: { total: 100, organizationId: Number(id1) } });
+  if (t.expect("[R13] key caller creates an invoice in organization 1", invoice, 200, 201)) {
+    const iid = invoice.json.id;
+    const denied = await q(member1, `mutation { deleteInvoice(id: "${iid}") }`);
+    t.assert('[R11] [318.9] a member of organization 1 running deleteInvoice gets "Missing permission ..." and no result', gqlError(denied).startsWith("Missing permission") && gqlData(denied).deleteInvoice == null, denied.text.slice(0, 300));
+    t.expect("[R11] [318.9] the invoice still exists", await call("GET", `${base}${route("Invoices")}/${iid}`, { headers: key(KEY) }), 200);
+    const read = await q(member1, "{ invoices { id } }");
+    t.assert('[R11] a member cannot list invoices through GraphQL: "Missing permission invoice:read"', gqlError(read) === "Missing permission invoice:read", read.text.slice(0, 300));
+    t.assert("[R11] [318.9] the refused delete leaves data", denied.json?.data != null && "deleteInvoice" in denied.json.data, denied.text.slice(0, 300));
+    const allowed = await q(owner1, `mutation { deleteInvoice(id: "${iid}") }`);
+    t.assert("[R11] an owner deletes the invoice through GraphQL", gqlData(allowed).deleteInvoice === true && !allowed.json?.errors, allowed.text.slice(0, 300));
+  }
+
+  // [318.28] A database grant opens a mutation in its own tenant only.
+  const grant = await call("POST", `${base}${route("RolePermissions")}`, { headers: owner1, body: { role: "member", permission: "invoice:delete" } });
+  const granted = await call("POST", `${base}${route("Invoices")}`, { headers: key(KEY), body: { total: 200, organizationId: Number(id1) } });
+  if (t.expect("[R12] [318.28] an owner of organization 1 grants members invoice:delete", grant, 200, 201) && t.expect("[R13] key caller creates a second invoice in organization 1", granted, 200, 201)) {
+    const gid = granted.json.id;
+    const other = await q(as(["member"], id2), `mutation { deleteInvoice(id: "${gid}") }`);
+    t.assert('[R12] [318.28] a member of organization 2 running deleteInvoice gets "Missing permission ..."', gqlError(other).startsWith("Missing permission") && gqlData(other).deleteInvoice == null, other.text.slice(0, 300));
+    const own = await q(member1, `mutation { deleteInvoice(id: "${gid}") }`);
+    t.assert("[R12] [318.28] a member of organization 1 deletes the invoice through GraphQL after the grant", gqlData(own).deleteInvoice === true && !own.json?.errors, own.text.slice(0, 300));
+  }
+
+  // [318.18] A malformed body or key is refused before a service call.
+  t.expect("[R0] [318.18] the body \"not json\" gets 400", await graphqlCall(base, owner1, "not json"), 400);
+  const injected = await q(owner1, `{ project(id: "1 OR 1=1") { id } }`);
+  t.assert("[R7] [318.18] the id \"1 OR 1=1\" is an error that names the id, and no project", gqlError(injected).includes("id") && gqlData(injected).project == null, injected.text.slice(0, 300));
+
+  // [318.19] A create without a required field.
+  const before = await projectCount();
+  const untitled = await q(owner1, "mutation { createProject(input: {}) { id } }");
+  t.assert("[R0] [318.19] createProject with no title has errors", Array.isArray(untitled.json?.errors) && untitled.json.errors.length > 0, untitled.text.slice(0, 300));
+  t.assert("[R0] [318.19] and no project row was added", (await projectCount()) === before);
+
+  // [318.22] Data after the JSON object: the whole body is refused, and nothing runs.
+  const trailing = await graphqlCall(base, owner1, JSON.stringify({ query: `mutation { deleteProject(id: "${aid}") }` }) + "garbage");
+  t.assert("[R0] [318.22] a valid deleteProject body followed by garbage gets 400", trailing.status === 400, `${trailing.status} ${trailing.text.slice(0, 300)}`);
+  t.expect("[R0] [318.22] and Alpha still exists", await projectById(aid), 200);
+
+  // [318.20] Variables, and a delete that succeeds.
+  const gone = await q(owner1, "mutation ($id: String!) { deleteProject(id: $id) }", { id: String(aid) });
+  t.assert("[R6] [318.20] deleteProject with the id in variables answers true", gqlData(gone).deleteProject === true && !gone.json?.errors, gone.text.slice(0, 300));
+  t.expect("[R6] [318.20] Alpha no longer exists", await projectById(aid), 404);
+
+  // [318.21] At most 20 root fields.
+  const wide = await q(owner1, `{ ${Array.from({ length: 21 }, (_, i) => `p${i}: projects { id }`).join(" ")} }`);
+  t.assert('[R0] [318.21] 21 aliased "projects" fields get 400 with "at most 20 root fields"', wide.status === 400 && gqlError(wide).includes("at most 20 root fields"), `${wide.status} ${wide.text.slice(0, 300)}`);
+  t.expect("[R0] [318.21] 20 root fields are answered", await q(owner1, `{ ${Array.from({ length: 20 }, (_, i) => `p${i}: projects { id }`).join(" ")} }`), 200);
+
+  // [318.23] The limit counts the operation that runs, with its fragments.
+  const fields = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}${i}: projects { id }`).join(" ");
+  const named = await graphqlCall(base, owner1, { query: `query A { ${fields("a", 11)} } query B { ${fields("b", 11)} }`, operationName: "A" });
+  t.assert("[R0] [318.23] two operations of 11 root fields each, with operationName A: 200 and no errors", named.status === 200 && !named.json?.errors && Object.keys(gqlData(named)).length === 11, `${named.status} ${named.text.slice(0, 300)}`);
+  const fragmented = await q(owner1, `query { ...F ... on Query { ${fields("i", 10)} } } fragment F on Query { ${fields("f", 11)} }`);
+  t.assert('[R0] [318.23] 21 root fields in a named fragment and an inline fragment get 400 with "at most 20 root fields"', fragmented.status === 400 && gqlError(fragmented).includes("at most 20 root fields"), `${fragmented.status} ${fragmented.text.slice(0, 300)}`);
+  return t.failures;
+}
+
+/** [318.12] With better-auth, a signed-in user cannot reach an auth entity through GraphQL. */
+async function graphqlAuthEntitiesCase(name, _p, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const issuer = await betterAuthIssuer();
+  const user = { authorization: `Bearer ${(await issuer.user("gql@apso.test")).token}` };
+  const q = (headers, query) => graphqlCall(base, headers, { query });
+  const read = await q(user, "{ sessions { id } }");
+  t.assert('[R28] [318.12] a signed-in user listing sessions through GraphQL gets "Forbidden" and no sessions', gqlError(read) === "Forbidden" && gqlData(read).sessions == null, read.text.slice(0, 300));
+  const write = await q(user, `mutation { createSession(input: {token: "forged", expiresAt: "${new Date(Date.now() + 3600e3).toISOString()}", userId: "${crypto.randomUUID()}"}) { id } }`);
+  t.assert('[R28] a signed-in user creating a session through GraphQL gets "Forbidden"', gqlError(write) === "Forbidden", write.text.slice(0, 300));
+  const users = await q(user, "{ users { id email } }");
+  t.assert('[R28] a signed-in user listing users through GraphQL gets "Forbidden"', gqlError(users) === "Forbidden", users.text.slice(0, 300));
+  const asKey = await q(key(KEY), "{ sessions { id } }");
+  t.assert("[R13,R28] [318.12] the same query with a valid API key has no errors", asKey.status === 200 && !asKey.json?.errors && Array.isArray(gqlData(asKey).sessions), asKey.text.slice(0, 300));
+  return t.failures;
+}
+
+/** [318.26] apiType Graphql with top-level http false: no GraphQL code or route, a warning, and the service builds. */
+async function graphqlNoEntityCase(name, _p, boot, project) {
+  const t = checker(name);
+  const rootFolder = JSON.parse(fs.readFileSync(path.join(project, ".apsorc"), "utf8")).rootFolder || ".";
+  const autogen = [path.join(project, rootFolder, "autogen"), path.join(project, "autogen")].find((d) => fs.existsSync(d)) ?? path.join(project, "autogen");
+  t.assert("[R1] [318.26] apso generate writes no gqlapi/ when no entity is exposed", fs.existsSync(path.join(autogen, "routes")) && !fs.existsSync(path.join(autogen, "gqlapi")), autogen);
+  t.assert('[R1] [318.26] apso generate warns "GraphQL has no entity to serve"', lastGenerateOutput.includes("GraphQL has no entity to serve"), lastGenerateOutput.slice(0, 500));
+  let built = true;
+  try {
+    sh("go", ["build", "./..."], { cwd: project });
+  } catch (e) {
+    built = String(e.message).slice(0, 500);
+  }
+  t.assert("[R1] [318.26] go build ./... exits with code 0", built === true, String(built));
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  t.expect("[R1] [318.26] the service has no /api/graphql route", await graphqlCall(base, key(KEY), { query: "{ organizations { id } }" }), 404);
+  return t.failures;
+}
+
+/** [318.15] No auth block and no permissions: the service builds, and the key guard still holds. */
+async function graphqlNoAuthCase(name, _p, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  t.expect("[R1] [318.15] with no auth block, a GraphQL query with no credentials gets 401", await graphqlCall(base, {}, { query: "{ organizations { id } }" }), 401);
+  const made = await graphqlCall(base, key(KEY), { query: 'mutation { createOrganization(input: {name: "Acme"}) { id name } }' });
+  t.assert("[R13] [318.15] with no auth block, a key caller creates an organization through GraphQL", gqlData(made).createOrganization?.name === "Acme" && !made.json?.errors, made.text.slice(0, 300));
+  const list = await graphqlCall(base, key(KEY), { query: "{ organizations { id name } }" });
+  t.assert("[R13] [318.15] with no auth block, a key caller lists it", (gqlData(list).organizations ?? []).some((o) => o.name === "Acme"), list.text.slice(0, 300));
+  return t.failures;
+}
+
+if (language === "go") {
+  const graphql = (schema) => ({ ...schema, apiType: "Graphql" });
+  cases["graphql-jwt"] = {
+    ...cases.jwt,
+    schema: graphql({ entities: entities(cases.jwt.auth), relationships: relationships(cases.jwt.auth) }),
+    run: goGraphqlCase,
+  };
+  cases["graphql-better-auth"] = { auth: BETTER_AUTH, schema: graphql(SESSION_AUTH.schema), run: graphqlAuthEntitiesCase };
+  cases["graphql-no-auth"] = { schema: graphql({ entities: entities(), relationships: relationships() }), run: graphqlNoAuthCase };
+  cases["graphql-no-entity"] = { schema: graphql({ http: false, entities: entities(), relationships: relationships() }), run: graphqlNoEntityCase };
 }
 
 // AUTH_SMOKE_PROJECT: a directory to scaffold into once and reuse, so the

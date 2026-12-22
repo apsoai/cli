@@ -3,7 +3,8 @@
 package routes
 
 import (
-<% if (httpEntities.length > 0) { %>	"app/autogen/handlers"
+<% if (it.graphql) { %>	"app/autogen/gqlapi"
+<% } %><% if (httpEntities.length > 0) { %>	"app/autogen/handlers"
 <% } %>	"app/autogen/middleware"
 	"app/autogen/models"
 	"app/autogen/services"
@@ -20,6 +21,11 @@ func RegisterAllRoutes(r *gin.RouterGroup, db *gorm.DB) {
 	// Role permissions from .apsorc are checked after authentication.
 	r.Use(middleware.PermissionMiddleware(db, r.BasePath()))
 <% } %>
+<% if (it.graphql) { -%>
+	// GraphQL, behind the same guards. The path names no entity, so each
+	// resolver checks the entity's permissions itself (middleware.Authorize).
+	r.POST("/graphql", gqlapi.Handler(db))
+<% } -%>
 
 
 <% httpEntities.forEach((entity) => { %>

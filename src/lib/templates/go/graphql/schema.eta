@@ -1,0 +1,486 @@
+<%~ includeFile('../header.eta', it) %>
+
+// Package gqlapi serves GraphQL at POST /api/graphql (.apsorc apiType
+// "Graphql"). Every entity that REST serves has a list query, a one-row query
+// and create, update and delete mutations. A resolver calls the generated
+// service, as the REST handler does, so tenant scope, nested scope and
+// reference checks apply. Before that it calls middleware.Authorize, which
+// applies the auth-entity rule and the .apsorc permissions. Object types carry
+// the columns and the foreign key ids only, never a relation.
+package gqlapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"reflect"
+	"strconv"
+	"strings"
+
+	"app/autogen/dto"
+	"app/autogen/middleware"
+	"app/autogen/services"
+	"app/autogen/utils"
+	"github.com/gin-gonic/gin"
+	"github.com/go-playground/validator/v10"
+	"github.com/graphql-go/graphql"
+	"github.com/graphql-go/graphql/language/ast"
+	"github.com/graphql-go/graphql/language/parser"
+	"gorm.io/gorm"
+)
+
+const (
+	// maxRootFields bounds the work of one request: each root field is one service call.
+	maxRootFields = 20
+	// maxBodyBytes bounds the request body.
+	maxBodyBytes = 1 << 20
+)
+
+// Handler answers POST /graphql. The body is one JSON object with query, and
+// optionally variables and operationName. A body that is not JSON, has data
+// after the object or has no query is a 400, and so is an operation with more
+// than maxRootFields root fields (aliases and fragments count). Otherwise the
+// answer is 200 with data and errors.
+func Handler(db *gorm.DB) gin.HandlerFunc {
+	schema, err := newSchema(db)
+	if err != nil {
+		log.Fatalf("[apso] the GraphQL schema does not build: %v", err)
+	}
+	return func(c *gin.Context) {
+		var body struct {
+			Query         string                 `json:"query"`
+			Variables     map[string]interface{} `json:"variables"`
+			OperationName string                 `json:"operationName"`
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes)
+		dec := json.NewDecoder(c.Request.Body)
+		if err := dec.Decode(&body); err != nil || strings.TrimSpace(body.Query) == "" || dec.Decode(&struct{}{}) != io.EOF {
+			c.JSON(http.StatusBadRequest, gin.H{"errors": []gin.H{{"message": "The body must be one JSON object with a query"}}})
+			return
+		}
+		if n := rootFields(body.Query, body.OperationName); n > maxRootFields {
+			c.JSON(http.StatusBadRequest, gin.H{"errors": []gin.H{{"message": fmt.Sprintf("A request may have at most %d root fields; this one has %d", maxRootFields, n)}}})
+			return
+		}
+		result := graphql.Do(graphql.Params{
+			Schema:         schema,
+			RequestString:  body.Query,
+			VariableValues: body.Variables,
+			OperationName:  body.OperationName,
+			Context:        c.Request.Context(),
+		})
+		c.JSON(http.StatusOK, result)
+	}
+}
+
+// rootFields counts the root fields of the operation that runs: the one
+// operationName names, or the only one. Fields in inline fragments and
+// fragment spreads count, each fragment once. A document that does not parse,
+// or names no operation that runs, counts 0: graphql.Do reports it.
+func rootFields(query, operationName string) int {
+	doc, err := parser.Parse(parser.ParseParams{Source: query})
+	if err != nil {
+		return 0
+	}
+	fragments := map[string]*ast.FragmentDefinition{}
+	for _, d := range doc.Definitions {
+		if f, ok := d.(*ast.FragmentDefinition); ok && f.Name != nil {
+			fragments[f.Name.Value] = f
+		}
+	}
+	var run *ast.OperationDefinition
+	operations := 0
+	for _, d := range doc.Definitions {
+		op, ok := d.(*ast.OperationDefinition)
+		if !ok {
+			continue
+		}
+		operations++
+		if operationName == "" || (op.Name != nil && op.Name.Value == operationName) {
+			run = op
+		}
+	}
+	if run == nil || (operationName == "" && operations > 1) {
+		return 0
+	}
+	return countFields(run.SelectionSet, fragments, map[string]bool{})
+}
+
+func countFields(set *ast.SelectionSet, fragments map[string]*ast.FragmentDefinition, seen map[string]bool) int {
+	if set == nil {
+		return 0
+	}
+	n := 0
+	for _, s := range set.Selections {
+		switch t := s.(type) {
+		case *ast.Field:
+			n++
+		case *ast.InlineFragment:
+			n += countFields(t.SelectionSet, fragments, seen)
+		case *ast.FragmentSpread:
+			if t.Name == nil || seen[t.Name.Value] {
+				continue
+			}
+			seen[t.Name.Value] = true
+			if f := fragments[t.Name.Value]; f != nil {
+				n += countFields(f.SelectionSet, fragments, seen)
+			}
+		}
+	}
+	return n
+}
+
+// jsonScalar carries a json, jsonb or json-plain column as it is.
+var jsonScalar = graphql.NewScalar(graphql.ScalarConfig{
+	Name:         "JSON",
+	Description:  "Any JSON value",
+	Serialize:    func(v interface{}) interface{} { return v },
+	ParseValue:   func(v interface{}) interface{} { return v },
+	ParseLiteral: jsonLiteral,
+})
+
+func jsonLiteral(v ast.Value) interface{} {
+	switch t := v.(type) {
+	case *ast.StringValue:
+		return t.Value
+	case *ast.BooleanValue:
+		return t.Value
+	case *ast.IntValue:
+		n, _ := strconv.ParseInt(t.Value, 10, 64)
+		return n
+	case *ast.FloatValue:
+		f, _ := strconv.ParseFloat(t.Value, 64)
+		return f
+	case *ast.ListValue:
+		out := make([]interface{}, len(t.Values))
+		for i, x := range t.Values {
+			out[i] = jsonLiteral(x)
+		}
+		return out
+	case *ast.ObjectValue:
+		out := map[string]interface{}{}
+		for _, f := range t.Fields {
+			out[f.Name.Value] = jsonLiteral(f.Value)
+		}
+		return out
+	}
+	return nil
+}
+
+// toGraphQL turns a service response into JSON values (maps, lists, strings,
+// booleans, numbers), so graphql-go reads no Go pointer or custom type. A
+// whole number stays an int64, so a bigint keeps every digit.
+func toGraphQL(v interface{}) (interface{}, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var out interface{}
+	if err := dec.Decode(&out); err != nil {
+		return nil, err
+	}
+	return numbers(out), nil
+}
+
+func numbers(v interface{}) interface{} {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		for k, x := range t {
+			t[k] = numbers(x)
+		}
+	case []interface{}:
+		for i, x := range t {
+			t[i] = numbers(x)
+		}
+	case json.Number:
+		if n, err := t.Int64(); err == nil {
+			return n
+		}
+		f, _ := t.Float64()
+		return f
+	}
+	return v
+}
+
+// decodeInput reads a mutation's input into a DTO through JSON, as the REST
+// handler reads a body. numeric names the String fields the DTO reads as a
+// number (bigint): their text is sent as a JSON number, and text that is not
+// a number is an error.
+func decodeInput(in interface{}, numeric []string, out interface{}) error {
+	fields, _ := in.(map[string]interface{})
+	body := map[string]interface{}{}
+	for k, v := range fields {
+		body[k] = v
+	}
+	for _, name := range numeric {
+		if v, ok := body[name]; ok {
+			body[name] = asNumber(v)
+		}
+	}
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, out)
+}
+
+// unsent names the Go fields whose value is empty. A create skips the
+// "required" rule of an unsent scopeBy column, because the service sets the
+// caller's tenant (decision 15). The other rules still run.
+func unsent(values map[string]interface{}) []string {
+	var names []string
+	for name, v := range values {
+		if reflect.ValueOf(v).IsZero() {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func asNumber(v interface{}) interface{} {
+	switch t := v.(type) {
+	case string:
+		return json.Number(t)
+	case []interface{}:
+		out := make([]interface{}, len(t))
+		for i, x := range t {
+			out[i] = asNumber(x)
+		}
+		return out
+	}
+	return v
+}
+
+// serviceError is the GraphQL error for a service error, as REST answers it:
+// the error's own text (a missing row, or a row of another tenant, ends in
+// "not found"), and a duplicate key said plainly.
+func serviceError(entity string, err error) error {
+	if utils.IsDuplicateKey(err) {
+		return errors.New("A " + entity + " with this key already exists")
+	}
+	return err
+}
+
+// listArgs page a list query with the REST default and maximum page size.
+var listArgs = graphql.FieldConfigArgument{
+	"limit": &graphql.ArgumentConfig{Type: graphql.Int, Description: "Rows per page (default 25, at most 200)"},
+	"page":  &graphql.ArgumentConfig{Type: graphql.Int, Description: "Page number, from 1"},
+}
+
+func listOptions(args map[string]interface{}) utils.QueryOptions {
+	q := url.Values{}
+	if v, ok := args["limit"].(int); ok {
+		q.Set("limit", strconv.Itoa(v))
+	}
+	if v, ok := args["page"].(int); ok {
+		q.Set("page", strconv.Itoa(v))
+	}
+	return utils.ParseQueryParams(q)
+}
+
+// newSchema builds the schema once, with one service per entity.
+func newSchema(db *gorm.DB) (graphql.Schema, error) {
+	validate := validator.New()
+	query := graphql.Fields{}
+	mutation := graphql.Fields{}
+<% it.entities.forEach((e) => { -%>
+<% const svc = e.camelName + 'Service'; const typ = e.camelName + 'Type'; const keyFn = e.camelName + 'Key'; const keyArgs = e.camelName + 'KeyArgs'; -%>
+
+	// <%= e.name %>: route "<%= e.route %>".
+	{
+		<%= svc %> := services.New<%= e.name %>Service(db)
+		<%= typ %> := graphql.NewObject(graphql.ObjectConfig{
+			Name: <%~ JSON.stringify(e.name) %>,
+			Fields: graphql.Fields{
+<% e.fields.forEach((f) => { -%>
+				<%~ JSON.stringify(f.name) %>: &graphql.Field{Type: <%~ f.type %>},
+<% }) -%>
+			},
+		})
+<% if (e.ownKey) { -%>
+		// The key, one argument per column, read as the REST route reads its path.
+		<%= keyFn %> := func(args map[string]interface{}) (map[string]interface{}, error) {
+			key := map[string]interface{}{}
+<% e.key.forEach((k, i) => { -%>
+			raw<%= i %>, _ := args[<%~ JSON.stringify(k.name) %>].(string)
+<% if (k.parse) { -%>
+			v<%= i %>, err := <%~ k.parse %>(raw<%= i %><%~ k.parseArgs %>)
+			if err != nil {
+				return nil, errors.New("Invalid <%= k.name %>: " + strconv.Quote(raw<%= i %>))
+			}
+			key[<%~ JSON.stringify(k.name) %>] = v<%= i %>
+<% } else { -%>
+			key[<%~ JSON.stringify(k.name) %>] = raw<%= i %>
+<% } -%>
+<% }) -%>
+			return key, nil
+		}
+<% } else if (e.idBits) { -%>
+		// The id, read as the REST route reads its path.
+		<%= keyFn %> := func(args map[string]interface{}) (string, error) {
+			id, _ := args["id"].(string)
+			n, err := strconv.ParseUint(id, 10, <%= e.idBits %>)
+			if err != nil {
+				return "", errors.New("Invalid id: " + strconv.Quote(id) + " is not a whole number")
+			}
+			return strconv.FormatUint(n, 10), nil
+		}
+<% } else { -%>
+		// The id, as the REST route reads its path.
+		<%= keyFn %> := func(args map[string]interface{}) (string, error) {
+			id, _ := args["id"].(string)
+			return id, nil
+		}
+<% } -%>
+		<%= keyArgs %> := graphql.FieldConfigArgument{
+<% e.key.forEach((k) => { -%>
+			<%~ JSON.stringify(k.name) %>: &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.String)},
+<% }) -%>
+		}
+<% if (e.createFields.length > 0) { -%>
+		<%= e.camelName %>CreateInput := graphql.NewInputObject(graphql.InputObjectConfig{
+			Name: <%~ JSON.stringify(e.name + 'CreateInput') %>,
+			Fields: graphql.InputObjectConfigFieldMap{
+<% e.createFields.forEach((f) => { -%>
+				<%~ JSON.stringify(f.name) %>: &graphql.InputObjectFieldConfig{Type: <%~ f.type %>},
+<% }) -%>
+			},
+		})
+<% } -%>
+<% if (e.updateFields.length > 0) { -%>
+		<%= e.camelName %>UpdateInput := graphql.NewInputObject(graphql.InputObjectConfig{
+			Name: <%~ JSON.stringify(e.name + 'UpdateInput') %>,
+			Fields: graphql.InputObjectConfigFieldMap{
+<% e.updateFields.forEach((f) => { -%>
+				<%~ JSON.stringify(f.name) %>: &graphql.InputObjectFieldConfig{Type: <%~ f.type %>},
+<% }) -%>
+			},
+		})
+<% } -%>
+
+		query[<%~ JSON.stringify(e.list) %>] = &graphql.Field{
+			Type: graphql.NewList(graphql.NewNonNull(<%= typ %>)),
+			Args: listArgs,
+			Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				if err := middleware.Authorize(p.Context, db, <%~ JSON.stringify(e.route) %>, "read"); err != nil {
+					return nil, err
+				}
+				result, err := <%= svc %>.FindAll(p.Context, listOptions(p.Args))
+				if err != nil {
+					return nil, serviceError(<%~ JSON.stringify(e.name) %>, err)
+				}
+				return toGraphQL(result.Data)
+			},
+		}
+		query[<%~ JSON.stringify(e.one) %>] = &graphql.Field{
+			Type: <%= typ %>,
+			Args: <%= keyArgs %>,
+			Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				if err := middleware.Authorize(p.Context, db, <%~ JSON.stringify(e.route) %>, "read"); err != nil {
+					return nil, err
+				}
+				key, err := <%= keyFn %>(p.Args)
+				if err != nil {
+					return nil, err
+				}
+				result, err := <%= svc %>.FindOne(p.Context, key)
+				if err != nil {
+					return nil, serviceError(<%~ JSON.stringify(e.name) %>, err)
+				}
+				return toGraphQL(result)
+			},
+		}
+		mutation[<%~ JSON.stringify('create' + e.name) %>] = &graphql.Field{
+			Type: <%= typ %>,
+<% if (e.createFields.length > 0) { -%>
+			Args: graphql.FieldConfigArgument{
+				"input": &graphql.ArgumentConfig{Type: graphql.NewNonNull(<%= e.camelName %>CreateInput)},
+			},
+<% } -%>
+			Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				if err := middleware.Authorize(p.Context, db, <%~ JSON.stringify(e.route) %>, "create"); err != nil {
+					return nil, err
+				}
+				var input dto.<%= e.name %>Create
+				if err := decodeInput(p.Args["input"], <%~ e.createNumeric.length ? '[]string{' + e.createNumeric.map((n) => JSON.stringify(n)).join(', ') + '}' : 'nil' %>, &input); err != nil {
+					return nil, err
+				}
+<% if (e.createScoped.length > 0) { -%>
+				if err := validate.StructExcept(input, unsent(map[string]interface{}{<%~ e.createScoped.map((n) => JSON.stringify(n) + ': input.' + n).join(', ') %>})...); err != nil {
+<% } else { -%>
+				if err := validate.Struct(input); err != nil {
+<% } -%>
+					return nil, err
+				}
+				result, err := <%= svc %>.Create(p.Context, &input)
+				if err != nil {
+					return nil, serviceError(<%~ JSON.stringify(e.name) %>, err)
+				}
+				return toGraphQL(result)
+			},
+		}
+<% if (e.updateFields.length > 0) { -%>
+		mutation[<%~ JSON.stringify('update' + e.name) %>] = &graphql.Field{
+			Type: <%= typ %>,
+			Args: graphql.FieldConfigArgument{
+<% e.key.forEach((k) => { -%>
+				<%~ JSON.stringify(k.name) %>: <%= keyArgs %>[<%~ JSON.stringify(k.name) %>],
+<% }) -%>
+				"input": &graphql.ArgumentConfig{Type: graphql.NewNonNull(<%= e.camelName %>UpdateInput)},
+			},
+			Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				if err := middleware.Authorize(p.Context, db, <%~ JSON.stringify(e.route) %>, "update"); err != nil {
+					return nil, err
+				}
+				key, err := <%= keyFn %>(p.Args)
+				if err != nil {
+					return nil, err
+				}
+				var input dto.<%= e.name %>Update
+				if err := decodeInput(p.Args["input"], <%~ e.updateNumeric.length ? '[]string{' + e.updateNumeric.map((n) => JSON.stringify(n)).join(', ') + '}' : 'nil' %>, &input); err != nil {
+					return nil, err
+				}
+				if err := validate.Struct(input); err != nil {
+					return nil, err
+				}
+				result, err := <%= svc %>.Update(p.Context, key, &input)
+				if err != nil {
+					return nil, serviceError(<%~ JSON.stringify(e.name) %>, err)
+				}
+				return toGraphQL(result)
+			},
+		}
+<% } -%>
+		// A refused delete gives null here and leaves the rest of data.
+		mutation[<%~ JSON.stringify('delete' + e.name) %>] = &graphql.Field{
+			Type: graphql.Boolean,
+			Args: <%= keyArgs %>,
+			Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				if err := middleware.Authorize(p.Context, db, <%~ JSON.stringify(e.route) %>, "delete"); err != nil {
+					return nil, err
+				}
+				key, err := <%= keyFn %>(p.Args)
+				if err != nil {
+					return nil, err
+				}
+				if err := <%= svc %>.Delete(p.Context, key); err != nil {
+					return nil, serviceError(<%~ JSON.stringify(e.name) %>, err)
+				}
+				return true, nil
+			},
+		}
+	}
+<% }) -%>
+
+	return graphql.NewSchema(graphql.SchemaConfig{
+		Query:    graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: query}),
+		Mutation: graphql.NewObject(graphql.ObjectConfig{Name: "Mutation", Fields: mutation}),
+	})
+}
