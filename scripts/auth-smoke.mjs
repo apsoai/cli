@@ -495,7 +495,6 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
   Object.assign(rc, { version: 2, apiType: "rest", ...schema, auth });
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
   lastGenerateOutput = sh(CLI, generateArgs(project, fresh), { cwd: project });
-  mutate(project, language); // the break-each-rule job only (AUTH_SMOKE_MUTATION)
   if (language === "typescript") {
     const guarded = schema.entities.some((e) => e.name === "Invoice" && e.permissions && e.mcp);
     fs.writeFileSync(path.join(project, "src", "controllers", "invoice-actions.controller.ts"), guarded ? INVOICE_ACTIONS : NO_INVOICE_ACTIONS);
@@ -2502,6 +2501,7 @@ try {
     // The process id keeps two runs on one Postgres server off each other's databases.
     const db = `auth_smoke_${language}_${name.replace(/\W/g, "_")}_${process.pid}`;
     let server;
+    let restore;
     // (Re)start the service on an empty database with these APSO_* settings.
     const boot = async (env = {}) => {
       if (server) {
@@ -2515,6 +2515,7 @@ try {
     };
     try {
       generate(project, p.auth, p.schema, fresh);
+      restore = mutate(project, language);
       {
         // The marker the hosted platform reads from the pushed source.
         const t = checker(name);
@@ -2536,6 +2537,8 @@ try {
         psql("postgres", `drop database if exists ${db} with (force)`);
       } catch {
         // best effort
+      } finally {
+        restore?.();
       }
     }
   }

@@ -408,23 +408,35 @@ function expand(project, pattern) {
  * Apply the mutation named in AUTH_SMOKE_MUTATION to a freshly generated
  * project. Throws when an edit matches nothing: a removal that no longer
  * applies would otherwise pass for the wrong reason.
+ * Returns a function that restores the generated fixture after the check.
  */
 export function mutate(project, language) {
   const id = process.env.AUTH_SMOKE_MUTATION;
-  if (!id) return;
+  if (!id) return () => {};
   const mutation = MUTATIONS.find((m) => m.id === id);
   if (!mutation?.[language]) throw new Error(`no mutation "${id}" for ${language}`);
-  for (const [pattern, find, replace] of mutation[language]) {
-    let changed = 0;
-    for (const file of expand(project, pattern)) {
-      const before = fs.readFileSync(file, "utf8");
-      const after = before.replace(find, replace);
-      if (after !== before) {
-        fs.writeFileSync(file, after);
-        changed += 1;
+  const originals = new Map();
+  const restore = () => {
+    for (const [file, contents] of originals) fs.writeFileSync(file, contents);
+  };
+  try {
+    for (const [pattern, find, replace] of mutation[language]) {
+      let changed = 0;
+      for (const file of expand(project, pattern)) {
+        const before = fs.readFileSync(file, "utf8");
+        const after = before.replace(find, replace);
+        if (after !== before) {
+          if (!originals.has(file)) originals.set(file, before);
+          fs.writeFileSync(file, after);
+          changed += 1;
+        }
       }
+      if (changed === 0) throw new Error(`MUTATION DID NOT APPLY: "${id}" found nothing to change in ${pattern} (${find})`);
     }
-    if (changed === 0) throw new Error(`MUTATION DID NOT APPLY: "${id}" found nothing to change in ${pattern} (${find})`);
+  } catch (error) {
+    restore();
+    throw error;
   }
   console.log(`==> mutation "${id}" applied: removed ${mutation.removes}`);
+  return restore;
 }
