@@ -20,6 +20,7 @@ import { UnknownElementException } from '@nestjs/core/errors/exceptions/unknown-
 <% } %>
 import { InjectRepository } from '@nestjs/typeorm';
 import { And, DataSource, Equal, FindOperator, FindOptionsWhere, In, Repository } from 'typeorm';
+import { requestOf<% if (it.graphql) { %>, graphqlCallOf, GraphqlCall<% } %> } from './request';
 
 <% /* Import all entities that have scoped relationships (from sibling autogen folders) */ %>
 <% it.scopedEntities.forEach((entity) => { %>
@@ -151,7 +152,7 @@ export const ROUTE_ENTITIES: Record<string, string> = {
   '<%= entity.route %>': '<%= entity.name %>',
 <% }) %>
 };
-const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
+<% if (it.graphql) { %>export <% } %>const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
   Object.entries(ROUTE_ENTITIES).map(([route, name]) => [name, route]),
 );
 
@@ -453,13 +454,13 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
   async canActivate(context: ExecutionContext): Promise<boolean> {
     try {
 <% if (it.hasAuth) { %>
-      await this.resolveScopeContext(context.switchToHttp().getRequest());
+      await this.resolveScopeContext(requestOf(context));
 <% } %>
       return await this.check(context);
     } catch (error) {
       if (error instanceof ForbiddenException) {
         // The reason, for the log.
-        const request = context.switchToHttp().getRequest();
+        const request = requestOf(context);
 <% if (it.hasAuth) { %>
         const denied = error.message === SCOPE_UNRESOLVED ? 'scope resolver failed'
           : /tenant/.test(error.message) ? 'no tenant' : 'outside the tenant scope';
@@ -493,7 +494,7 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
       return true;
     }
 
-    const request = context.switchToHttp().getRequest();
+    const request = requestOf(context);
 
     // A hand-written route marked @Scoped('<Entity>'); the handler's wins.
     const scoped = this.reflector.getAllAndOverride<ScopedRoute>(
@@ -508,6 +509,14 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
       }
       return true;
     }
+<% if (it.graphql) { %>
+
+    // A GraphQL resolver: the same checks, from the field and its args.
+    if (context.getType<string>() === 'graphql') {
+      const call = graphqlCallOf(context);
+      return call ? this.checkGraphql(request, call) : true;
+    }
+<% } %>
 
     const requestMethod = request.method;
     const path = request.route?.path || request.path;
@@ -586,7 +595,10 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
 
     // Nested paths (task.workspaceId): load the caller's parent ids for the
     // controller's list filter, and refuse a parent from another tenant.
-    await this.loadNestedScopes(request, scopeConfig, operation);
+    request.apsoScope = {
+      ...request.apsoScope,
+      ...(await this.loadNestedScopes(request, scopeConfig, operation, request.body)),
+    };
 <% } %>
 
     // A request for one row: the row must belong to this scope
@@ -776,7 +788,7 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
     }
   }
 
-  private injectScopeValues(request: any, scopeConfig: ScopeConfig): void {
+  private injectScopeValues(request: any, scopeConfig: ScopeConfig, body: any = request.body): void {
     for (const scope of scopeConfig.scopes) {
       if (scope.direct) {
         const value = scopeValue(request, scope.contextKey, scope.kind);
@@ -789,11 +801,11 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
           throw new ForbiddenException('No tenant in the auth context');
         }
         // Always the caller's tenant, never one from the body.
-        for (const item of this.bodyItems(request.body)) {
+        for (const item of this.bodyItems(body)) {
           item[scope.field] = value;
         }
 <% } else { %>
-        for (const item of this.bodyItems(request.body)) {
+        for (const item of this.bodyItems(body)) {
           if (value !== undefined && !item[scope.field]) {
             item[scope.field] = value;
           }
@@ -814,7 +826,7 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
    * object that sets the column is read as the column first, as checkBody
    * reads it, so the value checked is the value saved.
    */
-  private checkListScopes(request: any, entityType: string, scopeConfig: ScopeConfig, method: string, path: string): void {
+  private checkListScopes(request: any, entityType: string, scopeConfig: ScopeConfig, method: string, path: string, body: any = request.body): void {
     const lists = scopeConfig.scopes
       .filter((scope) => scope.direct)
       .map((scope) => ({ field: scope.field, kind: scope.kind, generated: Boolean(scope.generated), allowed: scopeValue(request, scope.contextKey, scope.kind) }))
@@ -834,7 +846,6 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
       throw denied();
     }
     const plain = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v);
-    const body = request.body;
     if (!plain(body)) {
       throw denied();
     }
@@ -927,8 +938,11 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
     scopeConfig?: ScopeConfig,
     operation: string = request.method === 'POST' ? 'create' : 'update',
     keyColumns = scopeConfig?.key,
+    input?: { body: any; rowKey?: Record<string, string> },
   ): Promise<void> {
-    if (Array.isArray(request.body)) {
+    const body = input ? input.body : request.body;
+    const ownKey = input ? input.rowKey : keyColumns && this.rowKey(request, keyColumns);
+    if (Array.isArray(body)) {
       throw new BadRequestException('The body must be an object');
     }
     const name = ROUTE_ENTITIES[entityType];
@@ -969,8 +983,8 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
 
     // A bulk create saves only its rows: a key column in the envelope cannot
     // answer 409, nor a foreign key there 403.
-    const bulkRoute = operation === 'create' && this.isBulkRoute(request.method, request.route?.path || request.path);
-    for (const item of this.writeRows(request.body, bulkRoute)) {
+    const bulkRoute = !input && operation === 'create' && this.isBulkRoute(request.method, request.route?.path || request.path);
+    for (const item of this.writeRows(body, bulkRoute)) {
       if (scopeConfig) {
         // A relation whose foreign key is a key column names the row as much
         // as the column does, and TypeORM reads the relation first. It becomes
@@ -1069,7 +1083,6 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
         // body is let go (TypeORM clears its foreign key or link). Every row
         // linked now must be one the caller could read.
         if (operation === 'update' && limited(targetScope)) {
-          const ownKey = keyColumns && this.rowKey(request, keyColumns);
           const owner = ownKey
             ? await this.dataSource.getRepository(name).findOne({ where: this.asColumnValues(metadata, ownKey), relations: [key] })
             : null;
@@ -1085,7 +1098,6 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
         // here. checkListScopes never sees that value, so it is checked here:
         // the key must be known and in the caller's list for that field.
         if (childLists.length > 0 && kept.length > 0) {
-          const ownKey = keyColumns && this.rowKey(request, keyColumns);
           for (const { field, kind, allowed } of childLists) {
             const join = childJoins.find((j) => j.propertyName === field)!;
             const property = join.referencedColumn!.propertyName;
@@ -1125,15 +1137,18 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
 <% if (it.hasNestedFk) { %>
   /**
    * For each nested scope, find the ids of the parent rows in the caller's
-   * tenant and put them on request.apsoScope, where the controller's
-   * @CrudAuth filter reads them. A create or update that names a parent
-   * outside that set is refused.
+   * tenant, by foreign key: a REST request puts them on request.apsoScope,
+   * where the controller's @CrudAuth filter reads them<% if (it.graphql) { %>, and a GraphQL list
+   * adds them to its own filter<% } %>. A create or update whose body names a
+   * parent outside that set is refused.
    */
   private async loadNestedScopes(
     request: any,
     scopeConfig: ScopeConfig,
     operation: string,
-  ): Promise<void> {
+    body: any,
+  ): Promise<Record<string, unknown[]>> {
+    const loaded: Record<string, unknown[]> = {};
     for (const scope of scopeConfig.scopes) {
       if (!scope.fkField || !scope.parentEntity || !scope.parentPath) continue;
       const value = scopeValue(request, scope.contextKey);
@@ -1156,15 +1171,15 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
       const found = parents.map((p: any) => p[pk]);
       // Two nested paths through the same foreign key (project.userId and
       // project.organizationId): a parent must pass both, so keep the overlap.
-      const earlier = request.apsoScope?.[scope.fkField];
+      const earlier = loaded[scope.fkField];
       const ids = Array.isArray(earlier)
         ? found.filter((id: any) => earlier.some((e: any) => String(e) === String(id)))
         : found;
-      request.apsoScope = { ...request.apsoScope, [scope.fkField]: ids };
+      loaded[scope.fkField] = ids;
 
       if (operation === 'create' || operation === 'update') {
         // checkBody has already turned a relation object into this foreign key.
-        for (const item of this.bodyItems(request.body)) {
+        for (const item of this.bodyItems(body)) {
           const fk = item[scope.fkField];
           if (fk != null && !ids.some((id: any) => String(id) === String(fk))) {
             throw new ForbiddenException('You do not have access to this resource');
@@ -1172,6 +1187,104 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
         }
       }
     }
+    return loaded;
+  }
+
+<% } %>
+<% if (it.graphql) { %>
+  /**
+   * check() for one GraphQL root field. The entity, operation, row and input
+   * come from the field and its args, and what the checks change (the tenant
+   * on an input, the list filter) is written to those args only: one request
+   * can run several root fields, and they share the request.
+   */
+  private async checkGraphql(request: any, call: GraphqlCall): Promise<boolean> {
+    const entityType = call.route;
+    const scopeConfig = ENTITY_SCOPES[entityType];
+    const { args } = call;
+    const writes = call.operation === 'create' || call.operation === 'update';
+    // The row a create or update writes: createOneProject(input: { project }),
+    // updateOneProject(input: { id, update }).
+    const body = call.operation === 'create' ? args.input?.[call.input as string] : call.operation === 'update' ? args.input?.update : undefined;
+    const operation = call.operation === 'read' ? (call.many ? 'find' : 'get') : call.operation;
+    const method = operation === 'create' ? 'POST' : 'PATCH';
+    if (writes && (body === null || typeof body !== 'object' || Array.isArray(body))) {
+      throw new BadRequestException('The input must be an object');
+    }
+    if (!scopeConfig) {
+      if (writes) {
+        await this.checkBody(request, entityType, undefined, operation, undefined, { body });
+      }
+      return true;
+    }
+
+    const userRoles: string[] = request.auth?.roles ?? request.user?.roles ?? request.roles ?? [];
+    if (scopeConfig.bypassRoles.some((role) => userRoles.includes(role))) {
+      return true;
+    }
+
+    const id = call.operation === 'read' ? args.id : args.input?.id;
+    const keyFields = Object.values(scopeConfig.key);
+    const rowKey = id != null && keyFields.length === 1 ? { [keyFields[0]]: String(id) } : undefined;
+    if (writes) {
+      this.checkListScopes(request, entityType, scopeConfig, method, '', body);
+      await this.checkBody(request, entityType, scopeConfig, operation, scopeConfig.key, { body, rowKey });
+    }
+
+    if (operation === 'create') {
+      this.injectScopeValues(request, scopeConfig, body);
+    }
+<% if (it.hasAuth) { %>
+    if (operation === 'update') {
+      this.injectScopeValues(request, scopeConfig, body);
+    }
+<% } %>
+
+<% if (it.hasNestedFk) { %>
+    const nested = await this.loadNestedScopes(request, scopeConfig, operation, body);
+<% } else { %>
+    const nested: Record<string, unknown[]> = {};
+<% } %>
+
+    if (operation === 'get' || operation === 'update' || operation === 'delete') {
+      if (!rowKey || !(await this.verifyResourceAccess(entityType, rowKey, request, scopeConfig))) {
+        throw new ForbiddenException('You do not have access to this resource');
+      }
+    }
+
+    if (operation === 'find') {
+      this.addScopeFilter(request, scopeConfig);
+      args.filter = this.tenantFilter(request, scopeConfig, args.filter, nested);
+    }
+    return true;
+  }
+
+  /**
+   * A list's filter: the caller's filter and the tenant filter, both of
+   * which a row must match. The caller's filter never replaces the tenant's.
+   * A nested scope (project.organizationId) filters the foreign key on the
+   * caller's parent ids.
+   */
+  private tenantFilter(request: any, scopeConfig: ScopeConfig, filter: any, nested: Record<string, unknown[]>): any {
+    const tenant: any[] = [];
+    const listFilter = (field: string, values: unknown[]) => values.length > 0
+      ? { [field]: { in: values } }
+      : { and: [{ [field]: { is: null } }, { [field]: { isNot: null } }] };
+    for (const scope of scopeConfig.scopes) {
+      if (scope.direct) {
+        const value = scopeValue(request, scope.contextKey, scope.kind);
+        if (Array.isArray(value)) {
+          tenant.push(listFilter(scope.field, value));
+        } else if (value !== undefined) {
+          tenant.push({ [scope.field]: { eq: value } });
+        }
+      } else if (scope.fkField && nested[scope.fkField]) {
+        // No parent in the tenant matches no row ("in" refuses an empty list).
+        tenant.push(listFilter(scope.fkField, nested[scope.fkField]));
+      }
+    }
+    const own = filter && typeof filter === 'object' && Object.keys(filter).length > 0 ? [filter] : [];
+    return tenant.length > 0 ? { and: [...own, ...tenant] } : filter;
   }
 
 <% } %>

@@ -78,6 +78,7 @@ describe("scope context resolver (cli#294)", () => {
     guards = moduleOf(files.get("guards/scope.guard.ts")!, {
       ...imports,
       "./auth.guard": { IS_PUBLIC_KEY: "isPublic", Public: jest.fn() },
+      "./request": moduleOf(files.get("guards/request.ts")!, {}),
     });
     requestContext = moduleOf(files.get("guards/request-context.ts")!, {}).RequestContext;
     const { VisitScopedRepository } = moduleOf(files.get("guards/scoped-repository.ts")!, {

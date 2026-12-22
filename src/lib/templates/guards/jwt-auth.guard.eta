@@ -39,6 +39,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { requestOf } from './request';
 import { createRemoteJWKSet, decodeJwt,<% if (it.jwt.some((p) => p.provider === 'better-auth')) { %> decodeProtectedHeader,<% } %> jwtVerify, JWTPayload } from 'jose';
 
 export const IS_PUBLIC_KEY = 'isPublic';
@@ -161,12 +162,12 @@ export class AuthGuard implements CanActivate {
     }
 
     // The template's health check stays public for load balancer probes.
-    const req = context.switchToHttp().getRequest();
+    const req = requestOf(context);
     if (req.method === 'GET' && /^\/health\/?$/.test(req.path)) {
       return true;
     }
 
-    await this.authenticate(context.switchToHttp().getRequest());
+    await this.authenticate(req);
     return true;
   }
 

@@ -7,7 +7,8 @@ import { execFileSync } from "child_process";
 import { And, DataSource, EntitySchema, Equal, In } from "typeorm";
 import { PGliteDriver } from "typeorm-pglite";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
-import { AuthConfig, Entity, GeneratorConfig, RelationshipMap } from "../../../src/lib/types";
+import { AuthConfig, Entity, GeneratedFile, GeneratorConfig, RelationshipMap } from "../../../src/lib/types";
+import { loadRestRequest, restGuardSources } from "../../helpers/rest-guard";
 
 // apsoai/cli#312: @Scoped('<Entity>') puts a hand-written route under the tenant scope.
 
@@ -29,7 +30,7 @@ const render = async (entities: Entity[], auth?: AuthConfig) => {
   const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap, apiType: "rest", language: "typescript" };
   const files = await new TypeScriptGenerator(config).generateGuards(entities, auth, relationshipMap);
   const file = (name: string) => files.find((f) => f.path === `guards/${name}`)?.content ?? "";
-  return { index: file("index.ts"), scope: file("scope.guard.ts"), module: file("guards.module.ts") };
+  return { files, index: file("index.ts"), scope: file("scope.guard.ts"), module: file("guards.module.ts") };
 };
 
 describe("@Scoped in the generated TypeScript guards", () => {
@@ -109,8 +110,9 @@ class Forbidden extends Error {}
 class ServerError extends Error {}
 const noop = () => null;
 const decorator = () => noop;
-const loadGuard = (source: string) => {
-  const js = ts.transpileModule(source, {
+const loadGuard = (files: GeneratedFile[]) => {
+  const source = restGuardSources(files, "scope.guard");
+  const js = ts.transpileModule(source.guard, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
   }).outputText;
   const stubs: Record<string, unknown> = {
@@ -128,6 +130,7 @@ const loadGuard = (source: string) => {
     "@nestjs/typeorm": { InjectRepository: decorator },
     typeorm: { And, Equal, In },
     "./auth.guard": { IS_PUBLIC_KEY: "isPublic", Public: decorator },
+    "./request": loadRestRequest(source.request),
   };
   const module = { exports: {} as any };
   const load = (name: string) => (name in stubs ? stubs[name] : new Proxy({}, { get: () => class {} }));
@@ -144,8 +147,8 @@ const runGuard = (exports: any, scoped: unknown, request: any, repos: { project?
 
 describe("@Scoped guard behaviour", () => {
   test("[312.2] a HEAD request that names another tenant's row is checked as a read of that row", async () => {
-    const { scope } = await render(scoped, jwt);
-    const guard = loadGuard(scope);
+    const { files } = await render(scoped, jwt);
+    const guard = loadGuard(files);
     const project = {
       metadata: { findColumnWithPropertyName: noop },
       findOne: async () => ({ id: "p2", organizationId: "o2" }),
@@ -155,8 +158,8 @@ describe("@Scoped guard behaviour", () => {
   });
 
   test("[312.14] a key option must map route params onto every key column, once each", async () => {
-    const { scope } = await render(scoped, jwt);
-    const scopedFor: (entity: string, options?: unknown) => unknown = loadGuard(scope).Scoped;
+    const { files } = await render(scoped, jwt);
+    const scopedFor: (entity: string, options?: unknown) => unknown = loadGuard(files).Scoped;
     expect(() => scopedFor("Project", { key: { projectId: "id" } })).not.toThrow();
     expect(() => scopedFor("Project")).not.toThrow();
     const refused = "@Scoped('Project'): the key option must map route params onto the key columns of Project (id)";
@@ -185,7 +188,7 @@ describe("@Scoped guard behaviour", () => {
     };
     const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap: map, apiType: "rest", language: "typescript" };
     const files = await new TypeScriptGenerator(config).generateGuards(entities, jwt, map);
-    const guard = loadGuard(files.find((f) => f.path === "guards/scope.guard.ts")!.content);
+    const guard = loadGuard(files);
     // The caller owns project a; project b is another user's in the same organization.
     const parents = {
       metadata: { primaryColumns: [{ propertyName: "id" }] },
@@ -214,7 +217,7 @@ describe("@Scoped guard behaviour", () => {
         const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap: map, apiType: "rest", language: "typescript" };
         // eslint-disable-next-line no-await-in-loop
         const files = await new TypeScriptGenerator(config).generateGuards(entities, jwt, map);
-        const guard = loadGuard(files.find((f) => f.path === "guards/scope.guard.ts")!.content);
+        const guard = loadGuard(files);
         for (const [parents, projectId, expected] of [
           [[1], "2", []],
           [[1, 2], "2", [2]],
@@ -270,7 +273,7 @@ describe("@Scoped revision 2", () => {
     const entities: Entity[] = [...scoped, { name: "Note", scopeBy: [], fields: [{ name: "body", type: "text" }] }];
     const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap, apiType: "rest", language: "typescript" };
     const files = await new TypeScriptGenerator(config).generateGuards(entities, jwt, relationshipMap);
-    const scopedFor: (entity: string) => unknown = loadGuard(files.find((f) => f.path === "guards/scope.guard.ts")!.content).Scoped;
+    const scopedFor: (entity: string) => unknown = loadGuard(files).Scoped;
     let message = "";
     try {
       scopedFor("Note");
@@ -341,7 +344,7 @@ describe("@Scoped revision 2", () => {
     const setup = async () => {
       const config: GeneratorConfig = { rootFolder: "/tmp/scoped-test", entities, relationshipMap: map, apiType: "rest", language: "typescript" };
       const files = await new TypeScriptGenerator(config).generateGuards(entities, jwt, map);
-      const guard = loadGuard(files.find((f) => f.path === "guards/scope.guard.ts")!.content);
+      const guard = loadGuard(files);
       const parents = {
         metadata: { primaryColumns: [{ propertyName: "id" }] },
         find: async ({ where }: any) => (String(where.organizationId) === "1" ? [{ id: 1 }] : [{ id: 2 }]),
@@ -451,7 +454,7 @@ describe("@Scoped on the auth smoke schema", () => {
     const files = await new TypeScriptGenerator(config).generateGuards(smoke, jwt, smokeMap);
     const source = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
     expect(source).toMatch(/projectRepository[\S\s]*taskRepository[\S\s]*ticketRepository[\S\s]*private dataSource/);
-    guard = loadGuard(source);
+    guard = loadGuard(files);
     db = new DataSource({ type: "postgres", driver: new PGliteDriver().driver, entities: schemas, synchronize: true });
     await db.initialize();
     await repo("Organization").insert([{ name: "Custom 1" }, { name: "Custom 2" }, { name: "Custom 3" }]);

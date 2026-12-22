@@ -6,8 +6,10 @@ import { APP_GUARD } from '@nestjs/core';
 
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>
 import { ScopeGuard } from './scope.guard';
-import { RequestContextMiddleware } from './request-context';
 import { <%~ it.scopedEntities.map(e => e.name + 'ScopedRepository').join(', ') %> } from './scoped-repository';
+<% } %>
+<% if (it.graphql || it.scopedEntities?.length > 0) { %>
+import { RequestContextMiddleware } from './request-context';
 <% } %>
 import { ApiKeyGuard<% if (it.mcp) { %>, McpInternalAuthProvider<% } %><% if (it.mcpAuth) { %>, McpAuthProvider<% } %> } from './key.guard';
 <% if (it.hasAuth) { %>
@@ -137,7 +139,7 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
 <% } %>
   ],
 })
-export class GuardsModule<% if (it.scopedEntities && it.scopedEntities.length > 0) { %> implements NestModule {
+export class GuardsModule<% if (it.graphql || it.scopedEntities?.length > 0) { %> implements NestModule {
   configure(consumer: MiddlewareConsumer): void {
     consumer.apply(RequestContextMiddleware).forRoutes({ path: '*', method: RequestMethod.ALL });
   }

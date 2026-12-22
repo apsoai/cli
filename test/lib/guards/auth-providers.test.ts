@@ -328,6 +328,7 @@ const compiledGuard = async (guardEntities = listEntities) => {
     "@nestjs/core": { Reflector: class {} },
     "@nestjs/typeorm": { InjectRepository: decorator },
     typeorm: { DataSource: class {}, Repository: class {} },
+    "./request": runGenerated(files.find((f) => f.path === "guards/request.ts")!.content, {}),
   };
   const mod = { exports: {} as any };
   // eslint-disable-next-line no-new-func
@@ -643,12 +644,14 @@ const scenarioWorld = async (list: string[] = ["f1", "f2"]) => {
   const generator = generators.typescript;
   const files = await generator.generateGuards(scenarioEntities, jwt("jwt"), scenarioRelations);
   const guardSource = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+  const requestExports = runGenerated(files.find((f) => f.path === "guards/request.ts")!.content, {});
   class Forbidden extends Error {}
   const guardExports = runGenerated(guardSource, {
     "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator, createParamDecorator: decorator },
     "@nestjs/core": { Reflector: class {} },
     "@nestjs/typeorm": { InjectRepository: decorator },
     typeorm: { DataSource: class {}, Repository: class {} },
+    "./request": requestExports,
   });
   const interceptorSource = files.find((f) => f.path === "guards/relations.interceptor.ts")!.content;
   const interceptorExports = runGenerated(interceptorSource, {
@@ -656,6 +659,7 @@ const scenarioWorld = async (list: string[] = ["f1", "f2"]) => {
     "@nestjs/core": { Reflector: class {} },
     "@apso/crud": { PARSED_CRUD_REQUEST_KEY: "parsedCrud" },
     "./scope.guard": guardExports,
+    "./request": requestExports,
   });
   // The @CrudAuth options of a generated controller.
   const crudAuthOf = async (name: string) => {

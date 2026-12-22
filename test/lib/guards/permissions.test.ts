@@ -7,6 +7,7 @@ import { GoGenerator } from "../../../src/lib/generators/go";
 import { PythonGenerator } from "../../../src/lib/generators/python";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
 import { AuthConfig, Entity, GeneratorConfig, RelationshipMap, TargetLanguage } from "../../../src/lib/types";
+import { loadRestRequest, restGuardSources } from "../../helpers/rest-guard";
 
 const entities: Entity[] = [
   { name: "Organization", fields: [{ name: "name", type: "text" }] },
@@ -228,16 +229,18 @@ const TOOL: Meta = { "swagger/apiExtension": { "x-apso-mcp": {} } };
 
 /**
  * Run a rendered permission.guard.ts with stand-ins for Nest.
- * @param {string} source - The rendered guard
+ * @param {object} source - The rendered guard and request adapter
+ * @param {DataSource} dataSource - The database for role grants
  * @returns {Function} A call that answers true, or the refusal's message, and leaves the request in `last`
  */
-function loadGuard(source: string, dataSource?: DataSource) {
-  const js = ts.transpileModule(source, {
+function loadGuard(source: ReturnType<typeof restGuardSources>, dataSource?: DataSource) {
+  const js = ts.transpileModule(source.guard, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
   }).outputText;
   const mod = { exports: {} as any };
+  const modules: Record<string, unknown> = { ...nestStubs, "./request": loadRestRequest(source.request) };
   // eslint-disable-next-line no-new-func
-  new Function("require", "exports", "module", js)((name: string) => nestStubs[name], mod.exports, mod);
+  new Function("require", "exports", "module", js)((name: string) => modules[name], mod.exports, mod);
   const guard = new mod.exports.PermissionGuard(reflector, dataSource);
   // `last` is the request of the latest call.
   const call: GuardCall = async (method, path, request, meta = {}) => {
@@ -263,7 +266,10 @@ const fileOf = async (list: Entity[], file: string) => {
   const files = await generator("typescript").generateGuards(list, jwt, {});
   return files.find((f) => f.path === file)?.content;
 };
-const guardOf = async (list: Entity[]) => (await fileOf(list, "guards/permission.guard.ts")) ?? "";
+const guardOf = async (list: Entity[]) => {
+  const files = await generator("typescript").generateGuards(list, jwt, {});
+  return restGuardSources(files, "permission.guard");
+};
 const agent = (roles: string[] = []) => ({ auth: { userId: "u1", workspaceId: "1", roles, mcp: true } });
 const user = (roles: string[] = []) => ({ auth: { userId: "u1", workspaceId: "1", roles } });
 const NOT_A_TOOL = "This route is not an MCP tool";
@@ -336,8 +342,8 @@ describe("TypeScript agent limit (apsoai/cli#285)", () => {
   test("[285.2] a token issued for the MCP address is refused on a route that is not a tool", async () => {
     const source = await guardOf(noPermissions);
     // Both ways a request is an agent's: a tool dispatch by @apso/mcp, or its token's audience.
-    expect(source).toContain("const agent = Boolean(request.apso?.mcp) || request.auth?.mcp === true;");
-    expect(source).toContain("this.reflector.get<Record<string, unknown>>('swagger/apiExtension', context.getHandler())?.[MCP_EXTENSION] !== undefined");
+    expect(source.guard).toContain("const agent = Boolean(request.apso?.mcp) || request.auth?.mcp === true;");
+    expect(source.guard).toContain("this.reflector.get<Record<string, unknown>>('swagger/apiExtension', context.getHandler())?.[MCP_EXTENSION] !== undefined");
     const run = loadGuard(source);
     expect(await run("GET", "/Notes", agent())).toBe(NOT_A_TOOL);
     expect(run.last?.apso).toEqual({ denied: "not an mcp tool" });
@@ -370,8 +376,8 @@ describe("TypeScript agent limit (apsoai/cli#285)", () => {
 
   test("[285.6] an API key caller is a service caller and never an agent", async () => {
     const source = await guardOf(agentEntities);
-    expect(source.indexOf("request.auth?.serviceId")).toBeGreaterThan(-1);
-    expect(source.indexOf("request.auth?.serviceId")).toBeLessThan(source.indexOf("const agent ="));
+    expect(source.guard.indexOf("request.auth?.serviceId")).toBeGreaterThan(-1);
+    expect(source.guard.indexOf("request.auth?.serviceId")).toBeLessThan(source.guard.indexOf("const agent ="));
     const run = loadGuard(source);
     expect(await run("GET", "/Notes", { auth: { serviceId: "key_1", roles: [] } })).toBe(true);
   });

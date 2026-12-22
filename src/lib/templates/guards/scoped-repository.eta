@@ -162,7 +162,7 @@ export class ScopedRepository<T extends ObjectLiteral> {
   #callerScopes(): (string | string[])[] {
     const request = RequestContext.current();
     if (!request) throw new ForbiddenException('No request context');
-    return this.#isLimited(request) ? this.#scopeValues(request) : [];
+    return callerScopeValues(this.#scope, request);
   }
 
   #query(
@@ -180,55 +180,57 @@ export class ScopedRepository<T extends ObjectLiteral> {
     const query = repository.createQueryBuilder(alias).setFindOptions(options);
     // TypeORM puts the caller's whole filter in brackets, so each andWhere
     // holds for every branch of an OR.
-    values.forEach((value, index) => this.#limit(query, alias, index, value));
+    applyTenantScope(query, repository, this.#scope, values);
     return query;
   }
+}
 
-  /** The callers ScopeGuard does not limit: a service caller, a bypass role. */
-  #isLimited(request: any): boolean {
-    if (request.auth?.serviceId) {
-      return false;
+/** Check if the caller must stay in one tenant scope. */
+export function isTenantLimited(scope: ScopeConfig, request: any): boolean {
+  if (request.auth?.serviceId) return false;
+  const roles: string[] = request.auth?.roles ?? request.user?.roles ?? request.roles ?? [];
+  return !scope.bypassRoles.some((role) => roles.includes(role));
+}
+
+/** Get the caller's value for each scope rule. */
+export function callerScopeValues(scope: ScopeConfig | undefined, request: any): (string | string[])[] {
+  if (!scope || !isTenantLimited(scope, request)) return [];
+  return scope.scopes.map((rule) => {
+    const value = scopeValue(request, rule.contextKey, rule.kind);
+    if (value === undefined) throw new ForbiddenException('No tenant in the auth context');
+    if (Array.isArray(value) && !rule.direct) {
+      throw new ForbiddenException('You do not have access to this resource');
     }
-    const roles: string[] = request.auth?.roles ?? request.user?.roles ?? request.roles ?? [];
-    return !this.#scope.bypassRoles.some((role) => roles.includes(role));
-  }
+    return value;
+  });
+}
 
-  /** The caller's value for each scope rule, all known before any SQL runs. */
-  #scopeValues(request: any): (string | string[])[] {
-    return this.#scope.scopes.map((scope) => {
-      const value = scopeValue(request, scope.contextKey, scope.kind);
-      if (value === undefined) {
-        throw new ForbiddenException('No tenant in the auth context');
-      }
-      // A list is for a direct field only (apsoai/cli#293); a path refuses one.
-      if (Array.isArray(value) && !scope.direct) {
-        throw new ForbiddenException('You do not have access to this resource');
-      }
-      return value;
-    });
-  }
-
-  /** Adds one scope rule to the query. */
-  #limit(query: SelectQueryBuilder<T>, root: string, index: number, value: string | string[]): void {
-    const scope = this.#scope.scopes[index];
-    const name = `apso_scope_${index}`;
+/** Apply the tenant predicates to the query that reads the root rows. */
+export function applyTenantScope<T extends ObjectLiteral>(
+  query: SelectQueryBuilder<T>, repository: Repository<T>, scope: ScopeConfig | undefined, values: (string | string[])[],
+): SelectQueryBuilder<T> {
+  if (!scope) return query;
+  const root = query.alias;
+  values.forEach((value, index) => {
+    const rule = scope.scopes[index];
+    const name = `__apso_tenant_${index}`;
     if (Array.isArray(value)) {
       if (value.length > 0) {
-        query.andWhere(`${root}.${scope.field} IN (:...${name})`, { [name]: value });
+        query.andWhere(`${root}.${rule.field} IN (:...${name})`, { [name]: value });
       } else {
         query.andWhere('1 = 0');
       }
       return;
     }
-    if (scope.direct) {
-      query.andWhere(`${root}.${scope.field} = :${name}`, { [name]: value });
+    if (rule.direct) {
+      query.andWhere(`${root}.${rule.field} = :${name}`, { [name]: value });
       return;
     }
 
     // A nested path (task.project.workspaceId) is followed in a subquery, so
     // it cannot change the joins, columns or pages the caller asked for.
-    const { target, primaryColumns } = this.#repository.metadata;
-    const hops = scope.path!.split('.');
+    const { target, primaryColumns } = repository.metadata;
+    const hops = rule.path!.split('.');
     const field = hops.pop()!;
     const row = query.subQuery().select('1').from(target, name);
     let parent = name;
@@ -245,7 +247,8 @@ export class ScopedRepository<T extends ObjectLiteral> {
     // Only the parents must exist: the outer query decides on a deleted root.
     row.withDeleted();
     query.andWhere(`EXISTS ${row.getQuery()}`);
-  }
+  });
+  return query;
 }
 
 <% it.scopedEntities.forEach((entity) => { %>

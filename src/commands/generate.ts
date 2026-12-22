@@ -37,6 +37,7 @@ import {
   JOSE_DEP,
   PYJWT_DEP,
   PYTHON_GRAPHQL_DEP,
+  TS_GRAPHQL_DEPS,
   addMissingDeps,
   addMissingPythonDep,
   ensureCrudDeps,
@@ -48,6 +49,7 @@ import {
 } from "../lib/utils/crud-deps";
 import { upgradeOrmConfigForPglite } from "../lib/utils/pglite-upgrade";
 import { checkCompilation } from "../lib/utils/generate-compile";
+import { hasLegacyRestBootstrap } from "../lib/utils/typescript-graphql-bootstrap";
 
 export default class Generate extends BaseCommand {
   static description =
@@ -194,6 +196,13 @@ export default class Generate extends BaseCommand {
     }
     if (validationResult.warnings.length > 0) {
       console.log(`[apso] Warnings:\n${validationResult.warnings.join("\n")}`);
+    }
+    if (language === "typescript" && lowerCaseApiType === "graphql" && entities.length > 0 &&
+        hasLegacyRestBootstrap(process.cwd(), rootFolder)) {
+      this.error(
+        `The legacy TypeScript scaffold starts the REST module. Update the scaffold to a template with ${rootFolder}/app-module.loader.ts, or configure your entry point to start ${rootFolder}/app.module.graphql.ts. Then run apso generate again.`,
+        { exit: 1 }
+      );
     }
     for (const warning of tenantClaimWarnings(entities, auth)) this.warn(warning);
 
@@ -537,6 +546,13 @@ export default class Generate extends BaseCommand {
       console.log(
         "[apso] Added jose to package.json (the generated guards import it). Run npm install before building."
       );
+    if (language === "typescript" && lowerCaseApiType === "graphql") {
+      const added = addMissingDeps(process.cwd(), TS_GRAPHQL_DEPS);
+      if (added.length > 0)
+        console.log(
+          `[apso] Added ${added.join(", ")} to package.json (the generated GraphQL modules import them). Run npm install before building.`
+        );
+    }
     if (
       language === "python" &&
       addMissingPythonDep(process.cwd(), PYJWT_DEP)

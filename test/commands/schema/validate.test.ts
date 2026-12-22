@@ -8,7 +8,7 @@ import { createGenerator } from "../../../src/lib/generators";
 import { parseApsorcV2, ApsorcType, ApsorcNamingError } from "../../../src/lib/apsorc-parser";
 import { ticketApsorc, ticketProject } from "../../helpers/ticket-apsorc";
 
-const JWT = { provider: "jwt", jwt: { issuer: "https://issuer.test" } };
+const JWT = { provider: "jwt", jwt: { issuer: "https://issuer.test" } } as const;
 
 /** accessRuleErrors for an .apsorc with one Invoice entity. */
 const check = (
@@ -167,10 +167,40 @@ describe("apso schema validate: the rules apso generate enforces", () => {
   });
 
   describe("configuration", () => {
-    test("a GraphQL API type fails, as it does at generate", async () => {
-      const parsed = parseApsorcV2({ version: 2, entities: [], relationships: [] } as unknown as ApsorcType);
+    test("[316.2] a GraphQL API type on a TypeScript schema reports no GraphQL error, as generate accepts it", async () => {
+      const parsed = parseApsorcV2({
+        version: 2,
+        entities: [{ name: "Project", fields: [{ name: "title", type: "text" }] }],
+        relationships: [],
+      } as unknown as ApsorcType);
       const errors = await accessRuleErrors({ ...parsed, rootFolder: "src", apiType: "Graphql", language: "typescript" });
-      expect(errors.join(" ")).toMatch(/graphql/i);
+      expect(errors).toEqual([]);
+    });
+
+    test.each(["and", "or"])("TypeScript GraphQL reserves the direct scope field %s", async (field) => {
+      const parsed = parseApsorcV2({
+        version: 2,
+        entities: [{ name: "Project", fields: [{ name: field, type: "text" }], scopeBy: field }],
+        relationships: [],
+      } as unknown as ApsorcType);
+      const config = { ...parsed, rootFolder: "src", language: "typescript" as const, auth: JWT };
+      await expect(accessRuleErrors({ ...config, apiType: "Graphql" })).resolves.toEqual([
+        expect.stringContaining(`Project.scopeBy: GraphQL reserves filter name "${field}"`),
+      ]);
+      await expect(accessRuleErrors({ ...config, apiType: "Rest" })).resolves.toEqual([]);
+    });
+
+    test("TypeScript GraphQL uses the generated foreign key property for a nested scope", async () => {
+      const parsed = parseApsorcV2({
+        version: 2,
+        entities: [
+          { name: "Workspace", fields: [{ name: "tenantId", type: "text" }] },
+          { name: "Project", fields: [{ name: "title", type: "text" }], scopeBy: "workspace.tenantId" },
+        ],
+        relationships: [{ from: "Project", to: "Workspace", type: "ManyToOne", joinColumnName: "and" }],
+      } as unknown as ApsorcType);
+      const config = { ...parsed, rootFolder: "src", apiType: "Graphql", language: "typescript" as const, auth: JWT };
+      await expect(accessRuleErrors(config)).resolves.toEqual([]);
     });
 
     test("[318.24] apso schema validate and apso generate agree when top-level http is false", async () => {
