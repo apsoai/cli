@@ -5,6 +5,7 @@ import * as os from "os";
 import * as path from "path";
 import { PythonGenerator } from "../../../src/lib/generators/python";
 import type { Entity } from "../../../src/lib/types";
+import gaps from "../../../scripts/postgrest-gaps.json";
 
 let pkg: string;
 const python = process.env.PYTHON || "python3";
@@ -168,8 +169,8 @@ test("[400.6] missing projected records stay 404", () => {
   for (const r of requests(["/api/gadgets/999999?select=label:name"])) expect(r.status).toBe(404);
 });
 test("[400.7] fixed scalar conformance cases pass and have no Python known gaps", () => {
-  const gaps = JSON.parse(fs.readFileSync(path.join(__dirname, "../../../scripts/postgrest-gaps.json")).toString());
-  expect(gaps.python.filter((g: any) => ["select-columns", "select-no-primary-key", "select-alias"].includes(g.id))).toEqual([]);
+  const fixed = new Set(["select-columns", "select-no-primary-key", "select-alias"]);
+  expect(gaps.python.filter(({ id }: { id: string }) => fixed.has(id))).toEqual([]);
   selected(["/api/gadgets?select=id,name"], [{ id: 1, name: "Alpha" }]);
   selected(["/api/gadgets?select=name"], [{ name: "Alpha" }]);
   selected(["/api/gadgets?select=id,label:name"], [{ id: 1, label: "Alpha" }]);
@@ -220,9 +221,8 @@ test("[401.5] generated read rules apply at every level", () => {
   }
 });
 test("[401] fixed embed cases leave the Python known-gap list", () => {
-  const gaps = JSON.parse(fs.readFileSync(path.join(__dirname, "../../../scripts/postgrest-gaps.json"), "utf8"));
-  const fixed = ["embed-to-one", "embed-to-many", "embed-nested", "embed-many-to-many", "embed-by-id", "unsupported-embed-null"];
-  expect(gaps.python.filter(({ id }: { id: string }) => fixed.includes(id))).toEqual([]);
+  const fixed = new Set(["embed-to-one", "embed-to-many", "embed-nested", "embed-many-to-many", "embed-by-id", "unsupported-embed-null"]);
+  expect(gaps.python.filter(({ id }: { id: string }) => fixed.has(id))).toEqual([]);
 });
 
 test("[402] inner filters parents before pagination and trims matching children", () => {
@@ -263,9 +263,8 @@ test("[402] relation reads require permission for inner filters and ordering", (
   }
 });
 test("[402] fixed relation cases leave the Python known-gap list", () => {
-  const gaps = JSON.parse(fs.readFileSync(path.join(__dirname, "../../../scripts/postgrest-gaps.json"), "utf8"));
-  const fixed = ["embed-filter", "embed-inner", "order-related"];
-  expect(gaps.python.filter(({ id }: { id: string }) => fixed.includes(id))).toEqual([]);
+  const fixed = new Set(["embed-filter", "embed-inner", "order-related"]);
+  expect(gaps.python.filter(({ id }: { id: string }) => fixed.has(id))).toEqual([]);
 });
 
 test("[402] nested inner matching observes the child tenant scope", () => {
