@@ -618,19 +618,27 @@ func Project(values map[string]interface{}, fields []SelectedColumn) map[string]
 	return out
 }
 
-// RelationResolver follows generated associations without accepting arbitrary GORM paths.
-type RelationResolver func(name string) (route string, allowed map[string]bool, next RelationResolver, hidden bool)
+// RelationResolver follows generated associations and rejects unknown paths.
+type RelationResolver func(name string) Relation
+
+type Relation struct {
+	Route      string
+	Columns    map[string]bool
+	Next       RelationResolver
+	Hidden     bool
+	Embeddable string
+}
 
 func relationAccess(query *gorm.DB, resolve RelationResolver, name, path string) (map[string]bool, RelationResolver, []interface{}, error) {
-	route, columns, next, hidden := resolve(name)
-	if hidden {
+	relation := resolve(name)
+	if relation.Hidden {
 		return nil, nil, nil, nil
 	}
-	if next == nil {
-		return nil, nil, nil, queryErr("Unknown relation '%s' in query", path)
+	if relation.Next == nil {
+		return nil, nil, nil, queryErr("'%s' cannot be embedded here. Embeddable relations: %s", path, relation.Embeddable)
 	}
-	if route != "" {
-		if err := middleware.Authorize(query.Statement.Context, query.Session(&gorm.Session{NewDB:true}), route, "read"); err != nil {
+	if relation.Route != "" {
+		if err := middleware.Authorize(query.Statement.Context, query.Session(&gorm.Session{NewDB:true}), relation.Route, "read"); err != nil {
 			return nil, nil, nil, &QueryError{Forbidden:true, Msg:err.Error()}
 		}
 	}
@@ -638,7 +646,7 @@ func relationAccess(query *gorm.DB, resolve RelationResolver, name, path string)
 	if refused != "" {
 		return nil, nil, nil, scopeError(query, refused)
 	}
-	return columns, next, loads[len(loads)-1].Conds, nil
+	return relation.Columns, relation.Next, loads[len(loads)-1].Conds, nil
 }
 
 func scopeError(query *gorm.DB, refused string) error {
@@ -779,7 +787,7 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 					}
 					return query, 0, queryErr("Filter requires a selected embed: %s", f.Field)
 				}
-				if _, _, next, _ := opts.Resolve(f.Field); next != nil && (f.Operator == "$isnull" || f.Operator == "$notnull") {
+				if opts.Resolve(f.Field).Next != nil && (f.Operator == "$isnull" || f.Operator == "$notnull") {
 					return query, 0, queryErr("Unsupported null filter on embed: %s", f.Field)
 				}
 			}
