@@ -45,6 +45,10 @@
  *     same sign-in, permission, auth-entity and tenant checks as REST
  *   - a hand-written TypeScript route marked @Scoped('<Entity>') gets the
  *     tenant checks of that entity's generated routes (apsoai/cli#312)
+ *   - in a Python service, a hand-written router outside the generated one
+ *     keeps each tenant to its own rows through scoped() and ScopedQuery,
+ *     and scoped() on an entity with no scopeBy stops the service at start-up
+ *     (apsoai/cli#314)
  *   - `apso generate` refuses a schema it cannot enforce
  *   - apso generate writes the access marker (.apso/manifest.json) and git
  *     does not ignore it
@@ -455,6 +459,17 @@ function scaffold(dir) {
         mod.replace("controllers: [HealthCheckController]", "controllers: [HealthCheckController, InvoiceActionsController, ...REPORT_CONTROLLERS], providers: REPORT_SERVICES")
     );
   }
+  if (language === "python") {
+    // Include the hand-written router that generate() writes for each leg, before the generated one.
+    const mainPath = path.join(project, "app", "main.py");
+    const main = fs.readFileSync(mainPath, "utf8");
+    const include = "from app.autogen import autogen_router  # noqa: E402\n";
+    if (!main.includes(include)) throw new Error("app/main.py: the autogen_router import was not found");
+    fs.writeFileSync(
+      mainPath,
+      main.replace(include, "from app.extensions.scoped_routes import router as scoped_routes_router  # noqa: E402\n\napp.include_router(scoped_routes_router)\n" + include)
+    );
+  }
   return project;
 }
 
@@ -632,6 +647,126 @@ const NO_REPORTS = `export const REPORT_CONTROLLERS = [];
 export const REPORT_SERVICES = [];
 `;
 
+/**
+ * Hand-written FastAPI routes on a router of their own (apsoai/cli#314): the
+ * scoped() dependency on the routes that name a row in the path, ScopedQuery
+ * on the others. Neither handler repeats the tenant check, so removing it from
+ * auth.py fails a case. A leg whose schema has no tenant-scoped Project and
+ * Task gets an empty router: scoped() refuses an entity with no scopeBy.
+ */
+const SCOPED_ROUTES = `"""Hand-written routes for the auth smoke: tenant scope through scoped() and ScopedQuery."""
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import inspect
+
+from app.autogen.auth import AuthContext, ScopedQuery, require_auth, scoped
+from app.database import get_db
+
+router = APIRouter(prefix="/api/custom")
+
+
+def row(item: Any) -> dict:
+    return {a.key: getattr(item, a.key) for a in inspect(item).mapper.column_attrs}
+
+
+def helper(entity: str):
+    async def dependency(auth: AuthContext = Depends(require_auth), db: Any = Depends(get_db)) -> ScopedQuery:
+        return ScopedQuery(db, auth, entity)
+
+    return dependency
+
+
+@router.get("/projects/count")
+async def count_projects(q: ScopedQuery = Depends(helper("Project"))):
+    return {"count": await q.count()}
+
+
+@router.get("/projects/scoped-ping")
+async def scoped_ping(q: ScopedQuery = Depends(scoped("Project"))):
+    # No row in the path and no query here: only scoped() can refuse the caller.
+    return {"ok": True}
+
+
+@router.get("/projects/by-id/{project_id}")
+async def read_project_by_id(project_id: int, q: ScopedQuery = Depends(helper("Project"))):
+    item = await q.get(project_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return row(item)
+
+
+@router.get("/projects/{id}")
+async def read_project(id: int, q: ScopedQuery = Depends(scoped("Project"))):
+    item = await q.get(id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return row(item)
+
+
+@router.get("/projects")
+async def list_projects(q: ScopedQuery = Depends(helper("Project"))):
+    return [row(item) for item in await q.all()]
+
+
+@router.post("/projects", status_code=201)
+async def create_project(body: dict, q: ScopedQuery = Depends(helper("Project"))):
+    item = row(await q.add(body))
+    await q.db.commit()
+    return item
+
+
+@router.patch("/projects/{id}")
+async def update_project(id: int, body: dict, q: ScopedQuery = Depends(helper("Project"))):
+    item = await q.update(id, body)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    out = row(item)
+    await q.db.commit()
+    return out
+
+
+@router.delete("/projects/{id}")
+async def delete_project(id: int, q: ScopedQuery = Depends(helper("Project"))):
+    if not await q.delete(id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    await q.db.commit()
+    return {"deleted": True}
+
+
+@router.get("/tasks")
+async def list_tasks(q: ScopedQuery = Depends(helper("Task"))):
+    return [row(item) for item in await q.all()]
+
+
+@router.post("/tasks", status_code=201)
+async def create_task(body: dict, q: ScopedQuery = Depends(helper("Task"))):
+    item = row(await q.add(body))
+    await q.db.commit()
+    return item
+
+
+@router.patch("/tasks/{id}")
+async def update_task(id: int, body: dict, q: ScopedQuery = Depends(helper("Task"))):
+    item = await q.update(id, body)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    out = row(item)
+    await q.db.commit()
+    return out
+
+
+@router.get("/jobs/project-count")
+async def project_count(auth: AuthContext = Depends(require_auth), db: Any = Depends(get_db)):
+    if not auth.service_id:
+        raise HTTPException(status_code=403, detail="This route is for service callers only")
+    return {"count": await ScopedQuery(db, None, "Project").unscoped().count()}
+`;
+const NO_SCOPED_ROUTES = `from fastapi import APIRouter
+
+router = APIRouter()
+`;
+
 /** What the last apso generate printed. */
 let lastGenerateOutput = "";
 
@@ -687,6 +822,8 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
     sh(swag, ["init", "-g", "cmd/main.go", "-o", "docs"], { cwd: project });
     sh("go", ["build", "-o", "bin/server", "./cmd"], { cwd: project });
   } else {
+    const scopedRoutes = Boolean(auth) && ["Project", "Task"].every((name) => schema.entities.some((e) => e.name === name && e.scopeBy));
+    fs.writeFileSync(path.join(project, "app", "extensions", "scoped_routes.py"), scopedRoutes ? SCOPED_ROUTES : NO_SCOPED_ROUTES);
     const py = path.join(project, ".venv", "bin", "python");
     if (!fs.existsSync(py)) sh(PYTHON, ["-m", "venv", ".venv"], { cwd: project });
     sh(py, ["-m", "pip", "install", "--quiet", "-e", "."], { cwd: project });
@@ -1295,6 +1432,130 @@ async function schemaCases(p, boot, t, sign) {
     log: console.log,
     warn: (line) => warnings.add(line),
   });
+}
+
+async function pythonCustomScopeCase(name, provider, boot, project) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const as = (org) => ({
+    authorization: `Bearer ${mint(provider.claims(org), provider.signWith)}`,
+  });
+  await customScope(base, t, as, as(undefined), key(KEY));
+  badScopeStartup(t, project);
+  return t.failures;
+}
+
+/**
+ * Hand-written routes and queries in a Python service (apsoai/cli#314): the
+ * routes in SCOPED_ROUTES, on a fresh database with an API key set. Each case
+ * names its rule and then its scenario in features/314.feature.
+ */
+async function customScope(base, t, as, noTenant, svc) {
+  const CUSTOM = `${base}/api/custom`;
+  const TASKS = route("Tasks");
+  const org1 = await call("POST", base + ORGS, { headers: svc, body: { name: "Acme" } });
+  const org2 = await call("POST", base + ORGS, { headers: svc, body: { name: "Beta" } });
+  if (!t.expect("[R10] create organization for the custom routes", org1, 200, 201) || !t.expect("[R10] create second organization for the custom routes", org2, 200, 201)) return;
+  const [id1, id2] = [String(org1.json.id), String(org2.json.id)];
+  const [as1, as2] = [as(id1), as(id2)];
+  const [titleA, titleB] = ["Project A 314", "Project B 314"];
+  const a = await call("POST", base + PROJECTS, { headers: as1, body: { title: titleA } });
+  const b = await call("POST", base + PROJECTS, { headers: as2, body: { title: titleB } });
+  if (!t.expect("[R6] tenant 1 creates Project A", a, 200, 201) || !t.expect("[R6] tenant 2 creates Project B", b, 200, 201)) return;
+  const [pa, pb] = [a.json.id, b.json.id];
+  const ta = await call("POST", base + TASKS, { headers: as1, body: { title: "TA", projectId: pa } });
+  const tb = await call("POST", base + TASKS, { headers: as2, body: { title: "TB", projectId: pb } });
+  if (!t.expect("[R6] tenant 1 creates Task TA under Project A", ta, 200, 201) || !t.expect("[R6] tenant 2 creates Task TB under Project B", tb, 200, 201)) return;
+  const [ida, idb] = [ta.json.id, tb.json.id];
+  const stored = async (url) => (await call("GET", base + url, { headers: svc })).json;
+  const ids = (res) => (Array.isArray(res.json) ? res.json.map((r) => r.id) : []);
+
+  t.expect("[R1] [314.11] a custom router outside the autogen router refuses a request with no credential", await call("GET", `${CUSTOM}/projects/${pa}`), 401);
+
+  const mine = await call("GET", `${CUSTOM}/projects/${pa}`, { headers: as1 });
+  t.assert("[R6] [314.1] scoped() returns a row in the caller's tenant", mine.status === 200 && mine.json?.id === pa, `${mine.status} ${mine.text.slice(0, 200)}`);
+  const theirs = await call("GET", `${CUSTOM}/projects/${pb}`, { headers: as1 });
+  t.assert("[R6] [314.2] scoped() answers 403 for another tenant's row", theirs.status === 403 && !theirs.text.includes(titleB), `${theirs.status} ${theirs.text.slice(0, 200)}`);
+  const none = await call("GET", `${CUSTOM}/projects/${pa}`, { headers: noTenant });
+  t.assert("[R9] [314.3] scoped() answers 403 for a caller with no tenant", none.status === 403 && none.text.includes("No tenant in the auth context"), `${none.status} ${none.text.slice(0, 200)}`);
+  const ping = await call("GET", `${CUSTOM}/projects/scoped-ping`, { headers: noTenant });
+  const pingMine = await call("GET", `${CUSTOM}/projects/scoped-ping`, { headers: as1 });
+  t.assert("[R9] [314.3] scoped() answers 403 for a caller with no tenant on a route whose path names no row", ping.status === 403 && ping.text.includes("No tenant in the auth context") && pingMine.status === 200, `${ping.status} ${ping.text.slice(0, 200)} member=${pingMine.status}`);
+
+  const list = await call("GET", `${CUSTOM}/projects`, { headers: as1 });
+  const count = await call("GET", `${CUSTOM}/projects/count`, { headers: as1 });
+  const generated = await call("GET", base + PROJECTS, { headers: as1 });
+  t.assert(
+    "[R6] [314.4] ScopedQuery.all() and .count() return only the caller's tenant rows",
+    list.status === 200 && list.json.every((r) => String(r.organizationId) === id1) && ids(list).includes(pa) && count.status === 200 && count.json?.count === rows(generated.json).length && count.json?.count === list.json.length,
+    `${list.status} ${list.text.slice(0, 200)} count=${count.text.slice(0, 100)} generated=${rows(generated.json).length}`
+  );
+  const byId = await call("GET", `${CUSTOM}/projects/by-id/${pb}`, { headers: as1 });
+  t.assert("[R6] [314.5] ScopedQuery.get() finds no row of another tenant (404)", byId.status === 404 && !byId.text.includes(titleB), `${byId.status} ${byId.text.slice(0, 200)}`);
+
+  const created = await call("POST", `${CUSTOM}/projects`, { headers: as1, body: { title: "Mine", organizationId: Number(id2) } });
+  const kept = created.status === 201 ? await stored(`${PROJECTS}/${created.json.id}`) : undefined;
+  t.assert("[R8] [314.6] ScopedQuery.add() sets the tenant field from the caller", created.status === 201 && String(kept?.organizationId) === id1, `${created.status} ${created.text.slice(0, 200)} stored=${JSON.stringify(kept)}`);
+  const noList = await call("GET", `${CUSTOM}/projects`, { headers: noTenant });
+  t.assert("[R9] [314.7] ScopedQuery refuses a caller with no tenant", noList.status === 403 && noList.text.includes("No tenant in the auth context"), `${noList.status} ${noList.text.slice(0, 200)}`);
+
+  const all = rows((await call("GET", base + PROJECTS, { headers: svc })).json).filter((r) => [id1, id2].includes(String(r.organizationId)));
+  const job = await call("GET", `${CUSTOM}/jobs/project-count`, { headers: svc });
+  t.expect("[R10] [314.8] a tenant caller cannot request the service count", await call("GET", `${CUSTOM}/jobs/project-count`, { headers: as1 }), 403);
+  t.assert("[R10] [314.8] .unscoped() counts every tenant's rows", job.status === 200 && job.json?.count === all.length && all.length >= 3, `${job.status} ${job.text.slice(0, 200)} expected=${all.length}`);
+
+  const tasks = await call("GET", `${CUSTOM}/tasks`, { headers: as1 });
+  t.assert("[R6] [314.9] ScopedQuery limits an entity scoped through a parent", tasks.status === 200 && ids(tasks).includes(ida) && !ids(tasks).includes(idb), `${tasks.status} ${tasks.text.slice(0, 200)}`);
+
+  const taken = await call("PATCH", `${CUSTOM}/projects/${pb}`, { headers: as1, body: { title: "Taken" } });
+  const bAfter = await stored(`${PROJECTS}/${pb}`);
+  t.assert("[R6] [314.12] ScopedQuery.update() leaves another tenant's row unchanged (404)", taken.status === 404 && bAfter?.title === titleB && String(bAfter?.organizationId) === id2, `${taken.status} stored=${JSON.stringify(bAfter)}`);
+  const moved = await call("PATCH", `${CUSTOM}/tasks/${ida}`, { headers: as1, body: { projectId: pb } });
+  const taAfter = await stored(`${TASKS}/${ida}`);
+  t.assert("[R6] [314.13] ScopedQuery.update() cannot move a row under another tenant's parent (403)", moved.status === 403 && taAfter?.projectId === pa, `${moved.status} ${moved.text.slice(0, 200)} stored=${JSON.stringify(taAfter)}`);
+  const task = await call("POST", `${CUSTOM}/tasks`, { headers: as1, body: { title: "Quarterly report", projectId: pa } });
+  t.assert("[R8] [314.13] ScopedQuery.add() accepts a parent in the caller's tenant",
+    task.status === 201 && task.json?.projectId === pa, task.text);
+  if (task.status === 201) {
+    const taskId = task.json.id;
+    const change = await call("PATCH", `${CUSTOM}/tasks/${taskId}`, {
+      headers: as1, body: { title: "Updated report", projectId: pa },
+    });
+    const storedTask = await stored(`${TASKS}/${taskId}`);
+    t.assert("[R8] [314.13] ScopedQuery.update() keeps an authorized parent and commits the write",
+      change.status === 200 && storedTask?.title === "Updated report" && storedTask?.projectId === pa,
+      change.text);
+  }
+  const removed = await call("DELETE", `${CUSTOM}/projects/${pb}`, { headers: as1 });
+  const still = await call("GET", `${base}${PROJECTS}/${pb}`, { headers: svc });
+  t.assert("[R6] [314.14] ScopedQuery.delete() does not remove another tenant's row (404)", removed.status === 404 && still.status === 200, `${removed.status} stored=${still.status}`);
+
+  const service = await call("GET", `${CUSTOM}/projects`, { headers: svc });
+  t.assert("[R10] [314.15] a service caller is not limited by ScopedQuery", service.status === 200 && ids(service).includes(pa) && ids(service).includes(pb), `${service.status} ${service.text.slice(0, 200)}`);
+  const orphan = await call("POST", `${CUSTOM}/tasks`, { headers: noTenant, body: { title: "Orphan" } });
+  const orphans = rows((await call("GET", base + TASKS, { headers: svc })).json).filter((r) => r.title === "Orphan");
+  t.assert("[R9] [314.16] ScopedQuery.add() on an entity scoped through a parent refuses a caller with no tenant", orphan.status === 403 && orphan.text.includes("No tenant in the auth context") && orphans.length === 0, `${orphan.status} ${orphan.text.slice(0, 200)} stored=${orphans.length}`);
+}
+
+/**
+ * scoped() on an entity with no scopeBy stops the service as it starts
+ * (apsoai/cli#314). A separate process with its own entry module, so the
+ * project's app/main.py and the running service are not touched.
+ */
+function badScopeStartup(t, project) {
+  const bad = path.join(project, "app", "extensions", "smoke_bad_scope.py");
+  const entry = path.join(project, "smoke_bad_entry.py");
+  fs.writeFileSync(bad, 'from app.autogen.auth import scoped\n\nscoped("Organization")\n');
+  fs.writeFileSync(entry, "from app.main import app as application  # noqa: F401\nfrom app.extensions import smoke_bad_scope  # noqa: F401\n");
+  try {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("APSO_")));
+    const r = spawnSync(path.join(project, ".venv", "bin", "python"), ["-m", "uvicorn", "smoke_bad_entry:application", "--host", "127.0.0.1", "--port", "0"], { cwd: project, env, encoding: "utf8", timeout: 30000 });
+    const out = `${r.stdout}${r.stderr}`;
+    t.assert('[R0] [314.10] scoped("Organization") on an entity with no scopeBy stops the service at start-up', r.status !== 0 && r.status !== null && out.includes('scoped("Organization"): Organization has no scopeBy'), `exit ${r.status} ${out.slice(-400)}`);
+  } finally {
+    fs.rmSync(bad, { force: true });
+    fs.rmSync(entry, { force: true });
+  }
 }
 
 // ---------- build time (R26, R27) ----------
@@ -2082,6 +2343,9 @@ PLATFORM = {
 const cases = { "no-auth": {}, ...providers(`http://127.0.0.1:${jwksPort}`) };
 if (language === "typescript") {
   cases["scoped-repository"] = { ...cases.jwt, run: scopedRepositoryCase };
+}
+if (language === "python") {
+  cases["custom-scope"] = { ...cases.jwt, run: pythonCustomScopeCase };
 }
 
 // ---------- two issuers (apsoai/cli#206; rule R3) ----------

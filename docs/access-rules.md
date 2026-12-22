@@ -148,6 +148,53 @@ export class ReportsService {
 - `unscoped()` returns the TypeORM repository, with every tenant's rows and writes. Check the caller's permission before you call it, as the audit example does.
 - A service with `"guards": false` must import `GuardsModule` itself.
 
+## Custom routes and extension queries in Python
+
+Use the helpers in `app/autogen/auth.py` to apply the generated service's `scopeBy` rules to a custom route or query. Both helpers use the same scope tables as the generated routes.
+
+- Use `scoped("<Entity>")` as a FastAPI dependency. It requires credentials on any router. It returns 403 if the caller has no tenant or the named row is outside its scope. The default path parameter is `id`. Set `id_param` to use another name.
+- Use `ScopedQuery(db, auth, "<Entity>")` for extension queries. Its read methods apply the tenant filter. `add(data)` sets direct tenant fields from the caller. `update(id, data)` and `delete(id)` apply the tenant filter to the write.
+- A write checks referenced rows and locks them until the transaction ends. Call `await q.db.commit()` before the route returns. A write accepts mapped columns only. An update cannot change the primary key. An append-only entity refuses updates and deletes.
+- Service callers and roles in `scopeOptions.bypassRoles` skip the tenant filter. Call `.unscoped()` for trusted reads across tenants. Check the caller's permission before use in a route.
+
+```python
+from fastapi import APIRouter, Depends
+
+from app.autogen.auth import ScopedQuery, scoped
+
+router = APIRouter(prefix="/api/custom")
+
+
+@router.get("/projects/{id}")
+async def read_project(id: int, q: ScopedQuery = Depends(scoped("Project"))):
+    # 403 before this runs when the row is not in the caller's tenant.
+    return await q.get(id)
+
+
+@router.post("/projects/{id}/archive")
+async def archive(id: int, q: ScopedQuery = Depends(scoped("Project"))):
+    item = await q.update(id, {"status": "archived"})
+    await q.db.commit()
+    return item
+
+
+@router.get("/projects")
+async def open_projects(q: ScopedQuery = Depends(scoped("Project"))):
+    from app.autogen.models import Project
+
+    return await q.all(Project.status == "open")
+```
+
+Include the router in `app/main.py` before `autogen_router`.
+
+For a row outside the caller's tenant, `scoped()` returns 403. `ScopedQuery.get` and `update` return `None`. `ScopedQuery.delete` returns `False`. A custom handler can return 404 for these results.
+
+Set permissions on the custom route separately. Use `require_permission` when the route path starts with the generated entity path, such as `/api/projects/{id}/archive`. Otherwise, apply the route's own permission check.
+
+An unknown or unscoped entity causes `scoped()` to fail during import. For a composite key, use `ScopedQuery` with a dictionary of the key fields.
+
+Run `node scripts/auth-smoke.mjs python custom-scope` to check the generated service and custom routes over HTTP.
+
 ## Query syntax
 
 A TypeScript service accepts the PostgREST query syntax only. Each nestjsx parameter (`fields`, `filter`, `or`, `join`, `sort`, `s`, `per_page`, `page`, `cache`) and the `X-Crud-Dialect: nestjsx` header get a 400. Python and Go services accept both syntaxes for now.

@@ -56,6 +56,7 @@ import {
   columnSpec,
   enumTypeName,
   joinTableOf,
+  pkColumn,
   relationColumn,
   ModelColumn,
   ModelConstraint,
@@ -213,6 +214,21 @@ const idParamType = (c: ModelColumn) =>
     : c.type === "bigint"
     ? `Annotated[str, Path(pattern=${JSON.stringify(BIGINT_PATTERN)})]`
     : "Annotated[int, Path(ge=1, le=2147483647)]";
+
+/**
+ * @param {ModelColumn} c The key column.
+ * @returns {object} The Python type and integer range for a custom route key.
+ */
+function scopedKey(c: ModelColumn): {
+  name: string;
+  type: string;
+  range?: [string, string];
+} {
+  const type = /^uuid/i.test(c.type) ? "UUID" : pyKeyType(c);
+  return type === "int"
+    ? { name: c.name, type, range: INT_RANGE[c.type] ?? INT_RANGE.integer }
+    : { name: c.name, type };
+}
 
 /** The Python type a path segment of a key column is parsed to. */
 function pyKeyType(c: ModelColumn): string {
@@ -1181,15 +1197,42 @@ ${downStatements || "    pass"}
     // The API key check is part of every service; auth adds user sign-in.
     // One entry per trusted issuer; undefined when there is no sign-in.
     const jwt = resolveJwtProviders(auth);
+    const schema = { entities, relationshipMap };
+    const relations = relationScopes(entities, relationshipMap, Boolean(auth)) ?? {};
     const data = {
       jwt: jwt.length > 0 ? jwt : undefined,
       mcp,
       // Routes only a service caller reaches (sessions, accounts, ...).
       authRoutes: authEntityRoutes(entities, auth),
-      relationScopes: relationScopes(entities, relationshipMap, Boolean(auth)) ?? {},
+      relationScopes: relations,
       // Each entity's scopeBy paths through a parent, resolved to foreign keys.
       nestedScopes: Object.fromEntries(
         entities.map((e) => [e.name, auth ? nestedScopes(e, relationshipMap) : []])
+      ),
+      // For scoped() and ScopedQuery: each entity's key columns with the
+      // Python type a path value converts to, and the foreign keys onto
+      // tenant-scoped entities a write must check (as its service does).
+      scopedKeys: Object.fromEntries(
+        entities.map((e) => [
+          e.name,
+          keyColumns(e, relationshipMap[e.name] ?? [], entities, relationshipMap).map((c) => scopedKey(c)),
+        ])
+      ),
+      referencedColumns: Object.fromEntries(entities.map((e) => [e.name, pkColumn(e, schema)])),
+      appendOnlyEntities: entities.filter((entity) => isAppendOnly(entity)).map((e) => e.name),
+      scopedReferences: Object.fromEntries(
+        entities.map((e) => [
+          e.name,
+          Object.entries(
+            scopedReferences(
+              e,
+              getRelationshipForTemplate(e.name, relationshipMap[e.name] ?? [])
+                .filter((a) => a.type === "ManyToOne" || (a.type === "OneToOne" && a.joinTable))
+                .map((a) => [a.camelCasedId, a.name]),
+              relations
+            )
+          ).map(([field, target]) => ({ field, target })),
+        ])
       ),
     };
     const files: GeneratedFile[] = [
