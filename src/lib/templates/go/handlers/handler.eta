@@ -140,6 +140,10 @@ func (h *<%= it.entityName %>Handler) FindAll(c *gin.Context) {
   if opts.CountExact { denominator = fmt.Sprint(total); c.Header("Preference-Applied", "count=exact") }
   offset := opts.Offset
  if offset < 0 { offset = 0 }
+  responseStatus := http.StatusOK
+  if opts.CountExact && int64(offset) <= total && int64(len(rows)) < total {
+    responseStatus = http.StatusPartialContent
+  }
   span := "*"
   if len(rows) > 0 { span = fmt.Sprintf("%d-%d", offset, offset+len(rows)-1) }
   c.Header("Content-Range", span+"/"+denominator)
@@ -148,10 +152,10 @@ func (h *<%= it.entityName %>Handler) FindAll(c *gin.Context) {
 			for i, row := range rows {
 				projected[i] = services.Project<%= it.entityName %>(row, opts.Projection, opts.Embeds)
 			}
-			c.JSON(http.StatusOK, projected)
+			c.JSON(responseStatus, projected)
 			return
 		}
-		c.JSON(http.StatusOK, rows)
+		c.JSON(responseStatus, rows)
 		return
 	}
 
