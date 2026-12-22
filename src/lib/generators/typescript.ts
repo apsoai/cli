@@ -101,6 +101,7 @@ import {
 import { getEventEmittingEntities } from "../events";
 import {
   graphqlColumnType,
+  graphqlEnumMembers,
   graphqlNames,
   graphqlOperations,
   graphqlSchemaErrors,
@@ -240,11 +241,16 @@ export class TypeScriptGenerator extends BaseGenerator {
     const { entity, relationships, allEntities, apiType } = options;
     const { name, fields = [], indexes, uniques } = entity;
 
-    const columns = getFieldForTemplate(fields, name).map((c) =>
-      c.defaultSql === undefined
-        ? c
-        : { ...c, defaultSql: typeormDefault(c.defaultSql) }
-    );
+    const columns = getFieldForTemplate(fields, name).map((column) => {
+      const field = column.defaultSql === undefined
+        ? column
+        : { ...column, defaultSql: typeormDefault(column.defaultSql) };
+      if (apiType === "graphql" && field.type === "enum" && field.default !== null) {
+        const member = graphqlEnumMembers(field.values ?? []).find((value) => value.value === field.default);
+        return { ...field, enumDefaultMember: member?.name };
+      }
+      return field;
+    });
     const createdAt = entity.created_at;
     const updatedAt = entity.updated_at;
     const primaryKeyType = entity.primaryKeyType || "serial";
@@ -375,7 +381,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       apiType,
     };
 
-    // The TypeORM entity is the same for a REST and a GraphQL service.
+    // Both API types use the same TypeORM entity template.
     const content = await this.renderTemplate("./entities/entity", data);
 
     return [
@@ -774,7 +780,11 @@ export class TypeScriptGenerator extends BaseGenerator {
       .flatMap((entity) =>
         (entity.fields || []).map((field: Field) => {
           if (field.type === "enum") {
-            return { ...field, name: fieldToEnumType(field.name, entity.name) };
+            return {
+              ...field,
+              name: fieldToEnumType(field.name, entity.name),
+              ...(apiType === "graphql" && { members: graphqlEnumMembers(field.values ?? []) }),
+            };
           }
           return null;
         })

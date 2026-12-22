@@ -132,3 +132,29 @@ export function graphqlColumnType(column: ComputedField): GraphqlColumnType {
   if (column.dataType === "string") return { graphql: "String", ts: "string", filterable: true };
   return { graphql: "GraphQLJSON", ts: "any", filterable: false };
 }
+
+
+// GraphQL reserves true, false and null as value literals.
+const RESERVED_ENUM_NAMES = new Set(["true", "false", "null"]);
+
+export function graphqlEnumMembers(values: string[]): { name: string; value: string }[] {
+  const bases = values.map((value) => {
+    const base = value.toLowerCase().replace(/[^\da-z]+/g, "_").replace(/_$/, "").replace(/^(\d)/, "_$1") || "value";
+    return RESERVED_ENUM_NAMES.has(base) ? `_${base}` : base;
+  });
+  const reserved = new Set(bases);
+  const used = new Set<string>();
+  return values.map((value, index) => {
+    const base = bases[index];
+    let name = base;
+    if (used.has(name)) {
+      let suffix = 2;
+      do {
+        name = `${base}_${suffix}`;
+        suffix++;
+      } while (used.has(name) || reserved.has(name));
+    }
+    used.add(name);
+    return { name, value };
+  });
+}

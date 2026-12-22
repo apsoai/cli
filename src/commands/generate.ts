@@ -49,6 +49,7 @@ import {
 } from "../lib/utils/crud-deps";
 import { upgradeOrmConfigForPglite } from "../lib/utils/pglite-upgrade";
 import { checkCompilation } from "../lib/utils/generate-compile";
+import { hasLegacyRestBootstrap } from "../lib/utils/typescript-graphql-bootstrap";
 
 export default class Generate extends BaseCommand {
   static description =
@@ -195,6 +196,12 @@ export default class Generate extends BaseCommand {
     }
     if (validationResult.warnings.length > 0) {
       console.log(`[apso] Warnings:\n${validationResult.warnings.join("\n")}`);
+    }
+    if (language === "typescript" && lowerCaseApiType === "graphql" && entities.length > 0 &&
+        hasLegacyRestBootstrap(process.cwd(), rootFolder)) {
+      this.error(
+        `The legacy TypeScript scaffold starts the REST module. Update the scaffold to a template with ${rootFolder}/app-module.loader.ts, or configure your entry point to start ${rootFolder}/app.module.graphql.ts. Then run apso generate again.`
+      );
     }
     for (const warning of tenantClaimWarnings(entities, auth)) this.warn(warning);
 
@@ -543,11 +550,6 @@ export default class Generate extends BaseCommand {
       if (added.length > 0)
         console.log(
           `[apso] Added ${added.join(", ")} to package.json (the generated GraphQL modules import them). Run npm install before building.`
-        );
-      // The template boots the GraphQL app module from apsoai/service-template-ts#63 on.
-      if (!fs.existsSync(path.join(process.cwd(), rootFolder, "app-module.loader.ts")))
-        console.warn(
-          `[apso] ${rootFolder}/app-module.loader.ts is missing, so this project's entry point boots the REST app module and serves none of the generated resolvers. Start it with the GraphQL app module (app.module.graphql.ts), as the service template does from apsoai/service-template-ts#63 on.`
         );
     }
     if (
