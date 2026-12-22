@@ -73,6 +73,16 @@ export const timestampDefaultOf = (
   return (typeof d === "object" ? d?.[column] : d) !== false;
 };
 
+export type RangePartition =
+  | { name: string; from: string | null; to: string | null }
+  | { name: string; default: true };
+
+export interface RangePartitioning {
+  strategy: "range";
+  column: string;
+  partitions: RangePartition[];
+}
+
 export interface Entity {
   name: string;
   /**
@@ -81,6 +91,8 @@ export interface Entity {
    * (e.g. an entity `Order` deriving to the reserved word `order`).
    */
   table?: string;
+  /** Existing date or timestamp range partitions for PostgreSQL migrations. */
+  partitionBy?: RangePartitioning;
   /* eslint-disable-next-line  camelcase */
   created_at?: boolean;
   /* eslint-disable-next-line  camelcase */

@@ -238,6 +238,7 @@ export interface ModelColumn {
 export interface ModelTable {
   name: string;
   columns: ModelColumn[];
+  partitionBy?: Entity["partitionBy"];
 }
 
 export interface ModelConstraint {
@@ -552,7 +553,7 @@ export function schemaModel(input: SchemaInput): Model {
 
   for (const e of entities) {
     const table = tableName(e);
-    const t: ModelTable = { name: table, columns: [] };
+    const t: ModelTable = { name: table, columns: [], ...(e.partitionBy && { partitionBy: e.partitionBy }) };
     const relationships = getRelationshipForTemplate(
       e.name,
       relationshipMap[e.name] || [],
@@ -763,12 +764,46 @@ export function schemaModel(input: SchemaInput): Model {
           ...relationKeys,
         ]
       : ["id"];
+    if (t.partitionBy) {
+      const { strategy, column: key, partitions } = t.partitionBy;
+      const type = t.columns.find((c) => c.name === key)?.type;
+      if (strategy !== "range" || !type || !/^(date|timestamptz|timestamp( with(out)? time zone)?)$/i.test(type)) {
+        throw new Error(`${table}: a range partition key must be a date or timestamp column.`);
+      }
+      if (!keyColumns.includes(key)) {
+        throw new Error(`${table}: the primary key must include the partition key ${key}.`);
+      }
+      if (!Array.isArray(partitions) || partitions.some((p) =>
+        typeof p?.name !== "string" || !p.name ||
+        ("default" in p ? p.default !== true || "from" in p || "to" in p :
+          (p.from !== null && (typeof p.from !== "string" || !p.from)) ||
+          (p.to !== null && (typeof p.to !== "string" || !p.to)))
+      ) || partitions.filter((p) => "default" in p).length > 1) {
+        throw new Error(`${table}: give each partition a name and range bounds, or mark one partition as default.`);
+      }
+      t.partitionBy = {
+        strategy,
+        column: key,
+        partitions: [...partitions]
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((p) => "default" in p ? { name: p.name, default: true } : { name: p.name, from: p.from, to: p.to }),
+      };
+    }
     primaryKey(table, keyColumns, inline, e.primaryKeyName || undefined);
     entityTables.unshift(t);
   }
 
   model.extensions = [...new Set(model.extensions)];
   model.tables = [...entityTables, ...joinTables];
+  const names = new Set(model.tables.map((table) => table.name));
+  for (const table of model.tables) {
+    for (const partition of table.partitionBy?.partitions ?? []) {
+      if (names.has(partition.name)) {
+        throw new Error(`${table.name}: partition ${partition.name} shares a name with another table.`);
+      }
+      names.add(partition.name);
+    }
+  }
   model.constraints = [...inline, ...foreignKeys];
   return model;
 }
@@ -807,7 +842,16 @@ export const createTableSql = (t: ModelTable, constraints: ModelConstraint[]) =>
     ...constraints
       .filter((c) => c.table === t.name && c.kind !== "fk" && !c.late)
       .map((c) => `CONSTRAINT ${q(c.name)} ${c.body}`),
-  ].join(", ")})`;
+  ].join(", ")})${t.partitionBy ? ` PARTITION BY RANGE (${q(t.partitionBy.column)})` : ""}`;
+
+export const createTableStatements = (table: ModelTable, constraints: ModelConstraint[]) => [
+  createTableSql(table, constraints),
+  ...(table.partitionBy?.partitions ?? []).map((partition) =>
+    `CREATE TABLE ${q(partition.name)} PARTITION OF ${q(table.name)} ${"default" in partition
+      ? "DEFAULT"
+      : `FOR VALUES FROM (${partition.from === null ? "MINVALUE" : literal(partition.from)}) TO (${partition.to === null ? "MAXVALUE" : literal(partition.to)})`}`
+  ),
+];
 
 /** CREATE statements for every enum type, table, index and foreign key. */
 export function schemaDdl(input: SchemaInput): string[] {
@@ -815,7 +859,7 @@ export function schemaDdl(input: SchemaInput): string[] {
   return [
     ...m.extensions,
     ...m.enums.map((e) => createTypeSql(e)),
-    ...m.tables.map((t) => createTableSql(t, m.constraints)),
+    ...m.tables.flatMap((t) => createTableStatements(t, m.constraints)),
     ...m.indexes.map((i) => createIndexSql(i)),
     ...m.constraints
       .filter((c) => c.kind === "fk" || c.late)

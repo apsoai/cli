@@ -28,25 +28,58 @@ const database = async (sql: string) => {
 };
 
 describe("import round trip", () => {
-  test("the catalog detects partition metadata lost during a round trip", async () => {
+  test("an imported range partition layout round-trips on PostgreSQL", async () => {
     const original = await database(`
-      CREATE TABLE events (id integer, created_at date, PRIMARY KEY (id, created_at))
+      CREATE TABLE events (id integer, created_at timestamptz, PRIMARY KEY (id, created_at))
         PARTITION BY RANGE (created_at);
       CREATE TABLE events_dec PARTITION OF events
-        FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+        FOR VALUES FROM ('2026-12-01T00:00:00Z') TO ('2027-01-01T00:00:00Z');
+      CREATE TABLE events_jan PARTITION OF events
+        FOR VALUES FROM ('2027-01-01T00:00:00Z') TO ('2027-02-01T00:00:00Z');
+      CREATE TABLE events_default PARTITION OF events DEFAULT;
     `);
     const { apsorc } = pgToApsorc(await introspectClient(original, "public"));
     const rebuilt = await database(
       schemaDdl(parseApsorcV2(apsorc as unknown as ApsorcType)).join(";\n")
     );
     try {
+      expect(apsorc.entities.map((entity) => entity.name)).toEqual(["events"]);
       const diff = catalogDiff(await readCatalog(original), await readCatalog(rebuilt));
-      expect(diff).toEqual([
-        "- partitions: public.events PARTITION BY RANGE (created_at)",
-        "- partitions: public.events_dec PARTITION OF public.events FOR VALUES FROM ('2026-12-01') TO ('2027-01-01')",
+      expect(diff).toEqual([]);
+      const before = apsorc as unknown as ApsorcType;
+      const after = pgToApsorc(await introspectClient(rebuilt, "public")).apsorc as unknown as ApsorcType;
+      expect(changeDdl(before, after, planMigration(before, after)).up).toEqual([]);
+      const empty = { ...before, entities: [], relationships: [] };
+      expect(changeDdl(empty, before, planMigration(empty, before)).up).toEqual(
+        schemaDdl(parseApsorcV2(before))
+      );
+      await rebuilt.exec(`INSERT INTO events VALUES
+        (1, '2026-12-31T23:59:59Z'), (2, '2027-01-01T00:00:00Z'), (3, '2027-02-01T00:00:00Z')`);
+      const { rows } = await rebuilt.query("SELECT id, tableoid::regclass::text AS partition FROM events ORDER BY id");
+      expect(rows).toEqual([
+        { id: 1, partition: "events_dec" },
+        { id: 2, partition: "events_jan" },
+        { id: 3, partition: "events_default" },
       ]);
     } finally {
       await Promise.all([original.close(), rebuilt.close()]);
+    }
+  });
+
+  test("partition-specific indexes are reported instead of lost", async () => {
+    const original = await database(`
+      CREATE TABLE events (id integer, created_at date, PRIMARY KEY (id, created_at))
+        PARTITION BY RANGE (created_at);
+      CREATE TABLE events_dec PARTITION OF events
+        FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+      CREATE INDEX events_dec_date ON events_dec (created_at);
+    `);
+    try {
+      await expect(introspectClient(original, "public")).rejects.toThrow(
+        /events_dec: import supports same-schema leaf partitions/
+      );
+    } finally {
+      await original.close();
     }
   });
 

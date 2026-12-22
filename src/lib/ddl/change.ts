@@ -19,7 +19,7 @@ import {
   ModelConstraint,
   addConstraintSql,
   createIndexSql,
-  createTableSql,
+  createTableStatements,
   createTypeSql,
   literal,
   q,
@@ -183,6 +183,12 @@ export function changeDdl(
 
   const rTables = new Map(R.tables.map((t) => [t.name, t]));
   const aTables = new Map(A.tables.map((t) => [t.name, t]));
+  for (const t of A.tables) {
+    const old = rTables.get(t.name);
+    if (old && JSON.stringify(old.partitionBy) !== JSON.stringify(t.partitionBy)) {
+      throw new Error(`${t.name}: change an existing partition layout with an explicit SQL migration.`);
+    }
+  }
   const rCons = new Map(R.constraints.map((c) => [c.key, c]));
   const aCons = new Map(A.constraints.map((c) => [c.key, c]));
   const rIdx = new Map(R.indexes.map((i) => [i.key, i]));
@@ -220,7 +226,7 @@ export function changeDdl(
   const createdInline = new Set<string>();
   for (const t of A.tables)
     if (!rTables.has(t.name)) {
-      up.push(createTableSql(t, A.constraints));
+      up.push(...createTableStatements(t, A.constraints));
       for (const c of A.constraints)
         if (c.table === t.name && c.kind !== "fk" && !c.late)
           createdInline.add(c.key);

@@ -524,6 +524,34 @@
           "description": "Rows are added and read, never changed or removed. The generated API serves list, get and create only: no update, replace or delete route, no update DTO and no update or delete MCP tool, and a create that names an existing key answers 409. permissions.update, permissions.delete, an mcp list with update or delete, and a foreign key with ON DELETE CASCADE, SET NULL or SET DEFAULT are errors. TypeScript services only.",
           "type": "boolean"
         },
+        "partitionBy": {
+          "description": "A PostgreSQL range partition layout with explicit child tables. Use the Apso SQL migration generator.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["strategy", "column", "partitions"],
+          "properties": {
+            "strategy": { "const": "range" },
+            "column": { "type": "string", "minLength": 1 },
+            "partitions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name"],
+                "oneOf": [
+                  { "required": ["from", "to"], "not": { "required": ["default"] } },
+                  { "required": ["default"], "not": { "anyOf": [{ "required": ["from"] }, { "required": ["to"] }] } }
+                ],
+                "properties": {
+                  "name": { "type": "string", "minLength": 1 },
+                  "from": { "type": ["string", "null"], "minLength": 1 },
+                  "to": { "type": ["string", "null"], "minLength": 1 },
+                  "default": { "const": true }
+                }
+              }
+            }
+          }
+        },
         "checks": {
           "description": "CHECK constraints: rules every row must satisfy, whatever writes it. 'apso import' carries the ones an existing database has.",
           "type": "array",

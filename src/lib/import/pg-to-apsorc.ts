@@ -54,6 +54,7 @@ export interface ApsorcImportFieldOutput {
 
 export interface ApsorcImportEntityOutput {
   name: string;
+  partitionBy?: Entity["partitionBy"];
   primaryKeyType?: "serial" | "bigserial" | "uuid" | "text";
   primaryKeyName?: string;
   primaryKeyDefault?: string | null;
@@ -474,7 +475,10 @@ export function pgToApsorc(schema: IntrospectedSchema): {
       report.warnings.joinTablesDetected.push(table.name);
     }
 
-    const entity: ApsorcImportEntityOutput = { name: table.name };
+    const entity: ApsorcImportEntityOutput = {
+      name: table.name,
+      ...(table.partitionBy && { partitionBy: table.partitionBy }),
+    };
     // Keep the source's constraint names, so a first migration against the
     // existing database does not drop and recreate every key.
     if (table.primaryKeyName) entity.primaryKeyName = table.primaryKeyName;
@@ -550,7 +554,7 @@ export function pgToApsorc(schema: IntrospectedSchema): {
     const stampDefault: Partial<Record<TimestampColumn, boolean>> = {};
     for (const name of ["created_at", "updated_at"] as const) {
       const col = table.columns.find((c) => c.name === name);
-      if (col && !col.generated && TIMESTAMP_UDTS.has(col.udtName)) {
+      if (col && !col.generated && !pkSet.has(name) && TIMESTAMP_UDTS.has(col.udtName)) {
         entity[name] = true;
         autoTimestamps.add(name);
         stampTypes[name] = col.udtName as TimestampType;

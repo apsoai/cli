@@ -373,12 +373,16 @@ export async function verifyMigration(
     acceptLoss = [],
   }: { skipBuild?: boolean; seedFile?: string; checkFile?: string; acceptLoss?: string[] } = {}
 ): Promise<CheckResult> {
-  if (/\.(py|sql)$/.test(migrationFile))
+  const targetApsorc = path.join(projectDir, ".apsorc");
+  if (/\.(py|sql)$/.test(migrationFile) ||
+      [baselineApsorc, targetApsorc].some((file) =>
+        fs.existsSync(file) && JSON.parse(fs.readFileSync(file).toString()).entities?.some((entity: Entity) => entity.partitionBy))) {
     return verifySqlMigration(projectDir, baselineApsorc, migrationFile, cliBin, {
       seedFile,
       checkFile,
       acceptLoss,
     });
+  }
   if (!supportsPglite(projectDir)) return NO_PGLITE;
   const source = fs.readFileSync(path.resolve(projectDir, migrationFile), "utf8");
   const findings = reviewMigration(source);
@@ -478,8 +482,7 @@ const ddlOf = (apsorcFile: string) =>
   schemaDdl(parseApsorcV2(JSON.parse(fs.readFileSync(apsorcFile).toString()))).join(";\n");
 
 /**
- * verifyMigration for an Alembic or goose migration. Python and Go services
- * have no TypeORM, so Apso's DDL writer builds the deployed schema, the
+ * Verify a migration against PostgreSQL catalogs. Apso's DDL writer builds the deployed schema, the
  * migration's SQL runs as written, and drift is a catalog diff against a
  * fresh build of the new .apsorc. down then runs and must give back the
  * deployed schema.
