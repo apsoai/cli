@@ -14,7 +14,7 @@ import {
 import pluralize from "pluralize";
 import { snakeCase } from "./utils/casing";
 import { isUuidGenerator } from "./utils/field";
-import { onDeleteOf } from "./types/relationship";
+import { OnDelete, onDeleteOf } from "./types/relationship";
 import {
   getRelationshipIdField,
   getRelationshipName,
@@ -240,12 +240,11 @@ export function isAppendOnly(entity: Entity): boolean {
 /** The operations an appendOnly entity does not have. */
 const APPEND_ONLY_REMOVED: PermissionOperation[] = ["update", "delete"];
 
-/** ON DELETE rules that change or remove the rows of the entity that holds the key. */
+/** Foreign key actions that change or remove rows. */
 const ROW_CHANGING_RULES = new Set(["CASCADE", "SET NULL", "SET DEFAULT"]);
 
 /**
- * Throws when a foreign key of an appendOnly entity has an ON DELETE rule
- * that changes or removes its rows when the parent row is deleted. The
+ * Throws when a foreign key can change or remove appendOnly rows. The
  * relationship map holds each ManyToOne on the entity with the key, whether
  * the .apsorc declares it there or as the parent's OneToMany.
  * @param {Entity[]} entities - The .apsorc entities
@@ -255,21 +254,24 @@ const ROW_CHANGING_RULES = new Set(["CASCADE", "SET NULL", "SET DEFAULT"]);
 export function checkAppendOnly(entities: Entity[], relationshipMap: RelationshipMap): void {
   for (const entity of entities) {
     if (!isAppendOnly(entity)) continue;
+    const checkRule = (target: string, action: "DELETE" | "UPDATE", rule?: OnDelete) => {
+      if (rule && ROW_CHANGING_RULES.has(rule)) {
+        throw new Error(
+          `${entity.name}.appendOnly: the foreign key to ${target} uses ON ${action} ${rule}, which changes or removes ${entity.name} rows. Use RESTRICT or NO ACTION.`
+        );
+      }
+    };
     for (const r of relationshipMap[entity.name] ?? []) {
       // A OneToOne that owns its key is always generated with ON DELETE CASCADE.
       const owned = r.type === "ManyToOne" || (r.type === "OneToOne" && r.join);
       if (!owned) continue;
-      const rule = r.type === "OneToOne" ? "CASCADE" : onDeleteOf(r);
-      if (rule && ROW_CHANGING_RULES.has(rule))
-        throw new Error(
-          `${entity.name}.appendOnly: the foreign key to ${r.name} uses ON DELETE ${rule}, which changes or removes ${entity.name} rows. Use RESTRICT or NO ACTION.`
-        );
+      checkRule(r.name, "DELETE", r.type === "OneToOne" ? "CASCADE" : onDeleteOf(r));
+      checkRule(r.name, "UPDATE", r.onUpdate);
     }
-    for (const key of entity.foreignKeys ?? [])
-      if (key.onDelete && ROW_CHANGING_RULES.has(key.onDelete))
-        throw new Error(
-          `${entity.name}.appendOnly: the foreign key to ${key.to} uses ON DELETE ${key.onDelete}, which changes or removes ${entity.name} rows. Use RESTRICT or NO ACTION.`
-        );
+    for (const key of entity.foreignKeys ?? []) {
+      checkRule(key.to, "DELETE", key.onDelete);
+      checkRule(key.to, "UPDATE", key.onUpdate);
+    }
   }
 }
 
@@ -285,7 +287,7 @@ const appendOnlyPermissionError = (entity: Entity): string | undefined => {
  * Every appendOnly problem in a schema, one message per entity, so
  * `apso generate` and `apso schema validate` refuse it before any file is
  * written: a value that is not a boolean, permissions or mcp that name
- * update or delete, and a foreign key whose ON DELETE rule changes its rows.
+ * update or delete, and a foreign key with an action that can change its rows.
  * @param {Entity[]} entities - The .apsorc entities
  * @param {RelationshipMap} relationshipMap - The parsed relationships
  * @returns {string[]} One message per problem, empty when there is none

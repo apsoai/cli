@@ -110,7 +110,21 @@ describe("checkAppendOnly", () => {
     expect(() => checkAppendOnly(entities, relationshipMap)).toThrow(message("CASCADE"));
   });
 
-  test.each([[{}], [{ onDelete: "RESTRICT" }], [{ onDelete: "NO ACTION" }]])(
+  test.each(["CASCADE", "SET NULL", "SET DEFAULT"])(
+    "[344.1] an append-only foreign key refuses ON UPDATE %s",
+    (onUpdate) => {
+      const { entities, relationshipMap } = parse(
+        [workspace, auditEvent({ appendOnly: true })],
+        [{ from: "AuditEvent", to: "Workspace", type: "ManyToOne", nullable: true, onUpdate }]
+      );
+      const error = message(onUpdate).replace("ON DELETE", "ON UPDATE");
+      expect(appendOnlyErrors(entities, relationshipMap)).toEqual([error]);
+      const explicit = auditEvent({ appendOnly: true, foreignKeys: [{ to: "Workspace", onUpdate }] });
+      expect(appendOnlyErrors([explicit], {})).toEqual([error]);
+    }
+  );
+
+  test.each([[{}], [{ onDelete: "RESTRICT", onUpdate: "NO ACTION" }], [{ onUpdate: "RESTRICT" }]])(
     "a ManyToOne with %p passes",
     (rule) => {
       const { entities, relationshipMap } = parse(
