@@ -105,6 +105,7 @@ export class <%= it.entityName %>Create {
 <% }) -%>
 }
 
+<% if (!it.appendOnly) { -%>
 export class <%= it.entityName %>Update {
 <% it.columns.filter((field) => !field.generated).forEach((field) => { -%>
 <% if (field.serverSet) { -%>
@@ -174,6 +175,7 @@ export class <%= it.entityName %>Update {
 <% }) -%>
 }
 
+<% } -%>
 export class <%= it.entityName %> {
 <% if (it.addDefaultPKProperty) { %>
     @ApiProperty()

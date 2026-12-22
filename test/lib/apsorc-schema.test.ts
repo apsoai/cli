@@ -58,6 +58,22 @@ describe("apsorc.schema.json", () => {
     expect(problems({ language: "typescript", ...apsorc })).toEqual([]);
   });
 
+  test("[291.1] accepts an entity that sets appendOnly to true", () => {
+    const apsorc = JSON.parse(
+      fs.readFileSync(path.join(root, "test/fixtures/append-only.apsorc")).toString()
+    );
+    expect(apsorc.entities[2]).toMatchObject({ name: "AuditEvent", appendOnly: true });
+    expect(problems(apsorc)).toEqual([]);
+  });
+
+  test.each([["true"], [1]])("[291.5] rejects appendOnly %p", (value) => {
+    const apsorc = {
+      version: 2,
+      entities: [{ name: "AuditEvent", created_at: true, appendOnly: value, fields: [{ name: "action", type: "text" }] }],
+    };
+    expect(problems(apsorc).some((p) => p.startsWith("/entities/0/appendOnly "))).toBe(true);
+  });
+
   test("rejects a setting it does not know", () => {
     expect(
       problems({ version: 2, entities: [{ name: "A", notASetting: true }] })

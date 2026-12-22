@@ -10,7 +10,7 @@
 
 import { randomUUID } from "crypto";
 import pluralize from "pluralize";
-import { getScopedEntities, mcpOperations } from "../guards";
+import { getScopedEntities, isAppendOnly, mcpOperations } from "../guards";
 import { Entity, EntityPermissions } from "../types/entity";
 import { RelationshipMap } from "../types/relationship";
 import { kebabCase, snakeCase } from "../utils/casing";
@@ -121,6 +121,12 @@ export interface AccessEntity {
   permissions?: EntityPermissions;
   /** MCP tool names by operation, for the operations the schema opts in. */
   tools: { list?: string; get?: string; create?: string; update?: string; delete?: string };
+  /**
+   * .apsorc appendOnly: the service has no update, replace or delete route
+   * for it, so the cases send it creates and reads only, and prove that
+   * PATCH, PUT and DELETE answer 404.
+   */
+  appendOnly?: boolean;
 }
 
 export interface AccessModel {
@@ -204,6 +210,7 @@ export function buildModel(
       relations,
       scope,
       permissions: auth ? entity.permissions : undefined,
+      ...(isAppendOnly(entity) && { appendOnly: true }),
       tools: {
         ...(ops.includes("read") ? { list: `list_${snakeCase(pluralize(entity.name))}`, get: `get_${one}` } : {}),
         ...(ops.includes("create") ? { create: `create_${one}` } : {}),
@@ -707,11 +714,14 @@ async function tenantScope(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
   t.assert(`[R6] ${n}: a caller lists its own row and not the other tenant's`, plain.status === 200 && own.some((r) => String(r.id) === String(mine.id)) && !own.some((r) => String(r.id) === String(other.id)), `${plain.status} ${plain.text.slice(0, 200)}`);
   const ownCount = typeof plain.json?.total === "number" ? plain.json.total : own.length;
   t.expect(`[R6] ${n}: read another tenant's row by id`, await call("GET", `${url}/${other.id}`, { headers: asA }), 403, 404);
-  t.expect(`[R6] ${n}: update another tenant's row`, await call("PATCH", `${url}/${other.id}`, { headers: asA, body: payloadFor(entity, 7) }), 403, 404);
-  t.expect(`[R6] ${n}: replace another tenant's row`, await call("PUT", `${url}/${other.id}`, { headers: asA, body: payloadFor(entity, 7) }), 403, 404, 405);
-  t.expect(`[R6] ${n}: delete another tenant's row`, await call("DELETE", `${url}/${other.id}`, { headers: asA }), 403, 404);
-  const still = await call("GET", `${url}/${other.id}`, { headers: key });
-  t.assert(`[R6] ${n}: the other tenant's row is unchanged after those attempts`, still.status === 200 && [col, ...Object.keys(entity.payload)].every((k) => JSON.stringify(still.json?.[k]) === JSON.stringify(other[k])), `${still.status} ${still.text.slice(0, 200)}`);
+  // An appendOnly entity has no write routes; appendOnlyCases proves they answer 404.
+  if (!entity.appendOnly) {
+    t.expect(`[R6] ${n}: update another tenant's row`, await call("PATCH", `${url}/${other.id}`, { headers: asA, body: payloadFor(entity, 7) }), 403, 404);
+    t.expect(`[R6] ${n}: replace another tenant's row`, await call("PUT", `${url}/${other.id}`, { headers: asA, body: payloadFor(entity, 7) }), 403, 404, 405);
+    t.expect(`[R6] ${n}: delete another tenant's row`, await call("DELETE", `${url}/${other.id}`, { headers: asA }), 403, 404);
+    const still = await call("GET", `${url}/${other.id}`, { headers: key });
+    t.assert(`[R6] ${n}: the other tenant's row is unchanged after those attempts`, still.status === 200 && [col, ...Object.keys(entity.payload)].every((k) => JSON.stringify(still.json?.[k]) === JSON.stringify(other[k])), `${still.status} ${still.text.slice(0, 200)}`);
+  }
   const all = await call("GET", `${url}?limit=1000`, { headers: key });
   t.assert(`[R10] ${n}: a service caller lists both tenants' rows`, all.status === 200 && [mine, other].every((row) => rowsOf(all.json).some((r) => String(r.id) === String(row.id))), `${all.status} ${all.text.slice(0, 200)}`);
 
@@ -811,7 +821,7 @@ async function tenantScope(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
         }
         t.assert(`[R8] ${n}: a bulk create that ${what} answers with its rows`, bulkRows.length > 0, bulk.text.slice(0, 200));
       } else t.assert(`[R8] ${n}: a bulk create that ${what} is refused (${bulk.status})`, bulk.status >= 400 && bulk.status < 500, bulk.text.slice(0, 200));
-      for (const [method, verb] of [["PATCH", "update"], ["PUT", "replace"]]) {
+      for (const [method, verb] of entity.appendOnly ? [] : [["PATCH", "update"], ["PUT", "replace"]]) {
         const res = await call(method, `${url}/${mine.id}`, { headers: asA, body: body(1) });
         t.assert(`[R8] ${n}: ${verb} own row with a body that ${what} (${res.status})`, res.status < 500 && res.status !== 0, res.text.slice(0, 200));
         await stored(`[R8] ${n}: after a ${verb} with a body that ${what} the row is still in the caller's tenant`, mine.id);
@@ -820,15 +830,18 @@ async function tenantScope(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
       const untouched = theirsNow.status === 200 && watched.every((w) => JSON.stringify(theirsNow.json?.[w]) === JSON.stringify(other[w]));
       t.assert(`[R8] ${n}: bodies that ${what} leave the other tenant's row as it was`, untouched, `${theirsNow.status} ${theirsNow.text.slice(0, 200)}`);
       // Put both rows back if a write moved them, so one failure does not cause others.
+      if (entity.appendOnly) continue;
       if (!untouched) await call("PATCH", `${url}/${other.id}`, { headers: key, body: pick(other, watched) });
       await call("PATCH", `${url}/${mine.id}`, { headers: key, body: { [col]: myValue } });
     }
-    const steal = await call("PATCH", `${url}/${other.id}`, { headers: asA, body: { [col]: myValue } });
-    t.expect(`[R8] ${n}: move another tenant's row into the caller's tenant`, steal, 403, 404);
-    const theirsAfter = await call("GET", `${url}/${other.id}`, { headers: key });
-    t.assert(`[R8] ${n}: that row is still the other tenant's`, theirsAfter.status === 200 && String(theirsAfter.json?.[col]) === theirValue, `${col}=${theirsAfter.json?.[col]}`);
-    for (const id of made)
-      if (id !== undefined && ![String(mine.id), String(other.id)].includes(String(id))) await call("DELETE", `${url}/${id}`, { headers: key });
+    if (!entity.appendOnly) {
+      const steal = await call("PATCH", `${url}/${other.id}`, { headers: asA, body: { [col]: myValue } });
+      t.expect(`[R8] ${n}: move another tenant's row into the caller's tenant`, steal, 403, 404);
+      const theirsAfter = await call("GET", `${url}/${other.id}`, { headers: key });
+      t.assert(`[R8] ${n}: that row is still the other tenant's`, theirsAfter.status === 200 && String(theirsAfter.json?.[col]) === theirValue, `${col}=${theirsAfter.json?.[col]}`);
+      for (const id of made)
+        if (id !== undefined && ![String(mine.id), String(other.id)].includes(String(id))) await call("DELETE", `${url}/${id}`, { headers: key });
+    }
   }
 
   // R9
@@ -915,8 +928,12 @@ async function relationWrites(ctx: AccessContext, entity: AccessEntity, a: Tenan
     const item: Row = { id: theirs.id, ...(text ? { [text]: "apso-access-changed" } : {}) };
     const fresh: Row = { ...payloadFor(entity, 51), ...parentsOf(entity, a), ...(entity.scope?.parent ? { [entity.scope.field]: mine[entity.scope.field] } : {}) };
     const writes: [string, string, string, Row][] = [
-      ["update", "PATCH", `${url}/${mine.id}`, {}],
-      ["replace", "PUT", `${url}/${mine.id}`, { ...fresh, ...payloadFor(entity, 1) }],
+      ...(entity.appendOnly
+        ? []
+        : ([
+            ["update", "PATCH", `${url}/${mine.id}`, {}],
+            ["replace", "PUT", `${url}/${mine.id}`, { ...fresh, ...payloadFor(entity, 1) }],
+          ] as [string, string, string, Row][])),
       ["create", "POST", url, fresh],
     ];
     for (const [shape, value] of [["a list", [item]], ["an object", item]] as [string, unknown][]) {
@@ -927,10 +944,11 @@ async function relationWrites(ctx: AccessContext, entity: AccessEntity, a: Tenan
         const untouched = now.status === 200 && watched.every((w) => JSON.stringify(now.json?.[w]) === JSON.stringify(theirs[w]));
         t.assert(`[R8] ${entity.name}: a ${verb} that names another tenant's ${target.name} under ${relation.property} as ${shape} leaves that row as it was (${res.status})`, untouched, `${now.status} ${now.text.slice(0, 200)}`);
         // Put the rows back before deleting the new one, so one failure does not cause others.
-        if (!untouched) await call("PATCH", `${base}${target.route}/${theirs.id}`, { headers: key, body: pick(theirs, watched) });
+        // An appendOnly row cannot be changed or deleted, so it is left as it is.
+        if (!untouched && !target.appendOnly) await call("PATCH", `${base}${target.route}/${theirs.id}`, { headers: key, body: pick(theirs, watched) });
         const own = a.rows[target.name];
-        if (own) await call("PATCH", `${base}${target.route}/${own.id}`, { headers: key, body: pick(own, watched) });
-        if (method === "POST" && res.json?.id !== undefined && String(res.json.id) !== String(mine.id)) await call("DELETE", `${url}/${res.json.id}`, { headers: key });
+        if (own && !target.appendOnly) await call("PATCH", `${base}${target.route}/${own.id}`, { headers: key, body: pick(own, watched) });
+        if (method === "POST" && !entity.appendOnly && res.json?.id !== undefined && String(res.json.id) !== String(mine.id)) await call("DELETE", `${url}/${res.json.id}`, { headers: key });
       }
     }
   }
@@ -975,14 +993,18 @@ async function foreignKeys(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
       ...parentsOf(entity, a),
       ...(entity.scope?.parent ? { [entity.scope.field]: mine[entity.scope.field] } : {}),
     });
+    // An appendOnly entity has no update or replace route, so only its creates are sent.
+    const writable = !entity.appendOnly;
     const restore: [string, string, { headers: Headers; body: Row }] = ["PATCH", `${url}/${mine.id}`, { headers: key, body: { [fk]: mine[fk] ?? null } }];
 
     // R8: the plain forms are refused with 403, in every language.
     const plain = { [fk]: theirs.id };
     t.expect(`[R8] ${n}: a create that names ${what} in ${fk} is refused`, await call("POST", url, { headers: asA, body: { ...fresh(61), ...plain } }), 403);
-    t.expect(`[R8] ${n}: an update that names ${what} in ${fk} is refused`, await call("PATCH", `${url}/${mine.id}`, { headers: asA, body: plain }), 403);
-    t.expect(`[R8] ${n}: a replace that names ${what} in ${fk} is refused`, await call("PUT", `${url}/${mine.id}`, { headers: asA, body: { ...fresh(1), ...plain } }), 403, 405);
-    await call(...restore);
+    if (writable) {
+      t.expect(`[R8] ${n}: an update that names ${what} in ${fk} is refused`, await call("PATCH", `${url}/${mine.id}`, { headers: asA, body: plain }), 403);
+      t.expect(`[R8] ${n}: a replace that names ${what} in ${fk} is refused`, await call("PUT", `${url}/${mine.id}`, { headers: asA, body: { ...fresh(1), ...plain } }), 403, 405);
+    }
+    if (writable) await call(...restore);
 
     // R8: whatever the body's shape, the reference is never stored.
     const namings: [string, Row][] = [
@@ -1012,7 +1034,7 @@ async function foreignKeys(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
         kept = kept || names(await storedRow(ctx, `${url}/${row.id}`), fk, theirs.id);
       }
       t.assert(`[R8] ${n}: a bulk create with a row that names ${what} ${how} does not store that reference (${bulk.status})`, bulk.status !== 0 && bulk.status < 500 && !kept, bulk.text.slice(0, 200));
-      for (const [method, verb, body] of [["PATCH", "update", extra], ["PUT", "replace", { ...fresh(1), ...extra }]] as [string, string, Row][]) {
+      for (const [method, verb, body] of (writable ? [["PATCH", "update", extra], ["PUT", "replace", { ...fresh(1), ...extra }]] : []) as [string, string, Row][]) {
         const res = await call(method, `${url}/${mine.id}`, { headers: asA, body });
         t.assert(`[R8] ${n}: ${verb === "update" ? "an" : "a"} ${verb} that names ${what} ${how} does not store that reference (${res.status})`, res.status !== 0 && res.status < 500 && !names(await storedRow(ctx, `${url}/${mine.id}`), fk, theirs.id), res.text.slice(0, 200));
         await call(...restore);
@@ -1022,9 +1044,11 @@ async function foreignKeys(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
     // R8: the caller's own row, and no row at all, are still accepted.
     const ok = await call("POST", url, { headers: asA, body: { ...fresh(98), [fk]: own.id } });
     if (t.expect(`[R8] ${n}: a create that names its own tenant's ${target.name} in ${fk}`, ok, 200, 201)) made.push(ok.json?.id);
-    t.expect(`[R8] ${n}: an update that names its own tenant's ${target.name} in ${fk}`, await call("PATCH", `${url}/${mine.id}`, { headers: asA, body: { [fk]: own.id } }), 200);
-    if (!required) t.expect(`[R8] ${n}: an update that sets ${fk} to null`, await call("PATCH", `${url}/${mine.id}`, { headers: asA, body: { [fk]: null } }), 200);
-    await call(...restore);
+    if (writable) {
+      t.expect(`[R8] ${n}: an update that names its own tenant's ${target.name} in ${fk}`, await call("PATCH", `${url}/${mine.id}`, { headers: asA, body: { [fk]: own.id } }), 200);
+      if (!required) t.expect(`[R8] ${n}: an update that sets ${fk} to null`, await call("PATCH", `${url}/${mine.id}`, { headers: asA, body: { [fk]: null } }), 200);
+    }
+    if (writable) await call(...restore);
 
     // R7: a row written by a service caller that names the other tenant's row.
     const seeded = await call("POST", url, { headers: key, body: { ...fresh(99), ...(entity.scope && !entity.scope.parent ? { [entity.scope.field]: mine[entity.scope.field] } : {}), [fk]: theirs.id } });
@@ -1105,7 +1129,7 @@ async function foreignKeys(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
       const within = ok.json?.id === undefined ? undefined : await call("GET", `${url}?select=${enc(`*,${p}(*)`)}&id=${enc(`eq.${ok.json.id}`)}`, { headers: { ...asA, ...POSTGREST } });
       if (within?.status === 200) t.assert(`[R7] ${n}: a list with select embed ${p} returns its own tenant's ${target.name}`, String(rowsOf(within.json)[0]?.[p]?.id) === String(own.id), within.text.slice(0, 200));
     }
-    for (const id of made)
+    for (const id of writable ? made : [])
       if (id !== undefined && String(id) !== String(mine.id)) await call("DELETE", `${url}/${id}`, { headers: key });
   }
 }
@@ -1160,8 +1184,10 @@ async function permissions(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
       }
     }
   }
+  // 206 is a first page: the rows of an appendOnly entity are never deleted,
+  // so the list can be longer than the default page.
   if (readers && readers.length > 0)
-    t.expect(`[R11] ${n}: the "${readers[0]}" role can list`, await call("GET", url, { headers: ctx.user({ tenant: a.value, roles: [readers[0]] }) }), 200);
+    t.expect(`[R11] ${n}: the "${readers[0]}" role can list`, await call("GET", url, { headers: ctx.user({ tenant: a.value, roles: [readers[0]] }) }), 200, 206);
 
   // R12: a grant made by a role that may grant applies in that tenant only.
   const grants = model.entities.find((e) => e.name === model.grants);
@@ -1170,7 +1196,7 @@ async function permissions(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
   const permission = `${entity.name.charAt(0).toLowerCase()}${entity.name.slice(1)}:read`;
   const grant = await call("POST", base + grants.route, { headers: ctx.user({ tenant: a.value, roles: [granter] }), body: { ...payloadFor(grants, 51), ...parentsOf(grants, a), role: NO_ROLE, permission } });
   if (!t.expect(`[R12] ${n}: the "${granter}" role grants ${permission} to a role`, grant, 200, 201)) return;
-  t.expect(`[R12] ${n}: the role can list after the grant`, await call("GET", url, { headers: outsider }), 200);
+  t.expect(`[R12] ${n}: the role can list after the grant`, await call("GET", url, { headers: outsider }), 200, 206);
   t.expect(`[R12] ${n}: the same role in another tenant still cannot`, await call("GET", url, { headers: ctx.user({ tenant: b.value, roles: [NO_ROLE] }) }), 403);
   if (entity.permissions.delete && row)
     t.expect(`[R12] ${n}: the grant adds read only, not delete`, await call("DELETE", `${url}/${row.id}`, { headers: outsider }), 403);
@@ -1212,6 +1238,10 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
   );
   const names = listed.filter((name) => possible.has(name)).sort();
   t.assert("[R21] mcp: the tools for entity operations are the ones the schema opts in, and no others", JSON.stringify(names) === JSON.stringify(expected), `listed ${names.join(",")}; expected ${expected.join(",")}`);
+  for (const entity of model.entities.filter((e) => e.appendOnly)) {
+    const writes = ["update", "delete"].map((op) => `${op}_${snakeCase(entity.name)}`);
+    t.assert(`[R21] mcp: ${entity.name} is appendOnly, so no ${writes.join(" or ")} tool is listed`, !listed.some((name) => writes.includes(name)), `listed ${listed.join(",")}`);
+  }
 
   // A list tool loads relations through the same route: refused where REST
   // refuses, with the same message (a 403 for a relation the caller may not
@@ -1236,7 +1266,9 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
     const [mine, other] = [a.rows[entity.name], b.rows[entity.name]];
     if (!entity.scope || !entity.tools.list || !mine || !other) continue;
     const col = entity.scope.field;
-    const rest = await call("GET", base + entity.route, { headers: asA });
+    // A large page: rows of an appendOnly entity are never deleted, so the
+    // caller can own more than the default page holds.
+    const rest = await call("GET", `${base}${entity.route}?limit=1000`, { headers: asA });
     const own = typeof rest.json?.total === "number" ? rest.json.total : rowsOf(rest.json).length;
     const [m, o] = [String(mine[col]), String(other[col])];
     const nestjsx: [string, Row][] = [
@@ -1277,6 +1309,51 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
 }
 
 /**
+ * An appendOnly entity's rows are added and read, never changed or removed:
+ * PATCH, PUT and DELETE on a row answer 404 to a service caller and to a
+ * signed-in user, the row is the same afterwards, and a create that names
+ * the key of an existing row answers 409.
+ * @param {AccessContext} ctx - The service, its schema and how to call it
+ * @param {AccessEntity} entity - The appendOnly entity
+ * @param {Tenant} a - The first tenant, whose seeded row the cases use
+ * @param {Headers} [asA] - A user of that tenant, when the service has sign-in
+ * @returns {Promise<void>} Resolves when the cases have run
+ */
+async function appendOnlyCases(ctx: AccessContext, entity: AccessEntity, a: Tenant, asA?: Headers): Promise<void> {
+  const { base, t, key } = ctx;
+  const row = a.rows[entity.name];
+  if (!row) return;
+  const url = `${base}${entity.route}/${row.id}`;
+  const n = entity.name;
+  const callers: [string, Headers][] = [["the API key", key], ...(asA ? [["a user token", asA] as [string, Headers]] : [])];
+  for (const [who, headers] of callers) {
+    t.expect(`[R0] ${n}: PATCH ${entity.route}/<id> with ${who} answers 404 (appendOnly)`, await call("PATCH", url, { headers, body: payloadFor(entity, 71) }), 404);
+    t.expect(`[R0] ${n}: PUT ${entity.route}/<id> with ${who} answers 404 (appendOnly)`, await call("PUT", url, { headers, body: payloadFor(entity, 72) }), 404);
+    t.expect(`[R0] ${n}: DELETE ${entity.route}/<id> with ${who} answers 404 (appendOnly)`, await call("DELETE", url, { headers }), 404);
+  }
+  const watched = [...new Set([...Object.keys(entity.payload), ...(entity.scope ? [entity.scope.field] : [])])];
+  const same = (res: Res) => res.status === 200 && watched.every((k) => JSON.stringify(res.json?.[k]) === JSON.stringify(row[k]));
+  const after = await call("GET", url, { headers: key });
+  t.assert(`[R0] ${n}: the row is unchanged after PATCH, PUT and DELETE (appendOnly)`, same(after), `${after.status} ${after.text.slice(0, 200)}`);
+  if (entity.keys) return;
+  // A create may only add rows: one that names an existing key answers 409
+  // and never writes over that row, whether the caller chooses the key (a
+  // uuid with no default) or the database generates it.
+  const body: Row = { ...payloadFor(entity, 73), ...parentsOf(entity, a), id: row.id };
+  if (entity.scope) body[entity.scope.field] = row[entity.scope.field];
+  for (const [who, headers] of callers) {
+    for (const bulk of [false, true]) {
+      const route = base + entity.route + (bulk ? "/bulk" : "");
+      const created = await call("POST", route, { headers, body: bulk ? { bulk: [body] } : body });
+      const caller = `${bulk ? "bulk POST" : "POST"} with ${who}`;
+      t.expect(`[R0] ${n}: a create that names the key of an existing row answers 409 (${caller}, appendOnly)`, created, 409);
+      const kept = await call("GET", url, { headers: key });
+      t.assert(`[R0] ${n}: the row is unchanged after a create that names its key (${caller}, appendOnly)`, same(kept), `${kept.status} ${kept.text.slice(0, 200)}`);
+    }
+  }
+}
+
+/**
  * Run every case the schema calls for against the service at ctx.base.
  * The service must be running with the API key in ctx.key accepted.
  * @param {AccessContext} ctx - The service, its schema and how to call it
@@ -1289,6 +1366,8 @@ export async function runAccessCases(ctx: AccessContext): Promise<void> {
   for (const s of model.skipped) ctx.log?.(`  skip ${s.name}: ${s.reason}`);
   const [a, b] = await seed(ctx);
   try {
+    for (const entity of model.entities.filter((e) => e.appendOnly))
+      await appendOnlyCases(ctx, entity, a, ctx.user?.({ tenant: a.value, roles: callerRoles(model) }));
     if (ctx.user) {
       const roles = callerRoles(model);
       const asA = ctx.user({ tenant: a.value, roles });
@@ -1305,6 +1384,7 @@ export async function runAccessCases(ctx: AccessContext): Promise<void> {
   } finally {
     for (const tenant of [b, a])
       for (const entity of [...model.entities].reverse())
-        if (tenant.rows[entity.name]) await call("DELETE", `${ctx.base}${entity.route}/${tenant.rows[entity.name].id}`, { headers: ctx.key });
+        // An appendOnly row cannot be deleted; it stays in the service's database.
+        if (tenant.rows[entity.name] && !entity.appendOnly) await call("DELETE", `${ctx.base}${entity.route}/${tenant.rows[entity.name].id}`, { headers: ctx.key });
   }
 }

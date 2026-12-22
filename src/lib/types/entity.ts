@@ -162,6 +162,18 @@ export interface Entity {
   mcp?: boolean | PermissionOperation[];
 
   /**
+   * Rows of this entity can be added and read but never changed or removed:
+   * the generated API serves list, get and create only. It has no update,
+   * replace or delete route, no update DTO and no update or delete MCP tool,
+   * and a create that names the key of an existing row answers 409. A
+   * foreign key from it may not use ON DELETE CASCADE, SET NULL or SET
+   * DEFAULT. Only the TypeScript generator supports it; Go and Python refuse
+   * it. Only the boolean true turns it on; any value that is not a boolean
+   * is an error.
+   */
+  appendOnly?: boolean;
+
+  /**
    * When true, state changes to this entity (insert/update/remove) emit a
    * durable DomainEvent row written in the SAME database transaction as the
    * change (transactional-outbox pattern, surfaced as generic "domain events").

@@ -55,12 +55,17 @@ describe('<%= it.ctrlName%>', () => {
     expect(spyService.getOne).toHaveBeenCalled();
   });
 
-  it('should call <%= it.ctrlName%> create method', () => {
+  it('should call <%= it.ctrlName%> create method', <% if (it.appendOnly) { %>async <% } %>() => {
     const req: CrudRequest = { ...baseRequest }
     
     const dto = new <%= it.entityName %>();
+<% if (it.appendOnly) { %>
+    const result = await controller.create(req, dto);
+    expect(result).not.toEqual(null);
+<% } else { %>
     controller.create(req, dto);
     expect(controller.create(req, dto)).not.toEqual(null);
+<% } %>
     expect(spyService.createOne).toHaveBeenCalled();
   });
 
@@ -74,4 +79,3 @@ describe('<%= it.ctrlName%>', () => {
     replaceOne(req: CrudRequest, dto: DeepPartial<T>): Promise<T>;
     deleteOne(req: CrudRequest): Promise<void | T>; */ %>
 });
-  

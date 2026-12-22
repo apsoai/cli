@@ -21,7 +21,8 @@ import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
 import { kebabCase } from "../utils/casing";
-import { planCrud } from "./crud-plan";
+import { PlannedEntity, planCrud } from "./crud-plan";
+import { isAppendOnly } from "../guards";
 import { Finding, reviewMigration } from "./review";
 
 export interface Step {
@@ -662,12 +663,65 @@ export const entityRoute = (language: TargetLanguage, name: string): string => {
   return `/${plural}`;
 };
 
+/**
+ * The created rows the smoke check must not delete, each with the reason.
+ * An appendOnly row keeps every row it references, and a kept row keeps the
+ * rows it references in turn, to a fixed point. A row is referenced through
+ * a foreign key the check filled from a parent, or through a `foreignKeys`
+ * entry, which names the created row of the entity in its `to`. When an
+ * appendOnly row and a kept row both reference a row, the appendOnly reason
+ * is used.
+ * @param {Entity[]} entities - The .apsorc entities
+ * @param {PlannedEntity[]} order - The planned creates
+ * @param {Set<string>} created - The entities with a created row
+ * @returns {Map<string, string>} Why each kept row is kept, by entity
+ */
+export function keptRows(
+  entities: Entity[],
+  order: PlannedEntity[],
+  created: Set<string>
+): Map<string, string> {
+  const appendOnly = (name: string) =>
+    isAppendOnly(entities.find((e) => e.name === name)!);
+  const references = (name: string): string[] => [
+    ...(order.find((p) => p.name === name)?.parents ?? []).map((p) => p.entity),
+    ...(entities.find((e) => e.name === name)?.foreignKeys ?? []).map((k) => k.to),
+  ];
+  const kept = new Map<string, string>();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const name of created) {
+      const holds = appendOnly(name);
+      if (!holds && !kept.has(name)) continue;
+      const why = holds
+        ? `an appendOnly ${name} row still references it`
+        : `a kept ${name} row still references it`;
+      for (const target of references(name)) {
+        if (!created.has(target) || target === name) continue;
+        const current = kept.get(target);
+        // The appendOnly reason outranks the reason of a kept row.
+        const outranked =
+          current === undefined || (holds && !current.startsWith("an appendOnly "));
+        if (outranked && current !== why) {
+          kept.set(target, why);
+          changed = true;
+        }
+      }
+    }
+  }
+  return kept;
+}
+
 /* eslint-disable no-await-in-loop */
 /**
  * List every entity, then create, read and delete one row of each: parents
  * before children on the way in, children before parents on the way out.
+ * An appendOnly entity has no DELETE route, so its DELETE must answer 404
+ * and its row stays. Every row a kept row references is kept too, through
+ * each foreign key the check filled, and reported as a skip.
  */
-async function checkEndpoints(
+export async function checkEndpoints(
   base: string,
   language: TargetLanguage,
   entities: Entity[],
@@ -727,9 +781,23 @@ async function checkEndpoints(
       ...expectStatus(await get(`${base}${r}/${row}`), 200),
     });
   }
+  const kept = keptRows(entities, plan.order, new Set(paths.keys()));
   for (const p of [...plan.order].reverse()) {
     if (!paths.has(p.name)) continue;
     const url = `${route(p.name)}/${paths.get(p.name)}`;
+    // An appendOnly row always gets its DELETE, which must answer 404.
+    if (isAppendOnly(entities.find((e) => e.name === p.name)!)) {
+      done({
+        name: `DELETE ${url}`,
+        ...expectStatus(await request("DELETE", base + url), 404),
+      });
+      continue;
+    }
+    const why = kept.get(p.name);
+    if (why) {
+      done({ name: `skip DELETE ${url}`, ok: true, output: why });
+      continue;
+    }
     done({
       name: `DELETE ${url}`,
       ...expectStatus(await request("DELETE", base + url), 200, 204),

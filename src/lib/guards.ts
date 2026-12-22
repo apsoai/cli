@@ -14,6 +14,7 @@ import {
 import pluralize from "pluralize";
 import { snakeCase } from "./utils/casing";
 import { isUuidGenerator } from "./utils/field";
+import { onDeleteOf } from "./types/relationship";
 import {
   getRelationshipIdField,
   getRelationshipName,
@@ -222,18 +223,115 @@ export function hasScopedEntities(entities: Entity[]): boolean {
 }
 
 /**
+ * True when the entity is appendOnly: its rows can be added and read, never
+ * changed or removed. Only the boolean true turns it on. Any other value
+ * that is not false is an error, so a typo such as "true" cannot silently
+ * keep the update and delete routes.
+ * @param {Entity} entity - The .apsorc entity
+ * @returns {boolean} True when the entity sets appendOnly to true
+ */
+export function isAppendOnly(entity: Entity): boolean {
+  const value: unknown = entity.appendOnly;
+  if (value === undefined || value === false) return false;
+  if (value === true) return true;
+  throw new Error(`${entity.name}.appendOnly must be true or false`);
+}
+
+/** The operations an appendOnly entity does not have. */
+const APPEND_ONLY_REMOVED: PermissionOperation[] = ["update", "delete"];
+
+/** ON DELETE rules that change or remove the rows of the entity that holds the key. */
+const ROW_CHANGING_RULES = new Set(["CASCADE", "SET NULL", "SET DEFAULT"]);
+
+/**
+ * Throws when a foreign key of an appendOnly entity has an ON DELETE rule
+ * that changes or removes its rows when the parent row is deleted. The
+ * relationship map holds each ManyToOne on the entity with the key, whether
+ * the .apsorc declares it there or as the parent's OneToMany.
+ * @param {Entity[]} entities - The .apsorc entities
+ * @param {RelationshipMap} relationshipMap - The parsed relationships
+ * @returns {void}
+ */
+export function checkAppendOnly(entities: Entity[], relationshipMap: RelationshipMap): void {
+  for (const entity of entities) {
+    if (!isAppendOnly(entity)) continue;
+    for (const r of relationshipMap[entity.name] ?? []) {
+      // A OneToOne that owns its key is always generated with ON DELETE CASCADE.
+      const owned = r.type === "ManyToOne" || (r.type === "OneToOne" && r.join);
+      if (!owned) continue;
+      const rule = r.type === "OneToOne" ? "CASCADE" : onDeleteOf(r);
+      if (rule && ROW_CHANGING_RULES.has(rule))
+        throw new Error(
+          `${entity.name}.appendOnly: the foreign key to ${r.name} uses ON DELETE ${rule}, which changes or removes ${entity.name} rows. Use RESTRICT or NO ACTION.`
+        );
+    }
+    for (const key of entity.foreignKeys ?? [])
+      if (key.onDelete && ROW_CHANGING_RULES.has(key.onDelete))
+        throw new Error(
+          `${entity.name}.appendOnly: the foreign key to ${key.to} uses ON DELETE ${key.onDelete}, which changes or removes ${entity.name} rows. Use RESTRICT or NO ACTION.`
+        );
+  }
+}
+
+/** The permissions error for an appendOnly entity, if it names an operation it does not have. */
+const appendOnlyPermissionError = (entity: Entity): string | undefined => {
+  const op = APPEND_ONLY_REMOVED.find((o) => entity.permissions?.[o] !== undefined);
+  return op
+    ? `${entity.name}.permissions.${op}: ${entity.name} is appendOnly, so it has no ${op} route. Remove permissions.${op}.`
+    : undefined;
+};
+
+/**
+ * Every appendOnly problem in a schema, one message per entity, so
+ * `apso generate` and `apso schema validate` refuse it before any file is
+ * written: a value that is not a boolean, permissions or mcp that name
+ * update or delete, and a foreign key whose ON DELETE rule changes its rows.
+ * @param {Entity[]} entities - The .apsorc entities
+ * @param {RelationshipMap} relationshipMap - The parsed relationships
+ * @returns {string[]} One message per problem, empty when there is none
+ */
+export function appendOnlyErrors(entities: Entity[], relationshipMap: RelationshipMap): string[] {
+  const errors: string[] = [];
+  const check = (run: () => unknown) => {
+    try {
+      run();
+    } catch (error) {
+      errors.push((error as Error).message);
+    }
+  };
+  for (const entity of entities) {
+    check(() => {
+      if (!isAppendOnly(entity)) return;
+      const permission = appendOnlyPermissionError(entity);
+      if (permission) throw new Error(permission);
+      mcpOperations(entity);
+    });
+  }
+  if (errors.length === 0) check(() => checkAppendOnly(entities, relationshipMap));
+  return errors;
+}
+
+/**
  * Operations an entity exposes as MCP tools, from its `mcp` setting.
- * Empty when the entity has not opted in.
+ * Empty when the entity has not opted in. An appendOnly entity has no update
+ * or delete tool: `true` gives read and create, and a list that names update
+ * or delete is an error.
  */
 export function mcpOperations(entity: Entity): PermissionOperation[] {
   if (!entity.mcp) return [];
-  if (entity.mcp === true) return [...PERMISSION_OPERATIONS];
+  const appendOnly = isAppendOnly(entity);
+  if (entity.mcp === true)
+    return PERMISSION_OPERATIONS.filter((op) => !appendOnly || !APPEND_ONLY_REMOVED.includes(op));
   const bad =
     !Array.isArray(entity.mcp) ||
     entity.mcp.find((op) => !PERMISSION_OPERATIONS.includes(op));
   if (bad)
     throw new Error(
       `${entity.name}.mcp must be true or a list of ${PERMISSION_OPERATIONS.join(", ")}`
+    );
+  if (appendOnly && entity.mcp.some((op) => APPEND_ONLY_REMOVED.includes(op)))
+    throw new Error(
+      `${entity.name}.mcp: ${entity.name} is appendOnly, so it has no update or delete tool. Remove update and delete from mcp.`
     );
   return [...new Set(entity.mcp)];
 }
@@ -409,6 +507,8 @@ export function getPermissionConfig(
   const byEntity: Record<string, Partial<Record<PermissionOperation, PermissionRule>>> = {};
   for (const entity of entities) {
     if (!entity.permissions) continue;
+    const appendOnly = isAppendOnly(entity) && appendOnlyPermissionError(entity);
+    if (appendOnly) throw new Error(appendOnly);
     const rules: Partial<Record<PermissionOperation, PermissionRule>> = {};
     for (const [op, roles] of Object.entries(entity.permissions)) {
       if (!(PERMISSION_OPERATIONS as readonly string[]).includes(op))

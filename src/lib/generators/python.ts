@@ -42,6 +42,7 @@ import {
   nestedScopes,
   relationScopes,
   removedScopeOptionErrors,
+  isAppendOnly,
   scopedReferences,
   toRouteName,
 } from "../guards";
@@ -327,6 +328,19 @@ export class PythonGenerator extends BaseGenerator {
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...joinColumnErrors(config.relationshipMap, "Python"));
+    // A Python service would still serve update and delete routes for an
+    // appendOnly entity, so generation stops instead of ignoring the flag.
+    for (const e of config.entities ?? []) {
+      try {
+        if (isAppendOnly(e)) {
+          errors.push(`${e.name}.appendOnly is supported for TypeScript services only`);
+          break;
+        }
+      } catch (error) {
+        errors.push((error as Error).message);
+        break;
+      }
+    }
     for (const e of config.entities ?? [])
       if (e.sqlIndexes?.length)
         errors.push(

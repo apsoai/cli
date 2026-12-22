@@ -70,6 +70,8 @@ import {
   accessSummary,
   entityRoleRules,
   roleRuleText,
+  appendOnlyErrors,
+  isAppendOnly,
 } from "../guards";
 import { getEventEmittingEntities } from "../events";
 import { keyFieldsOf, oneRowParams } from "../verify/crud-plan";
@@ -112,6 +114,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       errors.push("No entities defined in configuration");
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
+    // appendOnly settings that would leave a way to change or remove rows.
+    errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
 
     // Validate each entity
     for (const entity of config.entities) {
@@ -271,6 +275,10 @@ export class TypeScriptGenerator extends BaseGenerator {
         return {
           ...r,
           keyRules: keyRuleOptions(onDeleteOf(r), r),
+          // An appendOnly target gets no cascade and no persistence through
+          // this side, so a save of this entity cannot change its rows.
+          targetAppendOnly:
+            allEntities.find((e) => e.name === r.name)?.appendOnly === true,
           // The entity spells a default the way TypeORM reads it back.
           fkColumnOptions:
             key.options +
@@ -346,6 +354,8 @@ export class TypeScriptGenerator extends BaseGenerator {
     };
 
     const mcp = mcpOperations(entity);
+    // List, get and create only: no update, replace or delete route.
+    const appendOnly = isAppendOnly(entity);
 
     // The route parameters that address one row map to the entity's own key:
     // a primary field, or the id property of a foreign key that is the
@@ -357,8 +367,9 @@ export class TypeScriptGenerator extends BaseGenerator {
     const handlers: Record<string, string[]> = {
       read: ["getMany", "get"],
       create: ["create", "createMany"],
-      update: ["update", "replace", "recoverOneBase"],
-      delete: ["delete"],
+      ...(appendOnly
+        ? {}
+        : { update: ["update", "replace", "recoverOneBase"], delete: ["delete"] }),
     };
     const roleDocs: Record<string, string> = {};
     if (auth)
@@ -367,6 +378,7 @@ export class TypeScriptGenerator extends BaseGenerator {
           roleDocs[handler] = roleRuleText(rule!, auth);
 
     const data = {
+      appendOnly,
       hasAuth: Boolean(auth),
       roleDocs,
       svcName,
@@ -557,6 +569,7 @@ export class TypeScriptGenerator extends BaseGenerator {
     const updateDtoName = `Update${pascalCase(entityName)}Dto`;
 
     const data = {
+      appendOnly: isAppendOnly(entity),
       entityName,
       addDefaultPKProperty,
       primaryKeyType,
@@ -757,6 +770,7 @@ export class TypeScriptGenerator extends BaseGenerator {
         scopes: scoped.scopes.map((s) =>
           s.direct ? { ...s, ...scopeColumnOf(scoped.name, s.field, entities, relationshipMap) } : s
         ),
+        appendOnly: isAppendOnly(entities.find((e) => e.name === scoped.name)!),
         // The guard finds the row a route names by the same key the controller uses.
         keyParams: oneRowParams(
           keyFieldsOf(

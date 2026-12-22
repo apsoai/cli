@@ -486,6 +486,10 @@
           "description": "Generate an HTTP controller for this entity, overriding the top-level default.",
           "type": "boolean"
         },
+        "appendOnly": {
+          "description": "Rows are added and read, never changed or removed. The generated API serves list, get and create only: no update, replace or delete route, no update DTO and no update or delete MCP tool, and a create that names an existing key answers 409. permissions.update, permissions.delete, an mcp list with update or delete, and a foreign key with ON DELETE CASCADE, SET NULL or SET DEFAULT are errors. TypeScript services only.",
+          "type": "boolean"
+        },
         "checks": {
           "description": "CHECK constraints: rules every row must satisfy, whatever writes it. 'apso import' carries the ones an existing database has.",
           "type": "array",

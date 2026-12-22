@@ -147,7 +147,7 @@ export default class Generate extends BaseCommand {
 
     const validationResult = generator.validateConfig(generatorConfig);
     if (!validationResult.valid) {
-      this.error(`Configuration validation failed:\n${validationResult.errors.join("\n")}`);
+      this.error(`Configuration validation failed:\n${validationResult.errors.join("\n")}`, { exit: 1 });
     }
     if (validationResult.warnings.length > 0) {
       console.log(`[apso] Warnings:\n${validationResult.warnings.join("\n")}`);
