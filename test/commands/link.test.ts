@@ -40,9 +40,12 @@ const service = (over: Partial<Service>): Service => ({
 const savedEnv = { ...process.env };
 const cwd = process.cwd();
 let work: string;
+let originalExitCode: typeof process.exitCode;
 let output: string[];
 
 beforeEach(() => {
+  originalExitCode = process.exitCode;
+  process.exitCode = undefined;
   work = fs.mkdtempSync(path.join(os.tmpdir(), "apso-link-"));
   const configDir = path.join(work, "config");
   fs.mkdirSync(configDir);
@@ -83,6 +86,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  process.exitCode = originalExitCode;
   jest.restoreAllMocks();
   process.chdir(cwd);
   for (const key of Object.keys(process.env))
@@ -159,6 +163,7 @@ describe("identity write recovery", () => {
 
     await Link.run(["--workspace", "my-team", "--create", "New API"], root);
 
+    expect(process.exitCode).toBeUndefined();
     expect(create).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledWith("7", { name: "New API" });
     expect(

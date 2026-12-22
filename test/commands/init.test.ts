@@ -74,6 +74,7 @@ const restoreTty = (
 };
 
 let work: string;
+let originalExitCode: typeof process.exitCode;
 let configDir: string;
 let credentialsPath: string;
 let listSpy: jest.SpiedFunction<typeof workspacesApi.list>;
@@ -101,6 +102,8 @@ const fakeClone = (projectPath: string): void => {
 };
 
 beforeEach(() => {
+  originalExitCode = process.exitCode;
+  process.exitCode = undefined;
   work = fs.mkdtempSync(path.join(os.tmpdir(), "apso-init-"));
   configDir = path.join(work, "config");
   credentialsPath = path.join(configDir, "credentials.json");
@@ -160,6 +163,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  process.exitCode = originalExitCode;
   jest.restoreAllMocks();
   process.chdir(cwd);
   for (const key of Object.keys(process.env))
@@ -413,6 +417,7 @@ describe("identity write recovery", () => {
     const error = await run(["--name", "my-api", "--language", "typescript"]);
 
     expect(error).toBeNull();
+    expect(process.exitCode).toBeUndefined();
     expect(createSpy).toHaveBeenCalledTimes(1);
     expect(createSpy).toHaveBeenCalledWith("7", { name: "my-api" });
     expect(
