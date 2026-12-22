@@ -7,17 +7,8 @@
     {
       "id": "select-star",
       "reason": "body[0].price: expected int, observed str"
-    },
-    {
-      "id": "page-count",
-      "reason": "Expected HTTP 200, observed 206 [{'id': 3, 'name': 'Charlie'}, {'id': 4, 'name': 'Delta, comma'}]"
     }
   ],
-  "python": [
-    {
-      "id": "page-count",
-      "reason": "Expected HTTP 200, observed 206 [{'id': 3, 'name': 'Charlie'}, {'id': 4, 'name': 'Delta, comma'}]"
-    }
-  ],
+  "python": [],
   "go": []
 }

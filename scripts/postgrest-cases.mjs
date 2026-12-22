@@ -153,6 +153,7 @@ export function makeCases(ids = seed.map((_, i) => i + 1), categoryId = 1) {
     headers: { "content-range": "2-3/*" },
   });
   add("page-count", { offset: "2", limit: "2" }, [2, 3], {
+    status: 206,
     headers: { "content-range": "2-3/7", "preference-applied": "count=exact" },
   });
   list.at(-1).headers = { Prefer: "count=exact" };
