@@ -54,14 +54,18 @@ var AllowedFields<%= it.entityName %> = map[string]bool{
 <% }) %>
 }
 
-func resolve<%= it.entityName %>Relation(name string) (string, map[string]bool, utils.RelationResolver) {
+func resolve<%= it.entityName %>Relation(name string) (string, map[string]bool, utils.RelationResolver, bool) {
 	switch name {
 <% embeds.forEach((a) => { -%>
 	case "<%= a.jsonName %>":
-		return "<%= a.readRoute %>", AllowedFields<%= a.name %>, resolve<%= a.name %>Relation
+		return "<%= a.readRoute %>", AllowedFields<%= a.name %>, resolve<%= a.name %>Relation, false
+<% }) -%>
+<% it.associations.filter(a => a.hidden).forEach((a) => { -%>
+	case "<%= a.jsonName %>":
+		return "", nil, nil, true
 <% }) -%>
 	}
-	return "", nil, nil
+	return "", nil, nil, false
 }
 
 // Project<%= it.entityName %> applies the select list independently at each level.

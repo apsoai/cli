@@ -748,10 +748,13 @@ func Project(values map[string]interface{}, fields []SelectedColumn) map[string]
 }
 
 // RelationResolver follows generated associations without accepting arbitrary GORM paths.
-type RelationResolver func(name string) (route string, allowed map[string]bool, next RelationResolver)
+type RelationResolver func(name string) (route string, allowed map[string]bool, next RelationResolver, hidden bool)
 
 func relationAccess(query *gorm.DB, resolve RelationResolver, name, path string) (map[string]bool, RelationResolver, []interface{}, error) {
-	route, columns, next := resolve(name)
+	route, columns, next, hidden := resolve(name)
+	if hidden {
+		return nil, nil, nil, nil
+	}
 	if next == nil {
 		return nil, nil, nil, queryErr("Unknown relation '%s' in query", path)
 	}
@@ -852,6 +855,12 @@ func ApplyEmbeds(query *gorm.DB, fields []SelectedColumn, embeds []Embed, allowe
 		if err != nil {
 			return query, err
 		}
+		if next == nil {
+			if embed.Inner || len(embed.Filters) > 0 {
+				return query, queryErr("Cannot filter on relation '%s'", path)
+			}
+			continue
+		}
 		for _, f := range embed.Filters {
 			if !columns[f.Field] {
 				return query, queryErr("Unknown column '%s.%s' in filter", path, f.Field)
@@ -928,7 +937,7 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 						}
 						return query, 0, 1, queryErr("Filter requires a selected embed: %s", f.Field)
 					}
-					if _, _, next := opts.Resolve(f.Field); next != nil && (f.Operator == "$isnull" || f.Operator == "$notnull") {
+				if _, _, next, _ := opts.Resolve(f.Field); next != nil && (f.Operator == "$isnull" || f.Operator == "$notnull") {
 						return query, 0, 1, queryErr("Unsupported null filter on embed: %s", f.Field)
 					}
 				}
