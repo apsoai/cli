@@ -4,7 +4,6 @@ package utils
 import (
 	"errors"
 	"fmt"
-	"math"
 	"net/url"
 	"reflect"
 	"regexp"
@@ -20,7 +19,6 @@ import (
 const (
 	MaxLimit     = 200
 	DefaultLimit = 25
-	DefaultPage  = 1
 )
 
 // ErrQuery is a client-facing (HTTP 400) query error. The generated handler
@@ -56,174 +54,53 @@ func AsQueryError(err error) (*QueryError, bool) {
 	return nil, false
 }
 
-// ---------------------------------------------------------------------------
-// Dialect detection (mirrors @apso/crud dialect.ts).
-//
-// Precedence:
-//  1. X-Crud-Dialect header — explicit, always wins (postgrest|nestjsx else 400).
-//  2. Param-shape signals:
-//       - nestjsx-only keys: fields, filter, or, join, sort, s, per_page
-//       - PostgREST-only keys: select, order
-//       - a bare `col=op.value` param (value matches a PostgREST operator)
-//         is a PostgREST signal
-//       - limit/offset/page/cache are dialect-neutral (shared)
-//  3. Both families present => 400 (do NOT guess).
-//  4. Only PostgREST signals => postgrest.
-//  5. Otherwise (nestjsx signals, neutral-only, or empty) => nestjsx (incumbent).
-// ---------------------------------------------------------------------------
-
-var nestjsxKeys = map[string]bool{
-	"fields": true, "filter": true, "or": true,
-	"join": true, "sort": true, "s": true, "per_page": true,
+// Each message matches the TypeScript CRUD query validator.
+var postgrestEquivalent = map[string]string{
+	"fields": "select, for example select=id,name",
+	"filter": "a column filter, for example age=gt.30 in place of filter=age||$gt||30",
+	"or": "or=(...), for example or=(age.lt.18,age.gt.65)",
+	"join": "an embed in select, for example select=*,posts(title) in place of join=posts||title",
+	"sort": "order, for example order=age.desc in place of sort=age,DESC",
+	"s": "column filters with or=(...) and and=(...) groups, for example or=(age.lt.18,and(age.gte.65,active.is.true))",
+	"per_page": "limit",
+	"page": "limit and offset, where offset = (page - 1) * limit",
+	"cache": "nothing. PostgREST has no cache parameter, remove it",
 }
 
-var postgrestKeys = map[string]bool{"select": true, "order": true}
-
-var neutralKeys = map[string]bool{
-	"limit": true, "offset": true, "page": true, "cache": true,
-}
-
-// postgrestOpRe recognizes the SHAPE of a bare PostgREST column filter value:
-// `op.value` or `not.op.value`. Unknown operators are rejected later by the
-// parser; detection only needs to recognize the shape.
 var postgrestOpRe = regexp.MustCompile(
 	`(?i)^(not\.)?(eq|neq|gt|gte|lt|lte|like|ilike|match|imatch|in|is|isdistinct|fts|plfts|phfts|wfts|cs|cd|ov|sl|sr|nxr|nxl|adj)\.`,
 )
 
-// DetectDialect picks the dialect for a request from the X-Crud-Dialect header
-// and the query param shape. Returns a *QueryError (400) on an invalid header
-// or an ambiguous mixed-dialect query.
-func DetectDialect(params url.Values, dialectHeader string) (Dialect, error) {
-	// 1. Explicit header override — always wins.
-	if h := strings.TrimSpace(strings.ToLower(dialectHeader)); h != "" {
-		switch h {
-		case "postgrest":
-			return DialectPostgrest, nil
-		case "nestjsx":
-			return DialectNestjsx, nil
-		default:
-			return DialectNestjsx, queryErr(
-				"Invalid X-Crud-Dialect header '%s' (expected 'postgrest' or 'nestjsx').",
-				dialectHeader,
-			)
-		}
+func isPostgrestParam(key, value string) bool {
+	if key == "or" {
+		value = strings.TrimSpace(value)
+		return strings.HasPrefix(value, "(") && strings.HasSuffix(value, ")")
 	}
-
-	// 2. Param-shape signals.
-	nestjsx := false
-	postgrest := false
-	for key, vals := range params {
-		switch {
-		case nestjsxKeys[key]:
-			nestjsx = true
-		case postgrestKeys[key] || embedModifier.MatchString(key):
-			postgrest = true
-		case neutralKeys[key]:
-			continue
-		default:
-			// A bare `col=op.value` is the only bare-param dialect signal.
-			if len(vals) > 0 && postgrestOpRe.MatchString(vals[0]) {
-				postgrest = true
-			}
-		}
-	}
-
-	// 3. Genuine collision — refuse to guess.
-	if nestjsx && postgrest {
-		return DialectNestjsx, queryErr(
-			"Ambiguous query: it mixes nestjsx params (fields/filter/join/sort/s/or) " +
-				"with PostgREST params (select/order or col=op.value). Send a single " +
-				"dialect, or set the 'X-Crud-Dialect' header to force one.",
-		)
-	}
-
-	// 4/5. One family, or neutral-only/empty (default to the incumbent nestjsx).
-	if postgrest {
-		return DialectPostgrest, nil
-	}
-	return DialectNestjsx, nil
+	return postgrestOpRe.MatchString(value)
 }
 
-// ParseQueryParams parses standard (nestjsx) query parameters from a url.Values
-// map into a QueryOptions struct. Retained for backward compatibility; the
-// generated handler calls ParseQuery (dialect-aware) instead.
-func ParseQueryParams(params url.Values) QueryOptions {
-	return parseNestjsxParams(params)
-}
-
-// ParseQuery detects the request dialect from the X-Crud-Dialect header and the
-// query param shape, then parses with the matching parser. On a bad header or
-// an ambiguous mixed-dialect query it returns a *QueryError (400).
+// ParseQuery accepts PostgREST parameters with or without an explicit header.
 func ParseQuery(params url.Values, dialectHeader string) (QueryOptions, error) {
-	dialect, err := DetectDialect(params, dialectHeader)
-	if err != nil {
-		return DefaultQueryOptions(), err
+	switch strings.ToLower(strings.TrimSpace(dialectHeader)) {
+	case "", "postgrest":
+	case "nestjsx":
+		return QueryOptions{}, queryErr("X-Crud-Dialect 'nestjsx' is not accepted here. This route accepts the postgrest query syntax only.")
+	default:
+		return QueryOptions{}, queryErr("Invalid X-Crud-Dialect header '%s' (expected 'postgrest' or 'nestjsx').", dialectHeader)
 	}
-	if dialect == DialectPostgrest {
-		return parsePostgrestParams(params)
-	}
-	return parseNestjsxParams(params), nil
-}
-
-// parseNestjsxParams parses the incumbent nestjsx/crud query convention.
-func parseNestjsxParams(params url.Values) QueryOptions {
-	opts := DefaultQueryOptions()
-
-	// Filters: ?filter=field||$op||value (repeatable)
-	for _, raw := range params["filter"] {
-		if f := parseFilterParam(raw); f != nil {
-			opts.Filters = append(opts.Filters, *f)
+	for name, values := range params {
+		key, _, array := strings.Cut(name, "[")
+		replacement, reserved := postgrestEquivalent[key]
+		if !reserved {
+			continue
 		}
-	}
-
-	// OR filters: ?or=field||$op||value (repeatable)
-	for _, raw := range params["or"] {
-		if f := parseFilterParam(raw); f != nil {
-			opts.OrFilters = append(opts.OrFilters, *f)
-		}
-	}
-
-	// Sorts: ?sort=field,ASC (repeatable)
-	for _, raw := range params["sort"] {
-		if s := parseSortParam(raw); s != nil {
-			opts.Sorts = append(opts.Sorts, *s)
-		}
-	}
-
-	// Fields: ?fields=field1,field2
-	if fieldsRaw := params.Get("fields"); fieldsRaw != "" {
-		for _, f := range strings.Split(fieldsRaw, ",") {
-			f = strings.TrimSpace(f)
-			if f != "" {
-				opts.Fields = append(opts.Fields, f)
+		for _, value := range values {
+			if array || !isPostgrestParam(key, value) {
+				return QueryOptions{}, queryErr("The '%s' query parameter is nestjsx syntax, and this route accepts the PostgREST query syntax only. Use %s.", key, replacement)
 			}
 		}
 	}
-
-	// Joins: ?join=relation or ?join=relation||field1,field2 (repeatable)
-	for _, raw := range params["join"] {
-		opts.Joins = append(opts.Joins, parseJoinParam(raw))
-	}
-
-	// Pagination
-	if limitRaw := params.Get("limit"); limitRaw != "" {
-		if v, err := strconv.Atoi(limitRaw); err == nil {
-			if v > MaxLimit {
-				v = MaxLimit
-			}
-			if v > 0 {
-				opts.Limit = v
-			}
-		}
-	}
-
-	if pageRaw := params.Get("page"); pageRaw != "" {
-		if v, err := strconv.Atoi(pageRaw); err == nil && v > 0 {
-			opts.Page = v
-		}
-	}
-
-	return opts
+	return parsePostgrestParams(params)
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +121,7 @@ func parseNestjsxParams(params url.Values) QueryOptions {
 // postgrestReserved are query keys that are NOT column filters.
 var postgrestReserved = map[string]bool{
 	"select": true, "order": true, "limit": true,
-	"offset": true, "and": true, "or": true, "cache": true, "page": true,
+	"offset": true, "and": true, "or": true,
 }
 
 // postgrestOpMap maps a PostgREST operator to the internal $-operator the GORM
@@ -252,16 +129,14 @@ var postgrestReserved = map[string]bool{
 var postgrestOpMap = map[string]string{
 	"eq": "$eq", "neq": "$ne", "gt": "$gt", "gte": "$gte",
 	"lt": "$lt", "lte": "$lte", "like": "$like", "ilike": "$ilike",
-	"in": "$in",
 }
 
 // postgrestNotMap maps not.<op> to the negated internal operator. The
 // like/ilike negations use the postgrest-specific $nlike/$nilike operators,
 // which apply the pattern verbatim (the wildcards are already `*`->`%`
-// translated by the parser) rather than the nestjsx $excl/$exclL which wrap the
-// value in %...%.
+// translated by the parser).
 var postgrestNotMap = map[string]string{
-	"eq": "$ne", "neq": "$eq", "in": "$notin",
+	"eq": "$ne", "neq": "$eq",
 	"gt": "$lte", "gte": "$lt", "lt": "$gte", "lte": "$gt",
 	"like": "$nlike", "ilike": "$nilike",
 }
@@ -276,7 +151,6 @@ var deferredPostgrestOps = map[string]bool{
 
 func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 	opts := DefaultQueryOptions()
-	opts.Dialect = DialectPostgrest
 	for _, key := range []string{"not.and", "not.or"} {
 		if _, ok := params[key]; ok {
 			return opts, queryErr("Unsupported PostgREST operator %s", key)
@@ -298,7 +172,7 @@ func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 		opts.Sorts = sorts
 	}
 
-	// limit / offset. Presence of either => bare array response (#58).
+	// Apply the row limit and offset.
 	if limitRaw := params.Get("limit"); limitRaw != "" {
 		v, err := strconv.Atoi(limitRaw)
 		if err != nil {
@@ -307,7 +181,7 @@ func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 		if v > MaxLimit {
 			v = MaxLimit
 		}
-		if v > 0 {
+		if v >= 0 {
 			opts.Limit = v
 		}
 	}
@@ -321,8 +195,6 @@ func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 		}
 		opts.Offset = v
 	}
-	// PostgREST always returns a bare JSON array, regardless of limit/offset.
-	opts.Bare = true
 
 	// or=(...) / and=(...) logical combinators (#56).
 	if raw := params.Get("or"); raw != "" {
@@ -657,8 +529,7 @@ func parsePostgrestCondition(field, spec string) (*ParsedFilter, error) {
 	return &ParsedFilter{Field: field, Operator: operator, Value: rest}, nil
 }
 
-// parsePostgrestInList parses in.(1,2,3) / in.("a,b",c) into a comma-joined
-// value string (the internal $in operator re-splits on comma via splitValue).
+// parsePostgrestInList removes the outer parentheses from an in filter.
 // Preserve list syntax until SQL binding, so quoted commas remain data.
 func parsePostgrestInList(rest string) string {
 	inner := strings.TrimSpace(rest)
@@ -780,7 +651,7 @@ func relationConditions(conds []interface{}, filters []ParsedFilter) func(*gorm.
 			q = q.Where(conds[0], conds[1:]...)
 		}
 		for _, f := range filters {
-			q = applyOperator(q, f.Field, f.Operator, f.Value, false)
+			q = applyOperator(q, f.Field, f.Operator, f.Value)
 		}
 		return q
 	}
@@ -828,17 +699,6 @@ func relatedQuery(query *gorm.DB, name string, toOne bool) (*gorm.DB, error) {
 		child = child.Where("EXISTS (?)", link)
 	}
 	return child, nil
-}
-
-func preloadRelation(query *gorm.DB, path string) (*gorm.DB, error) {
-	loads, refused := middleware.RelationLoads(query.Statement.Context, modelName(query), path)
-	if refused != "" {
-		return query, scopeError(query, refused)
-	}
-	for _, load := range loads {
-		query = query.Preload(preloadName(load.Path), load.Conds...)
-	}
-	return query, nil
 }
 
 // ApplyEmbeds checks every hop before executing the read, even for empty results.
@@ -906,65 +766,26 @@ func ApplyProjection(query *gorm.DB, fields []SelectedColumn, allowed map[string
 	return query.Select(columns), nil
 }
 
-// ApplyQuery applies filters, sorts, and pagination from QueryOptions to a
-// GORM query. The allowedFields map restricts which column names can be used
-// in filters and sorts to prevent injection.
-func ApplyQuery(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) (*gorm.DB, int64, int) {
-	q, total, pageCount, _ := ApplyQueryE(db, opts, allowedFields)
-	return q, total, pageCount
-}
-
-// ApplyQueryE is the dialect-aware form of ApplyQuery. It behaves identically to
-// ApplyQuery for the nestjsx dialect (and never returns an error there). For the
-// PostgREST dialect it enforces the postgrest semantics:
-//   - an unknown filter/sort/select column is a client error (*QueryError, 400)
-//     rather than a silently-dropped clause (apso #60);
-//   - ?or=()/?and=() groups are applied (apso #56);
-//   - order carries NULLS FIRST/LAST;
-//   - limit/offset window a bare array. CountExact requests its filtered total.
-func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) (*gorm.DB, int64, int, error) {
+// ApplyQueryE applies the PostgREST query and optionally counts the filtered rows.
+func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) (*gorm.DB, int64, error) {
 	query := db
-	postgrest := opts.Dialect == DialectPostgrest
-
 	// AND filters
 	for _, f := range opts.Filters {
 		if !allowedFields[f.Field] {
-			if postgrest {
-				if opts.Resolve != nil {
-					if name, _, dotted := strings.Cut(f.Field, "."); dotted {
-						if _, _, _, err := relationAccess(query, opts.Resolve, name, name); err != nil {
-							return query, 0, 1, err
-						}
-						return query, 0, 1, queryErr("Filter requires a selected embed: %s", f.Field)
+			if opts.Resolve != nil {
+				if name, _, dotted := strings.Cut(f.Field, "."); dotted {
+					if _, _, _, err := relationAccess(query, opts.Resolve, name, name); err != nil {
+						return query, 0, err
 					}
+					return query, 0, queryErr("Filter requires a selected embed: %s", f.Field)
+				}
 				if _, _, next, _ := opts.Resolve(f.Field); next != nil && (f.Operator == "$isnull" || f.Operator == "$notnull") {
-						return query, 0, 1, queryErr("Unsupported null filter on embed: %s", f.Field)
-					}
+					return query, 0, queryErr("Unsupported null filter on embed: %s", f.Field)
 				}
-				return query, 0, 1, queryErr("Unknown column '%s' in query", f.Field)
 			}
-			continue
+			return query, 0, queryErr("Unknown column '%s' in query", f.Field)
 		}
-		query = applyOperator(query, f.Field, f.Operator, f.Value, false)
-	}
-
-	// OR filters (nestjsx flat OR).
-	if len(opts.OrFilters) > 0 {
-		query = query.Where(func(tx *gorm.DB) *gorm.DB {
-			first := true
-			for _, f := range opts.OrFilters {
-				if !allowedFields[f.Field] {
-					continue
-				}
-				if first {
-					tx = applyOperator(tx, f.Field, f.Operator, f.Value, false)
-					first = false
-				} else {
-					tx = applyOperator(tx, f.Field, f.Operator, f.Value, true)
-				}
-			}
-			return tx
-		}(db.Session(&gorm.Session{NewDB: true})))
+		query = applyOperator(query, f.Field, f.Operator, f.Value)
 	}
 
 	// PostgREST ?or=()/?and=() logical groups (#56). Each group is ANDed with
@@ -972,7 +793,7 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 	for _, g := range opts.Groups {
 		expr, err := buildGroupExpr(db, g, allowedFields)
 		if err != nil {
-			return query, 0, 1, err
+			return query, 0, err
 		}
 		if expr != nil {
 			query = query.Where(expr)
@@ -990,22 +811,19 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 		if s.Relation != "" && opts.Resolve != nil {
 			columns, _, conds, err := relationAccess(query, opts.Resolve, s.Relation, s.Relation)
 			if err != nil {
-				return query, 0, 1, err
+				return query, 0, err
 			}
 			if !columns[s.Field] {
-				return query, 0, 1, queryErr("Unknown column '%s.%s' in order", s.Relation, s.Field)
+				return query, 0, queryErr("Unknown column '%s.%s' in order", s.Relation, s.Field)
 			}
 			child, err := relatedQuery(query, s.Relation, true)
 			if err != nil {
-				return query, 0, 1, err
+				return query, 0, err
 			}
 			args = append(args, relationConditions(conds, nil)(child).Select("apso_related."+column))
 			column = "(?)"
 		} else if s.Relation != "" || !allowedFields[s.Field] {
-			if postgrest {
-				return query, 0, 1, queryErr("Unknown column '%s' in order", s.Field)
-			}
-			continue
+			return query, 0, queryErr("Unknown column '%s' in order", s.Field)
 		}
 		dir := "ASC"
 		if strings.EqualFold(s.Direction, "DESC") {
@@ -1025,58 +843,17 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 		var err error
 		query, err = ApplyProjection(query, opts.Projection, allowedFields)
 		if err != nil {
-			return query, 0, 1, err
-		}
-	} else if len(opts.Fields) > 0 {
-		var safe []string
-		for _, col := range opts.Fields {
-			if allowedFields[col] {
-				safe = append(safe, col)
-			} else if postgrest {
-				return query, 0, 1, queryErr("Unknown column '%s' in select", col)
-			}
-		}
-		if len(safe) > 0 {
-			query = query.Select(safe)
+			return query, 0, err
 		}
 	}
 
-	for _, j := range opts.Joins {
-		var err error
-		query, err = preloadRelation(query, j.Relation)
-		if err != nil {
-			return query, 0, 1, err
-		}
-	}
-
-	// Count the root WHERE and scope, without projection, preloads, or ordering.
-	if !opts.Bare || opts.CountExact {
-		countQuery = countQuery.Session(&gorm.Session{})
+	if opts.CountExact {
 		countQuery.Statement.Preloads = nil
 		if err := countQuery.Count(&total).Error; err != nil {
-			return query, 0, 1, err
+			return query, 0, err
 		}
 	}
-
-	// Pagination
-	if postgrest {
-		// PostgREST: LIMIT + explicit OFFSET row skip, windowing the bare array.
-		if opts.Offset > 0 {
-			query = query.Offset(opts.Offset)
-		}
-		query = query.Limit(opts.Limit)
-		return query, total, 1, nil
-	}
-
-	offset := (opts.Page - 1) * opts.Limit
-	query = query.Offset(offset).Limit(opts.Limit)
-
-	pageCount := int(math.Ceil(float64(total) / float64(opts.Limit)))
-	if pageCount < 1 {
-		pageCount = 1
-	}
-
-	return query, total, pageCount, nil
+	return query.Offset(opts.Offset).Limit(opts.Limit), total, nil
 }
 
 // modelName is the entity a query starts from (the struct passed to Model).
@@ -1133,7 +910,7 @@ func buildGroupExpr(db *gorm.DB, g FilterGroup, allowedFields map[string]bool) (
 		if !allowedFields[f.Field] {
 			return nil, queryErr("Unknown column '%s' in query", f.Field)
 		}
-		leaf := applyOperator(db.Session(&gorm.Session{NewDB: true}), f.Field, f.Operator, f.Value, false)
+		leaf := applyOperator(db.Session(&gorm.Session{NewDB: true}), f.Field, f.Operator, f.Value)
 		add(leaf)
 	}
 	for _, sub := range g.Groups {
@@ -1152,67 +929,12 @@ func buildGroupExpr(db *gorm.DB, g FilterGroup, allowedFields map[string]bool) (
 }
 
 // ---------------------------------------------------------------------------
-// Internal parsers
-// ---------------------------------------------------------------------------
-
-func parseFilterParam(raw string) *ParsedFilter {
-	parts := strings.SplitN(raw, "||", 3)
-	if len(parts) < 2 {
-		return nil
-	}
-	value := ""
-	if len(parts) > 2 {
-		value = parts[2]
-	}
-	return &ParsedFilter{
-		Field:    parts[0],
-		Operator: parts[1],
-		Value:    value,
-	}
-}
-
-func parseSortParam(raw string) *ParsedSort {
-	parts := strings.SplitN(raw, ",", 2)
-	if len(parts) == 0 || parts[0] == "" {
-		return nil
-	}
-	dir := "ASC"
-	if len(parts) > 1 {
-		d := strings.ToUpper(strings.TrimSpace(parts[1]))
-		if d == "DESC" {
-			dir = "DESC"
-		}
-	}
-	return &ParsedSort{
-		Field:     parts[0],
-		Direction: dir,
-	}
-}
-
-func parseJoinParam(raw string) ParsedJoin {
-	parts := strings.SplitN(raw, "||", 2)
-	j := ParsedJoin{Relation: parts[0]}
-	if len(parts) > 1 && parts[1] != "" {
-		for _, f := range strings.Split(parts[1], ",") {
-			f = strings.TrimSpace(f)
-			if f != "" {
-				j.Fields = append(j.Fields, f)
-			}
-		}
-	}
-	return j
-}
-
-// ---------------------------------------------------------------------------
 // Operator application
 // ---------------------------------------------------------------------------
 
-func applyOperator(query *gorm.DB, field, op, value string, useOr bool) *gorm.DB {
+func applyOperator(query *gorm.DB, field, op, value string) *gorm.DB {
 	field = quoteColumn(field)
 	where := query.Where
-	if useOr {
-		where = query.Or
-	}
 
 	cv := coerceValue(value)
 
@@ -1229,14 +951,6 @@ func applyOperator(query *gorm.DB, field, op, value string, useOr bool) *gorm.DB
 		return where(fmt.Sprintf("%s < ?", field), cv)
 	case "$lte":
 		return where(fmt.Sprintf("%s <= ?", field), cv)
-	case "$starts":
-		return where(fmt.Sprintf("%s LIKE ?", field), value+"%")
-	case "$ends":
-		return where(fmt.Sprintf("%s LIKE ?", field), "%"+value)
-	case "$cont":
-		return where(fmt.Sprintf("%s LIKE ?", field), "%"+value+"%")
-	case "$excl":
-		return where(fmt.Sprintf("%s NOT LIKE ?", field), "%"+value+"%")
 	case "$like":
 		// PostgREST like: the pattern is applied verbatim (wildcards already
 		// translated from * to %).
@@ -1257,61 +971,13 @@ func applyOperator(query *gorm.DB, field, op, value string, useOr bool) *gorm.DB
 			sqlOp = "NOT IN"
 		}
 		return where(fmt.Sprintf("%s %s ?", field, sqlOp), coerceValues(values))
-	case "$in":
-		return where(fmt.Sprintf("%s IN ?", field), coerceValues(splitValue(value)))
-	case "$notin":
-		return where(fmt.Sprintf("%s NOT IN ?", field), coerceValues(splitValue(value)))
 	case "$isnull":
 		return where(fmt.Sprintf("%s IS NULL", field))
 	case "$notnull":
 		return where(fmt.Sprintf("%s IS NOT NULL", field))
-	case "$between":
-		vals := splitValue(value)
-		if len(vals) >= 2 {
-			return where(fmt.Sprintf("%s BETWEEN ? AND ?", field), coerceValue(vals[0]), coerceValue(vals[1]))
-		}
-		return query
-	case "$eqL":
-		return where(fmt.Sprintf("LOWER(%s) = ?", field), strings.ToLower(value))
-	case "$neL":
-		return where(fmt.Sprintf("LOWER(%s) != ?", field), strings.ToLower(value))
-	case "$startsL":
-		return where(fmt.Sprintf("LOWER(%s) LIKE ?", field), strings.ToLower(value)+"%")
-	case "$endsL":
-		return where(fmt.Sprintf("LOWER(%s) LIKE ?", field), "%"+strings.ToLower(value))
-	case "$contL":
-		return where(fmt.Sprintf("LOWER(%s) LIKE ?", field), "%"+strings.ToLower(value)+"%")
-	case "$exclL":
-		return where(fmt.Sprintf("LOWER(%s) NOT LIKE ?", field), "%"+strings.ToLower(value)+"%")
-	case "$inL":
-		vals := splitValue(value)
-		lower := make([]string, len(vals))
-		for i, v := range vals {
-			lower[i] = strings.ToLower(v)
-		}
-		return where(fmt.Sprintf("LOWER(%s) IN ?", field), lower)
-	case "$notinL":
-		vals := splitValue(value)
-		lower := make([]string, len(vals))
-		for i, v := range vals {
-			lower[i] = strings.ToLower(v)
-		}
-		return where(fmt.Sprintf("LOWER(%s) NOT IN ?", field), lower)
 	default:
 		return query
 	}
-}
-
-func splitValue(value string) []string {
-	parts := strings.Split(value, ",")
-	result := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			result = append(result, p)
-		}
-	}
-	return result
 }
 
 // coerceValue converts a string query parameter to a typed value.

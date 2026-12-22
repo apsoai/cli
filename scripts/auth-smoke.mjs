@@ -422,7 +422,7 @@ const PROJECTS = route("Projects");
 const rows = (json) => (Array.isArray(json) ? json : json?.data ?? json?.items ?? []);
 // How a request loads a relation. A TypeScript service accepts the PostgREST
 // query syntax only, so it is a select embed there; Python and Go take both.
-const NESTJSX = language === "go";
+const NESTJSX = false;
 const VIA = NESTJSX ? "a join" : "a select embed";
 const load = (relation) => (NESTJSX ? `join=${relation}` : `select=*,${relation}(*)`);
 
@@ -1852,7 +1852,7 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   const own = rows(stored.json).map((row) => row.id);
   const total = own.length;
   t.assert("[R13] the service caller lists tenant 1's projects for the checks below", stored.status === 200 && ids.every((id) => own.includes(id)) && !own.includes(theirs.json.id), stored.text.slice(0, 200));
-  const page = await fetch(`${base}${PROJECTS}`, { headers: owner });
+  const page = await fetch(`${base}${PROJECTS}`, { headers: language === "go" ? { ...owner, prefer: "count=exact" } : owner });
   t.assert("[R6] a full default page is a 206 whose Content-Range total is the caller's rows only", page.status === 206 && page.headers.get("content-range") === `0-24/${total}` && (await page.json()).length === 25, `${page.status} Content-Range ${page.headers.get("content-range")}`);
   const exact = await fetch(`${base}${PROJECTS}?limit=2&select=id`, { headers: { ...owner, prefer: "count=exact" } });
   t.assert("[R6] Prefer: count=exact counts the caller's rows only", exact.status === 206 && exact.headers.get("content-range") === `0-1/${total}` && exact.headers.get("preference-applied") === "count=exact", `${exact.status} Content-Range ${exact.headers.get("content-range")}`);
@@ -1890,7 +1890,6 @@ async function rolePermissions(base, t, owner, member, otherMember, memberWithDe
     t.expect("[R11] member cannot read invoices through a PostgREST embed", await call("GET", `${base}${ORGS}?select=invoices(*)`, { headers: member }), 403);
     t.expect("[R11] owner reads invoices through a PostgREST embed", await call("GET", `${base}${ORGS}?select=invoices(*)`, { headers: owner }), 200);
   }
-  if (language === "go") t.expect("[R11] member cannot read invoices through a join spelled Invoices", await call("GET", `${base}${ORGS}?join=Invoices`, { headers: member }), 403);
   t.expect("[R11] member cannot delete an invoice", await call("DELETE", `${base}${INVOICES}/${iid}`, { headers: member }), 403);
   t.expect("[R11] owner lists invoices", await call("GET", base + INVOICES, { headers: owner }), 200);
   t.expect(`[R11] owner reads invoices through ${VIA}`, await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: owner }), 200);
@@ -3265,7 +3264,83 @@ async function goScopedExtensions(name, p, boot) {
   return t.failures;
 }
 
+async function goPostgrestOnly(name, p, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const service = key(KEY);
+  const send = (method, url, headers, body) => call(method, base + url, { headers, body });
+  const seed = async (url, body) => {
+    const res = await send("POST", url, service, body);
+    if (!t.expect(`[R6] seed ${url}`, res, 201)) throw new Error("Could not prepare the Go PostgREST fixture");
+    return res.json;
+  };
+  const a = await seed(ORGS, { name: "One" });
+  const b = await seed(ORGS, { name: "Two" });
+  const own = await seed(PROJECTS, { title: "Report", organizationId: a.id });
+  const second = await seed(PROJECTS, { title: "Memo", organizationId: a.id });
+  const other = await seed(PROJECTS, { title: "Report", organizationId: b.id });
+  const task = await seed(route("Tasks"), { title: "Matching", projectId: own.id });
+  await seed(route("Tasks"), { title: "Matching", projectId: other.id });
+  const member = { authorization: `Bearer ${mint(p.claims(String(a.id)), p.signWith)}` };
+  const get = (query, headers = member) => send("GET", PROJECTS + query, headers);
+  const byTitle = await get("?title=eq.Report");
+  t.assert("[R6] [326.1] a filter with no dialect header returns the caller's matching rows", byTitle.status === 200 && JSON.stringify(byTitle.json?.map((r) => r.id)) === JSON.stringify([own.id]), byTitle.text);
+
+  const legacy = [
+    ["fields", "id,name", "select, for example select=id,name"],
+    ["filter", "id||$eq||1", "a column filter, for example age=gt.30 in place of filter=age||$gt||30"],
+    ["or", "id||$eq||1", "or=(...), for example or=(age.lt.18,age.gt.65)"],
+    ["join", "organization", "an embed in select, for example select=*,posts(title) in place of join=posts||title"],
+    ["sort", "id,DESC", "order, for example order=age.desc in place of sort=age,DESC"],
+    ["s", "{}", "column filters with or=(...) and and=(...) groups, for example or=(age.lt.18,and(age.gte.65,active.is.true))"],
+    ["per_page", "2", "limit"],
+    ["page", "1", "limit and offset, where offset = (page - 1) * limit"],
+    ["cache", "0", "nothing. PostgREST has no cache parameter, remove it"],
+  ];
+  const message = (key, replacement) => `The '${key}' query parameter is nestjsx syntax, and this route accepts the PostgREST query syntax only. Use ${replacement}.`;
+  const oldFilter = encodeURIComponent(legacy[1][1]);
+  const filterMessage = message("filter", legacy[1][2]);
+  for (const [key, value, replacement] of legacy) {
+    const res = await get(`?${key}=${encodeURIComponent(value)}`, service);
+    t.assert(`[R7] [326.2] ${key} names its PostgREST equivalent`, res.status === 400 && res.json?.error === message(key, replacement), res.text);
+  }
+  const wrongDialect = await get("", { ...service, "x-crud-dialect": "nestjsx" });
+  t.assert("[R7] [326.3] the legacy header is refused", wrongDialect.status === 400 && wrongDialect.json?.error === "X-Crud-Dialect 'nestjsx' is not accepted here. This route accepts the postgrest query syntax only.", wrongDialect.text);
+  const byId = await get(`/${own.id}?join=organization`, service);
+  t.assert("[R7] [326.4] a keyed read refuses the legacy join", byId.status === 400 && byId.json?.error === message("join", legacy[3][2]), byId.text);
+  const keyedHeader = await get(`/${own.id}`, { ...service, "x-crud-dialect": "nestjsx" });
+  t.expect("[R7] [326.4] a keyed read refuses the legacy header", keyedHeader, 400);
+  for (const key of ["filter[]", "filter[0]", "filter"]) {
+    const array = await get(`?${encodeURIComponent(key)}=${oldFilter}&${encodeURIComponent(key)}=${oldFilter}`, service);
+    t.assert("[R7] [326.5] a nestjsx filter array is refused", array.status === 400 && array.json?.error === filterMessage, array.text);
+  }
+  const signedIn = await get(`?filter=${oldFilter}`);
+  t.assert("[R6,R7] [326.6] an authenticated tenant caller receives the same refusal", signedIn.status === 400 && signedIn.json?.error === filterMessage, signedIn.text);
+  const bare = await get("");
+  t.assert("[R6] [326.7] the default response is a bare array of the caller's projects", bare.status === 200 && Array.isArray(bare.json) && JSON.stringify(bare.json.map((r) => r.id).sort()) === JSON.stringify([own.id, second.id].sort()), bare.text);
+  const zero = await get("?limit=0", { ...member, prefer: "count=exact" });
+  t.assert("[R6] [326.7] a count-only list returns its filtered total and no rows", zero.status === 200 && Array.isArray(zero.json) && zero.json.length === 0 && zero.headers.get("content-range") === "*/2", zero.text);
+
+  const client = await mcpClient(base + "/mcp", member);
+  try {
+    const { tools } = await client.listTools();
+    const tool = tools.find((item) => item.name === "list_projects");
+    const props = Object.keys(tool?.inputSchema?.properties ?? {});
+    t.assert("[R21] [326.8] the Go MCP list tool declares PostgREST options and column filters", ["select", "order", "limit", "offset", "or", "and", "id", "title", "organizationId"].every((key) => props.includes(key)) && legacy.filter(([key]) => key !== "or").every(([key]) => !props.includes(key)), props.join(","));
+    const list = await client.callTool({ name: "list_projects", arguments: { title: "eq.Report", select: "id" } });
+    t.assert("[R6,R23] [326.8] MCP sends the filter through the guarded REST route", list.isError !== true && list.content?.[0]?.text === JSON.stringify([{ id: own.id }]), JSON.stringify(list.content));
+    const embedded = await client.callTool({ name: "list_projects", arguments: { select: "id,tasks!inner(id)", embedded: { "tasks.title": "eq.Matching" } } });
+    t.assert("[R6,R23] [326.8] an embedded MCP filter preserves tenant scope", embedded.isError !== true && embedded.content?.[0]?.text === JSON.stringify([{ id: own.id, tasks: [{ id: task.id }] }]), JSON.stringify(embedded.content));
+    const partial = await client.callTool({ name: "list_projects", arguments: { select: "id", order: "id.asc", limit: 1 } });
+    t.assert("[R6,R23] [326.8] an MCP partial result counts the caller's rows only", partial.content?.[0]?.text === JSON.stringify([{ id: own.id }]) && partial.content?.[1]?.text === "Partial result: rows 0-0 of 2. Send limit and offset for the rest.", JSON.stringify(partial.content));
+  } finally {
+    await client.close();
+  }
+  return t.failures;
+}
+
 if (language === "go") {
+  cases["postgrest-only"] = { ...cases.jwt, run: goPostgrestOnly };
   cases["scoped-extensions"] = { ...cases.jwt, run: goScopedExtensions };
   const graphql = (schema) => ({ ...schema, apiType: "Graphql" });
   cases["graphql-jwt"] = {

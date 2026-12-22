@@ -1307,13 +1307,35 @@ ${modelRefs}
         method: string,
         toolPath: string,
         description: string,
-        toolSchema?: string
+        toolSchema: string,
+        query?: string[]
       ) =>
         mcp.includes(op as any)
-          ? [{ name, method, path: toolPath, description, schema: toolSchema, list: !toolSchema }]
+          ? [{ name, method, path: toolPath, description, schema: toolSchema, query }]
           : [];
+      const columns = [
+        ...keyNames,
+        ...(entity.fields ?? []).map((field) => field.name),
+        ...this.goAssociations(entity, relationshipMap[entity.name] ?? [], entities)
+          .filter((assoc) => assoc.owns).map((assoc) => assoc.fkColumn),
+        ...(entity.created_at ? ["created_at"] : []),
+        ...(entity.updated_at ? ["updated_at"] : []),
+      ];
+      const postgrestOptions = {
+        select: { type: "string", description: "Columns or embeds, such as id,posts(title)" },
+        order: { type: "string", description: "Column order, such as id.desc" },
+        limit: { type: "integer", description: "Row limit, at most 200" },
+        offset: { type: "integer", description: "Rows to skip" },
+        or: { type: "string", description: "OR group, such as (id.eq.1,id.eq.2)" },
+        and: { type: "string", description: "AND group, such as (id.gt.1,id.lt.5)" },
+        embedded: { type: "object", additionalProperties: { type: "string" }, description: "Filters on embeds, such as posts.title=eq.News" },
+      };
+      const listProperties = {
+        ...Object.fromEntries(columns.map((column) => [column, { type: "string", description: "PostgREST filter (op.value)" }])),
+        ...postgrestOptions,
+      };
       return [
-        ...tool("read", `list_${mcpPluralName}`, "GET", path, `List ${plural}. Supports filter, sort, join, limit and page.`),
+        ...tool("read", `list_${mcpPluralName}`, "GET", path, `List ${plural} with PostgREST column filters (op.value), select, order, limit, offset, and or/and groups.`, goToolSchema(listProperties, []), Object.keys(listProperties)),
         ...tool("read", `get_${mcpName}`, "GET", one, `Get one ${entity.name} by ${byKey}.`, goToolSchema(keyProps, keyNames)),
         ...tool("create", `create_${mcpName}`, "POST", path, `Create a ${entity.name}.`, goToolSchema({ body: body(entity, true) }, ["body"])),
         ...tool("update", `update_${mcpName}`, "PATCH", one, `Update fields of one ${entity.name} by ${byKey}.`, goToolSchema({ ...keyProps, body: body(entity, false) }, [...keyNames, "body"])),

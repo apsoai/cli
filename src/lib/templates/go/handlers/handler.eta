@@ -85,81 +85,35 @@ func (h *<%= it.entityName %>Handler) key(c *gin.Context) (string, bool) {
 
 // FindAll godoc
 // @Summary      List all <%= it.pluralName %>
-// @Description  Get a paginated list of <%= it.pluralName %> with filtering, sorting, and joins
+// @Description  Filter columns with PostgREST op.value syntax, such as id=eq.1.
 // @Tags         <%= it.pluralName %>
-// @Accept       json
 // @Produce      json
-// @Param        filter   query    string  false  "Filter: field||$operator||value (repeatable)"
-// @Param        or       query    string  false  "OR filter: field||$operator||value (repeatable)"
-// @Param        sort     query    string  false  "Sort: field,ASC or field,DESC (repeatable)"
-// @Param        fields   query    string  false  "Field selection: field1,field2"
-// @Param        join     query    string  false  "Join: relation or relation||field1,field2 (repeatable)"
-// @Param        limit    query    int     false  "Page size (max 200)"  default(25)
-// @Param        page     query    int     false  "Page number"          default(1)
-// @Param        select   query    string  false  "PostgREST projection: col,alias:col"
-// @Param        order    query    string  false  "PostgREST order: col.asc|desc[.nullsfirst|nullslast]"
-// @Param        offset   query    int     false  "PostgREST row offset (bare-array response)"
-// @Success      200  {object}  dto.<%= it.entityName %>PaginatedResponse
+// @Param        select   query    string  false  "Columns or embeds: id,posts(title)"
+// @Param        order    query    string  false  "Column order: id.desc"
+// @Param        limit    query    int     false  "Row limit, at most 200"  default(25)
+// @Param        offset   query    int     false  "Rows to skip"
+// @Param        or       query    string  false  "OR group: (id.eq.1,id.eq.2)"
+// @Param        and      query    string  false  "AND group: (id.gt.1,id.lt.5)"
+// @Success      200  {array}   dto.<%= it.entityName %>Response
+// @Success      206  {array}   dto.<%= it.entityName %>Response
 // @Failure      400  {object}  map[string]string
 // @Failure      500  {object}  map[string]string
 // @Router       /<%= it.kebabPluralName %> [get]
-//
-// Dual-dialect: the nestjsx dialect (filter/sort/join/fields/or) returns the
-// {data,count,total,page,pageCount} envelope; the PostgREST dialect
-// (select/order/col=op.value/or=()/and=()) returns a bare JSON array. The
-// dialect is chosen by the X-Crud-Dialect header or the query-param shape.
 func (h *<%= it.entityName %>Handler) FindAll(c *gin.Context) {
 	opts, err := utils.ParseQuery(c.Request.URL.Query(), c.GetHeader("X-Crud-Dialect"))
 	if err != nil {
-		// A malformed dialect request (bad header, ambiguous mix, bad operator)
-		// is a client error, not a 500 (apso #60).
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-
-	// PostgREST dialect => bare JSON array (no envelope) — apso #58.
-	if opts.Bare {
-		for _, header := range c.Request.Header.Values("Prefer") {
- for _, token := range strings.Split(header, ",") { if strings.TrimSpace(token) == "count=exact" { opts.CountExact = true } }
- }
- rows, total, err := h.service.FindAllBareWithCount(c.Request.Context(), opts)
-		if err != nil {
-<% if (it.scope || it.references) { %>
-			if scopeError(c, err) {
-				return
+	for _, header := range c.Request.Header.Values("Prefer") {
+		for _, token := range strings.Split(header, ",") {
+			if strings.TrimSpace(token) == "count=exact" {
+				opts.CountExact = true
 			}
-<% } %>
-			if qe, ok := utils.AsQueryError(err); ok {
-				c.JSON(qe.Status(), gin.H{"error": qe.Error()})
-				return
-			}
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
 		}
-  denominator := "*"
-  if opts.CountExact { denominator = fmt.Sprint(total); c.Header("Preference-Applied", "count=exact") }
-  offset := opts.Offset
- if offset < 0 { offset = 0 }
-  responseStatus := http.StatusOK
-  if opts.CountExact && int64(offset) <= total && int64(len(rows)) < total {
-    responseStatus = http.StatusPartialContent
-  }
-  span := "*"
-  if len(rows) > 0 { span = fmt.Sprintf("%d-%d", offset, offset+len(rows)-1) }
-  c.Header("Content-Range", span+"/"+denominator)
-		if len(opts.Projection) > 0 || len(opts.Embeds) > 0 {
-			projected := make([]map[string]interface{}, len(rows))
-			for i, row := range rows {
-				projected[i] = services.Project<%= it.entityName %>(row, opts.Projection, opts.Embeds)
-			}
-			c.JSON(responseStatus, projected)
-			return
-		}
-		c.JSON(responseStatus, rows)
-		return
 	}
 
-	result, err := h.service.FindAll(c.Request.Context(), opts)
+	rows, total, err := h.service.FindAllBareWithCount(c.Request.Context(), opts)
 	if err != nil {
 <% if (it.scope || it.references) { %>
 		if scopeError(c, err) {
@@ -174,7 +128,29 @@ func (h *<%= it.entityName %>Handler) FindAll(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, result)
+	denominator := "*"
+	status := http.StatusOK
+	if opts.CountExact {
+		denominator = fmt.Sprint(total)
+		c.Header("Preference-Applied", "count=exact")
+		if opts.Limit > 0 && int64(opts.Offset) <= total && int64(len(rows)) < total {
+			status = http.StatusPartialContent
+		}
+	}
+	span := "*"
+	if len(rows) > 0 {
+		span = fmt.Sprintf("%d-%d", opts.Offset, opts.Offset+len(rows)-1)
+	}
+	c.Header("Content-Range", span+"/"+denominator)
+	if len(opts.Projection) > 0 || len(opts.Embeds) > 0 {
+		projected := make([]map[string]interface{}, len(rows))
+		for i, row := range rows {
+			projected[i] = services.Project<%= it.entityName %>(row, opts.Projection, opts.Embeds)
+		}
+		c.JSON(status, projected)
+		return
+	}
+	c.JSON(status, rows)
 }
 
 // FindOne godoc
@@ -198,12 +174,12 @@ func (h *<%= it.entityName %>Handler) FindOne(c *gin.Context) {
 		return
 	}
 
-	fields, embeds, err := utils.ParseReadSelect(c.Request.URL.Query())
+	opts, err := utils.ParseQuery(c.Request.URL.Query(), c.GetHeader("X-Crud-Dialect"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	result, err := h.service.FindOneWithEmbeds(c.Request.Context(), key, fields, embeds)
+	result, err := h.service.FindOneWithEmbeds(c.Request.Context(), key, opts.Projection, opts.Embeds)
 	if err != nil {
 		if qe, ok := utils.AsQueryError(err); ok {
 			c.JSON(qe.Status(), gin.H{"error": qe.Error()})
@@ -218,8 +194,8 @@ func (h *<%= it.entityName %>Handler) FindOne(c *gin.Context) {
 		return
 	}
 
-	if len(fields) > 0 || len(embeds) > 0 {
-		c.JSON(http.StatusOK, services.Project<%= it.entityName %>(*result, fields, embeds))
+	if len(opts.Projection) > 0 || len(opts.Embeds) > 0 {
+		c.JSON(http.StatusOK, services.Project<%= it.entityName %>(*result, opts.Projection, opts.Embeds))
 		return
 	}
 	c.JSON(http.StatusOK, result)

@@ -383,8 +383,7 @@ function rowsWhere(
 
 const POSTGREST = { "x-crud-dialect": "postgrest" };
 
-/** TypeScript and Python accept PostgREST only. Go accepts both query syntaxes. */
-const postgrestOnly = (model: AccessModel): boolean => model.language === "typescript" || model.language === "python";
+const postgrestOnly = (_model: AccessModel): boolean => true;
 
 /**
  * The forms a service of this language parses. Where nestjsx is refused its

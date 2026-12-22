@@ -137,11 +137,3 @@ type <%= it.entityName %>Update struct {
 }
 
 <% } -%>
-// <%= it.entityName %>PaginatedResponse wraps paginated results for <%= it.entityName %>
-type <%= it.entityName %>PaginatedResponse struct {
-	Data      []<%= it.entityName %>Response `json:"data"`
-	Count     int                   `json:"count"`
-	Total     int64                 `json:"total"`
-	Page      int                   `json:"page"`
-	PageCount int                   `json:"pageCount"`
-}

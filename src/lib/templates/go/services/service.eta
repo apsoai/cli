@@ -147,55 +147,18 @@ func (s *<%= it.entityName %>Service) scoped(ctx context.Context, q *gorm.DB, op
 }
 <% } %>
 
-// FindAll retrieves a paginated list of <%= it.pluralName %> with filtering, sorting, and joins.
-// Used by the nestjsx dialect ({data,count,total,page,pageCount} envelope).
-func (s *<%= it.entityName %>Service) FindAll(ctx context.Context, opts utils.QueryOptions) (*dto.<%= it.entityName %>PaginatedResponse, error) {
-	var items []models.<%= it.entityName %>
-
-	query := s.db.WithContext(ctx).Model(&models.<%= it.entityName %>{})
-<% it.associations.filter(a => a.eager && !a.hidden).forEach((assoc) => { %>
-	query = query.Preload("<%= assoc.fieldName %>")
-<% }) %>
-<% if (it.scope) { %>
-	query, _, scopeErr := s.scoped(ctx, query, "find")
-	if scopeErr != nil {
-		return nil, scopeErr
-	}
-<% } %>
-
-	query, total, pageCount, err := utils.ApplyQueryE(query, opts, AllowedFields<%= it.entityName %>)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := query.Find(&items).Error; err != nil {
-		return nil, err
-	}
-
-	response := make([]dto.<%= it.entityName %>Response, len(items))
-	for i, item := range items {
-		response[i] = s.toResponse(&item)
-	}
-
-	return &dto.<%= it.entityName %>PaginatedResponse{
-		Data:      response,
-		Count:     len(response),
-		Total:     total,
-		Page:      opts.Page,
-		PageCount: pageCount,
-	}, nil
+// FindAll returns a list of <%= it.pluralName %> with the requested filters and window.
+func (s *<%= it.entityName %>Service) FindAll(ctx context.Context, opts utils.QueryOptions) ([]dto.<%= it.entityName %>Response, error) {
+	return s.FindAllBare(ctx, opts)
 }
 
-// FindAllBare retrieves <%= it.pluralName %> as a bare slice (no pagination
-// envelope), used by the PostgREST dialect (apso #58). An unknown filter/sort/
-// select column surfaces as a *utils.QueryError so the handler answers 400
-// rather than 500 (apso #60).
+// FindAllBare returns the rows without a total.
 func (s *<%= it.entityName %>Service) FindAllBare(ctx context.Context, opts utils.QueryOptions) ([]dto.<%= it.entityName %>Response, error) {
- rows, _, err := s.FindAllBareWithCount(ctx, opts)
- return rows, err
+	rows, _, err := s.FindAllBareWithCount(ctx, opts)
+	return rows, err
 }
 
-// FindAllBareWithCount retains the optional total alongside the bare response.
+// FindAllBareWithCount returns the rows and the requested total.
 func (s *<%= it.entityName %>Service) FindAllBareWithCount(ctx context.Context, opts utils.QueryOptions) ([]dto.<%= it.entityName %>Response, int64, error) {
 	var items []models.<%= it.entityName %>
 
@@ -219,7 +182,7 @@ func (s *<%= it.entityName %>Service) FindAllBareWithCount(ctx context.Context, 
 		}
 		opts.Projection = nil // retain preload keys until the handler projects the DTO
 	}
-	query, total, _, err := utils.ApplyQueryE(query, opts, AllowedFields<%= it.entityName %>)
+	query, total, err := utils.ApplyQueryE(query, opts, AllowedFields<%= it.entityName %>)
 	if err != nil {
 		return nil, 0, err
 	}

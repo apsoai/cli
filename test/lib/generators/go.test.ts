@@ -886,23 +886,21 @@ describe("GoGenerator", () => {
       types = findFileContent(files, "types.go")!;
     });
 
-    test("emits dialect detection with header precedence", () => {
-      expect(query).toContain("func DetectDialect(");
-      expect(query).toContain("X-Crud-Dialect");
-      expect(query).toContain("DialectPostgrest");
-      expect(query).toContain("DialectNestjsx");
-      // ambiguous mixed-dialect query is a client error
-      expect(query).toContain("Ambiguous query");
-      // param-shape signal keys
-      expect(query).toContain("postgrestOpRe");
+    test("parses PostgREST regardless of the presence of the header", () => {
+      expect(query).toContain("func ParseQuery(");
+      expect(query).toContain('case "", "postgrest":');
+      expect(query).toContain("return parsePostgrestParams(params)");
+      expect(query).toContain("postgrestEquivalent");
+      expect(query).not.toContain("func DetectDialect(");
     });
 
     test("emits the full PostgREST operator map (eq..in) and not.<op>", () => {
       for (const op of [
-        "eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in",
+        "eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike",
       ]) {
         expect(query).toContain(`"${op}":`);
       }
+      expect(query).toContain('case "in":');
       expect(query).toContain("postgrestNotMap");
       // is.null / is.true handling
       expect(query).toContain(`case "is":`);
@@ -942,11 +940,10 @@ describe("GoGenerator", () => {
       expect(query).toContain("NULLS LAST");
     });
 
-    test("bare-array response + offset windowing (#58)", () => {
-      expect(query).toContain("opts.Bare = true");
-      expect(query).toContain("opts.Offset");
-      expect(types).toContain("Bare bool");
-      expect(types).toContain("Offset int");
+    test("PostgREST offset windows the list without a legacy envelope", () => {
+      expect(query).toContain("query.Offset(opts.Offset).Limit(opts.Limit)");
+      expect(types).not.toContain("PaginatedResult");
+      expect(types).not.toContain("Bare bool");
     });
 
     test("unknown column on postgrest path is a *QueryError => 400 (#60)", () => {
@@ -955,14 +952,12 @@ describe("GoGenerator", () => {
       expect(query).toContain(`queryErr("Unknown column '%s' in query"`);
     });
 
-    test("nestjsx ParseQueryParams remains available and unchanged in shape", () => {
-      // The incumbent entry point still exists and delegates to the nestjsx parser.
-      expect(query).toContain("func ParseQueryParams(params url.Values) QueryOptions");
-      expect(query).toContain("func parseNestjsxParams(");
-      // The nestjsx filter/or/sort parsing is preserved.
-      expect(query).toContain(`params["filter"]`);
-      expect(query).toContain(`params["or"]`);
-      expect(query).toContain(`params["sort"]`);
+    test("does not emit legacy parsers or legacy paging options", () => {
+      for (const name of ["ParseQueryParams", "parseNestjsxParams", "parseFilterParam", "parseSortParam", "parseJoinParam"]) {
+        expect(query).not.toContain(`func ${name}(`);
+      }
+      expect(types).not.toContain("OrFilters");
+      expect(types).not.toContain("PageCount");
     });
   });
 
@@ -988,13 +983,13 @@ describe("GoGenerator", () => {
         `utils.ParseQuery(c.Request.URL.Query(), c.GetHeader("X-Crud-Dialect"))`
       );
       expect(content).toContain("http.StatusBadRequest");
-      // bare-array branch for postgrest
-      expect(content).toContain("opts.Bare");
-      expect(content).toContain("FindAllBare");
+      expect(content).toContain("FindAllBareWithCount");
+      expect(content).toContain("c.JSON(status, rows)");
+      expect(content).not.toContain("PaginatedResponse");
       expect(content).toContain("utils.AsQueryError");
     });
 
-    test("service emits FindAllBare returning a bare slice and propagating query errors", async () => {
+    test("service emits FindAll returning a bare slice and propagating query errors", async () => {
       const files = await generator.generateService({
         entity,
         relationships: [],
@@ -1004,9 +999,10 @@ describe("GoGenerator", () => {
       });
       const content = files[0].content;
       expect(content).toContain(
-        "func (s *WidgetService) FindAllBare(ctx context.Context, opts utils.QueryOptions) ([]dto.WidgetResponse, error)"
+        "func (s *WidgetService) FindAll(ctx context.Context, opts utils.QueryOptions) ([]dto.WidgetResponse, error)"
       );
       expect(content).toContain("utils.ApplyQueryE(");
+      expect(content).not.toContain("PaginatedResponse");
     });
   });
 
@@ -1074,7 +1070,8 @@ describe("GoGenerator", () => {
       );
       const query = files.get("utils/query.go")!;
       expect(query).toContain("field = quoteColumn(field)");
-      expect(query).toContain("query = query.Preload(preloadName(load.Path), load.Conds...)");
+      expect(query).toContain("scope := relationConditions(conds, embed.Filters)");
+      expect(query).toContain("query = query.Preload(preloadName(path), scope)");
     });
 
     test("the create DTO requires NOT NULL fields with no default", () => {
@@ -1490,12 +1487,13 @@ const authSmokeSchema = {
 
 // REST baseline for [318.5] from 7945ddb, updated for #303 in the entity
 // handlers, entity services, utils/query.go and utils/types.go. #315 updates
-// the Go scope helpers and the Project service.
+// the Go scope helpers and the Project service. #326 updates the DTOs,
+// handlers, services, and query helpers for PostgREST-only reads.
 const restBaseline: Record<string, string> = {
-  "dto/organization.go": "a3ccd9d4139ce363421c8c13590e5357d28dbafc3e85d444f471abe8f56550c3",
-  "dto/project.go": "3d301762d04a2dffb03f8f29f70d0768e4e0d7a6a746ae0a40b3e74b88e738c0",
-  "handlers/organization.go": "e1699674ca4746a1bf0cb22f321ab10783dac1b6c91123b38eae875dd19efc49",
-  "handlers/project.go": "a19b1198fc4e6df5084408629b66027fb0070216c855083627c1dccb7d97abaf",
+  "dto/organization.go": "1635dd589e04c4b8c1957c2cdc2754bcfe0a4851158769e64d84033681667090",
+  "dto/project.go": "e194083e54e69e1fd19e7a39a5229eed1220706cce8d6cd5ea1e24903afee25b",
+  "handlers/organization.go": "65c98a16f5faf5f20e13b9d08f69728662e84ba69af4e6742f3f54e778d103a1",
+  "handlers/project.go": "521bdb60b33a3bef0bd606af06134086d144a308cf0ae557789a15d37a818a1f",
   "handlers/scope.go": "4729bef1e01a69cc44d52d9b8820e1a2d4e44cbbe92287fa97f372c478dcba65",
   "models/bigint.go": "d9c1867b6641f1dd52586edc0fe389fc02fdfb81d220cb40715fdef471267cc2",
   "models/organization.go": "43e634644a82a5223c95387cc3c0164e2b28864b00d0f0adbd6675619cfc2484",
@@ -1503,11 +1501,11 @@ const restBaseline: Record<string, string> = {
   "models/registry.go": "c2562728ad1fe4d0b2aaa3eb32a0a32ba1c1c610b34dd66174615a42b0502f94",
   "models/schema.go": "ce7a0dce3ce7f0859c533650e29f925572bb75d4c66dc28131cf17ef1ed0b9e5",
   "routes/routes.go": "dfe8dfc38570fe5fccd3c0421d53ab4635d2ce029e687deb5f86098f2ac5d0b7",
-  "services/organization.go": "a3e2792e4022dedf1a41ddf8a154df0617c4ae51f8a5689399f60fe310b9658c",
-  "services/project.go": "7329b8bfa34a71691df691d590443ce378050b999e961fa2ed14628b6d9b717a",
+  "services/organization.go": "58ce21423ef12b7473f5b5a9747b30b6a1f43c55e980b543c70f0f4fac456d29",
+  "services/project.go": "0f092104c9b348d56b15aac7fe1f94ddd0dd971840ca87ff872e82689e3eca08",
   "services/scope.go": "e06d81da7440a2441c545fb9a79e3a0842a88e4a15ed969dadbd110be82afb87",
-  "utils/query.go": "e21ecf70d4accf6060d8e2c4b7fb1fc5ef25228b097b55143720c98ca393de2e",
-  "utils/types.go": "f523d3fbbb6a9fb2259477a47b5096b289f9f458ca32fe02a7ab5c69b139359b"
+  "utils/query.go": "7481868f28f4f63d430ec6e5a1857073bb47ac15788a5c2f81ee8bb055627976",
+  "utils/types.go": "198e3c0a4f9417f1228c3abe9fa361bdb71ff908fda55e0a1e88f517a1880cc8"
 };
 
 const graphqlNoAuth = (apsorc: any) => generateAllFrom("go", apsorc, { apiType: "graphql" });

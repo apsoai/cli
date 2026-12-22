@@ -72,15 +72,10 @@ var permissionOperations = map[string]string{
 // A relation embedded in a PostgREST select: rel(...), alias:rel!inner(...).
 var embedPattern = regexp.MustCompile(`([A-Za-z_]\w*)(?:![A-Za-z]+)?\(`)
 
-// joinedRelations lists every relation the query asks to load, under either
-// query dialect. ?join=Invoices loads the same relation as ?join=invoices, so
-// the first letter is lowered to the .apsorc name.
+// joinedRelations lists every relation in the PostgREST select.
 func joinedRelations(c *gin.Context) []string {
 	q := c.Request.URL.Query()
 	raw := []string{}
-	for _, j := range q["join"] {
-		raw = append(raw, strings.Split(strings.SplitN(j, "||", 2)[0], ".")...)
-	}
 	for _, s := range q["select"] {
 		for _, m := range embedPattern.FindAllStringSubmatch(s, -1) {
 			raw = append(raw, m[1])
