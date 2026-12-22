@@ -248,7 +248,7 @@ export function graphqlNameErrors(
       if (f.name && !/^[A-Z_a-z]\w*$/.test(f.name))
         errors.push(`${e.name}.${f.name}: a GraphQL field name has only letters, digits and "_". Rename the field.`);
       // The update mutation has one argument per key column and one named "input".
-      if (f.primary && f.name === "input")
+      if (f.primary && f.name === "input" && shapeOf?.(e).update !== false)
         errors.push(`${e.name}.input: the update mutation uses the argument name "input" itself. Rename the primary key column.`);
     }
   }

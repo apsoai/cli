@@ -1554,8 +1554,8 @@ test.each([
   expect(objectType(schema, name)).toBe(fields);
 });
 
-// Writes generated files into a Go module, runs go mod tidy and go build, and returns go.mod after tidy.
-const goBuild = (files: Map<string, string>) => {
+// Write a Go module and run go build or test one package.
+const goBuild = (files: Map<string, string>, testPackage?: string) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-graphql-"));
   try {
     for (const [file, content] of files) {
@@ -1566,7 +1566,8 @@ const goBuild = (files: Map<string, string>) => {
     fs.writeFileSync(path.join(dir, "go.mod"), "module app\n\ngo 1.23\n");
     const env = { ...process.env, GOFLAGS: "-mod=mod", GOPROXY: process.env.GOPROXY || "https://proxy.golang.org,direct" };
     execFileSync("go", ["mod", "tidy"], { cwd: dir, env, stdio: "pipe" });
-    execFileSync("go", ["build", "./..."], { cwd: dir, env, stdio: "pipe" });
+    const result = spawnSync("go", testPackage ? ["test", testPackage] : ["build", "./..."], { cwd: dir, env, encoding: "utf8" });
+    if (result.status !== 0) throw new Error(result.error?.message ?? (result.stdout + result.stderr));
     return fs.readFileSync(path.join(dir, "go.mod"), "utf8");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1733,6 +1734,17 @@ describe("GraphQL for Go (cli#318)", () => {
         createConfig([{ name: "Sample", fields: [{ name: "input", type: "text", primary: true }, { name: "value", type: "text" }] }])
       ).errors
     ).toEqual([]);
+  });
+
+  test("allows a primary key named input when there is no update mutation", async () => {
+    const entities: Entity[] = [{ name: "Sample", fields: [{ name: "input", type: "text", primary: true }] }];
+    const result = generator.validateConfig({ ...createConfig(entities), apiType: "graphql" });
+    expect(result.errors).toEqual([]);
+    const schema = await schemaOf(graphqlNoAuth({ version: 2, rootFolder: "src", entities, relationships: [] }));
+    const keyArgs = schema.split("sampleKeyArgs :=")[1].split("sampleKey :=")[0];
+    expect(keyArgs).toContain('"input": &graphql.ArgumentConfig');
+    expect(entry(schema, "query", "sample")).toContain("Args: sampleKeyArgs");
+    expect(entry(schema, "mutation", "updateSample")).toBe("");
   });
 
   test("a non-null scopeBy column is optional in the create input and skips the required rule only when absent", async () => {
@@ -1954,6 +1966,43 @@ describe("GraphQL for Go (cli#318)", () => {
     }
   })();
   const maybe = goAvailable ? test : test.skip;
+
+  maybe("rejects empty bigint input and preserves zero and large bigint values", async () => {
+    const files = await graphqlNoAuth({
+      version: 2,
+      rootFolder: "src",
+      entities: [{ name: "Sample", fields: [{ name: "value", type: "bigint" }] }],
+      relationships: [],
+    });
+    files.set("gqlapi/decode_input_test.go", `package gqlapi
+
+import "testing"
+
+func TestBigintDecode(t *testing.T) {
+  var out struct {
+    Value int64
+    Values []int64
+  }
+  numeric := []string{"value", "values"}
+  for _, input := range []map[string]interface{}{
+    {"value": ""},
+    {"values": []interface{}{"0", ""}},
+  } {
+    if err := decodeInput(input, numeric, &out); err == nil {
+      t.Fatal("accepted an empty bigint")
+    }
+  }
+  input := map[string]interface{}{"value": "9223372036854775807", "values": []interface{}{"0", "-9223372036854775808"}}
+  if err := decodeInput(input, numeric, &out); err != nil {
+    t.Fatal(err)
+  }
+  if out.Value != 9223372036854775807 || len(out.Values) != 2 || out.Values[0] != 0 || out.Values[1] != -9223372036854775808 {
+    t.Fatalf("wrong bigint values: %+v", out)
+  }
+}
+`);
+    goBuild(files, "./autogen/gqlapi");
+  }, 300_000);
 
   maybe(
     "[318.6] the Go GraphQL service from the auth-smoke schema compiles with go build",

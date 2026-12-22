@@ -247,6 +247,10 @@ func unsent(values map[string]interface{}) []string {
 func asNumber(v interface{}) interface{} {
 	switch t := v.(type) {
 	case string:
+		// Keep empty strings for the DTO to reject. JSON encodes an empty json.Number as zero.
+		if t == "" {
+			return t
+		}
 		return json.Number(t)
 	case []interface{}:
 		out := make([]interface{}, len(t))
