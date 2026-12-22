@@ -71,7 +71,7 @@ if (typeof oneRowRoute !== 'function') {
 // A direct scopeBy field matches the caller's value. When that value is a list
 // (apsoai/cli#293), the field matches any value in it, and an empty list
 // matches no rows.
-const scopeFilter = (req: any, key: string, kind: 'integer' | 'decimal' | 'text') => {
+const scopeFilter = (req: any, key: string, kind: 'integer' | 'decimal' | 'uuid' | 'text') => {
     const value = scopeValue(req, key, kind);
     if (!Array.isArray(value)) return value;
     return value.length ? { $in: value } : { $isnull: true, $notnull: true };

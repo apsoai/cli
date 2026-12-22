@@ -91,7 +91,7 @@ export interface ScopeField {
 }
 
 /** How a list of allowed values compares with a scope column (apsoai/cli#293). */
-export type ScopeKind = 'integer' | 'decimal' | 'text';
+export type ScopeKind = 'integer' | 'decimal' | 'uuid' | 'text';
 
 /**
  * Entity scope configuration map
@@ -145,6 +145,22 @@ const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
   Object.entries(ROUTE_ENTITIES).map(([route, name]) => [name, route]),
 );
 
+/** Use the same spelling for UUIDs as PostgreSQL. */
+function scopeListText(value: string, kind?: ScopeKind): string | undefined {
+  if (kind === 'integer') return /^(0|-?[1-9][0-9]*)$/.test(value) ? value : undefined;
+  if (kind !== 'uuid') return value;
+
+  const unwrapped = value.startsWith('{') && value.endsWith('}') ? value.slice(1, -1) : value;
+  if (!/^(?:[0-9a-f]{4}-?){7}[0-9a-f]{4}$/i.test(unwrapped)) return undefined;
+  const hex = unwrapped.replace(/-/g, '').toLowerCase();
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function scopeListIncludes(allowed: string[], value: unknown, kind?: ScopeKind): boolean {
+  const text = scopeListText(String(value), kind);
+  return text !== undefined && allowed.includes(text);
+}
+
 /**
  * The caller's value for a scopeBy field: one value, or a list of the values
  * the caller may use for a direct field (apsoai/cli#293). ScopeGuard, the
@@ -155,9 +171,8 @@ const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
  * read as [], which matches no row. A value that is an object is skipped.
  *
  * `kind` is the column's: for an integer column a list keeps only canonical
- * integers ("1", not "01"), so this check and the SQL $in agree. For a decimal
- * column a list is [], because Postgres rounds such values and the two
- * comparisons could disagree. A single value is returned as it is.
+ * integers. UUID lists use canonical spellings. A decimal list is empty
+ * because Postgres rounds decimals. A single value is returned as it is.
  */
 export function scopeValue(request: any, contextKey: string, kind?: ScopeKind): string | string[] | undefined {
   const candidates = [
@@ -175,8 +190,7 @@ export function scopeValue(request: any, contextKey: string, kind?: ScopeKind): 
     if (Array.isArray(value)) {
       const usable = value.every((v) => v !== null && v !== undefined && typeof v !== 'object');
       if (!usable || kind === 'decimal') return [];
-      const list = value.map((v) => String(v));
-      return kind === 'integer' ? list.filter((v) => /^-?(0|[1-9][0-9]*)$/.test(v)) : list;
+      return value.map((v) => scopeListText(String(v), kind)).filter((v): v is string => v !== undefined);
     }
     // An object is a filter condition, not a value: it is skipped, so it can
     // neither stand in for the caller's value nor hide a list read later.
@@ -415,7 +429,7 @@ export class ScopeGuard implements CanActivate {
           // A list: the row's column must hold one of its values. A nested
           // path and an empty list match nothing.
           const column = scope.direct ? (entity as any)[scope.field] : undefined;
-          if (column == null || !expectedValue.includes(String(column))) {
+          if (column == null || !scopeListIncludes(expectedValue, column, scope.kind)) {
             return false;
           }
           continue;
@@ -490,8 +504,8 @@ export class ScopeGuard implements CanActivate {
   private checkListScopes(request: any, entityType: string, scopeConfig: ScopeConfig, method: string, path: string): void {
     const lists = scopeConfig.scopes
       .filter((scope) => scope.direct)
-      .map((scope) => ({ field: scope.field, generated: Boolean(scope.generated), allowed: scopeValue(request, scope.contextKey, scope.kind) }))
-      .filter((entry): entry is { field: string; generated: boolean; allowed: string[] } => Array.isArray(entry.allowed));
+      .map((scope) => ({ field: scope.field, kind: scope.kind, generated: Boolean(scope.generated), allowed: scopeValue(request, scope.contextKey, scope.kind) }))
+      .filter((entry): entry is typeof entry & { allowed: string[] } => Array.isArray(entry.allowed));
     if (lists.length === 0) {
       return;
     }
@@ -536,13 +550,13 @@ export class ScopeGuard implements CanActivate {
           row[join.propertyName] = id;
         }
       }
-      for (const { field, allowed } of lists) {
+      for (const { field, kind, allowed } of lists) {
         const value = row[field];
         if (!Object.prototype.hasOwnProperty.call(row, field) || value === undefined) {
           if (method === 'PATCH') continue;
           throw denied();
         }
-        if ((typeof value !== 'string' && typeof value !== 'number') || !allowed.includes(String(value))) {
+        if ((typeof value !== 'string' && typeof value !== 'number') || !scopeListIncludes(allowed, value, kind)) {
           throw denied();
         }
       }
@@ -725,8 +739,8 @@ export class ScopeGuard implements CanActivate {
         const childLists = limited(targetScope)
           ? targetScope.scopes
               .filter((s) => s.direct && childJoins.some((join) => join.propertyName === s.field))
-              .map((s) => ({ field: s.field, allowed: scopeValue(request, s.contextKey, s.kind) }))
-              .filter((entry): entry is { field: string; allowed: string[] } => Array.isArray(entry.allowed))
+              .map((s) => ({ field: s.field, kind: s.kind, allowed: scopeValue(request, s.contextKey, s.kind) }))
+              .filter((entry): entry is typeof entry & { allowed: string[] } => Array.isArray(entry.allowed))
           : [];
         const kept: any[] = [];
         for (const row of Array.isArray(value) ? value : value == null ? [] : [value]) {
@@ -756,13 +770,13 @@ export class ScopeGuard implements CanActivate {
         // the key must be known and in the caller's list for that field.
         if (childLists.length > 0 && kept.length > 0) {
           const ownKey = this.rowKey(request, scopeConfig);
-          for (const { field, allowed } of childLists) {
+          for (const { field, kind, allowed } of childLists) {
             const join = childJoins.find((j) => j.propertyName === field)!;
             const property = join.referencedColumn!.propertyName;
             const parentValue = request.method === 'POST' ? createValue(item, property) : ownKey?.[property];
             if (
               (typeof parentValue !== 'string' && typeof parentValue !== 'number') ||
-              !allowed.includes(String(parentValue))
+              !scopeListIncludes(allowed, parentValue, kind)
             ) {
               throw denied();
             }

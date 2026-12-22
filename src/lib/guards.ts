@@ -45,11 +45,11 @@ export interface ScopeFieldConfig {
 }
 
 /**
- * How a list of allowed values for a scopeBy field compares with its column
- * (apsoai/cli#293): integers compare as canonical integer text, decimals fail
- * closed because Postgres rounds them, and every other type compares as text.
+ * How a list of allowed values for a scopeBy field compares with its column.
+ * Integers and UUIDs compare in canonical form. Decimals fail closed because
+ * Postgres rounds them. Other types compare as text.
  */
-export type ScopeColumnKind = "integer" | "decimal" | "text";
+export type ScopeColumnKind = "integer" | "decimal" | "uuid" | "text";
 
 /**
  * The kind of a direct scopeBy column and whether the database computes its
@@ -65,10 +65,11 @@ export function scopeColumnOf(
   const entity = entities.find((e) => e.name === entityName);
   const declared = entity?.fields?.find((f) => f.name === field);
   if (declared) {
+    const type = declared.type as string;
     const kind: ScopeColumnKind =
-      declared.type === "integer"
-        ? "integer"
-        : ["decimal", "float", "numeric"].includes(declared.type)
+      type === "integer" || type === "uuid"
+        ? type
+        : ["decimal", "float", "numeric"].includes(type)
           ? "decimal"
           : "text";
     return { kind, generated: Boolean(declared.generated) };
@@ -83,7 +84,7 @@ export function scopeColumnOf(
       entity.primaryKeyDefault !== null &&
       (!entity.primaryKeyDefault || isUuidGenerator(entity.primaryKeyDefault));
     return {
-      kind: type === "serial" || type === "bigserial" ? "integer" : "text",
+      kind: type === "serial" || type === "bigserial" ? "integer" : type,
       generated: type === "uuid" ? uuidGenerated : type !== "text",
     };
   }

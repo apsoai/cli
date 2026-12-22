@@ -240,8 +240,8 @@ describe("generated wiring", () => {
 const scopeValueOf = async (auth?: AuthConfig) => {
   const files = await generators.typescript.generateGuards(entities, auth);
   const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
-  const start = guard.indexOf("export function scopeValue(");
-  const end = guard.indexOf("\n}\n", start) + 3;
+  const start = guard.indexOf("function scopeListText(");
+  const end = guard.indexOf("\n}\n", guard.indexOf("export function scopeValue(")) + 3;
   const ts = require("typescript");
   const js = ts.transpileModule(guard.slice(start, end).replace("export ", ""), { compilerOptions: { target: "es2020" } }).outputText;
   // eslint-disable-next-line no-new-func
@@ -277,7 +277,7 @@ describe("a scopeBy value that is a list (apsoai/cli#293)", () => {
     expect(listCheck).toBeLessThan(guard.indexOf("await this.checkBody(request, entityType, scopeConfig);"));
     expect(guard).not.toContain("getScopeValue");
     expect(guard).toContain("if (method === 'PATCH') continue;");
-    expect(guard).toContain("if (column == null || !expectedValue.includes(String(column))) {");
+    expect(guard).toContain("if (column == null || !scopeListIncludes(expectedValue, column, scope.kind)) {");
     expect(guard).toMatch(/if \(Array\.isArray\(value\)\) {\s*throw new ForbiddenException\('You do not have access to this resource'\);/);
   });
 
@@ -934,11 +934,24 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
 
   test("an integer column drops each element that is not a canonical integer; a decimal column fails closed", async () => {
     const { scopeValue } = await scenarioWorld();
-    expect(scopeValue({ siteId: ["1", "01", 2, "2.0", " 3", "-4"] }, "siteId", "integer")).toEqual(["1", "2", "-4"]);
+    expect(scopeValue({ siteId: ["1", "01", 2, "2.0", " 3", "-4", "-0", "0"] }, "siteId", "integer")).toEqual(["1", "2", "-4", "0"]);
     expect(scopeValue({ siteId: ["1.5", 2] }, "siteId", "decimal")).toEqual([]);
     expect(scopeValue({ siteId: ["01"] }, "siteId", "text")).toEqual(["01"]);
     // One value is not a list: its type handling is unchanged.
     expect(scopeValue({ siteId: "01" }, "siteId", "integer")).toBe("01");
+  });
+
+  test("a UUID scope list uses the database's canonical spelling", async () => {
+    const { scopeValue } = await scenarioWorld();
+    const id = "aec766d9-d2ed-406c-8f22-e2ee6bd41992";
+    const grants = [
+      id.toUpperCase(),
+      "{aec7-66d9-d2ed-406c-8f22-e2ee-6bd4-1992}",
+      "aec766d9d2ed406c8f22e2ee6bd41992",
+      "aec-766d9-d2ed-406c-8f22-e2ee6bd41992",
+    ];
+    expect(scopeValue({ siteId: grants }, "siteId", "uuid")).toEqual([id, id, id]);
+    expect(scopeValue({ siteId: grants }, "siteId", "text")).toEqual(grants);
   });
 
 
@@ -948,9 +961,11 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
     expect(decimal.ctrl).toContain("rate: scopeFilter(req, 'rate', 'decimal'),");
     const integer = await typed({ name: "siteNo", type: "integer" });
     expect(integer.ctrl).toContain("siteNo: scopeFilter(req, 'siteNo', 'integer'),");
-    // A serial id is an integer; a uuid id is text.
+    // A serial id has the integer column kind.
     const byId = await typed({ name: "label", type: "text" }, { scopeBy: ["organizationId", "id"] });
     expect(byId.guard).toMatch(/field: 'id',\s*contextKey: 'id',\s*direct: true,\s*kind: 'integer',\s*generated: true,/);
+    const byUuid = await typed({ name: "label", type: "text" }, { scopeBy: ["organizationId", "id"], primaryKeyType: "uuid" });
+    expect(byUuid.ctrl).toContain("id: scopeFilter(req, 'id', 'uuid'),");
   });
 
   test("a generated list-scoped column refuses every write, and still reads with $in", async () => {
@@ -979,12 +994,19 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
     const exported = await compiledGuard([{ name: "Site", primaryKeyType: "uuid", primaryKeyDefault: null, scopeBy: ["id"], fields: [{ name: "name", type: "text" }] }]);
     const scope = exported.ENTITY_SCOPES.sites;
     expect(scope.scopes.find((s: any) => s.field === "id").generated).toBeFalsy();
+    expect(scope.scopes.find((s: any) => s.field === "id").kind).toBe("uuid");
     const g = Object.create(exported.ScopeGuard.prototype);
     g.dataSource = { getMetadata: () => ({ relations: [], findColumnWithPropertyName: () => ({ isGenerated: false }) }) };
-    const allowed = "11111111-1111-4111-8111-111111111111";
+    const allowed = "aec766d9-d2ed-406c-8f22-e2ee6bd41992";
+    g.siteRepository = {
+      metadata: { findColumnWithPropertyName: () => ({ type: "uuid" }) },
+      findOne: async () => ({ id: allowed }),
+    };
+    expect(await g.verifyResourceAccess("sites", { id: allowed }, { id: [allowed.toUpperCase()] }, scope)).toBe(true);
     for (const method of ["POST", "PUT", "PATCH"]) {
-      const check = (id: string) => () => g.checkListScopes({ method, body: { id }, id: [allowed] }, "sites", scope, method, "/sites");
+      const check = (id: string) => () => g.checkListScopes({ method, body: { id }, id: [allowed.toUpperCase()] }, "sites", scope, method, "/sites");
       expect(check(allowed)).not.toThrow();
+      expect(check(allowed.toUpperCase())).not.toThrow();
       expect(check("22222222-2222-4222-8222-222222222222")).toThrow(exported.Forbidden);
     }
     // A uuid key the database generates stays refused.
