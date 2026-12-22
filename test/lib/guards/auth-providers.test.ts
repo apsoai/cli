@@ -272,9 +272,9 @@ describe("a scopeBy value that is a list (apsoai/cli#293)", () => {
     const nested: Entity[] = [...entities, { name: "Task", scopeBy: "project.organizationId", fields: [{ name: "title", type: "text" }] }];
     const files = await generators.typescript.generateGuards(nested, jwt("jwt"), { Task: [{ name: "Project", type: "ManyToOne" }] });
     const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
-    const listCheck = guard.indexOf("this.checkListScopes(request, entityType, scopeConfig, method, path);");
+    const listCheck = guard.indexOf("this.checkListScopes(request, entityType, scopeConfig, scopeMethod, path);");
     expect(listCheck).toBeGreaterThan(-1);
-    expect(listCheck).toBeLessThan(guard.indexOf("await this.checkBody(request, entityType, scopeConfig);"));
+    expect(listCheck).toBeLessThan(guard.indexOf("await this.checkBody(request, entityType, scopeConfig, operation, scoped?.key);"));
     expect(guard).not.toContain("getScopeValue");
     expect(guard).toContain("if (method === 'PATCH') continue;");
     expect(guard).toContain("if (column == null || !scopeListIncludes(expectedValue, column, scope.kind)) {");
@@ -324,7 +324,7 @@ const compiledGuard = async (guardEntities = listEntities) => {
   }).outputText;
   class Forbidden extends Error {}
   const stubs: Record<string, any> = {
-    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator },
+    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator, createParamDecorator: decorator },
     "@nestjs/core": { Reflector: class {} },
     "@nestjs/typeorm": { InjectRepository: decorator },
     typeorm: { DataSource: class {}, Repository: class {} },
@@ -645,7 +645,7 @@ const scenarioWorld = async (list: string[] = ["f1", "f2"]) => {
   const guardSource = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
   class Forbidden extends Error {}
   const guardExports = runGenerated(guardSource, {
-    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator },
+    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator, createParamDecorator: decorator },
     "@nestjs/core": { Reflector: class {} },
     "@nestjs/typeorm": { InjectRepository: decorator },
     typeorm: { DataSource: class {}, Repository: class {} },

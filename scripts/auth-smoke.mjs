@@ -43,6 +43,8 @@
  *     takes the same arguments. Python and Go run both syntaxes.
  *   - Go with apiType "Graphql" (apsoai/cli#318): POST /api/graphql meets the
  *     same sign-in, permission, auth-entity and tenant checks as REST
+ *   - a hand-written TypeScript route marked @Scoped('<Entity>') gets the
+ *     tenant checks of that entity's generated routes (apsoai/cli#312)
  *   - `apso generate` refuses a schema it cannot enforce
  *   - apso generate writes the access marker (.apso/manifest.json) and git
  *     does not ignore it
@@ -449,7 +451,8 @@ function scaffold(dir) {
     fs.writeFileSync(
       modulePath,
       "import { InvoiceActionsController } from './controllers/invoice-actions.controller';\n" +
-        mod.replace("controllers: [HealthCheckController]", "controllers: [HealthCheckController, InvoiceActionsController]")
+        "import { REPORT_CONTROLLERS } from './extensions/reports.controller';\n" +
+        mod.replace("controllers: [HealthCheckController]", "controllers: [HealthCheckController, InvoiceActionsController, ...REPORT_CONTROLLERS]")
     );
   }
   return project;
@@ -480,6 +483,112 @@ const NO_INVOICE_ACTIONS = `import { Controller } from '@nestjs/common';
 export class InvoiceActionsController {}
 `;
 
+/**
+ * Hand-written controllers in src/extensions (apsoai/cli#312). @Scoped names
+ * the entity a custom route serves, so the scope guard checks it the way it
+ * checks that entity's generated routes. reports/raw-projects has no
+ * decorator and is checked as before: not at all, its path names no entity.
+ */
+const REPORTS = `import { Body, Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
+import { DataSource, FindOptionsWhere } from 'typeorm';
+import { Scoped, ScopeWhere } from '../autogen/guards';
+
+@Controller('reports/projects')
+@Scoped('Project')
+export class ReportProjectsController {
+  constructor(private dataSource: DataSource) {}
+  private get repo() { return this.dataSource.getRepository('Project'); }
+
+  @Get()
+  list(@ScopeWhere() where: FindOptionsWhere<any>) { return this.repo.find({ where }); }
+
+  @Get('by-key/:projectId')
+  byKey(@Param('projectId') projectId: string) {
+    // Never reached: the guard refuses a route that does not name the key.
+    throw new Error('handler called for ' + projectId);
+  }
+
+  @Get(':projectId/summary')
+  @Scoped('Project', { key: { projectId: 'id' } })
+  async summary(@ScopeWhere() where: FindOptionsWhere<any>, @Param('projectId') projectId: string) {
+    const row: any = await this.repo.findOne({ where: { ...where, id: Number(projectId) } });
+    return { id: row?.id, title: row?.title };
+  }
+
+  @Get(':id')
+  one(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string) { return this.repo.findOne({ where: { ...where, id: Number(id) } }); }
+
+  @Post()
+  async create(@Body() body: any) {
+    const result = await this.repo.insert(body);
+    return { id: result.identifiers[0].id };
+  }
+
+  @Post(':id/archive')
+  archive(@Param('id') id: string) { return { id: Number(id), archived: true }; }
+
+  @Patch(':id')
+  async update(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string, @Body() body: any) {
+    await this.repo.update({ ...where, id: Number(id) }, body);
+    return this.repo.findOne({ where: { ...where, id: Number(id) } });
+  }
+
+  @Delete(':id')
+  async remove(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string) {
+    await this.repo.delete({ ...where, id: Number(id) });
+    return { id: Number(id) };
+  }
+}
+
+@Controller('reports/tickets')
+@Scoped('Project')
+export class ReportTicketsController {
+  constructor(private dataSource: DataSource) {}
+  private get repo() { return this.dataSource.getRepository('Ticket'); }
+
+  @Get()
+  @Scoped('Ticket')
+  list(@ScopeWhere() where: FindOptionsWhere<any>) { return this.repo.find({ where }); }
+
+  @Get(':id')
+  @Scoped('Ticket')
+  one(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string) { return this.repo.findOne({ where: { ...where, id: Number(id) } }); }
+
+  @Post()
+  @Scoped('Ticket')
+  async create(@Body() body: any) {
+    const result = await this.repo.insert(body);
+    return { id: result.identifiers[0].id };
+  }
+}
+
+@Controller('reports/tasks')
+@Scoped('Task')
+export class ReportTasksController {
+  constructor(private dataSource: DataSource) {}
+
+  @Get()
+  list(@ScopeWhere() where: FindOptionsWhere<any>) { return this.dataSource.getRepository('Task').find({ where }); }
+}
+
+@Controller('reports/raw-projects')
+export class ReportRawProjectsController {
+  constructor(private dataSource: DataSource) {}
+  private get repo() { return this.dataSource.getRepository('Project'); }
+
+  @Get()
+  list(@ScopeWhere() where: FindOptionsWhere<any>) { return this.repo.find({ where }); }
+
+  @Get(':id')
+  one(@Param('id') id: string) { return this.repo.findOne({ where: { id: Number(id) } }); }
+}
+
+export const REPORT_CONTROLLERS = [ReportProjectsController, ReportTicketsController, ReportTasksController, ReportRawProjectsController];
+`;
+// @Scoped and @ScopeWhere exist only where an entity is tenant-scoped.
+const NO_REPORTS = `export const REPORT_CONTROLLERS = [];
+`;
+
 /** What the last apso generate printed. */
 let lastGenerateOutput = "";
 
@@ -494,10 +603,16 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
   // A leg's schema may set apiType (the Python and Go GraphQL legs); every other leg is REST.
   Object.assign(rc, { version: 2, apiType: "rest", ...schema, auth });
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
-  lastGenerateOutput = sh(CLI, generateArgs(project, fresh), { cwd: project });
   if (language === "typescript") {
     const guarded = schema.entities.some((e) => e.name === "Invoice" && e.permissions && e.mcp);
     fs.writeFileSync(path.join(project, "src", "controllers", "invoice-actions.controller.ts"), guarded ? INVOICE_ACTIONS : NO_INVOICE_ACTIONS);
+    // The @Scoped fixture needs sign-in and the scoped Project, Task and Ticket.
+    const reports = Boolean(auth) && ["Project", "Task", "Ticket"].every((n) => schema.entities.some((e) => e.name === n && e.scopeBy));
+    fs.mkdirSync(path.join(project, "src", "extensions"), { recursive: true });
+    fs.writeFileSync(path.join(project, "src", "extensions", "reports.controller.ts"), reports ? REPORTS : NO_REPORTS);
+  }
+  lastGenerateOutput = sh(CLI, generateArgs(project, fresh), { cwd: project });
+  if (language === "typescript") {
     // APSO_*_TARBALL test unreleased builds of the libraries (npm pack output).
     // Each is also an override, so a copy another package depends on is the same build.
     const tarballs = Object.entries(TARBALLS).filter(([, env]) => process.env[env]);
@@ -841,7 +956,148 @@ async function nestedScope(base, t, as1, as2, pid) {
   t.expect("[R6] delete other tenant's project", await call("DELETE", `${base}${PROJECTS}/${pid2}`, { headers: as2 }), 200, 204);
 }
 
-async function jwtCase(name, p, boot) {
+/**
+ * @Scoped on hand-written routes (apsoai/cli#312, features/312.feature). The
+ * controllers are REPORTS above. as(roles, org) signs a user of that tenant;
+ * noTenant has no tenant claim; apiKey is a service caller.
+ */
+async function customRoutes(base, t, as, noTenant, apiKey, project) {
+  const member = (org) => as(["member"], org);
+  const support = (org) => as(["support"], org);
+  const ids = (res) => rows(res.json).map((r) => r.id);
+  const orgs = [];
+  for (const name of ["Custom 1", "Custom 2", "Custom 3"]) {
+    const org = await call("POST", base + ORGS, { headers: apiKey, body: { name } });
+    if (!t.expect("[R6] [312] create organization", org, 200, 201)) return;
+    orgs.push(String(org.json.id));
+  }
+  const [o1, o2, o3] = orgs;
+  const make = async (url, headers, body) => {
+    const res = await call("POST", base + url, { headers, body });
+    return t.expect("[R6] [312] create " + url + " row", res, 200, 201) ? res.json : undefined;
+  };
+  const p1 = await make(PROJECTS, member(o1), { title: "Custom P1" });
+  const p2 = await make(PROJECTS, member(o2), { title: "Custom P2 secret" });
+  if (!p1 || !p2) return;
+  const k1 = await make(route("Tasks"), member(o1), { title: "K1", projectId: p1.id });
+  const k2 = await make(route("Tasks"), member(o2), { title: "K2", projectId: p2.id });
+  const t2 = await make(route("Tickets"), member(o2), { title: "T2" });
+  if (!k1 || !k2 || !t2) return;
+  const R = base + "/reports/projects";
+  const get = (url, headers) => call("GET", url, { headers });
+
+  const own = await get(R + "/" + p1.id, member(o1));
+  t.assert("[R6] [312.1] a decorated custom route returns a row in the caller's tenant", own.status === 200 && own.json?.id === p1.id, own.status + " " + own.text.slice(0, 200));
+  const other = await get(R + "/" + p2.id, member(o1));
+  t.assert("[R6] [312.2] a decorated custom route answers 403 for a row in another tenant", other.status === 403 && !other.text.includes(p2.title), other.status + " " + other.text.slice(0, 200));
+
+  const noTenantList = await get(R, noTenant);
+  t.assert("[R9] [312.3] a decorated custom route answers 403 for a caller with no tenant", noTenantList.status === 403 && /No tenant in the auth context/.test(noTenantList.text), noTenantList.status + " " + noTenantList.text.slice(0, 200));
+  t.expect("[R9] [312.3] a caller with no tenant cannot read a row through a decorated custom route", await get(R + "/" + p1.id, noTenant), 403);
+
+  const list = await get(R, member(o1));
+  t.assert("[R6] [312.4] a decorated custom list route returns only the caller's tenant rows", list.status === 200 && ids(list).includes(p1.id) && !ids(list).includes(p2.id), list.status + " " + list.text.slice(0, 200));
+
+  const created = await call("POST", R, { headers: member(o1), body: { title: "Custom", organizationId: Number(o2) } });
+  const stored = created.status === 201 ? await get(base + PROJECTS + "/" + created.json?.id, member(o1)) : created;
+  t.assert("[R8] [312.5] a decorated custom write route stores the caller's tenant over the one in the body", created.status === 201 && stored.status === 200 && String(stored.json?.organizationId) === o1, created.status + " " + stored.status + " " + stored.text.slice(0, 200));
+
+  const leak = await call("POST", base + "/reports/tickets", { headers: member(o1), body: { title: "Leak", projectId: p2.id } });
+  const leaked = await get(base + route("Tickets") + "?title=eq.Leak", apiKey);
+  t.assert("[R8] [312.6] a decorated custom write route refuses a foreign key to another tenant's row", leak.status === 403 && leaked.status === 200 && rows(leaked.json).length === 0, leak.status + " " + leaked.status + " " + leaked.text.slice(0, 200));
+
+  const T = base + "/reports/tickets/" + t2.id;
+  const bySupport = await get(T, support(o1));
+  t.assert("[R10] [312.7] a bypass role reaches another tenant's row through a decorated custom route", bySupport.status === 200 && bySupport.json?.id === t2.id, bySupport.status + " " + bySupport.text.slice(0, 200));
+  t.expect("[R6] [312.7] a member without the bypass role cannot", await get(T, member(o1)), 403);
+
+  const byKey = await get(R + "/" + p2.id, apiKey);
+  t.assert("[R10] [312.8] a service caller passes a decorated custom route without a tenant", byKey.status === 200 && byKey.json?.id === p2.id, byKey.status + " " + byKey.text.slice(0, 200));
+
+  t.expect("[R6] [312.10] a custom route without the decorator behaves as it does today", await get(base + "/reports/raw-projects/" + p2.id, member(o1)), 200);
+  t.expect("[R6] [312.10] the generated route still refuses the same row", await get(base + PROJECTS + "/" + p2.id, member(o1)), 403);
+
+  const unnamed = await get(R + "/by-key/" + p2.id, member(o1));
+  t.assert("[R6] [312.13] a decorated route whose parameters do not name the entity key is refused before the handler", unnamed.status === 403 && /The route does not name the key of Project/.test(unnamed.text), unnamed.status + " " + unnamed.text.slice(0, 200));
+
+  const summary = await get(R + "/" + p1.id + "/summary", member(o1));
+  t.assert("[R6] [312.14] a key option maps a custom route parameter to the entity key", summary.status === 200 && summary.json?.id === p1.id, summary.status + " " + summary.text.slice(0, 200));
+  t.expect("[R6] [312.14] the mapped key is checked against the caller's tenant", await get(R + "/" + p2.id + "/summary", member(o1)), 403);
+
+  t.expect("[R6] [312.15] a decorated custom update is held to the caller's tenant", await call("PATCH", R + "/" + p2.id, { headers: member(o1), body: { title: "Taken" } }), 403);
+  t.expect("[R6] [312.15] a decorated custom delete is held to the caller's tenant", await call("DELETE", R + "/" + p2.id, { headers: member(o1) }), 403);
+  const p2After = await get(base + PROJECTS + "/" + p2.id, member(o2));
+  t.assert("[R6] [312.15] the other tenant's row keeps its title and exists", p2After.status === 200 && p2After.json?.title === p2.title, p2After.status + " " + p2After.text.slice(0, 200));
+  t.expect("[R8] [312.15] a decorated custom update of an own row", await call("PATCH", R + "/" + p1.id, { headers: member(o1), body: { title: "Renamed", organizationId: Number(o2) } }), 200);
+  const p1After = await get(base + PROJECTS + "/" + p1.id, member(o1));
+  t.assert("[R8] [312.15] a decorated custom update keeps the caller's tenant", p1After.status === 200 && p1After.json?.title === "Renamed" && String(p1After.json?.organizationId) === o1, p1After.status + " " + p1After.text.slice(0, 200));
+
+  t.expect("[R6] [312.16] a decorated POST action on another tenant's row is refused", await call("POST", R + "/" + p2.id + "/archive", { headers: member(o1), body: {} }), 403);
+  t.expect("[R6] [312.16] a decorated POST action on an own row", await call("POST", R + "/" + p1.id + "/archive", { headers: member(o1), body: {} }), 201);
+
+  const all = await get(R, apiKey);
+  t.assert("[R10] [312.17] a service caller lists every tenant through a decorated list route", all.status === 200 && ids(all).includes(p1.id) && ids(all).includes(p2.id), all.status + " " + all.text.slice(0, 200));
+  const supportList = await get(base + "/reports/tickets", support(o1));
+  t.assert("[R10] [312.17] a bypass role lists every tenant through a decorated list route", supportList.status === 200 && ids(supportList).includes(t2.id), supportList.status + " " + supportList.text.slice(0, 200));
+
+  const tasks = await get(base + "/reports/tasks", member(o1));
+  t.assert("[R6] [312.18] a decorated list route for a nested-scope entity returns only the caller's tenant rows", tasks.status === 200 && ids(tasks).includes(k1.id) && !ids(tasks).includes(k2.id), tasks.status + " " + tasks.text.slice(0, 200));
+  const none = await get(base + "/reports/tasks", member(o3));
+  t.assert("[R6] [312.18] a tenant with no projects gets an empty list", none.status === 200 && Array.isArray(none.json) && none.json.length === 0, none.status + " " + none.text.slice(0, 200));
+
+  const raw = await get(base + "/reports/raw-projects", member(o1));
+  t.assert("[R0] [312.19] @ScopeWhere on a route without @Scoped fails closed", raw.status === 500 && !raw.text.includes(String(p1.title)) && !raw.text.includes(String(p2.title)), raw.status + " " + raw.text.slice(0, 200));
+
+  for (const entity of ["Invoice", "Projct"]) await scopedStartup(t, project, entity);
+}
+
+/**
+ * [312.9] A copy of the built service whose reports/projects controller names
+ * an entity that is not tenant-scoped exits at start-up, before it listens.
+ */
+async function scopedStartup(t, project, entity) {
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), "apso-scoped-"));
+  let child;
+  try {
+    for (const name of fs.readdirSync(project)) {
+      if (name === "node_modules" || name === "dist") continue;
+      fs.cpSync(path.join(project, name), path.join(copy, name), { recursive: true });
+    }
+    fs.symlinkSync(path.join(project, "node_modules"), path.join(copy, "node_modules"), "dir");
+    const file = path.join(copy, "src", "extensions", "reports.controller.ts");
+    const source = fs.readFileSync(file, "utf8");
+    const from = "@Controller('reports/projects')\n@Scoped('Project')";
+    if (!source.includes(from)) throw new Error("reports.controller.ts: the reports/projects decorator was not found");
+    fs.writeFileSync(file, source.replace(from, "@Controller('reports/projects')\n@Scoped('" + entity + "')"));
+    sh("npm", ["run", "build"], { cwd: copy });
+    const port = await freePort();
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("APSO_")));
+    child = spawn(process.execPath, ["dist/main"], { cwd: copy, env: { ...env, APP_PORT: String(port), DATABASE_TYPE: "postgres", DATABASE_SYNC: "false" } });
+    let log = "";
+    child.stdout.on("data", (d) => (log += d));
+    child.stderr.on("data", (d) => (log += d));
+    let answered = false;
+    const deadline = Date.now() + 30000;
+    while (child.exitCode === null && Date.now() < deadline) {
+      // A port that opens and never answers must not hold the run past the limit.
+      const left = Math.max(1, deadline - Date.now());
+      try {
+        const res = await fetch("http://127.0.0.1:" + port + "/health", { signal: AbortSignal.timeout(left) });
+        if (res.status) answered = true;
+      } catch {
+        // Refused, or no answer before the deadline.
+      }
+      await sleep(250);
+    }
+    const message = "@Scoped('" + entity + "'): " + entity + " is not a tenant-scoped entity";
+    t.assert("[R0] [312.9] @Scoped('" + entity + "') stops the service at start-up", child.exitCode !== null && child.exitCode !== 0 && log.includes(message) && !answered, "exit " + child.exitCode + " answered=" + answered + " " + log.slice(-500));
+  } finally {
+    if (child && child.exitCode === null) child.kill("SIGKILL");
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+}
+
+async function jwtCase(name, p, boot, project) {
   const t = checker(name);
   // The Supabase-shaped case also runs with an API key set; the others run with keys off.
   const s = await boot(name === "jwt" ? { APSO_API_KEY: KEY } : {});
@@ -878,6 +1134,7 @@ async function jwtCase(name, p, boot) {
     const as = (roles, org = "1", extra = {}) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }));
     await rolePermissions(base, t, as(["owner"]), as(["member"]), as(["member"], "2"), as(["member"], "1", { permissions: ["invoice:delete", "invoice:approve"] }), (permissions) => as(["member"], "1", { permissions }));
     await mcpTools(base, t, as(["owner"]), as(["member"]), as(["owner"], "2"), as(["owner"], "1", { aud: `${base}/mcp` }));
+    if (language === "typescript") await customRoutes(base, t, (roles, org) => as(roles, org), bearer(sign(p.claims(undefined))), key(KEY), project);
   }
   if (language === "typescript") {
     const user = { type: "user", userId: p.claims("1").sub, tenantId: "1" };
@@ -2549,7 +2806,7 @@ try {
         t.assert("[R20] the access marker is not git-ignored", spawnSync("git", ["check-ignore", "-q", ".apso/manifest.json"], { cwd: project }).status === 1);
         failures.push(...t.failures);
       }
-      const f = p.run ? await p.run(name, p, boot, project) : p.auth ? await jwtCase(name, p, boot) : await keyCase(name, boot, project, db);
+      const f = p.run ? await p.run(name, p, boot, project) : p.auth ? await jwtCase(name, p, boot, project) : await keyCase(name, boot, project, db);
       if (f.length > 0) console.log(server.log().slice(-2000));
       failures.push(...f);
     } catch (e) {

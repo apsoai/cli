@@ -216,7 +216,7 @@ export const MUTATIONS = [
     rules: ["R8"],
     legs: ["jwt"],
     typescript: [
-      [TS.scope, /if \(column\.isGenerated \|\| request\.method !== "POST"\) \{\s*delete item\[property\];/, "if (false) {"],
+      [TS.scope, /if \(column\.isGenerated \|\| operation !== "create"\) \{\s*delete item\[property\];/, "if (false) {"],
       [TS.scope, /if \(\s*metadata\.primaryColumns\.length > 0 &&\s*Object\.keys\(chosen\)\.length === metadata\.primaryColumns\.length\s*\) \{/, "if (false) {"],
       // @apso/crud-typeorm 1.2.0 holds the same rule for a scoped create: it
       // drops a generated id and refuses an existing key. Turned off in the
@@ -281,7 +281,8 @@ export const MUTATIONS = [
     rules: ["R13"],
     legs: ["jwt"],
     typescript: [
-      [TS.scope, /if \(request\.auth\?\.serviceId\) \{\s*return true;\s*\}/, ""],
+      // The whole branch: on a @Scoped route it also sets an empty @ScopeWhere().
+      [TS.scope, /if \(request\.auth\?\.serviceId\) \{\s*if \(scoped\) \{\s*request\.apsoScopeWhere = \{\};\s*\}\s*return true;\s*\}/, ""],
       [TS.controllers, /if \(req\.auth\?\.serviceId\) return true;/g, ""],
     ],
     python: [[PY.services, /if a\.service_id:/g, "if False:"]],
