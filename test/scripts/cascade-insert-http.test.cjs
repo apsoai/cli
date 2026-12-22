@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -8,7 +8,7 @@ const { after, before, test } = require("node:test");
 const root = path.resolve(__dirname, "../..");
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-cascade-http-"));
 const project = path.join(tmpDir, "cascade-insert-test");
-const env = { ...process.env, APSO_INTERNAL: "1", NODE_ENV: "production" };
+const env = { ...process.env, APSO_INTERNAL: "1", NODE_ENV: "development" };
 let proof;
 
 before(() => {
@@ -20,11 +20,14 @@ before(() => {
     { cwd: tmpDir, env, timeout: 180_000 }
   );
   fs.copyFileSync(path.join(root, "test/fixtures/cascade-insert.apsorc"), path.join(project, ".apsorc"));
-  proof = execFileSync(
+  const result = spawnSync(
     path.join(root, "node_modules/.bin/ts-node"),
     [path.join(__dirname, "cascade-insert-http.ts"), project],
-    { cwd: root, env, encoding: "utf8", timeout: 360_000 }
+    { cwd: root, env: { ...env, NODE_ENV: "production" }, encoding: "utf8", timeout: 360_000 }
   );
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  proof = result.stdout;
 });
 
 after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
