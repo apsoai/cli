@@ -60,7 +60,7 @@ describe('<%= it.ctrlName%>', () => {
     
     const dto = new <%= it.entityName %>();
 <% if (it.appendOnly) { %>
-    const result = await controller.create(req, dto);
+    const result = await controller.create(req, <% if (it.shorthandRules || (it.nestedParents || []).length) { %>{ body: dto }, <% } %>dto);
     expect(result).not.toEqual(null);
 <% } else { %>
     controller.create(req, dto);
