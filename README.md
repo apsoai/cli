@@ -165,7 +165,7 @@ Set `MCP_RESOURCE_URL` to the public URL of `/mcp` when the service runs behind 
 | [migrate](#apso-migrate) | | Test schema migrations locally with PGlite |
 | [deploy](#apso-deploy) | | Deploy to Apso platform |
 | [login](#apso-login) | | Authenticate with Apso |
-| [logout](#apso-logout) | | Clear stored credentials |
+| [logout](#apso-logout) | | Revoke the platform session and clear stored credentials |
 | [whoami](#apso-whoami) | | Show current user |
 | [link](#apso-link) | | Link project to a platform service |
 | [unlink](#apso-unlink) | | Remove platform link |
@@ -287,11 +287,13 @@ apso login --token <api-token>
 
 ### `apso logout`
 
-Clear stored credentials.
+Revoke the platform session and clear the stored credentials.
 
 ```bash
 apso logout
 ```
+
+If the platform does not revoke the session, the command prints a warning and still clears the stored credentials. The command does not revoke `APSO_TOKEN`.
 
 ### `apso whoami`
 

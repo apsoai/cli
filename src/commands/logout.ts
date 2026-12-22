@@ -17,27 +17,31 @@ export default class Logout extends BaseCommand {
   async run(): Promise<void> {
     await this.parse(Logout);
 
-    if (!credentials.exists()) {
+    // Only the stored login is ended. APSO_TOKEN belongs to the CI job that set it.
+    const creds = credentials.readStored();
+    if (!creds) {
       this.log("Not logged in.");
       return;
     }
 
-    const creds = credentials.read();
-    const email = creds?.user.email || "unknown";
+    const email = creds.user.email || "unknown";
 
-    // Revoke session on the server
+    // Revoke the session on the platform. A failure must not stop the local clear.
+    let revoked = true;
     try {
       await authApi.logout();
     } catch {
-      // Server-side revocation is best-effort.
-      // If the server is unreachable or the session is already expired,
-      // we still clear local credentials.
+      revoked = false;
     }
 
     // Clear local credentials and active workspace selection so a subsequent
     // login never silently reuses the previous account's workspace.
     credentials.clear();
     globalConfig.clearActiveWorkspace();
+
+    if (!revoked) {
+      this.warn("Platform session not revoked. Local credentials cleared.");
+    }
 
     this.log(`Logged out from ${email}`);
   }
