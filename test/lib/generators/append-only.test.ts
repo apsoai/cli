@@ -7,8 +7,9 @@ import * as ts from "typescript";
 import { ApsorcType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { createGenerator } from "../../../src/lib/generators";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
-import { GeneratorConfig } from "../../../src/lib/types";
+import { GeneratedFile, GeneratorConfig } from "../../../src/lib/types";
 import { generateAllFrom } from "../../helpers/generate-all";
+import { loadRestRequest, restGuardSources } from "../../helpers/rest-guard";
 
 // apsoai/cli#291: an appendOnly entity serves list, get and create only.
 const FIXTURE = path.join(__dirname, "..", "..", "fixtures", "append-only.apsorc");
@@ -414,19 +415,21 @@ describe("an appendOnly entity in a Go or Python service", () => {
 
 /**
  * Load the generated guard with package substitutes.
- * @param {string} source - The generated guard.
+ * @param {GeneratedFile[]} files - The generated guard files.
  * @param {unknown} metadata - The entity metadata.
  * @param {unknown} repo - The repository substitute.
  * @returns {object} The guard instance.
  */
-const loadScopeGuard = (source: string, metadata: unknown, repo: unknown) => {
-  const js = ts.transpileModule(source, {
+const loadScopeGuard = (files: GeneratedFile[], metadata: unknown, repo: unknown) => {
+  const source = restGuardSources(files, "scope.guard");
+  const js = ts.transpileModule(source.guard, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
   }).outputText;
   const stub = new Proxy({}, { get: () => noDecorator });
+  const request = loadRestRequest(source.request);
   const mod = { exports: {} as Record<string, any> };
   // eslint-disable-next-line no-new-func -- execute the generated guard
-  new Function("require", "module", "exports", js)(() => stub, mod, mod.exports);
+  new Function("require", "module", "exports", js)((name: string) => name === "./request" ? request : stub, mod, mod.exports);
   return new mod.exports.ScopeGuard({ getAllAndOverride: () => false }, repo, {
     getMetadata: () => metadata,
     getRepository: () => repo,
@@ -471,7 +474,7 @@ describe("[291.15] a signed-in user's create passes through ScopeGuard before th
       };
       const repo = { findOne: jest.fn(async () => ({ ...existing })) };
       const metadata = { primaryColumns: [{ propertyName: "id", isGenerated: true }], relations: [] };
-      const guard = loadScopeGuard(guards.find((f) => f.path === "guards/scope.guard.ts")!.content, metadata, repo);
+      const guard = loadScopeGuard(guards, metadata, repo);
       const body = bulk
         ? { bulk: [{ action: "new" }, { id: existing.id, action: "logout" }] }
         : { id: existing.id, action: "logout" };
