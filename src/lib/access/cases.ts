@@ -383,8 +383,8 @@ function rowsWhere(
 
 const POSTGREST = { "x-crud-dialect": "postgrest" };
 
-/** A TypeScript service accepts the PostgREST query syntax only; Python and Go still accept nestjsx as well. */
-const postgrestOnly = (model: AccessModel): boolean => model.language === "typescript";
+/** TypeScript and Python accept PostgREST only. Go accepts both query syntaxes. */
+const postgrestOnly = (model: AccessModel): boolean => model.language === "typescript" || model.language === "python";
 
 /**
  * The forms a service of this language parses. Where nestjsx is refused its
@@ -646,9 +646,9 @@ function callerRoles(model: AccessModel): string[] {
   return [...new Set(model.entities.flatMap((e) => Object.values(e.permissions ?? {}).flat()))].filter((r) => !bypass.has(r as string)) as string[];
 }
 
-/** True for the 400 a TypeScript service gives an embed that names no embeddable relation: it names the embed and lists the relations. */
+/** Check that a 400 names the unknown embed and lists the embeddable relations. */
 const notEmbeddable = (res: Res, name: string) =>
-  res.status === 400 && typeof res.json?.message === "string" && res.json.message.includes(`'${name}' cannot be embedded`) && res.json.message.includes("Embeddable relations:");
+  res.status === 400 && messageOf(res.text).includes(`'${name}' cannot be embedded`) && messageOf(res.text).includes("Embeddable relations:");
 
 /** The message of a JSON error body (message in TypeScript, detail in Python, error in Go), or the text itself. */
 const messageOf = (text: string | undefined): string => {
@@ -662,7 +662,7 @@ const messageOf = (text: string | undefined): string => {
 
 /** True for the 400 a PostgREST-only service gives a nestjsx parameter: it names the parameter. */
 const refused = (res: Res, parameter: string) =>
-  res.status === 400 && typeof res.json?.message === "string" && res.json.message.includes(`'${parameter}'`) && /PostgREST/.test(res.json.message);
+  res.status === 400 && messageOf(res.text).includes(`'${parameter}'`) && /PostgREST/.test(messageOf(res.text));
 
 /**
  * A PostgREST-only service answers 400 to each nestjsx query parameter and
@@ -1063,8 +1063,8 @@ async function foreignKeys(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
         [`select embed ${p} with chosen columns`, select(`id,${p}(id)`)],
         [`select embed ${p} under an alias`, select(`*,${alias(p)}:${p}(*)`)],
         [`select embed ${p} with an inner join hint`, select(`*,${p}!inner(*)`)],
-        // Python and Go load a relation on a read by id only through the join parameter.
-        ...(model.language === "typescript" ? [] : [[`join ${p}`, `join=${enc(p)}`] as [string, string]]),
+        // Include the legacy join form while Go accepts it.
+        ...(postgrestOnly(model) ? [] : [[`join ${p}`, `join=${enc(p)}`] as [string, string]]),
       ];
       for (const [name, query] of loads) {
         for (const [where, to] of [["a list", `${url}?${query}&limit=1000`], ["a read by id", `${url}/${row.id}?${query}`]]) {
@@ -1120,8 +1120,8 @@ async function foreignKeys(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
       // The other way round: the other tenant's caller loads its own row's relation back to this entity.
       for (const back of entity.scope ? target.relations.filter((r) => r.entity === n) : []) {
         const q = back.property;
-        const joined = model.language === "typescript" ? select(`*,${q}(*)`) : `join=${enc(q)}`;
-        for (const [where, to, headers] of [["a list", `${base}${target.route}?${select(`*,${q}(*)`)}&limit=1000`, POSTGREST], ["a read by id", `${base}${target.route}/${theirs.id}?${joined}`, model.language === "typescript" ? POSTGREST : {}]] as [string, string, Headers][]) {
+        const joined = postgrestOnly(model) ? select(`*,${q}(*)`) : `join=${enc(q)}`;
+        for (const [where, to, headers] of [["a list", `${base}${target.route}?${select(`*,${q}(*)`)}&limit=1000`, POSTGREST], ["a read by id", `${base}${target.route}/${theirs.id}?${joined}`, postgrestOnly(model) ? POSTGREST : {}]] as [string, string, Headers][]) {
           const res = await call("GET", to, { headers: { ...asB, ...headers } });
           const leaked = res.status === 200 ? rowsWhere(model, target.name, res.json?.data ?? res.json, (e, r) => e.name === n && String(r.id) === String(row.id)) : [];
           t.assert(`[R7] ${target.name}: ${where} that loads ${q} does not return another tenant's ${n} that names it in ${fk} (${res.status})`, res.status !== 0 && leaked.length === 0, `GET ${to.slice(base.length)} returned ${leaked.join(", ")}`);
@@ -1252,7 +1252,7 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
     if (!entity.tools.list) continue;
     const embeds = [...entity.relations.map((r) => r.property), ...(postgrestOnly(model) ? ["apso_access_absent"] : [])];
     for (const property of embeds) {
-      // Python and Go list tools take the nestjsx arguments only, so a relation is loaded there with join.
+      // A Go list tool loads a relation with join until its PostgREST cutover.
       const select = `*,${property}(*)`;
       const [query, args]: [string, Row] = postgrestOnly(model) ? [`select=${enc(select)}`, { select }] : [`join=${enc(property)}`, { join: [property] }];
       const rest = await call("GET", `${base}${entity.route}?${query}&limit=1000`, { headers: asA });

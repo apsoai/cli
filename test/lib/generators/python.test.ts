@@ -500,33 +500,12 @@ describe("PythonGenerator", () => {
     });
   });
 
-  describe("PostgREST/Supabase dialect (parity with TS #36/#56-#60)", () => {
-    test("query utils emit both dialect parsers and detection", async () => {
+  describe("PostgREST query syntax", () => {
+    test("[325.1] the query utilities use one parser for reads", async () => {
       const files = await generator.generateQueryUtils([], "rest");
       const query = findFileContent(files, "query.py");
-      expect(query).toBeDefined();
-
-      // Both parser paths + the unified entrypoint exist.
-      expect(query).toContain("def parse_nestjsx_params");
-      expect(query).toContain("def parse_postgrest_params");
-      expect(query).toContain("def detect_dialect");
-      expect(query).toContain("def parse_query_params");
-      // Unified entrypoint takes the X-Crud-Dialect header.
-      expect(query).toContain("def parse_query_params(params: Any, dialect_header");
-    });
-
-    test("dialect detection mirrors dialect.ts key sets", async () => {
-      const files = await generator.generateQueryUtils([], "rest");
-      const query = findFileContent(files, "query.py")!;
-
-      // nestjsx-only, postgrest-only, neutral key sets.
-      expect(query).toContain('_NESTJSX_KEYS = frozenset(["fields", "filter", "or", "join", "sort", "s", "per_page"])');
-      expect(query).toContain('_POSTGREST_KEYS = frozenset(["select", "order"])');
-      expect(query).toContain('_NEUTRAL_KEYS = frozenset(["limit", "offset", "page", "cache"])');
-      // Header wins; invalid header is a parse error (=> 400 in the router).
-      expect(query).toContain("Invalid X-Crud-Dialect header");
-      // Both families present => refuse to guess.
-      expect(query).toContain("Ambiguous query:");
+      expect(query).toContain("return parse_postgrest_params(params)");
+      expect(query).not.toMatch(/parse_nestjsx_params|detect_dialect|PaginatedResult/);
     });
 
     test("postgrest operator mapping matches the TS core", async () => {
@@ -570,19 +549,7 @@ describe("PythonGenerator", () => {
       expect(query).toContain("is not supported yet");
     });
 
-    test("bare-array pagination (#58) and unknown-column 400 (#60)", async () => {
-      const files = await generator.generateQueryUtils([], "rest");
-      const query = findFileContent(files, "query.py")!;
-
-      // PostgREST path returns a bare list; nestjsx keeps the envelope.
-      expect(query).toContain("async def get_many_list");
-      expect(query).toContain("async def get_many");
-      // Unknown column => QueryParseError (mapped to 400 in the router).
-      expect(query).toContain("Unknown column '");
-      expect(query).toContain("class QueryParseError");
-    });
-
-    test("router detects dialect and shapes the response", async () => {
+    test("[325.7] the router returns list responses as JSON arrays", async () => {
       const widget: Entity = { name: "Widget", fields: [{ name: "title", type: "text" }] };
       const files = await generator.generateController({
         entity: widget,
@@ -597,41 +564,16 @@ describe("PythonGenerator", () => {
       // Reads the header, passes it to the parser.
       expect(router).toContain('alias="X-Crud-Dialect"');
       expect(router).toContain("parse_query_params(request.query_params, x_crud_dialect)");
-      // postgrest branch returns a bare JSON array; nestjsx keeps the envelope.
-      expect(router).toContain('if options.dialect == "postgrest"');
+      expect(router).toContain("response_model=List[WidgetSchema]");
       expect(router).toContain("get_many_list");
       expect(router).toContain("JSONResponse");
-      expect(router).toContain("WidgetList(");
+      expect(router).not.toContain("WidgetList");
+      expect(router).toContain("get_one_projected");
       // Parse errors => 400.
       expect(router).toContain("HTTP_400_BAD_REQUEST");
       expect(router).toContain("QueryParseError");
     });
 
-    test("service exposes both envelope and bare-list retrieval", async () => {
-      const widget: Entity = { name: "Widget", fields: [{ name: "title", type: "text" }] };
-      const files = await generator.generateService({
-        entity: widget,
-        relationships: [],
-        relationshipMap: {},
-        allEntities: [widget],
-        apiType: "rest",
-      });
-      const service = findFileContent(files, "widget.py");
-      expect(service).toBeDefined();
-      expect(service).toContain("async def get_many(");
-      expect(service).toContain("async def get_many_list(");
-    });
-
-    test("nestjsx parser surface is preserved (byte-compatible entry points)", async () => {
-      const files = await generator.generateQueryUtils([], "rest");
-      const query = findFileContent(files, "query.py")!;
-
-      // The original nestjsx helpers and pipe-delimited filter format remain.
-      expect(query).toContain('parts = raw.split("||")');
-      expect(query).toContain("def _parse_filter_param");
-      expect(query).toContain("def _parse_sort_param");
-      expect(query).toContain("def _parse_join_param");
-    });
   });
 
   describe("emitEvents / domain events manifest (cli#81)", () => {
@@ -875,7 +817,7 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
       expect(router).toContain(`@router.${method}(\n    "/{bucket}/{window_start}",`);
     // Each segment is parsed to its column's type.
     expect(router).toContain('    key_0: str = Path(alias="bucket"),\n    key_1: datetime = Path(alias="window_start"),\n');
-    expect(router).toContain('service.get_one({"bucket": key_0, "window_start": key_1}, joins=joins)');
+    expect(router).toContain('service.get_one_projected({"bucket": key_0, "window_start": key_1}, options)');
     expect(router).toContain('service.update_one({"bucket": key_0, "window_start": key_1}, data)');
     expect(router).toContain('service.replace_one({"bucket": key_0, "window_start": key_1}, data)');
     expect(router).toContain('service.delete_one({"bucket": key_0, "window_start": key_1})');

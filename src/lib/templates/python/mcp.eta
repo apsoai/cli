@@ -78,17 +78,27 @@ NOT_FORWARDED = {
     "transfer-encoding",
 }
 
-_strings = {"type": "array", "items": {"type": "string"}}
-# The generated list routes read these from the query string.
-LIST_PARAMETERS = [
-    {"name": "filter", "in": "query", "schema": _strings, "description": "field||$operator||value, one per condition"},
-    {"name": "or", "in": "query", "schema": _strings, "description": "field||$operator||value, any of which may match"},
-    {"name": "sort", "in": "query", "schema": _strings, "description": "field,ASC or field,DESC"},
-    {"name": "join", "in": "query", "schema": _strings, "description": "relation to load with each row"},
-    {"name": "fields", "in": "query", "schema": {"type": "string"}, "description": "field1,field2"},
-    {"name": "limit", "in": "query", "schema": {"type": "integer"}, "description": "page size"},
-    {"name": "page", "in": "query", "schema": {"type": "integer"}, "description": "page number, from 1"},
-]
+_LIST_PARAMETERS = {
+    "select": ("string", "Column and relation selection, for example id,posts(title)"),
+    "order": ("string", "Column order, for example name.asc"),
+    "limit": ("integer", "Maximum rows in the response"),
+    "offset": ("integer", "Number of rows to skip"),
+    "or": ("string", "PostgREST OR group, for example (age.lt.18,age.gt.65)"),
+    "and": ("string", "PostgREST AND group, for example (age.gte.18,age.lt.65)"),
+}
+
+
+def list_parameters(schema: Any, model: Any) -> List[dict]:
+    """Describe the PostgREST query and filters for exposed columns."""
+    parameters = dict(_LIST_PARAMETERS)
+    columns = model.__mapper__.column_attrs
+    for name, field in schema.model_fields.items():
+        if name in columns:
+            parameters.setdefault(field.serialization_alias or name, ("string", "Column filter in op.value form, for example eq.Alpha"))
+    return [
+        {"name": name, "in": "query", "schema": {"type": kind}, "description": description}
+        for name, (kind, description) in parameters.items()
+    ]
 
 
 def mcp_tool(name: str, description: str, parameters: Optional[List[dict]] = None) -> dict:

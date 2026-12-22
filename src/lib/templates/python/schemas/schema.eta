@@ -184,12 +184,3 @@ class <%= it.entityName %>(BaseModel):
     def _serialize_relations(self, value: Any) -> Any:
         return _columns(value)
 <% } -%>
-
-
-class <%= it.entityName %>List(BaseModel):
-    """Paginated list response for <%= it.entityName %>"""
-    data: List[<%= it.entityName %>]
-    count: int
-    total: int
-    page: int
-    pageCount: int

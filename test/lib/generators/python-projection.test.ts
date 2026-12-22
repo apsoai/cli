@@ -199,7 +199,7 @@ test("[401.2] nested list and ID projections apply child scope and aliases", () 
 test("[401.3] unknown relations fail even without matching records", () => {
   for (const r of requests(reads("select=notes(missing(*))"), "20")) {
     expect(r.status).toBe(400);
-    expect(r.body.detail).toMatch(/unknown relation.*missing/i);
+    expect(r.body.detail).toBe("'missing' cannot be embedded here. Embeddable relations: steps");
   }
 });
 test("[401.4] name unsupported embed features on both routes", () => {

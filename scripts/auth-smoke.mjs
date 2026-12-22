@@ -37,10 +37,10 @@
  *   - no query parameter or body field reaches another tenant's rows (the
  *     schema-driven cases in src/lib/access/cases.ts, shared with
  *     `apso test access`)
- *   - a TypeScript service accepts the PostgREST query syntax only: each
+ *   - TypeScript and Python services accept the PostgREST query syntax only: each
  *     nestjsx parameter is a 400, a list is a JSON array with a Content-Range
  *     header whose count covers the caller's rows only, and the MCP list tool
- *     takes the same arguments. Python and Go run both syntaxes.
+ *     takes the same arguments. Go accepts both syntaxes.
  *   - Go with apiType "Graphql" (apsoai/cli#318): POST /api/graphql meets the
  *     same sign-in, permission, auth-entity and tenant checks as REST
  *   - a hand-written TypeScript route marked @Scoped('<Entity>') gets the
@@ -422,7 +422,7 @@ const PROJECTS = route("Projects");
 const rows = (json) => (Array.isArray(json) ? json : json?.data ?? json?.items ?? []);
 // How a request loads a relation. A TypeScript service accepts the PostgREST
 // query syntax only, so it is a select embed there; Python and Go take both.
-const NESTJSX = language !== "typescript";
+const NESTJSX = language === "go";
 const VIA = NESTJSX ? "a join" : "a select embed";
 const load = (relation) => (NESTJSX ? `join=${relation}` : `select=*,${relation}(*)`);
 
@@ -1450,6 +1450,80 @@ async function schemaCases(p, boot, t, sign) {
   });
 }
 
+async function pythonAccessCase(name, provider, boot) {
+  const t = checker(name);
+  await schemaCases(provider, boot, t, (claims) => mint(claims, provider.signWith));
+  return t.failures;
+}
+
+async function pythonPostgrestOnlyCase(name, provider, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const service = key(KEY);
+  const org = await call("POST", base + ORGS, { headers: service, body: { name: "North" } });
+  const otherOrg = await call("POST", base + ORGS, { headers: service, body: { name: "South" } });
+  if (!t.expect("[R10] create the first organization", org, 201) ||
+      !t.expect("[R10] create the second organization", otherOrg, 201)) return t.failures;
+  const as = (id, roles) => {
+    const claims = provider.claims(String(id));
+    return { authorization: `Bearer ${mint({ ...claims, app_metadata: { ...claims.app_metadata, roles } }, provider.signWith)}` };
+  };
+  const member = as(org.json.id, ["member"]);
+  const owner = as(org.json.id, ["owner"]);
+  const otherOwner = as(otherOrg.json.id, ["owner"]);
+  const url = base + PROJECTS;
+  const create = (headers, title, page) => call("POST", url, { headers, body: { title, page } });
+  const [alpha, beta, other] = await Promise.all([
+    create(member, "Alpha", 1), create(member, "Beta", 2), create(otherOwner, "Alpha", 1),
+  ]);
+  if (![alpha, beta, other].every((row) => t.expect("[R6] create a project in its caller's tenant", row, 201))) return t.failures;
+  const get = (query = "", headers = service) => call("GET", url + query, { headers });
+  const filtered = await get("?title=eq.Alpha");
+  t.assert("[R7] [325.1] a column filter works without a dialect header",
+    filtered.status === 200 && filtered.json?.length === 2 && filtered.headers.get("content-range") === "0-1/*", filtered.text);
+  const plain = await get();
+  t.assert("[R7] [325.7] a plain list returns a JSON array", plain.status === 200 && Array.isArray(plain.json) && plain.json.length === 3, plain.text);
+  const own = await get("?page=eq.2", member);
+  t.assert("[R6] [325.10] a PostgREST filter on the page column returns the caller's row",
+    own.status === 200 && own.json?.length === 1 && own.json[0].id === beta.json.id, own.text);
+
+  const refused = (label, response, parameter) =>
+    t.assert(label, response.status === 400 && response.json?.detail?.includes(`'${parameter}' query parameter is nestjsx syntax`), response.text);
+  for (const [param, value] of Object.entries({ fields: "id", filter: "id||$notnull", or: "id||$notnull",
+    join: "organization", sort: "id,DESC", s: "{}", per_page: "1000", page: "1", cache: "0" })) {
+    refused(`[R7] [325.2] refuse the legacy ${param} parameter`, await get(`?${new URLSearchParams({ [param]: value })}`), param);
+  }
+  t.expect("[R7] [325.3] refuse the legacy dialect header on a list", await get("", { ...service, "x-crud-dialect": "nestjsx" }), 400);
+  refused("[R7] [325.4] refuse a legacy join on a read by ID", await call("GET", `${url}/${alpha.json.id}?join=organization`, { headers: service }), "join");
+  refused("[R7] [325.5] refuse a bracketed legacy key", await get("?filter[]=eq.Alpha"), "filter");
+  refused("[R7] [325.6] [325.11] refuse a signed-in caller's legacy filter with legacy config present", await get("?filter=id%7C%7C%24notnull", member), "filter");
+  t.expect("[R7] [325.9] refuse the legacy dialect header on a read by ID",
+    await call("GET", `${url}/${alpha.json.id}`, { headers: { ...service, "x-crud-dialect": "nestjsx" } }), 400);
+  refused("[R7] [325.13] check legacy join syntax for a role without related read permission", await get("?join=organization", member), "join");
+  t.expect("[R11] [325.13] keep permission checks on valid PostgREST embeds", await get("?select=id,organization(id)", member), 403);
+
+  const mcpProject = await create(owner, "MCP fixture", 2);
+  if (!t.expect("[R7] create the project for MCP filters", mcpProject, 201)) return t.failures;
+  const connect = async (headers) => {
+    const client = new Client({ name: "python-postgrest-smoke", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers } }));
+    return client;
+  };
+  const [asOwner, asOther] = await Promise.all([connect(owner), connect(otherOwner)]);
+  try {
+    const listed = (await asOwner.listTools()).tools;
+    const text = (result) => result.content?.[0]?.text ?? "";
+    const rowsOf = (result) => result.isError ? undefined : rows(JSON.parse(text(result)));
+    const props = listed.find((tool) => tool.name === "list_projects")?.inputSchema?.properties ?? {};
+    t.assert("[R21] [325.8] the MCP list schema exposes an op.value filter for the page column",
+      props.page?.type === "string" && /op\.value/.test(props.page?.description), JSON.stringify(props.page));
+    await postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, listed, project: mcpProject.json, rowsOf, text });
+  } finally {
+    await Promise.all([asOwner.close(), asOther.close()]);
+  }
+  return t.failures;
+}
+
 async function pythonCustomScopeCase(name, provider, boot, project) {
   const t = checker(name);
   const { base } = await boot({ APSO_API_KEY: KEY });
@@ -1689,7 +1763,7 @@ async function mcpTools(base, t, owner, member, otherOwner, ownerForMcp) {
     // Python reads these from its OpenAPI document; Go has none, so the CLI writes them from .apsorc.
     const schema = (name) => listed.find((tool) => tool.name === name)?.inputSchema?.properties ?? {};
     t.assert("[R21] mcp create tool's schema has the entity's fields under body", schema("create_invoice").body?.properties?.total?.type === "integer", JSON.stringify(schema("create_invoice")).slice(0, 300));
-    t.assert("[R21] mcp list tool's schema has limit, filter and join", ["limit", "filter", "join"].every((k) => k in schema("list_invoices")), Object.keys(schema("list_invoices")).join(","));
+    if (NESTJSX) t.assert("[R21] mcp list tool's schema has limit, filter and join", ["limit", "filter", "join"].every((k) => k in schema("list_invoices")), Object.keys(schema("list_invoices")).join(","));
     t.assert("[R21] mcp get tool's schema has id", "id" in schema("get_invoice"));
   }
 
@@ -1726,15 +1800,15 @@ async function mcpTools(base, t, owner, member, otherOwner, ownerForMcp) {
 }
 
 /**
- * A PostgREST-only service (TypeScript): the list tool takes the same
+ * The PostgREST list tool takes the same
  * arguments as the REST route's query, and a tool call or a count tells a
  * caller about its own tenant's rows only.
  */
 async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, listed, project, rowsOf, text }) {
   const schema = listed.find((tool) => tool.name === "list_projects")?.inputSchema?.properties ?? {};
   t.assert(
-    "[R21] mcp list tool's schema has select, order, limit, offset, or, and, a filter per column and embedded, and no nestjsx parameter",
-    ["select", "order", "limit", "offset", "or", "and", "id", "title", "organizationId", "embedded"].every((k) => k in schema) && !["filter", "join", "sort", "s", "fields", "page", "per_page", "cache"].some((k) => k in schema),
+    "[R21] mcp list tool's schema has select, order, limit, offset, or, and, a filter per column, and no nestjsx parameter",
+    ["select", "order", "limit", "offset", "or", "and", "id", "title", "organizationId", ...(language === "typescript" ? ["embedded"] : [])].every((k) => k in schema) && !["filter", "join", "sort", "s", "fields", "per_page", "cache"].some((k) => k in schema),
     Object.keys(schema).join(",")
   );
   const description = listed.find((tool) => tool.name === "list_projects")?.description ?? "";
@@ -1743,7 +1817,7 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   // 26 more projects and a task for tenant 1, so it has more than the default page of 25. One project for tenant 2.
   const ids = [project.id];
   for (let i = 0; i < 26; i += 1) ids.push((await call("POST", base + PROJECTS, { headers: owner, body: { title: `mcp page ${i}` } })).json?.id);
-  const theirs = await call("POST", base + PROJECTS, { headers: otherOwner, body: { title: "mcp scoped" } });
+  const theirs = await call("POST", base + PROJECTS, { headers: otherOwner, body: { title: project.title } });
   const task = await call("POST", base + route("Tasks"), { headers: owner, body: { title: "mcp task", projectId: project.id } });
   const theirTask = await call("POST", base + route("Tasks"), { headers: otherOwner, body: { title: "mcp task", projectId: theirs.json?.id } });
   if (!t.assert("[R23] create rows over REST for the PostgREST tool checks", ids.every((id) => id !== undefined) && [theirs, task, theirTask].every((r) => [200, 201].includes(r.status)), `${theirs.status} ${task.status} ${theirTask.status} ${theirTask.text.slice(0, 200)}`)) return;
@@ -1751,20 +1825,22 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
   // A column filter. Both tenants have a project with this title.
-  const byTitle = { title: "eq.mcp scoped", select: "id,title,organizationId" };
+  const byTitle = { title: `eq.${project.title}`, select: "id,title,organizationId" };
   const mine = await asOwner.callTool({ name: "list_projects", arguments: byTitle });
   t.assert("[R7,R23] mcp list with a column filter returns the caller's matching row", same(idsOf(mine), [project.id]), text(mine));
   const other = await asOther.callTool({ name: "list_projects", arguments: byTitle });
   t.assert("[R7,R23] mcp list with a column filter returns another tenant only its own matching row", same(idsOf(other), [theirs.json.id]), text(other));
-  const rest = await call("GET", `${base}${PROJECTS}?title=${encodeURIComponent("eq.mcp scoped")}&select=id,title,organizationId`, { headers: owner });
-  t.assert("[R23] mcp list with a column filter gets the REST answer", rest.status === 200 && text(mine) === rest.text, `${rest.status} ${rest.text.slice(0, 200)} / ${text(mine).slice(0, 200)}`);
+  const rest = await call("GET", `${base}${PROJECTS}?title=${encodeURIComponent(byTitle.title)}&select=id,title,organizationId`, { headers: owner });
+  t.assert("[R23] mcp list with a column filter gets the REST answer", rest.status === 200 && same(rowsOf(mine), rows(rest.json)), `${rest.status} ${rest.text.slice(0, 200)} / ${text(mine).slice(0, 200)}`);
 
-  // A filter on embedded rows. Both tenants have a task with this title.
-  const byTask = { select: "id,tasks!inner(id,title)", embedded: { "tasks.title": "eq.mcp task" } };
-  const withTask = await asOwner.callTool({ name: "list_projects", arguments: byTask });
-  t.assert("[R7,R23] mcp list with an embedded filter returns the caller's matching row", same(idsOf(withTask), [project.id]) && same(rowsOf(withTask)?.[0]?.tasks?.map((row) => row.id), [task.json.id]), text(withTask));
-  const otherWithTask = await asOther.callTool({ name: "list_projects", arguments: byTask });
-  t.assert("[R7,R23] mcp list with an embedded filter returns another tenant only its own matching row", same(idsOf(otherWithTask), [theirs.json.id]), text(otherWithTask));
+  if (language === "typescript") {
+    // Only the TypeScript MCP tool accepts the embedded argument.
+    const byTask = { select: "id,tasks!inner(id,title)", embedded: { "tasks.title": "eq.mcp task" } };
+    const withTask = await asOwner.callTool({ name: "list_projects", arguments: byTask });
+    t.assert("[R7,R23] mcp list with an embedded filter returns the caller's matching row", same(idsOf(withTask), [project.id]) && same(rowsOf(withTask)?.[0]?.tasks?.map((row) => row.id), [task.json.id]), text(withTask));
+    const otherWithTask = await asOther.callTool({ name: "list_projects", arguments: byTask });
+    t.assert("[R7,R23] mcp list with an embedded filter returns another tenant only its own matching row", same(idsOf(otherWithTask), [theirs.json.id]), text(otherWithTask));
+  }
 
   // An embed the caller may not load is refused, by the tool as by the route.
   const refusedRest = await call("GET", `${base}${ORGS}?select=*,projects(*)`, { headers: owner });
@@ -1780,8 +1856,10 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   t.assert("[R6] a full default page is a 206 whose Content-Range total is the caller's rows only", page.status === 206 && page.headers.get("content-range") === `0-24/${total}` && (await page.json()).length === 25, `${page.status} Content-Range ${page.headers.get("content-range")}`);
   const exact = await fetch(`${base}${PROJECTS}?limit=2&select=id`, { headers: { ...owner, prefer: "count=exact" } });
   t.assert("[R6] Prefer: count=exact counts the caller's rows only", exact.status === 206 && exact.headers.get("content-range") === `0-1/${total}` && exact.headers.get("preference-applied") === "count=exact", `${exact.status} Content-Range ${exact.headers.get("content-range")}`);
-  const partial = await asOwner.callTool({ name: "list_projects", arguments: { select: "id" } });
-  t.assert("[R6,R23] mcp list with no limit says the result is partial and counts the caller's rows only", rowsOf(partial)?.length === 25 && partial.content?.[1]?.text === `Partial result: rows 0-24 of ${total}. Send limit and offset for the rest.`, JSON.stringify(partial.content).slice(0, 300));
+  if (language === "typescript") {
+    const partial = await asOwner.callTool({ name: "list_projects", arguments: { select: "id" } });
+    t.assert("[R6,R23] mcp list with no limit says the result is partial and counts the caller's rows only", rowsOf(partial)?.length === 25 && partial.content?.[1]?.text === `Partial result: rows 0-24 of ${total}. Send limit and offset for the rest.`, JSON.stringify(partial.content).slice(0, 300));
+  }
   const all = await asOwner.callTool({ name: "list_projects", arguments: { select: "id", limit: 100 } });
   t.assert("[R6,R23] mcp list with a limit returns every row of the caller's tenant and no other", same(idsOf(all), own) && all.content?.length === 1, text(all));
 
@@ -2362,6 +2440,21 @@ if (language === "typescript") {
 }
 if (language === "python") {
   cases["custom-scope"] = { ...cases.jwt, run: pythonCustomScopeCase };
+  cases["postgrest-access"] = { ...cases.jwt, run: pythonAccessCase };
+  const auth = cases.jwt.auth;
+  cases["postgrest-only"] = {
+    ...cases.jwt,
+    schema: {
+      query: { dialects: ["nestjsx", "postgrest"] },
+      entities: entities(auth).map((entity) => {
+        if (entity.name === "Organization") return { ...entity, permissions: { read: ["owner"] } };
+        if (entity.name === "Project") return { ...entity, fields: [...entity.fields, { name: "page", type: "integer", nullable: true }] };
+        return entity;
+      }),
+      relationships: relationships(auth),
+    },
+    run: pythonPostgrestOnlyCase,
+  };
 }
 
 // ---------- two issuers (apsoai/cli#206; rule R3) ----------

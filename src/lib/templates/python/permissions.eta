@@ -47,10 +47,8 @@ OPERATIONS = {
 }
 
 def _joined(request: Request) -> List[str]:
-    """Every relation the query asks to load, under either query dialect."""
+    """Return the relations in the PostgREST selection and order."""
     names: List[str] = []
-    for raw in request.query_params.getlist("join"):
-        names.extend(raw.split("||")[0].split("."))
     for raw in request.query_params.getlist("select"):
         # Use the same selection tree as the loader, including nested reads.
         from .utils.query import QueryOptions, QueryParseError, _parse_pg_select
