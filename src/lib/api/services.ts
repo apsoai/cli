@@ -117,10 +117,10 @@ export const authApi = {
    * Revoke the stored token on the platform. The access and refresh tokens have
    * the same value, so one call ends both. Rejects when the platform does not
    * confirm the revoke; the logout command then clears the local credentials.
+   * @param stored - the credentials selected for logout
    * @returns nothing, when the platform confirms the revoke or no login is stored
    */
-  async logout(): Promise<void> {
-    const stored = credentials.readStored();
+  async logout(stored = credentials.readStored()): Promise<void> {
     if (!stored) {
       return;
     }

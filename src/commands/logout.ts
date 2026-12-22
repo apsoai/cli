@@ -29,9 +29,20 @@ export default class Logout extends BaseCommand {
     // Revoke the session on the platform. A failure must not stop the local clear.
     let revoked = true;
     try {
-      await authApi.logout();
+      await authApi.logout(creds);
     } catch {
       revoked = false;
+    }
+
+    // A separate login can finish while the revoke request is in flight.
+    const current = credentials.readStored();
+    if (current && current.tokens.accessToken !== creds.tokens.accessToken) {
+      if (revoked) {
+        this.log(`Logged out from ${email}. Current login kept.`);
+      } else {
+        this.warn("Platform session not revoked. Current login kept.");
+      }
+      return;
     }
 
     // Clear local credentials and active workspace selection so a subsequent

@@ -44,11 +44,11 @@ const json = (status: number, body: unknown): Response =>
     headers: { "content-type": "application/json" },
   });
 
-const signIn = (expiresAt = "2099-01-01T00:00:00.000Z") => {
+const signIn = (expiresAt = "2099-01-01T00:00:00.000Z", token = "token-1") => {
   fs.writeFileSync(
     credentialsPath(),
     JSON.stringify({
-      tokens: { accessToken: "token-1", refreshToken: "token-1", expiresAt, tokenType: "Bearer" },
+      tokens: { accessToken: token, refreshToken: token, expiresAt, tokenType: "Bearer" },
       user: { id: "user-1", email: "user@example.com" },
       updatedAt: "2026-01-01T00:00:00.000Z",
       cliVersion: "0.0.0",
@@ -156,6 +156,21 @@ describe("apso logout (#358)", () => {
     expectLocalStateCleared();
     expect(output).toEqual(["Logged out from user@example.com"]);
     expect(warnings).toEqual([]);
+  });
+
+  test("keeps a new login that finishes during the revoke request", async () => {
+    mockPlatform(async () => {
+      signIn(undefined, "new-token");
+      return json(200, { success: true });
+    });
+
+    expect(await runCommand(Logout)).toBeNull();
+
+    expect(revokeCalls()).toHaveLength(1);
+    expect(revokeCalls()[0].headers.Authorization).toBe("Bearer token-1");
+    expect(fs.readFileSync(credentialsPath(), "utf8")).toContain("new-token");
+    expect(fs.readFileSync(configPath(), "utf8")).toContain('"activeWorkspaceId":"7"');
+    expect(output).toEqual(["Logged out from user@example.com. Current login kept."]);
   });
 
   test("[358.2] clears local credentials and prints one warning line when the revoke call fails", async () => {
