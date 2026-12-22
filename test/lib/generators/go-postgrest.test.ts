@@ -276,7 +276,7 @@ test.each<[number, string]>([
   [5, "names unsupported features in HTTP 400 responses"],
 ])("[397.%i] %s", (id) => scenario(id, 397), 30_000);
 
-test("[397, 398] matches the shared projection and embed cases", () => {
+test("[397, 398, 399] matches the shared projection and embed cases", () => {
   const cases = run(
     "node",
     [
@@ -284,8 +284,8 @@ test("[397, 398] matches the shared projection and embed cases", () => {
       "-e",
       `
     import {cases} from './scripts/postgrest-cases.mjs';
-    const selected = cases.filter(c => /^(filter-|group-|select-|page-|order-(?!related)|unsupported-(cast|json-select|json-filter|aggregate)$)/.test(c.id));
-    selected.push(...cases.filter(c => /^(embed-(to-one|to-many|many-to-many|nested|by-id)|unsupported-(embed-alias|embed-order|embed-empty|spread|unknown-relation))$/.test(c.id)));
+    const selected = cases.filter(c => /^(filter-|group-|select-|page-|order-|unsupported-(cast|json-select|json-filter|aggregate)$)/.test(c.id));
+    selected.push(...cases.filter(c => /^(embed-(filter|inner|to-one|to-many|many-to-many|nested|by-id)|unsupported-(embed-null|embed-alias|embed-order|embed-empty|spread|unknown-relation))$/.test(c.id)));
     // The HTTP fixture also exercises both generated timestamp fields.
     for (const row of selected.find(c => c.id === "select-star").expected.body) {
       row.created_at = row.updated_at = "2024-01-01T00:00:00Z";
@@ -309,3 +309,21 @@ test.each<[number, string]>([
   [5, "invalid and unsupported embeds"],
   [6, "relation read permissions"],
 ])("[398.%i] %s", (id) => scenario(id, 398), 30_000);
+
+test.each<[number, string]>([
+  [1, "filters inner parents before counting and paging"],
+  [2, "preserves parents and filters related rows"],
+  [4, "names invalid embed filters and orders"],
+  [5, "checks relation permissions for filters and orders"],
+])("[399.%i] %s", (id) => scenario(id, 399), 30_000);
+
+test("[399.3] orders by a to-one column before pagination", async () => {
+  await sql(database, `INSERT INTO category(name) VALUES ('Books');
+    UPDATE gadget SET "categoryId" = 2 WHERE id = 2;`);
+  try {
+    scenario(3, 399);
+  } finally {
+    await sql(database, `UPDATE gadget SET "categoryId" = 1 WHERE id = 2;
+      DELETE FROM category WHERE id = 2;`);
+  }
+}, 30_000);

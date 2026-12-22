@@ -13,6 +13,8 @@ import (
 
 	"app/autogen/middleware"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 )
 
 const (
@@ -236,7 +238,7 @@ func parseNestjsxParams(params url.Values) QueryOptions {
 //   - limit / offset        pagination -> bare JSON array response (#58)
 //
 // Deferred (apso #54), rejected clearly: cs, cd, ov, fts and other advanced
-// operators. Embedded filters are not supported.
+// operators.
 // ---------------------------------------------------------------------------
 
 // postgrestReserved are query keys that are NOT column filters.
@@ -343,6 +345,9 @@ func parsePostgrestParams(params url.Values) (QueryOptions, error) {
 		if postgrestReserved[key] {
 			continue
 		}
+		if target, _ := filterTarget(embeds, key); target != nil {
+			continue
+		}
 		for _, v := range vals {
 			f, err := parsePostgrestCondition(key, v)
 			if err != nil {
@@ -366,7 +371,39 @@ func ParseReadSelect(params url.Values) ([]SelectedColumn, []Embed, error) {
 			return nil, nil, queryErr("Unsupported PostgREST embedded modifier %s", key)
 		}
 	}
-	return ParsePostgrestSelect(params.Get("select"))
+	fields, embeds, err := ParsePostgrestSelect(params.Get("select"))
+	if err != nil {
+		return nil, nil, err
+	}
+	for key, values := range params {
+		embed, column := filterTarget(embeds, key)
+		if embed == nil {
+			continue
+		}
+		for _, value := range values {
+			filter, err := parsePostgrestCondition(column, value)
+			if err != nil {
+				return nil, nil, err
+			}
+			embed.Filters = append(embed.Filters, *filter)
+		}
+	}
+	return fields, embeds, nil
+}
+
+func filterTarget(embeds []Embed, key string) (*Embed, string) {
+	name, rest, dotted := strings.Cut(key, ".")
+	if dotted {
+		for i := range embeds {
+			if embeds[i].Relation == name {
+				if strings.Contains(rest, ".") {
+					return filterTarget(embeds[i].Children, rest)
+				}
+				return &embeds[i], rest
+			}
+		}
+	}
+	return nil, ""
 }
 
 // ParsePostgrestSelect separates scalar output columns from relation preloads.
@@ -414,7 +451,13 @@ func ParsePostgrestSelect(sel string) ([]SelectedColumn, []Embed, error) {
 			if len(cols) == 0 && len(children) == 0 {
 				return nil, nil, queryErr("Unsupported PostgREST empty embed: %s", rel)
 			}
-			embeds = append(embeds, Embed{Relation: rel, Fields: cols, Children: children})
+			relation, inner := strings.CutSuffix(rel, "!inner")
+			for _, existing := range embeds {
+				if existing.Relation == relation {
+					return nil, nil, queryErr("Duplicate embed: %s", relation)
+				}
+			}
+			embeds = append(embeds, Embed{Relation: relation, Inner: inner, Fields: cols, Children: children})
 		}
 	}
 	return fields, embeds, nil
@@ -451,7 +494,14 @@ func parsePostgrestOrder(order string) ([]ParsedSort, error) {
 				return nil, queryErr("Invalid order modifier: %s", mod)
 			}
 		}
-		sorts = append(sorts, ParsedSort{Field: field, Direction: dir, Nulls: nulls})
+		relation := ""
+		if name, col, related := strings.Cut(field, "("); related {
+			if name == "" || !strings.HasSuffix(col, ")") {
+				return nil, queryErr("Invalid relation order: %s", field)
+			}
+			relation, field = name, strings.TrimSuffix(col, ")")
+		}
+		sorts = append(sorts, ParsedSort{Relation: relation, Field: field, Direction: dir, Nulls: nulls})
 	}
 	return sorts, nil
 }
@@ -700,10 +750,87 @@ func Project(values map[string]interface{}, fields []SelectedColumn) map[string]
 // RelationResolver follows generated associations without accepting arbitrary GORM paths.
 type RelationResolver func(name string) (route string, allowed map[string]bool, next RelationResolver)
 
+func relationAccess(query *gorm.DB, resolve RelationResolver, name, path string) (map[string]bool, RelationResolver, []interface{}, error) {
+	route, columns, next := resolve(name)
+	if next == nil {
+		return nil, nil, nil, queryErr("Unknown relation '%s' in query", path)
+	}
+	if route != "" {
+		if err := middleware.Authorize(query.Statement.Context, query.Session(&gorm.Session{NewDB:true}), route, "read"); err != nil {
+			return nil, nil, nil, &QueryError{Forbidden:true, Msg:err.Error()}
+		}
+	}
+	loads, refused := middleware.RelationLoads(query.Statement.Context, modelName(query), path)
+	if refused != "" {
+		return nil, nil, nil, scopeError(query, refused)
+	}
+	return columns, next, loads[len(loads)-1].Conds, nil
+}
+
+func scopeError(query *gorm.DB, refused string) error {
+	return &QueryError{Forbidden: true, Msg: fmt.Sprintf("The relation %q cannot be loaded from %s: its rows are tenant-scoped", refused, modelName(query))}
+}
+
+func relationConditions(conds []interface{}, filters []ParsedFilter) func(*gorm.DB) *gorm.DB {
+	return func(q *gorm.DB) *gorm.DB {
+		if len(conds) > 0 {
+			q = q.Where(conds[0], conds[1:]...)
+		}
+		for _, f := range filters {
+			q = applyOperator(q, f.Field, f.Operator, f.Value, false)
+		}
+		return q
+	}
+}
+
+// Correlate using the same GORM keys as Preload. EXISTS keeps the parent
+// count independent of how many children match, including through join tables.
+func relatedQuery(query *gorm.DB, name string, toOne bool) (*gorm.DB, error) {
+	stmt := &gorm.Statement{DB:query}
+	if err := stmt.Parse(query.Statement.Model); err != nil {
+		return nil, err
+	}
+	rel := stmt.Schema.Relationships.Relations[preloadName(name)]
+	if rel == nil || len(rel.References) == 0 {
+		return nil, queryErr("Unknown relation '%s'", name)
+	}
+	if toOne && rel.Type != schema.BelongsTo && rel.Type != schema.HasOne {
+		return nil, queryErr("Order requires a to-one relation: %s", name)
+	}
+	parent := quoteColumn(stmt.Schema.Table) + "."
+	child := query.Session(&gorm.Session{NewDB:true}).Model(reflect.New(rel.FieldSchema.ModelType).Interface()).
+		Table(quoteColumn(rel.FieldSchema.Table) + " AS apso_related")
+	var link *gorm.DB
+	if rel.JoinTable != nil {
+		link = query.Session(&gorm.Session{NewDB:true}).Table(quoteColumn(rel.JoinTable.Table)+" AS apso_link").Select("1")
+	}
+	for _, ref := range rel.References {
+		if ref.PrimaryKey == nil || ref.ForeignKey == nil {
+			return nil, queryErr("Unsupported relation keys: %s", name)
+		}
+		pk, fk := quoteColumn(ref.PrimaryKey.DBName), quoteColumn(ref.ForeignKey.DBName)
+		if link != nil {
+			source := "apso_related."
+			if ref.OwnPrimaryKey {
+				source = parent
+			}
+			link = link.Where("apso_link."+fk+" = "+source+pk)
+		} else if ref.OwnPrimaryKey {
+			child = child.Where("apso_related."+fk+" = "+parent+pk)
+		} else {
+			child = child.Where("apso_related."+pk+" = "+parent+fk)
+		}
+	}
+	if link != nil {
+		child = child.Where("EXISTS (?)", link)
+	}
+	return child, nil
+}
+
 func preloadRelation(query *gorm.DB, path string) (*gorm.DB, error) {
 	loads, refused := middleware.RelationLoads(query.Statement.Context, modelName(query), path)
 	if refused != "" {
-		return query, &QueryError{Forbidden: true, Msg: fmt.Sprintf("The relation %q cannot be loaded from %s: its rows are tenant-scoped", refused, modelName(query))}
+		return query, scopeError(query, refused)
 	}
 	for _, load := range loads {
 		query = query.Preload(preloadName(load.Path), load.Conds...)
@@ -721,20 +848,27 @@ func ApplyEmbeds(query *gorm.DB, fields []SelectedColumn, embeds []Embed, allowe
 	}
 	for _, embed := range embeds {
 		path := prefix + embed.Relation
-		route, columns, next := resolve(embed.Relation)
-		if next == nil {
-			return query, queryErr("Unknown relation '%s' in select", path)
-		}
-		if route != "" {
-			if err := middleware.Authorize(query.Statement.Context, query.Session(&gorm.Session{NewDB:true}), route, "read"); err != nil {
-				return query, &QueryError{Forbidden:true, Msg:err.Error()}
-			}
-		}
-		var err error
-		query, err = preloadRelation(query, path)
+		columns, next, conds, err := relationAccess(query, resolve, embed.Relation, path)
 		if err != nil {
 			return query, err
 		}
+		for _, f := range embed.Filters {
+			if !columns[f.Field] {
+				return query, queryErr("Unknown column '%s.%s' in filter", path, f.Field)
+			}
+		}
+		scope := relationConditions(conds, embed.Filters)
+		if embed.Inner {
+			if len(embed.Filters) == 0 || prefix != "" {
+				return query, queryErr("!inner requires a filtered top-level embed: %s", path)
+			}
+			child, err := relatedQuery(query, embed.Relation, false)
+			if err != nil {
+				return query, err
+			}
+			query = query.Where("EXISTS (?)", scope(child).Select("1"))
+		}
+		query = query.Preload(preloadName(path), scope)
 		query, err = ApplyEmbeds(query, embed.Fields, embed.Children, columns, next, path+".")
 		if err != nil {
 			return query, err
@@ -787,6 +921,17 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 	for _, f := range opts.Filters {
 		if !allowedFields[f.Field] {
 			if postgrest {
+				if opts.Resolve != nil {
+					if name, _, dotted := strings.Cut(f.Field, "."); dotted {
+						if _, _, _, err := relationAccess(query, opts.Resolve, name, name); err != nil {
+							return query, 0, 1, err
+						}
+						return query, 0, 1, queryErr("Filter requires a selected embed: %s", f.Field)
+					}
+					if _, _, next := opts.Resolve(f.Field); next != nil && (f.Operator == "$isnull" || f.Operator == "$notnull") {
+						return query, 0, 1, queryErr("Unsupported null filter on embed: %s", f.Field)
+					}
+				}
 				return query, 0, 1, queryErr("Unknown column '%s' in query", f.Field)
 			}
 			continue
@@ -829,9 +974,25 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 	var total int64
 	countQuery := query.Session(&gorm.Session{Initialized: true})
 
-	// Sorting
+	var orders []string
+	var args []interface{}
 	for _, s := range opts.Sorts {
-		if !allowedFields[s.Field] {
+		column := quoteColumn(s.Field)
+		if s.Relation != "" && opts.Resolve != nil {
+			columns, _, conds, err := relationAccess(query, opts.Resolve, s.Relation, s.Relation)
+			if err != nil {
+				return query, 0, 1, err
+			}
+			if !columns[s.Field] {
+				return query, 0, 1, queryErr("Unknown column '%s.%s' in order", s.Relation, s.Field)
+			}
+			child, err := relatedQuery(query, s.Relation, true)
+			if err != nil {
+				return query, 0, 1, err
+			}
+			args = append(args, relationConditions(conds, nil)(child).Select("apso_related."+column))
+			column = "(?)"
+		} else if s.Relation != "" || !allowedFields[s.Field] {
 			if postgrest {
 				return query, 0, 1, queryErr("Unknown column '%s' in order", s.Field)
 			}
@@ -841,11 +1002,14 @@ func ApplyQueryE(db *gorm.DB, opts QueryOptions, allowedFields map[string]bool) 
 		if strings.EqualFold(s.Direction, "DESC") {
 			dir = "DESC"
 		}
-		clause := fmt.Sprintf("%s %s", quoteColumn(s.Field), dir)
-		if s.Nulls != "" {
-			clause = fmt.Sprintf("%s %s", clause, s.Nulls)
+		order := column + " " + dir
+		if s.Nulls == "NULLS FIRST" || s.Nulls == "NULLS LAST" {
+			order += " " + s.Nulls
 		}
-		query = query.Order(clause)
+		orders = append(orders, order)
+	}
+	if len(orders) > 0 {
+		query = query.Clauses(clause.OrderBy{Expression: clause.Expr{SQL: strings.Join(orders, ", "), Vars: args}})
 	}
 
 	if len(opts.Projection) > 0 {

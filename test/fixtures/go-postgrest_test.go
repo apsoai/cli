@@ -268,3 +268,33 @@ func Test398_6(t *testing.T) {
 		}
 	}
 }
+
+func Test399_1(t *testing.T) {
+	check(t, "select=name,notes!inner(name)&notes.name=in.(first,second)&limit=1", "count=exact", []string{"Alpha"}, "0-0/1", 200, "")
+	projected(t, "", "select=name,notes!inner(name)&notes.name=eq.first&notes.name=eq.second", "[]")
+	projected(t, "", "select=name,tags!inner(name)&tags.name=eq.red", `[{"name":"Alpha","tags":[{"name":"red"}]}]`)
+}
+func Test399_2(t *testing.T) {
+	projected(t, "", "select=name,category(name)&category.name=eq.Other&order=id&limit=1", `[{"name":"Alpha","category":null}]`)
+	projected(t, "/1", "select=notes(name)&notes.name=eq.second", `{"notes":[{"name":"second"}]}`)
+}
+func Test399_3(t *testing.T) {
+	check(t, "select=name&order=category(name).asc.nullslast,id.asc&limit=2", "", []string{"Beta", "Alpha"}, "", 200, "")
+	check(t, "select=name&order=category(name).desc,id.asc&limit=2", "", []string{"Alpha", "Charlie"}, "", 200, "")
+}
+func Test399_4(t *testing.T) {
+	for query, name := range map[string]string{
+		"select=notes!inner(name)&name=eq.Alpha": "inner", "notes=is.null": "null", "notes=not.is.null": "null",
+		"select=notes(name)&notes.missing=eq.x": "missing", "order=notes(name)": "notes", "order=category(missing)": "missing",
+	} {
+		check(t, query, "", nil, "", 400, name)
+	}
+}
+func Test399_5(t *testing.T) {
+	for _, query := range []string{"select=category!inner(name)&category.name=eq.Tools", "select=name&category.name=eq.Tools", "order=category(name)", "select=notes(steps(name))&notes.steps.name=eq.detail"} {
+		rec := requestAs(t, "", query, "", nil)
+		if rec.Code != 403 {
+			t.Fatalf("%s: %d %s", query, rec.Code, rec.Body)
+		}
+	}
+}

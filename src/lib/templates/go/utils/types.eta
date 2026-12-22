@@ -40,6 +40,7 @@ type ParsedFilter struct {
 
 // ParsedSort represents a single sort directive.
 type ParsedSort struct {
+	Relation string
 	Field     string
 	Direction string // "ASC" or "DESC"
 	// Nulls is the optional PostgREST null-ordering hint: "" (default),
@@ -83,6 +84,8 @@ type SelectedColumn struct {
 
 // Embed retains each relation's own select list, including nested relations.
 type Embed struct {
+	Inner bool
+	Filters []ParsedFilter
 	Relation string
 	Fields   []SelectedColumn
 	Children []Embed
@@ -90,6 +93,7 @@ type Embed struct {
 
 // QueryOptions holds the parsed query parameters for list endpoints.
 type QueryOptions struct {
+	Resolve RelationResolver `json:"-"`
 	CountExact bool // request the filtered root total for a bare list
 	Filters    []ParsedFilter
 	OrFilters  []ParsedFilter

@@ -27,18 +27,5 @@
       "reason": "Expected HTTP 200, observed 206 [{'id': 3, 'name': 'Charlie'}, {'id': 4, 'name': 'Delta, comma'}]"
     }
   ],
-  "go": [
-    {
-      "id": "embed-filter",
-      "reason": "Expected HTTP 200, observed 400 {'error': \"Unknown column 'notes.name' in query\"}"
-    },
-    {
-      "id": "embed-inner",
-      "reason": "Expected HTTP 200, observed 400 {'error': \"Unknown column 'notes.name' in query\"}"
-    },
-    {
-      "id": "order-related",
-      "reason": "Expected HTTP 200, observed 400 {'error': \"Unknown column 'category(name)' in order\"}"
-    }
-  ]
+  "go": []
 }

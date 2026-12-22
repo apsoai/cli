@@ -1502,11 +1502,11 @@ const restBaseline: Record<string, string> = {
   "models/registry.go": "c2562728ad1fe4d0b2aaa3eb32a0a32ba1c1c610b34dd66174615a42b0502f94",
   "models/schema.go": "ce7a0dce3ce7f0859c533650e29f925572bb75d4c66dc28131cf17ef1ed0b9e5",
   "routes/routes.go": "dfe8dfc38570fe5fccd3c0421d53ab4635d2ce029e687deb5f86098f2ac5d0b7",
-  "services/organization.go": "efe3cacfde286b307ed3b464fb40327d6eb0cd3cf6d0fcafedcb68d53075dfea",
-  "services/project.go": "83f35d7674cb5c5c4864e1518d1ccd9045acac1e3883621febb4a7a1fe362758",
+  "services/organization.go": "5ebee4ecbaaeb7781b983d35a11806317ca6ce71adbf2836b4d2ee5ecba87c45",
+  "services/project.go": "2d45cf855267cac5502ab88e89c414afa4ce2cc4851975ea35b5fcd31901f58b",
   "services/scope.go": "6afeccf36751858c43a021693cfaf248332a855c3b50644259697a237de281d2",
-  "utils/query.go": "430ac602bbd8e25026c904df25ee3afb974c70865442732b352d5c790661c4b0",
-  "utils/types.go": "336b133cf9d003ffff503b751c7bff49eaff09f08f642315a22ed765089b885e"
+  "utils/query.go": "80575a762e3721475264c62794892c2e59da3dd448c13b44edd212805a93d6bd",
+  "utils/types.go": "f523d3fbbb6a9fb2259477a47b5096b289f9f458ca32fe02a7ab5c69b139359b"
 };
 
 const graphqlNoAuth = (apsorc: any) => generateAllFrom("go", apsorc, { apiType: "graphql" });

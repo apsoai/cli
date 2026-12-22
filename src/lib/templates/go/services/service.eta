@@ -206,6 +206,7 @@ func (s *<%= it.entityName %>Service) FindAllBareWithCount(ctx context.Context, 
 	}
 <% } %>
 
+	opts.Resolve = resolve<%= it.entityName %>Relation
 	if len(opts.Embeds) > 0 {
 		var err error
 		query, err = utils.ApplyEmbeds(query, opts.Projection, opts.Embeds, AllowedFields<%= it.entityName %>, resolve<%= it.entityName %>Relation, "")
