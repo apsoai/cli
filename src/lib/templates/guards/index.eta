@@ -22,6 +22,10 @@ export {
   ScopedRoute,
   SCOPED_ENTITY,
   ScopeWhere,
+  SCOPE_CONTEXT_RESOLVER,
+  ScopeContextResolver,
+  ScopeContextValue,
+  ScopeContextValues,
 } from './scope.guard';
 <% } else { %>
 export * from './scope.guard';

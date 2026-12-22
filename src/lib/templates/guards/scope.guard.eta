@@ -8,10 +8,16 @@ import {
   ExecutionContext,
   ForbiddenException,
   InternalServerErrorException,
+<% if (it.hasAuth) { %>
+  OnModuleInit,
+<% } %>
   SetMetadata,
   createParamDecorator,
 } from '@nestjs/common';
-import { Reflector } from '@nestjs/core';
+import { <% if (it.hasAuth) { %>ModuleRef, <% } %>Reflector } from '@nestjs/core';
+<% if (it.hasAuth) { %>
+import { UnknownElementException } from '@nestjs/core/errors/exceptions/unknown-element.exception';
+<% } %>
 import { InjectRepository } from '@nestjs/typeorm';
 import { And, DataSource, Equal, FindOperator, FindOptionsWhere, In, Repository } from 'typeorm';
 
@@ -38,6 +44,7 @@ export const SkipScopeCheck = () =>
  * Import Public decorator from auth.guard to avoid duplicate exports
  */
 import { IS_PUBLIC_KEY, Public } from './auth.guard';
+import type { AuthContext } from './auth.guard';
 export { IS_PUBLIC_KEY, Public };
 <% } else { %>
 /**
@@ -177,7 +184,11 @@ export function scopeListIncludes(allowed: string[], value: unknown, kind?: Scop
  * integers. UUID lists use canonical spellings. A decimal list is empty
  * because Postgres rounds decimals. A single value is returned as it is.
  */
+<% if (it.hasAuth) { %>
+function authorizedScopeValue(request: any, contextKey: string, kind?: ScopeKind): string | string[] | undefined {
+<% } else { %>
 export function scopeValue(request: any, contextKey: string, kind?: ScopeKind): string | string[] | undefined {
+<% } %>
   const candidates = [
     request?.[contextKey],
     request?.user?.[contextKey],
@@ -203,6 +214,76 @@ export function scopeValue(request: any, contextKey: string, kind?: ScopeKind): 
   }
   return undefined;
 }
+
+<% if (it.hasAuth) { %>
+export const SCOPE_CONTEXT_RESOLVER = 'APSO_SCOPE_CONTEXT_RESOLVER';
+export type ScopeContextValue = string | number | readonly (string | number)[];
+export type ScopeContextValues = Readonly<Record<string, ScopeContextValue | undefined>>;
+
+/** Returns narrower scope values for the signed-in caller. */
+export interface ScopeContextResolver {
+  resolve(auth: Readonly<AuthContext>): ScopeContextValues | Promise<ScopeContextValues>;
+}
+
+type AuthorizedScope = string | string[] | undefined;
+interface ResolvedScope {
+  authorized: Map<string, AuthorizedScope>;
+  limits: Map<string, string[]>;
+}
+const resolvedScopes = new WeakMap<object, ResolvedScope>();
+const scopeResolutions = new WeakMap<object, Promise<void>>();
+const SCOPE_UNRESOLVED = "The caller's scope could not be resolved";
+
+function intersectScope(
+  original: AuthorizedScope,
+  limit: string[],
+  kind?: ScopeKind,
+): AuthorizedScope {
+  if (original === undefined) return undefined;
+  const allowed = new Set(limit.map((value) => scopeListText(value, kind)));
+  const included = (value: string): boolean => {
+    const text = scopeListText(String(value), kind);
+    return text !== undefined && allowed.has(text);
+  };
+  if (Array.isArray(original)) {
+    if (kind === 'decimal') return [];
+    return original.filter(included).map((value) => scopeListText(value, kind)!);
+  }
+  return included(original) ? original : [];
+}
+
+/** Returns the existing scope after any limit from the resolver. */
+export function scopeValue(request: any, contextKey: string, kind?: ScopeKind): AuthorizedScope {
+  const resolved = resolvedScopes.get(request);
+  const limit = resolved?.limits.get(contextKey);
+  return limit === undefined
+    ? authorizedScopeValue(request, contextKey, kind)
+    : intersectScope(resolved?.authorized.get(contextKey), limit, kind);
+}
+
+const scopeContextKeys = new Set(
+  Object.values(ENTITY_SCOPES).flatMap((entity) => entity.scopes.map((scope) => scope.contextKey)),
+);
+
+function resolverValues(value: unknown): Map<string, string[]> {
+  const prototype = value && typeof value === 'object' ? Object.getPrototypeOf(value) : undefined;
+  if (prototype !== null && prototype !== Object.prototype) {
+    throw new TypeError('ScopeContextResolver must return an object');
+  }
+  const result = new Map<string, string[]>();
+  for (const key of scopeContextKeys) {
+    if (!hasOwn(value as object, key)) continue;
+    const entry = (value as ScopeContextValues)[key];
+    if (entry === undefined) continue;
+    const items = Array.isArray(entry) ? Array.from(entry) : [entry];
+    if (items.some((item) => (typeof item !== 'string' || !item.length) && !(typeof item === 'number' && Number.isFinite(item)))) {
+      throw new TypeError('ScopeContextResolver must return strings or finite numbers');
+    }
+    result.set(key, items.map(String));
+  }
+  return result;
+}
+<% } %>
 
 const hasOwn = (object: object, key: string) =>
   Object.prototype.hasOwnProperty.call(object, key);
@@ -314,7 +395,10 @@ export const ScopeWhere = createParamDecorator(
 );
 
 @Injectable()
-export class ScopeGuard implements CanActivate {
+export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleInit<% } %> {
+<% if (it.hasAuth) { %>
+  private scopeContextResolver?: ScopeContextResolver;
+<% } %>
   constructor(
     private reflector: Reflector,
 <% it.scopedEntities.forEach((entity) => { %>
@@ -322,16 +406,66 @@ export class ScopeGuard implements CanActivate {
     private <%= entity.repoName %>: Repository<<%= entity.name %>>,
 <% }) %>
     private dataSource: DataSource,
+<% if (it.hasAuth) { %>
+    private moduleRef: ModuleRef,
+<% } %>
   ) {}
+
+<% if (it.hasAuth) { %>
+  onModuleInit(): void {
+    let providers: ScopeContextResolver[];
+    try {
+      providers = this.moduleRef.get(SCOPE_CONTEXT_RESOLVER, { strict: false, each: true });
+    } catch (error) {
+      if (error instanceof UnknownElementException) return;
+      throw error;
+    }
+    if (providers.length !== 1 || typeof providers[0]?.resolve !== 'function') {
+      throw new Error('Register one ScopeContextResolver with a resolve method');
+    }
+    this.scopeContextResolver = providers[0];
+  }
+
+  private async resolveScopeContext(request: any): Promise<void> {
+    const resolver = this.scopeContextResolver;
+    if (!resolver || !request?.auth?.userId || request.auth.serviceId) return;
+
+    let pending = scopeResolutions.get(request);
+    if (!pending) {
+      pending = Promise.resolve().then(async () => {
+        try {
+          const authorized = new Map(
+            Array.from(scopeContextKeys, (key) => [key, authorizedScopeValue(request, key)]),
+          );
+          const auth: AuthContext = structuredClone(request.auth);
+          const limits = resolverValues(await resolver.resolve(auth));
+          resolvedScopes.set(request, { authorized, limits });
+        } catch {
+          throw new ForbiddenException(SCOPE_UNRESOLVED);
+        }
+      });
+      scopeResolutions.set(request, pending);
+    }
+    await pending;
+  }
+<% } %>
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     try {
+<% if (it.hasAuth) { %>
+      await this.resolveScopeContext(context.switchToHttp().getRequest());
+<% } %>
       return await this.check(context);
     } catch (error) {
       if (error instanceof ForbiddenException) {
         // The reason, for the log.
         const request = context.switchToHttp().getRequest();
+<% if (it.hasAuth) { %>
+        const denied = error.message === SCOPE_UNRESOLVED ? 'scope resolver failed'
+          : /tenant/.test(error.message) ? 'no tenant' : 'outside the tenant scope';
+<% } else { %>
         const denied = /tenant/.test(error.message) ? 'no tenant' : 'outside the tenant scope';
+<% } %>
         request.apso = { ...request.apso, denied };
       }
       throw error;

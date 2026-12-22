@@ -49,6 +49,9 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
  * - POST requests auto-inject scope fields from request.auth
  * - GET requests auto-filter by scope fields
  * - GET/PUT/PATCH/DELETE by ID verify resource ownership
+<% if (it.hasAuth) { %>
+ * - An optional ScopeContextResolver provider in an app module can narrow the caller's scope.
+<% } %>
  *
  * <Entity>ScopedRepository (one per scoped entity):
  * - Tenant-scoped reads to inject into your own providers and controllers

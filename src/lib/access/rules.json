@@ -68,7 +68,7 @@
     {
       "id": "R9",
       "group": "Tenant scope",
-      "rule": "A user token with no tenant is refused on tenant-scoped entities. The service never looks the tenant up.",
+      "rule": "Tenant-scoped entities refuse a caller without a tenant. A TypeScript ScopeContextResolver can narrow the caller's existing scope. If the resolver fails, the request returns 403.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" }
     },
     {

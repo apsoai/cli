@@ -29,6 +29,38 @@ Every case label starts with the rule it proves, for example `[R7] Project: or n
 
 `apso generate` and `apso schema validate` print a warning, and still succeed, for each sign-in provider that maps no tenant claim while an entity is tenant-scoped. What is guaranteed is at run time (R9, R27): a token with no tenant gets the "no tenant" 403 on tenant-scoped entities, in every language.
 
+### Narrow the scope from an extension
+
+A TypeScript service with sign-in can register a `ScopeContextResolver` in `src/extensions/`. Import the extension module from the app module. The CLI leaves the extension file in place on each generate.
+
+```ts
+import { Module } from '@nestjs/common';
+import { SCOPE_CONTEXT_RESOLVER, ScopeContextResolver } from '../autogen/guards';
+import { FacilityGrantService } from './facility-grant.service';
+
+@Module({
+  providers: [
+    FacilityGrantService,
+    {
+      provide: SCOPE_CONTEXT_RESOLVER,
+      inject: [FacilityGrantService],
+      useFactory: (grants: FacilityGrantService): ScopeContextResolver => ({
+        resolve: async (auth) => ({
+          facilityId: await grants.availableFacilities(auth.userId),
+        }),
+      }),
+    },
+  ],
+})
+export class ScopeContextModule {}
+```
+
+Register one singleton provider. It receives a copy of the authenticated caller. Return a string, a finite number, or a list for each key to narrow. The result intersects with the existing scope for that key. For example, if the caller can access facilities A and B, a resolver result of B permits only B.
+
+An omitted key preserves the existing scope. An empty list returns no rows and refuses writes for that scope. A caller without a tenant still receives 403. If the resolver throws or returns an invalid result, the service returns 403 before scope checks can read or write entity rows.
+
+The service calls the resolver once per signed-in request. Service callers skip it. Generated routes, relations and extension repositories use the same result.
+
 ## Relations
 
 The tenant filter limits the entity a request starts from. Which relations a request may load on top of that is one rule, built from one table (`relationScopes` in `src/lib/guards.ts`) and checked in one place per language:
