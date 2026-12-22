@@ -9,6 +9,7 @@ import { localSchemaCheck } from "../../../src/commands/schema/validate";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
 import { PythonGenerator } from "../../../src/lib/generators/python";
 import { GoGenerator } from "../../../src/lib/generators/go";
+import { stripLockHeaderLine } from "../../../src/lib/utils/autogen-lock";
 import { parseRelationships } from "../../../src/lib/utils/relationships";
 import { planCrud, planNestedInserts } from "../../../src/lib/verify/crud-plan";
 import { generateAll } from "../../helpers/generate-all";
@@ -154,8 +155,8 @@ describe("cascadeInsert on a TypeScript service", () => {
   ])("[309.3] generates the same entity and DTO as before when the relationship %s", async (_label, setting) => {
     const plain = { from: "Book", to: "Author", type: "ManyToOne", index: true };
     const files = await generated([{ ...plain, ...setting }]);
-    expect(files.get("Book/Book.entity.ts")).toBe(baseline["Book.entity.ts"]);
-    expect(files.get("Book/dtos/Book.dto.ts")).toBe(baseline["Book.dto.ts"]);
+    expect(stripLockHeaderLine(files.get("Book/Book.entity.ts") ?? "")).toBe(baseline["Book.entity.ts"]);
+    expect(stripLockHeaderLine(files.get("Book/dtos/Book.dto.ts") ?? "")).toBe(baseline["Book.dto.ts"]);
   });
 
   test("[309.4] [309.7] the create DTO validates the nested Author and needs authorId only when no author is sent", async () => {

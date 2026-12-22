@@ -20,6 +20,7 @@ import { migrationSql, typeormMigration } from "../ddl/migration-file";
 import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
+import { LOCK_PATH } from "../utils/autogen-lock";
 import { kebabCase } from "../utils/casing";
 import { PlannedEntity, planCrud, planNestedInserts } from "./crud-plan";
 import { isAppendOnly } from "../guards";
@@ -109,10 +110,12 @@ export async function buildBaseline(
   try {
     fs.cpSync(projectDir, copy, {
       recursive: true,
-      filter: (src) =>
-        !["node_modules", "dist", ".git"].includes(
-          path.relative(projectDir, src).split(path.sep)[0]
-        ),
+      filter: (src) => {
+        const relative = path.relative(projectDir, src);
+        // The scratch service generates a different schema from an empty autogen tree.
+        return relative !== path.normalize(LOCK_PATH) &&
+          !["node_modules", "dist", ".git"].includes(relative.split(path.sep)[0]);
+      },
     });
     fs.symlinkSync(
       path.join(projectDir, "node_modules"),

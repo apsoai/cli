@@ -36,16 +36,25 @@ describe("buildBaseline", () => {
     expect(baselineCopies().filter((f) => !before.has(f))).toEqual([]);
   });
 
-  test("non-empty baseline still runs generate", async () => {
+  test("non-empty baseline runs generate without the original project's lock", async () => {
     const { projectDir, apsorc, failBin, dataDir } = setup([
       { name: "Widget", fields: [{ name: "name", type: "text" }] },
     ]);
+    const lock = path.join(projectDir, ".apso", "autogen.lock");
+    fs.mkdirSync(path.dirname(lock));
+    fs.writeFileSync(lock, "original lock");
+    fs.writeFileSync(failBin, `
+      const fs = require("fs");
+      console.log(fs.existsSync(".apso/autogen.lock") ? "copied lock" : "generate without lock");
+      process.exit(1);
+    `);
 
     const result = await buildBaseline(projectDir, apsorc, dataDir, failBin);
 
     expect(result.ok).toBe(false);
     expect(result.name).toBe("baseline");
-    expect(result.output).toContain("boom");
+    expect(result.output).toContain("generate without lock");
+    expect(fs.readFileSync(lock, "utf8")).toBe("original lock");
   });
 
   test("invalid baseline returns a failed step instead of throwing", async () => {
