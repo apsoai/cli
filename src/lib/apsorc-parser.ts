@@ -16,8 +16,9 @@ import {
   parseV1Relationships,
 } from "./utils/relationships";
 import { performance } from "perf_hooks";
-// @apso/schema-tools is published on npm (apsoai/apso-packages).
-import { lintSchema } from "@apso/schema-tools";
+// @apso/schema-tools (published on npm from apsoai/apso-packages) plus the
+// CLI's field shorthand rules.
+import { lintApsorcSchema } from "./field-shorthands";
 
 export enum ApiType {
   Graphql = "graphql",
@@ -118,7 +119,7 @@ export class ApsorcNamingError extends Error {
 export const assertCodegenSafeNames = (
   apsorc: Pick<ApsorcType, "entities" | "relationships">
 ): void => {
-  const { issues } = lintSchema(apsorc);
+  const { issues } = lintApsorcSchema(apsorc as never);
   const error = issues.find((issue) => issue.severity === "error");
   if (!error) return;
   const more = issues.filter((issue) => issue.severity === "error").length - 1;

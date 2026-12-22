@@ -24,6 +24,7 @@ import {
 import { arrayElementType, getFieldForTemplate } from "../utils/field";
 import { snakeCase } from "../utils/casing";
 import { getRelationshipForTemplate } from "../utils/relationships";
+import { fieldShorthandChecks } from "../field-shorthands";
 
 // TypeORM's own casing, used for join table and join column names.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -652,7 +653,8 @@ export function schemaModel(input: SchemaInput): Model {
         unique: Boolean(i.unique),
         ...(i.where && { where: i.where }),
       });
-    for (const c of e.checks ?? []) {
+    // A field's shorthands (values, min, max, minLength, maxLength) are one more check.
+    for (const c of [...(e.checks ?? []), ...fieldShorthandChecks(e)]) {
       const name = c.name || constraintName.check(table, c.expression);
       // NOT VALID is allowed only on a constraint added by ALTER TABLE.
       const late = c.validate === false;

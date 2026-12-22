@@ -11,8 +11,32 @@ import {
   getRelationshipForTemplate,
   getRelationshipIdField,
 } from "../utils/relationships";
+import { shorthandKind } from "../field-shorthands";
 
 const DATE = "2024-01-01T00:00:00.000Z";
+
+/**
+ * A number inside the field's min and max shorthands (apsoai/cli#296). Lint
+ * keeps an integer field's bounds whole, so no rounding is needed.
+ */
+const inRange = (field: Field, n: number) =>
+  shorthandKind(field.type) === "numeric"
+    ? Math.min(
+        Math.max(n, typeof field.min === "number" ? field.min : Number.NEGATIVE_INFINITY),
+        typeof field.max === "number" ? field.max : Number.POSITIVE_INFINITY
+      )
+    : n;
+
+/**
+ * A text sample that meets the field's shorthands (apsoai/cli#296): the first
+ * of its values (lint keeps it within the length rules), else "smoke" cut to
+ * the column length and maxLength and padded with "x" to minLength.
+ */
+const sampleText = (field: Field) => {
+  if (Array.isArray(field.values) && field.values.length > 0) return field.values[0];
+  const max = Math.min(5, field.length ?? 5, typeof field.maxLength === "number" ? field.maxLength : 5);
+  return "smoke".slice(0, max).padEnd(typeof field.minLength === "number" ? field.minLength : 0, "x");
+};
 
 /** A value for a required field, or undefined when its type can't be filled. */
 export function sampleValue(field: Field): unknown {
@@ -21,15 +45,15 @@ export function sampleValue(field: Field): unknown {
     case "text":
     case "string":
     case "varchar":
-      return "smoke".slice(0, Math.min(5, field.length ?? 5));
+      return sampleText(field);
     case "integer":
     case "int":
     case "bigint":
-      return 1;
+      return inRange(field, 1);
     case "decimal":
     case "numeric":
     case "float":
-      return 1.5;
+      return inRange(field, 1.5);
     case "boolean":
       return true;
     case "date":

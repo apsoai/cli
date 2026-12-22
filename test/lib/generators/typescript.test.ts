@@ -15,6 +15,9 @@ import {
   pointerFirst,
   workspaceApsorc,
 } from "../../helpers/pointer-and-back-reference";
+import * as fs from "fs";
+import { generateAll } from "../../helpers/generate-all";
+import { ticketApsorc, ticketProject } from "../../helpers/ticket-apsorc";
 
 // Helper to create generator config
 function createConfig(entities: Entity[], relationshipMap: { [key: string]: Relationship[] } = {}): GeneratorConfig {
@@ -1387,7 +1390,7 @@ describe("a pointer declared before its back reference (apsoai/cli#308)", () => 
     const files = await generateAllFrom("typescript", apsorc);
     const user = [...files].find(([p]) => p.endsWith("User.entity.ts"))![1];
     expect(user).toMatch(/@ManyToOne\(\s*\(\) => Workspace/);
-    expect(user).toMatch(/@JoinColumn\({ name: ["']workspaceId["']/);
+    expect(user).toMatch(/@JoinColumn\({ name: (?:"workspaceId"|'workspaceId')/);
     expect(user).toMatch(/workspaceId!?: number;/);
     const { entities, relationshipMap } = parseApsorcV2(apsorc);
     expect(getScopedEntities(entities, relationshipMap)).toEqual([
@@ -1515,5 +1518,145 @@ describe("generated controller specs without empty function bodies (apsoai/cli#3
     expect(findingLines).toEqual([2, 4, 6]);
     expect(findingLines).not.toContain(1);
     expect(findingLines).not.toContain(5);
+  });
+});
+
+// apsoai/cli#296: values, min, max, minLength and maxLength on a field.
+const generate = async (fields: unknown[]) => {
+  const dir = ticketProject(ticketApsorc(fields));
+  try {
+    const files = await generateAll("typescript", path.join(dir, ".apsorc"));
+    const dto = files.get("Ticket/dtos/Ticket.dto.ts")!;
+    const [create, update] = dto.split("export class TicketUpdate");
+    return { entity: files.get("Ticket/Ticket.entity.ts")!, dto, create, update: update.split("export class Ticket ")[0], files };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+// The decorators directly above one property.
+const decoratorsOf = (cls: string, field: string) => {
+  const lines = cls.split("\n");
+  const at = lines.findIndex((l) => new RegExp(`^\\s*${field}\\??:`).test(l));
+  const out: string[] = [];
+  for (let i = at - 1; i >= 0 && lines[i].trim().startsWith("@"); i--) out.unshift(lines[i].trim());
+  return out;
+};
+const checksFor = (entity: string, column: string) =>
+  entity.split("\n").filter((l) => l.startsWith("@Check(") && l.includes(`\\"${column}\\"`));
+
+describe("field shorthands", () => {
+  test("[296.1] values with a checkName makes a named @Check and @IsIn, and keeps the varchar column", async () => {
+    const { entity, create, update, files } = await generate([
+      { name: "status", type: "varchar", values: ["open", "closed"], checkName: "ticket_status_ck" },
+    ]);
+    expect(entity).toContain(`@Check("ticket_status_ck", "\\"status\\" IN ('open', 'closed')")`);
+    expect(decoratorsOf(create, "status")).toContain('@IsIn(["open", "closed"])');
+    expect(decoratorsOf(update, "status")).toContain('@IsIn(["open", "closed"])');
+    expect(entity).toMatch(/type: (?:"varchar"|'varchar')/);
+    expect(entity).not.toContain("TicketStatusEnum");
+    expect([...files.keys()].filter((p) => p.includes("enums")).map((p) => files.get(p)).join("\n")).not.toContain("TicketStatusEnum");
+    expect(schemaDdl(parseApsorcV2(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }]) as never)).join("\n")).not.toContain("ticket_status_enum");
+  });
+
+  test("[296.2] min and max make a @Check and @Min and @Max", async () => {
+    const { entity, create, update } = await generate([{ name: "quantity", type: "integer", min: 0, max: 100 }]);
+    expect(entity).toContain(`@Check("\\"quantity\\" >= 0 AND \\"quantity\\" <= 100")`);
+    for (const cls of [create, update]) expect(decoratorsOf(cls, "quantity")).toEqual(expect.arrayContaining(["@Min(0)", "@Max(100)", "@IsNumber()"]));
+  });
+
+  test.each([
+    [{ minLength: 3, maxLength: 80 }, `char_length(\\"title\\") >= 3 AND char_length(\\"title\\") <= 80`, "@Length(3, 80)"],
+    [{ minLength: 3 }, `char_length(\\"title\\") >= 3`, "@MinLength(3)"],
+    [{ maxLength: 80 }, `char_length(\\"title\\") <= 80`, "@MaxLength(80)"],
+  ])("[296.3] %j makes exactly one @Check and %s", async (settings, expression, decorator) => {
+    const { entity, create, update } = await generate([{ name: "title", type: "varchar", ...settings }]);
+    expect(checksFor(entity, "title")).toEqual([`@Check("${expression}")`]);
+    expect(decoratorsOf(create, "title")).toContain(decorator);
+    expect(decoratorsOf(update, "title")).toContain(decorator);
+  });
+
+  test("[296.5] a shorthand with no checkName makes an unnamed @Check", async () => {
+    const { entity } = await generate([{ name: "quantity", type: "integer", min: 0 }]);
+    expect(entity).toContain(`@Check("\\"quantity\\" >= 0")`);
+  });
+
+  test("[296.7] the entity writes the escaped values expression", async () => {
+    const { entity } = await generate([{ name: "resolution", type: "varchar", values: ["won't fix", "done"] }]);
+    expect(entity).toContain(`@Check("\\"resolution\\" IN ('won''t fix', 'done')")`);
+  });
+
+  test("[296.17] an enum field with values keeps @IsEnum and gets no @IsIn or @Check", async () => {
+    const { entity, dto, create } = await generate([{ name: "priority", type: "enum", values: ["low", "high"] }]);
+    expect(decoratorsOf(create, "priority")).toContain("@IsEnum(enums.TicketPriorityEnum)");
+    expect(dto).not.toContain("@IsIn(");
+    expect(dto).not.toMatch(/\bIsIn\b/);
+    expect(checksFor(entity, "priority")).toEqual([]);
+    expect(schemaDdl(parseApsorcV2(ticketApsorc([{ name: "priority", type: "enum", values: ["low", "high"] }]) as never)).join("\n")).toContain(
+      'CREATE TYPE "public"."ticket_priority_enum"'
+    );
+  });
+
+  test("[296.18] values and maxLength make one @Check, @IsIn and @MaxLength", async () => {
+    const { entity, create } = await generate([{ name: "code", type: "varchar", values: ["a", "bb"], maxLength: 2 }]);
+    expect(checksFor(entity, "code")).toEqual([`@Check("\\"code\\" IN ('a', 'bb') AND char_length(\\"code\\") <= 2")`]);
+    expect(decoratorsOf(create, "code")).toEqual(expect.arrayContaining(['@IsIn(["a", "bb"])', "@MaxLength(2)"]));
+  });
+
+test("an entity named like a class-validator rule imports that rule under another name", async () => {
+    const dir = ticketProject(ticketApsorc([{ name: "title", type: "varchar", minLength: 3, maxLength: 80 }], { name: "Length" }));
+    try {
+      const files = await generateAll("typescript", path.join(dir, ".apsorc"));
+      const dto = files.get("Length/dtos/Length.dto.ts")!;
+      expect(dto).toContain("Length as LengthRule,");
+      expect(dto).toContain("@LengthRule(3, 80)");
+      expect(dto).not.toContain("@Length(");
+      // The type checker reports no duplicate name (TS2300, TS2440).
+      const name = "/dto.ts";
+      const host = ts.createCompilerHost({});
+      const getSourceFile = host.getSourceFile;
+      host.getSourceFile = (f, v) => (f === name ? ts.createSourceFile(f, dto, v) : getSourceFile(f, v));
+      const program = ts.createProgram([name], { noResolve: true, experimentalDecorators: true, noLib: true }, host);
+      const codes = program.getSemanticDiagnostics(program.getSourceFile(name)).map((d) => d.code);
+      expect(codes.filter((c) => c === 2300 || c === 2440)).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("[296.24] the create, update and replace routes of an entity with a shorthand get a body pipe; other entities keep @Body()", async () => {
+    const apsorc = ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }], { name: "ApsoBodyPipe" });
+    apsorc.entities.push({ name: "Note", created_at: true, updated_at: true, fields: [{ name: "body", type: "text" }] } as never);
+    const dir = ticketProject(apsorc);
+    try {
+      const files = await generateAll("typescript", path.join(dir, ".apsorc"));
+      const controller = files.get("ApsoBodyPipe/ApsoBodyPipe.controller.ts")!;
+      const dto = files.get("ApsoBodyPipe/dtos/ApsoBodyPipe.dto.ts")!;
+      const note = files.get("Note/Note.controller.ts")!;
+      expect(controller).toContain("import { ApsoBodyPipe }");
+      expect(controller).toContain("import { ValidationPipe as $apsoBodyPipe } from '@nestjs/common';");
+      const pipe = "@Body(new $apsoBodyPipe({ whitelist: true, transform: true }))";
+      for (const method of ["create", "update", "replace"]) {
+        const body = controller.slice(controller.indexOf(`    ${method}(\n`));
+        expect(body.slice(0, body.indexOf(") {"))).toContain(pipe);
+      }
+      expect(controller.split(pipe)).toHaveLength(4);
+      expect(controller).toContain("@Body() dto: CreateManyDto<ApsoBodyPipeCreate>");
+      expect(note).not.toContain("$apsoBodyPipe");
+      expect(note).toContain("@Body() dto: NoteCreate");
+      expect(dto).not.toContain("ValidationPipe");
+      for (const source of [controller, dto])
+        expect(ts.transpileModule(source, { reportDiagnostics: true, compilerOptions: { experimentalDecorators: true } }).diagnostics).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the DTO imports only the validators a field uses", async () => {
+    const { dto } = await generate([{ name: "quantity", type: "integer", min: 0 }]);
+    const imports = dto.slice(dto.indexOf("import {"), dto.indexOf("} from 'class-validator'"));
+    expect(imports).toContain("Min,");
+    for (const name of ["IsIn", "Max", "Length", "MinLength", "MaxLength"]) expect(imports).not.toMatch(new RegExp(`\\b${name}\\b`));
+    const plain = await generate([{ name: "title", type: "text" }]);
+    expect(plain.dto).not.toMatch(/\b(IsIn|Min|Max|Length|MinLength|MaxLength),/);
   });
 });
