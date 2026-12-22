@@ -26,7 +26,7 @@ function compiled(result: CommandResult, compiler: string): Compilation {
 
 function typeScriptConfig(dir: string): string {
   try {
-    const configured = JSON.parse(fs.readFileSync(path.join(dir, "nest-cli.json"), "utf8"))?.compilerOptions?.tsConfigPath;
+    const configured = JSON.parse(fs.readFileSync(path.join(dir, "nest-cli.json")).toString())?.compilerOptions?.tsConfigPath;
     if (typeof configured === "string" && configured.length > 0) return configured;
   } catch {
     // TypeScript still uses its usual config if there is no Nest config to read.
@@ -50,7 +50,7 @@ async function checkTypeScript(dir: string, mcp: boolean): Promise<Compilation> 
     return skip("The project TypeScript compiler (tsc) is unavailable. Install the project dependencies.");
   }
 
-  const pkg = JSON.parse(fs.readFileSync(manifest, "utf8"));
+  const pkg = JSON.parse(fs.readFileSync(manifest).toString());
   const minimums = mcp ? { ...APSO_CRUD_DEPS, ...MCP_DEP } : APSO_CRUD_DEPS;
   const missing: string[] = [];
   const outdated: string[] = [];
@@ -64,7 +64,7 @@ async function checkTypeScript(dir: string, mcp: boolean): Promise<Compilation> 
     }
     const minimum = minimums[name];
     if (minimum) {
-      const version = JSON.parse(fs.readFileSync(installed, "utf8")).version;
+      const version = JSON.parse(fs.readFileSync(installed).toString()).version;
       if (typeof version === "string" && startsBelow(version, minimum)) {
         outdated.push(`${name} ${version} (requires ${minimum.replace(/^\^/, "")} or later)`);
       }

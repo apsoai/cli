@@ -7,7 +7,7 @@ import * as verify from "../../src/lib/verify";
 
 const cwd = process.cwd();
 const success = { ok: true, output: "" };
-const unavailable = { ok: false, output: "", error: Object.assign(new Error(), { code: "ENOENT" }) };
+const unavailable = { ok: false, output: "", error: Object.assign(new Error("Command unavailable"), { code: "ENOENT" }) };
 let dir: string;
 let exitCode: typeof process.exitCode;
 
@@ -36,7 +36,7 @@ function tsProject(compiler: boolean): void {
 }
 
 function installFixtureManifests(): void {
-  const manifest = JSON.parse(fs.readFileSync("package.json", "utf8"));
+  const manifest = JSON.parse(fs.readFileSync("package.json").toString());
   for (const name of Object.keys(manifest.dependencies)) {
     write(path.join("node_modules", name, "package.json"), "{}");
   }
@@ -48,7 +48,7 @@ describe("apso generate compile check (#395)", () => {
     dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-compile-")));
     process.chdir(dir);
     jest.spyOn(console, "log").mockReturnValue();
-    jest.spyOn(Generate.prototype, "logToStderr").mockImplementation(() => {});
+    jest.spyOn(Generate.prototype, "logToStderr").mockImplementation(() => undefined);
   });
 
   afterEach(() => {
@@ -63,7 +63,7 @@ describe("apso generate compile check (#395)", () => {
     const run = jest.spyOn(verify, "run").mockImplementation(async () => {
       expect(fs.existsSync("src/autogen/Widget/Widget.entity.ts")).toBe(true);
       expect(fs.existsSync(".apso/autogen.lock")).toBe(true);
-      expect(JSON.parse(fs.readFileSync("package.json", "utf8")).dependencies).toHaveProperty("jose");
+      expect(JSON.parse(fs.readFileSync("package.json").toString()).dependencies).toHaveProperty("jose");
       return success;
     });
     // First generate declares the dependencies. The install supplies their manifests.
