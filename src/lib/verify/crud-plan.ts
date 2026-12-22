@@ -128,11 +128,11 @@ export interface CrudPlan {
   skipped: { name: string; reason: string }[];
 }
 
-/** The fields a unique constraint covers: a field's own "unique", or a unique index or constraint. */
+/** The fields a unique constraint covers: a primary field, a unique field, or a unique index or constraint. */
 const uniqueFields = (entity: Entity): Set<string> =>
   new Set([
     ...(entity.fields || [])
-      .filter((f) => f.unique || (f as { isUnique?: boolean }).isUnique)
+      .filter((f) => f.primary || f.unique || (f as { isUnique?: boolean }).isUnique)
       .map((f) => f.name),
     ...(entity.indexes || []).filter((i) => i.unique).flatMap((i) => i.fields),
     ...(entity.uniques || []).flatMap((u) => u.fields),
@@ -157,6 +157,16 @@ const distinctValue = (field: Field, planned: unknown): unknown => {
       return 2.5 + randomBytes(2).readUInt16BE(0);
     case "uuid":
       return randomUUID();
+    case "boolean":
+      return !planned;
+    case "date":
+    case "timestamp":
+    case "timestamptz":
+    case "datetime": {
+      const later = new Date(String(planned));
+      later.setUTCDate(later.getUTCDate() + 1);
+      return later.toISOString();
+    }
     case "enum":
       return field.values?.find((v) => v !== planned) ?? planned;
     default:

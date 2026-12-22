@@ -1,5 +1,5 @@
 import { expect, describe, test } from "@jest/globals";
-import { keyFieldsOf, oneRowParams, planCrud, sampleValue } from "../../../src/lib/verify/crud-plan";
+import { keyFieldsOf, oneRowParams, planCrud, planNestedInserts, sampleValue } from "../../../src/lib/verify/crud-plan";
 import { entityRoute, readDotEnv } from "../../../src/lib/verify";
 import { getRelationshipForTemplate, parseRelationships } from "../../../src/lib/utils/relationships";
 import { Entity } from "../../../src/lib/types";
@@ -94,6 +94,42 @@ describe("planCrud", () => {
     expect(plan.skipped.map((s) => s.name).sort()).toEqual(["A", "B", "Note", "Tagged"]);
     expect(plan.skipped.find((s) => s.name === "Tagged")?.reason).toContain('"array"');
     expect(plan.skipped.find((s) => s.name === "Note")?.reason).toContain("Tagged");
+  });
+});
+
+describe("planNestedInserts", () => {
+  const author: Entity = {
+    name: "Author",
+    fields: [
+      { name: "slug", type: "text", primary: true },
+      { name: "published", type: "timestamptz", unique: true },
+      { name: "active", type: "boolean", unique: true },
+      { name: "name", type: "text" },
+    ],
+  };
+  const book: Entity = { name: "Book", fields: [{ name: "title", type: "text" }] };
+  const relationships = parseRelationships([
+    { from: "Book", to: "Author", type: "ManyToOne", cascadeInsert: true },
+  ]);
+  const plan = planCrud([author, book], relationships);
+  const planned = plan.order[0].payload;
+  const nested = planNestedInserts([author, book], relationships, plan)[0].payload
+    .author as Record<string, unknown>;
+
+  test("[342.1] uses a different field primary key for the nested row", () => {
+    expect(nested.slug).not.toBe(planned.slug);
+  });
+
+  test("[342.2] uses a different timestamp for a unique field", () => {
+    expect(nested.published).toBe("2024-01-02T00:00:00.000Z");
+  });
+
+  test("[342.3] uses the other boolean for a unique field", () => {
+    expect(nested.active).toBe(!planned.active);
+  });
+
+  test("[342.4] keeps the value of an ordinary field", () => {
+    expect(nested.name).toBe(planned.name);
   });
 });
 
