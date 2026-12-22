@@ -8,7 +8,7 @@ const embeds = it.associations.filter(a => !a.hidden && (a.type !== 'ManyToMany'
 const keyArg = it.ownKey ? 'key map[string]interface{}' : 'id string';
 const first = (q) => it.ownKey
   ? `${q}.Where(key).First(&item)`
-  : it.primaryKeyType === 'uuid' ? `${q}.Where("id = ?", id).First(&item)` : `${q}.First(&item, id)`;
+  : it.primaryKeyType === 'uuid' || it.scope ? `${q}.Where("id = ?", id).First(&item)` : `${q}.First(&item, id)`;
 %>
 package services
 
@@ -106,7 +106,7 @@ func New<%= it.entityName %>Service(db *gorm.DB) *<%= it.entityName %>Service {
 func (s *<%= it.entityName %>Service) scoped(ctx context.Context, q *gorm.DB, op string) (*gorm.DB, map[string]string, error) {
 	_ = op
 	a, ok := middleware.FromContext(ctx)
-	if !ok {
+	if !ok || a == nil {
 		return nil, nil, ErrForbidden
 	}
 	// A service caller (valid API key) is not tenant-scoped.
@@ -442,18 +442,43 @@ func (s *<%= it.entityName %>Service) Update(ctx context.Context, <%= keyArg %>,
 <% } %>
 
 	if len(updates) > 0 {
-<% if (it.ownKey) { %>
+<% if (it.scope) { -%>
+		writeQuery, _, err := s.scoped(ctx, s.db.WithContext(ctx).Model(&models.<%= it.entityName %>{}), "update")
+		if err != nil {
+			return nil, err
+		}
+<% if (it.ownKey) { -%>
+		writeQuery = writeQuery.Where(key)
+<% } else { -%>
+		writeQuery = writeQuery.Where("id = ?", id)
+<% } -%>
+		result := writeQuery.Updates(updates)
+		if result.Error != nil {
+			return nil, result.Error
+		}
+		if result.RowsAffected == 0 {
+			return nil, errors.New("<%= it.entityName %> not found")
+		}
+<% } else if (it.ownKey) { %>
 		// By the whole key, as written: gorm leaves a zero value out of a key it reads from the row.
 		if err := s.db.WithContext(ctx).Model(&models.<%= it.entityName %>{}).Where(key).Updates(updates).Error; err != nil {
 <% } else { %>
 		if err := s.db.WithContext(ctx).Model(&item).Updates(updates).Error; err != nil {
 <% } %>
+<% if (!it.scope) { -%>
 			return nil, err
 		}
+<% } -%>
 	}
 
 	// Reload with associations
 	query := s.db.WithContext(ctx)
+<% if (it.scope) { -%>
+	query, _, scopeErr = s.scoped(ctx, query, "update")
+	if scopeErr != nil {
+		return nil, scopeErr
+	}
+<% } -%>
 <% it.associations.filter(a => a.eager && !a.hidden).forEach((assoc) => { %>
 	query = query.Preload("<%= assoc.fieldName %>")
 <% }) %>
@@ -476,7 +501,7 @@ func (s *<%= it.entityName %>Service) Delete(ctx context.Context, <%= keyArg %>)
 <% } %>
 <% if (it.ownKey) { %>
 	result := deleteQuery.Where(key).Delete(&models.<%= it.entityName %>{})
-<% } else if (it.primaryKeyType === 'uuid') { %>
+<% } else if (it.primaryKeyType === 'uuid' || it.scope) { %>
 	result := deleteQuery.Where("id = ?", id).Delete(&models.<%= it.entityName %>{})
 <% } else { %>
 	result := deleteQuery.Delete(&models.<%= it.entityName %>{}, id)
@@ -526,3 +551,6 @@ func (s *<%= it.entityName %>Service) toResponse(item *models.<%= it.entityName 
 <% }) %>
 	return response
 }
+<% if (it.scope) { -%>
+<%~ includeFile("./scoped-repository.eta", it) %>
+<% } -%>

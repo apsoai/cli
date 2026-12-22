@@ -1489,13 +1489,14 @@ const authSmokeSchema = {
 } as any;
 
 // REST baseline for [318.5] from 7945ddb, updated for #303 in the entity
-// handlers, entity services, utils/query.go and utils/types.go.
+// handlers, entity services, utils/query.go and utils/types.go. #315 updates
+// the Go scope helpers and the Project service.
 const restBaseline: Record<string, string> = {
   "dto/organization.go": "a3ccd9d4139ce363421c8c13590e5357d28dbafc3e85d444f471abe8f56550c3",
   "dto/project.go": "3d301762d04a2dffb03f8f29f70d0768e4e0d7a6a746ae0a40b3e74b88e738c0",
   "handlers/organization.go": "9cdfa71731f3046f7f3856e2133602cd94a62627f69fa6f4859f30d0db37c54a",
   "handlers/project.go": "b58389a9faf100012b3cd99517c9ed4fab998257cb7c72f5fab1a3a045f90827",
-  "handlers/scope.go": "3faed48be237556600a69f40d3b62a6efb7ad0408ecaff5a6f9d93f1292065e1",
+  "handlers/scope.go": "4729bef1e01a69cc44d52d9b8820e1a2d4e44cbbe92287fa97f372c478dcba65",
   "models/bigint.go": "d9c1867b6641f1dd52586edc0fe389fc02fdfb81d220cb40715fdef471267cc2",
   "models/organization.go": "43e634644a82a5223c95387cc3c0164e2b28864b00d0f0adbd6675619cfc2484",
   "models/project.go": "9a86b9b5debea82bb192f9f766cb8ba1c7b0a989c8312f286b0c1f60923ea9fb",
@@ -1503,8 +1504,8 @@ const restBaseline: Record<string, string> = {
   "models/schema.go": "ce7a0dce3ce7f0859c533650e29f925572bb75d4c66dc28131cf17ef1ed0b9e5",
   "routes/routes.go": "dfe8dfc38570fe5fccd3c0421d53ab4635d2ce029e687deb5f86098f2ac5d0b7",
   "services/organization.go": "5ebee4ecbaaeb7781b983d35a11806317ca6ce71adbf2836b4d2ee5ecba87c45",
-  "services/project.go": "2d45cf855267cac5502ab88e89c414afa4ce2cc4851975ea35b5fcd31901f58b",
-  "services/scope.go": "6afeccf36751858c43a021693cfaf248332a855c3b50644259697a237de281d2",
+  "services/project.go": "2d49302968bf52f99ed3de7121e978154de9126ee2da09f6e0451540ac3c2b32",
+  "services/scope.go": "e06d81da7440a2441c545fb9a79e3a0842a88e4a15ed969dadbd110be82afb87",
   "utils/query.go": "80575a762e3721475264c62794892c2e59da3dd448c13b44edd212805a93d6bd",
   "utils/types.go": "f523d3fbbb6a9fb2259477a47b5096b289f9f458ca32fe02a7ab5c69b139359b"
 };

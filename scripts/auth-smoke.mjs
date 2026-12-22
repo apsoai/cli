@@ -816,6 +816,19 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
     sh("npm", ["install", "--no-audit", "--no-fund"], { cwd: project });
     sh("npm", ["run", "build"], { cwd: project });
   } else if (language === "go") {
+    const fixture = path.join(project, "cmd", "scoped_reports.go");
+    const entry = path.join(project, "cmd", "main.go");
+    const hook = "\n\tregisterScopedReports(api, db)";
+    let main = fs.readFileSync(entry, "utf8").replace(hook, "");
+    if (auth && ["Project", "Task", "Ticket", "RolePermission"].every((n) => schema.entities.some((e) => e.name === n && e.scopeBy))) {
+      fs.copyFileSync(new URL("./fixtures/go-scoped-extensions.go", import.meta.url), fixture);
+      const register = "routes.RegisterAllRoutes(api, db)";
+      if (!main.includes(register)) throw new Error("Go smoke project has no API route registration");
+      main = main.replace(register, register + hook);
+    } else {
+      fs.rmSync(fixture, { force: true });
+    }
+    fs.writeFileSync(entry, main);
     sh("go", ["mod", "tidy"], { cwd: project });
     const swag = path.join(sh("go", ["env", "GOPATH"]).trim(), "bin", "swag");
     if (!fs.existsSync(swag)) sh("go", ["install", "github.com/swaggo/swag/cmd/swag@latest"]);
@@ -3097,7 +3110,67 @@ async function graphqlNoAuthCase(name, _p, boot) {
   return t.failures;
 }
 
+async function goScopedExtensions(name, p, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const user = (tenant, roles = ["member"]) => ({
+    authorization: `Bearer ${mint({ ...p.claims(tenant), app_metadata: { org_id: tenant, roles } }, p.signWith)}`,
+  });
+  const service = key(KEY);
+  const send = (method, url, headers, body) => call(method, base + url, { headers, body });
+  const seed = async (url, body) => {
+    const res = await send("POST", url, service, body);
+    if (!t.expect(`[R6] seed ${url}`, res, 201)) throw new Error("Could not prepare the Go reports fixture");
+    return res.json;
+  };
+  const a = await seed(ORGS, { name: "One" });
+  const b = await seed(ORGS, { name: "Two" });
+  const one = user(String(a.id));
+  const two = user(String(b.id));
+  const reports = "/api/reports";
+  const get = (suffix, headers = one) => send("GET", reports + suffix, headers);
+  const p1 = await seed(PROJECTS, { title: "Report", organizationId: a.id });
+  const p2 = await seed(PROJECTS, { title: "Report", organizationId: b.id });
+  await seed(PROJECTS, { title: "Other title", organizationId: a.id });
+  const own = await get(`/project/${p1.id}`);
+  t.assert("[R6] [315.1] the Gin route returns its caller's row", own.status === 200 && own.json?.id === p1.id, own.text);
+  t.expect("[R6] [315.2] the Gin route refuses another tenant's row", await get(`/project/${p2.id}`), 403);
+  t.expect("[R6] [315.2] the Gin route requires a complete key mapping", await get(`/no-key-map/${p1.id}`), 403);
+
+  const queried = await get("/projects?title=Report");
+  t.assert("[R6] [315.3] the scoped query and count use both filters", queried.status === 200 && queried.json?.count === 1 && queried.json?.rows?.length === 1 && queried.json.rows[0].id === p1.id, queried.text);
+  t.expect("[R9] [315.4] the Gin route refuses a user without a tenant", await get(`/project/${p1.id}`, user(undefined)), 403);
+  t.expect("[R9] [315.4] the repository refuses a user without a tenant", await get("/projects?title=Report", user(undefined)), 403);
+  const background = await get("/background", service);
+  t.assert("[R9] [315.4] a background query returns ErrForbidden", background.status === 200 && background.json?.refused === true, background.text);
+
+  const made = await send("POST", reports + "/projects", one, { title: "New report", organizationId: b.id });
+  t.assert("[R8] [315.5] a scoped create sets the caller's tenant", made.status === 201 && made.json?.organizationId === a.id, made.text);
+  const updated = await send("PATCH", `${reports}/projects/${made.json?.id}`, one, { title: "Changed report", organizationId: b.id });
+  t.assert("[R8] [315.5] a scoped update keeps the caller's tenant", updated.status === 200 && updated.json?.organizationId === a.id && updated.json?.title === "Changed report", updated.text);
+  t.expect("[R6] [315.5] a scoped delete refuses a different tenant", await send("DELETE", `${reports}/projects/${made.json?.id}`, two), 403);
+  t.expect("[R6] [315.5] a scoped delete removes its own row", await send("DELETE", `${reports}/projects/${made.json?.id}`, one), 204);
+
+  const audit = await get("/audit", service);
+  t.assert("[R10] [315.6] the explicit unscoped query returns both tenants' rows", audit.status === 200 && rows(audit.json).some((r) => r.id === p1.id) && rows(audit.json).some((r) => r.id === p2.id), audit.text);
+  t.expect("[R10] [315.6] the audit policy refuses a user", await get("/audit", one), 403);
+  const task = await seed(route("Tasks"), { title: "Nested", projectId: p1.id });
+  const inTask = await get(`/task/${task.id}`);
+  t.assert("[R6] [315.7] a nested scope accepts its tenant", inTask.status === 200 && inTask.json?.id === task.id, inTask.text);
+  t.expect("[R6] [315.7] a nested scope refuses a different tenant", await get(`/task/${task.id}`, two), 403);
+
+  const ticket = await seed(route("Tickets"), { title: "Support", organizationId: b.id });
+  t.expect("[R10] [315.8] the bypass role uses the custom route", await get(`/ticket/${ticket.id}`, user(String(a.id), ["support"])), 200);
+  t.expect("[R10] [315.8] the service caller uses the custom route", await get(`/project/${p2.id}`, service), 200);
+  t.expect("[R10] [315.8] a member stays limited to its own tickets", await get(`/ticket/${ticket.id}`), 403);
+  t.expect("[R11] [315.9] the named route preserves entity permissions", await send("POST", reports + "/permissions", one), 403);
+  t.expect("[R11] [315.9] the repository preserves entity permissions", await send("POST", reports + "/permissions/direct", one, { role: "reporter", permission: "invoice:read" }), 403);
+  t.expect("[R11] [315.9] a permitted role can write through the repository", await send("POST", reports + "/permissions/direct", user(String(a.id), ["owner"]), { role: "reporter", permission: "invoice:read" }), 201);
+  return t.failures;
+}
+
 if (language === "go") {
+  cases["scoped-extensions"] = { ...cases.jwt, run: goScopedExtensions };
   const graphql = (schema) => ({ ...schema, apiType: "Graphql" });
   cases["graphql-jwt"] = {
     ...cases.jwt,

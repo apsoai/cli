@@ -764,6 +764,7 @@ export class GoGenerator extends BaseGenerator {
     const data = {
       entityName,
       pluralName: pascalCase(pluralEntityName),
+      route: kebabCase(pluralEntityName),
       primaryKeyType,
       ...this.goKey(entity, relationships, allEntities),
       createdAt,
@@ -1398,8 +1399,13 @@ ${modelRefs}
           })),
         }),
       });
-    // Shared helpers for services and handlers of entities with a direct scopeBy.
-    if (auth && entities.some((e) => entityScope(e, true, relationshipMap))) {
+    const scopedEntities = auth ? entities
+      .filter((entity) => entityScope(entity, true, relationshipMap))
+      .map((entity) => ({
+        name: entity.name,
+        keys: this.goKey(entity, relationshipMap[entity.name] ?? [], entities).key.map((key) => key.name),
+      })) : [];
+    if (scopedEntities.length > 0) {
       files.push(
         {
           path: "services/scope.go",
@@ -1407,7 +1413,7 @@ ${modelRefs}
         },
         {
           path: "handlers/scope.go",
-          content: await this.renderTemplate("./handlers/scope", {}),
+          content: await this.renderTemplate("./handlers/scope", { scopedEntities }),
         }
       );
     }

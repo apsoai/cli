@@ -205,6 +205,44 @@ MCP list tools go through the same routes. The suite checks that a list tool ref
 
 A new case that sends a query needs a PostgREST form. Add a nestjsx form beside it, marked with `nx(...)`, only while Python and Go still accept that syntax.
 
+## Go custom routes and scoped repositories
+
+Register a custom Gin route on the API group after `routes.RegisterAllRoutes`.
+That group authenticates the caller. Pass `handlers.Scoped` the entity name.
+Use the generated repository for the queries in the handler.
+
+```go
+// In cmd/main.go or an extension package.
+projects := services.NewProjectScopedRepository(db)
+api.GET("/reports/projects/:projectId",
+    handlers.Scoped(db, "Project", map[string]string{"projectId": "id"}),
+    func(c *gin.Context) {
+        project, err := projects.FindOne(c.Request.Context(),
+            map[string]string{"id": c.Param("projectId")})
+        if errors.Is(err, services.ErrForbidden) {
+            c.Status(http.StatusForbidden)
+            return
+        }
+        if errors.Is(err, gorm.ErrRecordNotFound) {
+            c.Status(http.StatusNotFound)
+            return
+        }
+        if err != nil {
+            c.Status(http.StatusInternalServerError)
+            return
+        }
+        c.JSON(http.StatusOK, project)
+    },
+)
+```
+
+- Pass `nil` for the key map on a list route or when path parameter names match the entity key columns. For a composite key, use every key column.
+- `Scoped` checks the entity permission for the HTTP method and the tenant of the named row. It returns 403 when a keyed route omits a key column or the row falls outside the scope.
+- `Find` and `Count` take maps of column names to equality values. `FindOne`, `Update` and `Delete` take maps with the complete primary key.
+- `Create` assigns direct tenant fields. Writes use the generated service checks for tenant fields and references. Append-only repositories expose `Create` and reads.
+- A caller without the required tenant or permission receives `services.ErrForbidden`. Bypass roles skip the tenant filter. Service callers keep their current access.
+- `Unscoped(ctx)` returns a GORM query with tenant filters and permission checks disabled. Check the caller's permission separately before this call.
+
 ## MCP addresses
 
 An entity with `mcp` in `.apsorc` is served as MCP tools. A TypeScript service has one address per audience (R29, [apsoai/cli#232](https://github.com/apsoai/cli/issues/232)). `B` is the service's public base URL.
