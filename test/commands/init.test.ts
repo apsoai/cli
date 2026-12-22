@@ -181,6 +181,7 @@ describe("apso init with APSO_TOKEN", () => {
     expect(error).toBeNull();
     expect(createSpy).toHaveBeenCalledTimes(1);
     expect(createSpy).toHaveBeenCalledWith("7", { name: "my-api" });
+    expect(Init.prototype.log).toHaveBeenCalledWith(expect.stringContaining("apso generate --adopt"));
     expect(
       readJson(path.join(process.cwd(), "my-api", ".apso", "link.json"))
         .serviceId

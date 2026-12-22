@@ -167,10 +167,10 @@ export const writeLock = (projectDir: string, lock: AutogenLock): void => {
 
 /** Remove the header line that names the lock, which older CLI releases did not write. */
 export const stripLockHeaderLine = (text: string): string =>
-  text
-    .split("\n")
-    .filter((line) => !line.includes(LOCK_PATH))
-    .join("\n");
+  text.replace(
+    /^(?:#|\/\/| \*) Change \.apsorc and run "apso generate"; \.apso\/autogen\.lock holds this file's hash\.\n/m,
+    ""
+  );
 
 const toLines = (text: string): string[] =>
   text.replace(/\r\n/g, "\n").split("\n");

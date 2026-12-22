@@ -103,9 +103,11 @@ describe("autogen lock helpers", () => {
 
   test("stripLockHeaderLine removes only the header line that names the lock", () => {
     const text =
-      "/**\n * Generated with Apso\n * Run apso generate; .apso/autogen.lock records it.\n */\ncode\n";
+      "/**\n * Generated with Apso\n" +
+      " * Change .apsorc and run \"apso generate\"; .apso/autogen.lock holds this file's hash.\n" +
+      ' */\nconst lockPath = ".apso/autogen.lock";\n';
     expect(stripLockHeaderLine(text)).toBe(
-      "/**\n * Generated with Apso\n */\ncode\n"
+      '/**\n * Generated with Apso\n */\nconst lockPath = ".apso/autogen.lock";\n'
     );
   });
 

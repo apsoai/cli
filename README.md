@@ -99,8 +99,8 @@ apso init --name my-app --language typescript
 
 # Edit .apsorc to define your schema
 
-# Generate code from schema
-apso generate
+# Generate code from the schema and create the lock
+apso generate --adopt
 
 # Start Postgres and run the API
 apso dev
@@ -157,7 +157,7 @@ Set `MCP_RESOURCE_URL` to the public URL of `/mcp` when the service runs behind 
 
 ## Append-only entities
 
-Set `"appendOnly": true` on an entity whose rows are added and read but never changed or removed, such as an audit log. The TypeScript API then serves list, get and create only. PATCH, PUT and DELETE answer 404, `"mcp": true` gives read and create tools only, and a create that names an existing key answers 409. `apso generate` fails when the entity sets `permissions.update` or `permissions.delete`, lists update or delete in `mcp`, or has a foreign key with ON DELETE CASCADE, SET NULL or SET DEFAULT. Go and Python generation refuse `appendOnly`.
+Set `"appendOnly": true` on an entity whose rows are added and read but never changed or removed, such as an audit log. The TypeScript API then serves list, get and create only. PATCH, PUT and DELETE answer 404, `"mcp": true` gives read and create tools only, and a create that names an existing key answers 409. `apso generate` rejects `permissions.update` and `permissions.delete` on the entity. It rejects update or delete in `mcp`. It also rejects `CASCADE`, `SET NULL`, and `SET DEFAULT` on a foreign key's `ON DELETE` or `ON UPDATE` action. Go and Python generation refuse `appendOnly`.
 
 ## Commands
 

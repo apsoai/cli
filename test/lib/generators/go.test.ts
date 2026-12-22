@@ -13,6 +13,7 @@ import { schemaModel, tableName } from "../../../src/lib/ddl";
 import { snakeCase } from "../../../src/lib/utils/casing";
 import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
 import { ticketApsorc } from "../../helpers/ticket-apsorc";
+import { stripLockHeaderLine } from "../../../src/lib/utils/autogen-lock";
 
 // A regular expression from a quoted source. The acceptance check reads this file with a
 // tokenizer that cannot tell a quote mark in a regex literal from the start of a string.
@@ -1671,7 +1672,7 @@ describe("GraphQL for Go (cli#318)", () => {
     const hashes = Object.fromEntries(
       [...files]
         .filter(([f]) => !["middleware/auth.go", "middleware/permission.go"].includes(f))
-        .map(([f, content]) => [f, crypto.createHash("sha256").update(content).digest("hex")])
+        .map(([f, content]) => [f, crypto.createHash("sha256").update(stripLockHeaderLine(content)).digest("hex")])
     );
     expect(hashes).toEqual(restBaseline);
   });
