@@ -177,7 +177,7 @@ const toLines = (text: string): string[] =>
 
 /**
  * A short line diff from \`generated\` (the content apso generate writes, as
- * "-" lines) to \`onDisk\` (as "+" lines). Shows at most \`max\` changed lines.
+ * "-" lines) to \`onDisk\` (as "+" lines). Show at most \`max\` lines.
  */
 export const lineDiff = (
   generated: string,
@@ -233,10 +233,14 @@ export const lineDiff = (
       }
     }
   }
-  const out = ["@@ line " + (start + 1), ...ops.slice(0, max)];
-  if (ops.length > max)
-    out.push("... " + (ops.length - max) + " more changed lines");
-  return out;
+  const header = "@@ line " + (start + 1);
+  if (ops.length < max) return [header, ...ops];
+  const shown = Math.max(0, max - 2);
+  return [
+    header,
+    ...ops.slice(0, shown),
+    "... " + (ops.length - shown) + " more changed lines",
+  ].slice(0, max);
 };
 
 const readDisk = (projectDir: string, file: string): Buffer | null => {

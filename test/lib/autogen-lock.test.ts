@@ -96,9 +96,10 @@ describe("autogen lock helpers", () => {
       "+ // hand edit"
     );
     const many = Array.from({ length: 50 }, (_v, i) => "line " + i).join("\n");
-    const diff = lineDiff("", many);
-    expect(diff.filter((l) => l.startsWith("+ ")).length).toBe(20);
-    expect(diff[diff.length - 1]).toMatch(/more changed lines/);
+    const diff = lineDiff("unchanged", "unchanged\n" + many);
+    expect(diff).toHaveLength(20);
+    expect(diff[0]).toBe("@@ line 2");
+    expect(diff[diff.length - 1]).toBe("... 32 more changed lines");
   });
 
   test("stripLockHeaderLine removes only the header line that names the lock", () => {
