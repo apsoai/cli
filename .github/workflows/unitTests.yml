@@ -31,6 +31,17 @@ jobs:
         registry-url: 'https://npm.pkg.github.com'
         scope: '@mavric'
       
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    # The Python template tests run the rendered query.py; without these
+    # libraries they skip their behavior checks. The asyncio extra installs
+    # greenlet, which sqlalchemy.ext.asyncio needs to import. SQLAlchemy 2.1
+    # adds type casts to the compiled SQL that the tests match, so pin 2.0.
+    - run: pip install "sqlalchemy[asyncio]==2.0.59" "starlette==1.11.2"
+
     - run: npm ci
     - run: npm run build
     - run: npm run test

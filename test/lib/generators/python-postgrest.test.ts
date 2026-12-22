@@ -355,3 +355,85 @@ describe("conformance known-gap list", () => {
     }
   );
 });
+
+// apsoai/cli#323: follow-ups from #301. Each test is named with its scenario ID
+// in features/323.feature. A 400 is where(qs).error equal to the message the
+// router returns as the 400 detail; a 200 is error undefined.
+// Each "+" in a query value is sent as %2B, since a raw "+" decodes to a space.
+const enc = (q: string) => {
+  const eq = q.indexOf("=");
+  return q.slice(0, eq) + "=" + encodeURIComponent(q.slice(eq + 1));
+};
+
+describe("bad timestamps and operator modifiers (#323)", () => {
+  test.each([
+    ["updatedAt", "0001-01-01T00:00:00%2B01:00", "0001-01-01T00:00:00+01:00"],
+    ["updatedAt", "9999-12-31T23:59:59-01:00", "9999-12-31T23:59:59-01:00"],
+    ["createdAt", "0001-01-01T00:00:00%2B01:00", "0001-01-01T00:00:00+01:00"],
+    ["createdAt", "9999-12-31T23:59:59-01:00", "9999-12-31T23:59:59-01:00"],
+  ])("[323.1] %s=lt.%s overflows on UTC normalization and is a 400 that names the column", (column, value, decoded) => {
+    expect(query).toContain("except (ValueError, OverflowError):");
+    if (!python) return;
+    expect(where(column + "=lt." + value).error).toBe(`Invalid date '${decoded}' for '${column}'`);
+  });
+
+  test("[323.2] a date-only value with a trailing Z on a DateTime column is a 400", () => {
+    if (!python) return;
+    expect(where("createdAt=lt.2024-01-01Z").error).toBe("Invalid date '2024-01-01Z' for 'createdAt'");
+  });
+
+  test("[323.9] a date-only value with an offset on a DateTime column is a 400", () => {
+    if (!python) return;
+    expect(where("updatedAt=lt.2024-01-01%2B05:00").error).toBe("Invalid date '2024-01-01+05:00' for 'updatedAt'");
+  });
+
+  test("[323.3] the 400 names the full operator token when its modifier holds a period", () => {
+    if (!python) return;
+    expect(where(enc("name=like(a.b).x")).error).toBe("PostgREST operator 'like(a.b)' is not supported for 'name'.");
+  });
+
+  test("[323.6] the 400 names the full operator token after not. when its modifier holds a period", () => {
+    if (!python) return;
+    expect(where(enc("name=not.like(a.b).x")).error).toBe(
+      "PostgREST operator 'like(a.b)' is not supported for 'name'."
+    );
+  });
+
+  test.each([
+    ["name=like(a.b", "PostgREST operator 'like(a' is not supported for 'name'."],
+    ["name=like(a.b)", "Invalid filter for 'name': expected op.value"],
+    ["name=like(a.b)foo.bar", "Invalid filter for 'name': expected op.value"],
+  ])("[323.7] a malformed operator modifier %s is a 400: %s", (q, message) => {
+    expect(query).toContain("def _pg_op_end(spec: str) -> int:");
+    if (!python) return;
+    expect(where(enc(q)).error).toBe(message);
+  });
+
+  test("[323.4] a full timestamp with a trailing Z on a DateTime column is accepted", () => {
+    if (!python) return;
+    const r = where("createdAt=lt.2999-01-01T00:00:00Z");
+    expect(r.error).toBeUndefined();
+    expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2999-01-01T00:00:00+00:00" });
+  });
+
+  test("[323.11] a full timestamp with a lowercase t and z on a DateTime column is accepted", () => {
+    if (!python) return;
+    const r = where("createdAt=lt.2024-01-01t00:00:00z");
+    expect(r.error).toBeUndefined();
+    expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2024-01-01T00:00:00+00:00" });
+  });
+
+  test("[323.5] an offset timestamp inside the supported range on a column with no time zone is accepted", () => {
+    if (!python) return;
+    const r = where("updatedAt=lt.2024-01-01T05:00:00%2B05:00");
+    expect(r.error).toBeUndefined();
+    expect(r.params.updatedAt_1).toEqual({ type: "datetime", iso: "2024-01-01T00:00:00" });
+  });
+
+  test("[323.8] an offset timestamp on a timestamptz column is converted to UTC", () => {
+    if (!python) return;
+    const r = where("createdAt=lt.2024-01-01T05:00:00%2B05:00");
+    expect(r.error).toBeUndefined();
+    expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2024-01-01T00:00:00+00:00" });
+  });
+});
