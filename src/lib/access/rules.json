@@ -194,7 +194,7 @@
     {
       "id": "R27",
       "group": "Build time",
-      "rule": "A schema that cannot be enforced fails at generate: permissions without sign-in, an MCP role list without a JWT sign-in provider, an unprotected grants entity. A tenant scope whose provider maps no tenant claim does not fail: generate warns, and at run time a token with no tenant gets the \"no tenant\" 403 on tenant-scoped entities, in every language.",
+      "rule": "A schema that cannot be enforced fails at generate: permissions without sign-in, MCP role lists or OAuth scope requirements without a JWT sign-in provider, an unprotected grants entity. A tenant scope whose provider maps no tenant claim does not fail: generate warns, and at run time a token with no tenant gets the \"no tenant\" 403 on tenant-scoped entities, in every language.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" }
     },
     {
@@ -238,6 +238,20 @@
       "rule": "For an agent request under R31, an operation with an mcp role list additionally requires a listed role or an agent:<entity>:<operation> grant for a caller role in the caller's tenant. Otherwise it returns 403. Ordinary user permissions and tenant checks still apply.",
       "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
       "issue": "apsoai/cli#287"
+    },
+    {
+      "id": "R34",
+      "group": "MCP",
+      "rule": "When auth.scopes is true, an agent request must pass the user's permission check and have the operation's exact OAuth scope. A missing scope returns 403 with insufficient_scope and the required name. Ordinary user requests and service callers do not need OAuth scopes. The check is off by default.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#286"
+    },
+    {
+      "id": "R35",
+      "group": "MCP",
+      "rule": "When auth.scopes is true, the external MCP metadata and its 401 challenge list only the permission names of operations opted in under mcp. Neither lists offline_access.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#286"
     }
   ]
 }

@@ -262,7 +262,15 @@ An entity with `mcp` in `.apsorc` is served as MCP tools. A TypeScript service h
 - `MCP_RESOURCE_URL` is the public URL of `/mcp`. The internal address is that value plus `/internal`. With it unset both are built from the request's host.
 - A token issued for `/mcp` (its `aud` is `MCP_RESOURCE_URL`) is an agent's token (R31, R32, [apsoai/cli#285](https://github.com/apsoai/cli/issues/285)). In a TypeScript service it reaches only the routes marked `@McpTool`: the operations `mcp` opts in, and hand-written routes marked themselves. Any other route answers 403 `This route is not an MCP tool`, and the role and tenant checks still run on a tool route. A request `@apso/mcp` dispatches for a tool is held to the same rule. API keys, service tokens and tokens for the service's own audience are not limited. An existing service gets the limit after `apso generate` and a redeploy.
 
-The generated guard holds both checks (`authenticate` and `authenticateInternal` in `guards/key.guard.ts`) and hands them to `@apso/mcp` 0.3.0 or later, which serves the two addresses.
+The generated guard holds both checks (`authenticate` and `authenticateInternal` in `guards/key.guard.ts`) and hands them to `@apso/mcp`, which serves the two addresses.
+
+### OAuth scopes for TypeScript agents
+
+Define the operation scopes at your identity provider. Then set `"scopes": true` in the `auth` provider block and run `apso generate`. If any provider in a list enables the setting, it applies to all agent requests in that service. The default is off.
+
+The guard checks the user's permission first. It then requires the operation name, such as `invoice:read`, in the token's space-separated `scope` claim. The scope can only limit the user's access. Each hand-written tool needs a permission from `@Permission` or a matching schema operation. A missing scope returns HTTP 403 with `insufficient_scope` and the scope name. A call through `/mcp` returns the same information as a tool error (R34).
+
+The external MCP metadata and its 401 challenge list the scope names of the operations that `mcp` opts in. They omit `offline_access` (R35). A provider that omits the MCP audience from its tokens applies this limit only to tool calls through `/mcp`.
 
 Python and Go services serve the same two addresses with the same rules, in their own MCP module.
 

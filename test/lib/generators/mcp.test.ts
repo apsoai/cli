@@ -227,7 +227,7 @@ describe("ensureMcpWiring", () => {
     const bootstrap = fs.readFileSync(path.join(dir, "src/config/nest-app.config.ts"), "utf8");
     expect(bootstrap).toContain("import { mountMcp } from '@apso/mcp';");
     expect(bootstrap).toContain("mountMcp(app, document);");
-    expect(JSON.parse(String(fs.readFileSync(path.join(dir, "package.json")))).dependencies["@apso/mcp"]).toBeDefined();
+    expect(JSON.parse(String(fs.readFileSync(path.join(dir, "package.json")))).dependencies["@apso/mcp"]).toBe("0.5.0");
     expect(ensureMcpWiring(dir, "src")).toEqual([]);
   });
 
@@ -295,7 +295,7 @@ describe("the two MCP addresses of a TypeScript service", () => {
     expect(plain.module).not.toContain("AuthProvider");
   });
 
-  test("the library version is the first that serves both addresses", () => {
-    expect(MCP_DEP["@apso/mcp"]).toBe("^0.3.0");
+  test("the library version includes OAuth scopes in sign-in challenges", () => {
+    expect(MCP_DEP["@apso/mcp"]).toBe("0.5.0");
   });
 });

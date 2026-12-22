@@ -464,6 +464,20 @@ export interface PermissionConfig {
 const permissionKey = (entityName: string): string =>
   entityName.charAt(0).toLowerCase() + entityName.slice(1);
 
+/** Operation scopes by route and the list published to the identity provider's clients. */
+export function mcpScopeConfig(entities: Entity[]) {
+  const byRoute = Object.fromEntries<Record<string, string>>(entities.flatMap((entity) => {
+    const operations = mcpOperations(entity);
+    return operations.length === 0 ? [] : [
+      [toRouteName(entity.name), Object.fromEntries<string>(
+        operations.map((operation) => [operation, `${permissionKey(entity.name)}:${operation}`])
+      )],
+    ];
+  }));
+  const supported = [...new Set(Object.values(byRoute).flatMap((route) => Object.values(route)))].sort();
+  return { byRoute, supported };
+}
+
 /**
  * The grants entity, checked so it cannot become an escalation path: its
  * writes must be role-guarded, and in a multi-tenant schema it must be

@@ -1199,7 +1199,7 @@ ${downStatements || "    pass"}
       ), { userError: true });
     // The API key check is part of every service; auth adds user sign-in.
     // One entry per trusted issuer; undefined when there is no sign-in.
-    const jwt = resolveJwtProviders(auth);
+    const jwt = resolveJwtProviders(auth, "python");
     const schema = { entities, relationshipMap };
     const relations = relationScopes(entities, relationshipMap, Boolean(auth)) ?? {};
     const data = {

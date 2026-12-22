@@ -91,6 +91,7 @@ import {
   scopeColumnOf,
   toRouteName,
   mcpOperations,
+  mcpScopeConfig,
   accessSummary,
   entityRoleRules,
   roleRuleText,
@@ -897,6 +898,8 @@ export class TypeScriptGenerator extends BaseGenerator {
     );
     const files: GeneratedFile[] = [];
     const mcp = entities.some((e) => mcpOperations(e).length > 0);
+    const providers = authProviders(auth);
+    const scopes = mcp && providers.some((provider) => provider.scopes) ? mcpScopeConfig(entities) : undefined;
 
     const templateData = {
       scopedEntities,
@@ -906,7 +909,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       hasNestedFk:
         hasAuth && scopedEntities.some((e) => e.scopes.some((s) => s.fkField)),
       hasAuth,
-      authProvider: authProviders(auth).map((a) => a.provider).join(", "),
+      authProvider: providers.map((a) => a.provider).join(", "),
       // Routes only a service caller reaches (sessions, accounts, ...).
       authRoutes: authEntityRoutes(entities, auth),
       jwt,
@@ -915,6 +918,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       // for signed-in users when there is sign-in: tokens come from the listed issuers.
       mcp,
       mcpAuth: hasAuth && mcp,
+      mcpScopes: scopes?.byRoute,
+      scopesSupported: scopes?.supported,
       // The permission guard also keeps an agent (a token for /mcp) to the
       // routes marked as MCP tools, so it is generated with MCP sign-in too.
       permissionGuard: Boolean(permissions) || (hasAuth && mcp),

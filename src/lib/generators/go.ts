@@ -1358,7 +1358,7 @@ ${modelRefs}
       ), { userError: true });
     // The API key check is part of every service; auth adds user sign-in.
     // One entry per trusted issuer; undefined when there is no sign-in.
-    const jwt = resolveJwtProviders(auth);
+    const jwt = resolveJwtProviders(auth, "go");
     const data = {
       jwt: jwt.length > 0 ? jwt : undefined,
       mcp: tools.length > 0,

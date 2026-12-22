@@ -100,9 +100,10 @@ export interface Issuer {
 /**
  * Start the issuer on a free local port.
  * @param {ResolvedJwtAuth} auth - The project's auth block, defaults filled in
+ * @param {string} [scope] - Tool scopes for the policy checks on test callers
  * @returns {Promise<Issuer>} The running issuer
  */
-export async function startIssuer(auth: ResolvedJwtAuth): Promise<Issuer> {
+export async function startIssuer(auth: ResolvedJwtAuth, scope?: string): Promise<Issuer> {
   const alg = auth.algorithms[0];
   const keys = generate(alg);
   const impostor = generate(alg);
@@ -124,6 +125,7 @@ export async function startIssuer(auth: ResolvedJwtAuth): Promise<Issuer> {
       iss: issuer,
       aud: audience,
       azp: auth.authorizedParties[0],
+      scope,
       // Cognito access tokens carry client_id where others carry aud.
       // eslint-disable-next-line camelcase
       ...(auth.provider === "cognito" ? { client_id: auth.audience, token_use: "access" } : {}),

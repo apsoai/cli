@@ -41,6 +41,10 @@ const AGENT_PERMISSIONS: typeof ENTITY_PERMISSIONS = <%~ JSON.stringify(agentRou
  */
 const JOIN_PERMISSIONS: Record<string, Rule[]> = <%~ JSON.stringify(it.permissions?.joins ?? {}, null, 2) %>;
 
+<% if (it.mcpScopes) { %>
+const MCP_SCOPES: Record<string, Partial<Record<Operation, string>>> = <%~ JSON.stringify(it.mcpScopes, null, 2) %>;
+
+<% } %>
 export const PERMISSION_KEY = 'apsoPermission';
 
 /**
@@ -147,6 +151,17 @@ export class PermissionGuard implements CanActivate {
     if (rule && !(await this.allowed(request, rule))) {
       this.deny(request, rule.permission);
     }
+<% if (it.mcpScopes) { %>
+    if (agent) {
+      const scope = rule?.permission ?? (entity && operation ? MCP_SCOPES[entity]?.[operation] : undefined);
+      const claim = request.auth?.claims?.scope;
+      if (!scope || typeof claim !== 'string' || !claim.split(' ').includes(scope)) {
+        const message = scope ? `Missing OAuth scope ${scope}` : 'This MCP tool has no OAuth permission';
+        request.apso = { ...request.apso, denied: message };
+        throw new ForbiddenException({ statusCode: 403, error: 'insufficient_scope', message, scope });
+      }
+    }
+<% } %>
 
 <% if (agentRoutes) { %>
     const limit = agent && entity && operation && AGENT_PERMISSIONS[entity]?.[operation];

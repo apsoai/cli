@@ -404,7 +404,8 @@ export const NOT_BREAKABLE = {
   R23: "A tool call is the REST route run through the app's own HTTP pipeline: inside @apso/mcp in TypeScript, and as an in-memory request to the app in Python and Go. There is no separate tool path to remove a check from.",
   R25: "What a log line holds is decided inside @apso/logging, a library. The generated guards hand it the caller and the reason, never a credential, so there is no generated redaction to remove.",
   R26: "Enforced by `apso generate`, not by generated code. The suite's cases run the CLI; test/lib covers the check itself.",
-
+  R34: "The OAuth scope cases verify admission and refusal with the generated guards active.",
+  R35: "The OAuth scope cases verify metadata and challenges from the published MCP library.",
 };
 
 function expand(project, pattern) {

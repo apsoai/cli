@@ -175,9 +175,9 @@
     },
     "auth": {
       "description": "Sign-in and tenant configuration: a provider block, or a list of them. See the CLI's access rules for the fields of each provider.",
-      "type": [
-        "object",
-        "array"
+      "oneOf": [
+        { "$ref": "#/definitions/authProvider" },
+        { "type": "array", "items": { "$ref": "#/definitions/authProvider" } }
       ]
     },
     "emitEvents": {
@@ -227,6 +227,23 @@
   ],
   "additionalProperties": false,
   "definitions": {
+    "authProvider": {
+      "type": "object",
+      "properties": {
+        "scopes": {
+          "description": "Require operation scopes for signed-in agents in a TypeScript service.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "if": { "required": ["scopes"] },
+      "then": {
+        "required": ["provider"],
+        "properties": {
+          "provider": { "enum": ["better-auth", "auth0", "clerk", "cognito", "jwt"] }
+        }
+      }
+    },
     "entity": {
       "type": "object",
       "properties": {

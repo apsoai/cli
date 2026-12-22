@@ -1720,6 +1720,7 @@ function buildTimeCases(project, fresh) {
       t.assert(`[R27] apso ${what} succeeds and warns when a provider has no tenant claim for a tenant scope`, r.status === 0 && /auth provider "auth0" \(https:\/\/issuer\.apso\.test\/\) has no tenant claim, but Doc is tenant-scoped/.test(out), `exit ${r.status}: ${out.slice(-400)}`);
     }
   }
+  refuses("[R27] generate refuses OAuth scopes without a JWT sign-in provider", { auth: { scopes: true }, entities: [doc({ mcp: ["read"] })] }, /auth\.scopes needs a JWT sign-in provider/);
   // Permissions and MCP tools are generated in every language, so their schema checks run in each.
   if (language === "typescript")
     refuses("[R27] generate refuses mcp role lists without JWT sign-in", { entities: [doc({ mcp: { read: ["owner"] } })] }, /agent role lists need an auth block/);
@@ -2425,6 +2426,71 @@ async function authEntitiesCase(name, _p, boot, project) {
   return t.failures;
 }
 
+async function oauthScopesCase(name, provider, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const token = (role, scope, agent = true) => ({
+    authorization: `Bearer ${mint({
+      ...provider.claims("1"),
+      app_metadata: { org_id: "1", roles: [role] },
+      ...(agent ? { aud: `${base}/mcp` } : {}),
+      scope,
+    }, provider.signWith)}`,
+  });
+  const invoices = base + route("Invoices");
+  const readInvoices = (role, scope, agent) => call("GET", invoices, { headers: token(role, scope, agent) });
+  if (!provider.auth.scopes) {
+    t.expect("[R34] an agent with permission reads without a scope when auth.scopes is off", await readInvoices("owner"), 200);
+    return t.failures;
+  }
+
+  t.expect("[R34] an agent with permission and the exact scope reads invoices", await readInvoices("owner", "openid invoice:read"), 200);
+  for (const scope of [undefined, "invoice:readonly"]) {
+    const refused = await readInvoices("owner", scope);
+    t.assert("[R34] an agent without the exact scope gets 403 and the name of the required scope",
+      refused.status === 403 && refused.json?.error === "insufficient_scope" && refused.json?.scope === "invoice:read",
+      refused.text);
+  }
+  const noPermission = await readInvoices("member", "invoice:read");
+  t.assert("[R34] a scope does not supply a permission",
+    noPermission.status === 403 && noPermission.json?.message === "Missing permission invoice:read", noPermission.text);
+  t.expect("[R34] an ordinary signed-in caller does not need an OAuth scope", await readInvoices("owner", undefined, false), 200);
+  t.expect("[R34] a service caller does not need an OAuth scope", await call("GET", invoices, { headers: key(KEY) }), 200);
+
+  const projects = base + route("Projects");
+  t.expect("[R34] an opted-in operation open to signed-in users accepts its scope",
+    await call("GET", projects, { headers: token("owner", "project:read") }), 200);
+  const openRefused = await call("GET", projects, { headers: token("owner", "invoice:read") });
+  t.assert("[R34] an open operation still requires its own scope on an agent request",
+    openRefused.status === 403 && openRefused.json?.scope === "project:read", openRefused.text);
+
+  const client = await access.connectMcp(base, token("owner", "openid", false));
+  const refusedTool = await client.callTool("list_invoices", {});
+  t.assert("[R34] an MCP tool reports a missing scope for a token with an ordinary audience",
+    refusedTool.error?.includes("insufficient_scope") && refusedTool.error.includes("invoice:read"),
+    refusedTool.error);
+  const allowedClient = await access.connectMcp(base, token("owner", "invoice:read", false));
+  const allowedTool = await allowedClient.callTool("list_invoices", {});
+  t.assert("[R34] an MCP tool accepts a scope when the user has the permission",
+    Array.isArray(allowedTool.json), allowedTool.error);
+
+  const expectedScopes = ["invoice:create", "invoice:delete", "invoice:read", "invoice:update",
+    "organization:read", "project:read", "ticket:read"];
+  const metadata = await call("GET", `${base}/.well-known/oauth-protected-resource/mcp`);
+  t.assert("[R35] MCP metadata lists only the opted-in scopes", metadata.status === 200 &&
+    JSON.stringify(metadata.json?.scopes_supported) === JSON.stringify(expectedScopes), metadata.text);
+  const anonymous = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  const challenge = anonymous.headers.get("www-authenticate") ?? "";
+  const scopes = /(?:^|[, ])scope="([^"]*)"/.exec(challenge)?.[1];
+  t.assert("[R35] the sign-in challenge lists only the opted-in scopes",
+    anonymous.status === 401 && scopes === expectedScopes.join(" "), challenge);
+  return t.failures;
+}
+
 // ---------- main ----------
 
 const jwks = http.createServer((req, res) => {
@@ -2449,6 +2515,8 @@ PLATFORM = {
 const cases = { "no-auth": {}, ...providers(`http://127.0.0.1:${jwksPort}`) };
 cases["postgrest-access"] = { ...cases.jwt, run: postgrestAccessCase };
 if (language === "typescript") {
+  cases["oauth-scopes"] = { ...cases.jwt, auth: { ...cases.jwt.auth, scopes: true }, run: oauthScopesCase };
+  cases["oauth-scopes-off"] = { ...cases.jwt, run: oauthScopesCase };
   cases["scoped-repository"] = { ...cases.jwt, run: scopedRepositoryCase };
 }
 if (language === "python") {

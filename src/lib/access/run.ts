@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 // eslint-disable-next-line node/no-missing-import
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { AuthConfig, authProviders, resolveJwtAuth } from "../types/auth";
+import { mcpScopeConfig } from "../guards";
 import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
@@ -80,7 +81,12 @@ export async function accessTest(
   // Every provider is a JWT provider. AUTH_JWT_ISSUER and AUTH_JWKS_URI point
   // the first listed one at the local issuer, so test users sign in through it.
   const providers = authProviders(auth);
-  if (providers.length > 0) issuer = await startIssuer(resolveJwtAuth(providers[0]));
+  if (providers.length > 0) {
+    const scope = language === "typescript" && providers.some((provider) => provider.scopes)
+      ? mcpScopeConfig(entities).supported.join(" ")
+      : undefined;
+    issuer = await startIssuer(resolveJwtAuth(providers[0]), scope);
+  }
   else notes.push("This project has no auth block, so there are no user callers. Only the rules for API keys ran.");
   if (providers.length > 1)
     notes.push(`auth lists ${providers.length} providers. Test users sign in through the first ("${providers[0].provider}").`);

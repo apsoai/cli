@@ -259,6 +259,9 @@ export class AuthGuard implements CanActivate {
 export const MCP_SIGN_IN = {
   authorizationServers: PROVIDERS.map((p) => p.issuer),
   resource: MCP_RESOURCE || undefined,
+<% if (it.scopesSupported) { %>
+  scopesSupported: <%~ JSON.stringify(it.scopesSupported) %>,
+<% } %>
 };
 <% } %>
 

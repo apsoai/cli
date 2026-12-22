@@ -93,8 +93,8 @@ export function addMissingDeps(
   return missing;
 }
 
-/** MCP library the generated controllers import when an entity sets `mcp`. 0.3.0 is the first that serves /mcp/internal next to /mcp. */
-export const MCP_DEP: Record<string, string> = { "@apso/mcp": "^0.3.0" };
+/** MCP library with both audiences and OAuth scopes in its 401 challenge. */
+export const MCP_DEP: Record<string, string> = { "@apso/mcp": "0.5.0" };
 
 const SWAGGER_SETUP = "SwaggerModule.setup('_docs', app, document);";
 

@@ -40,6 +40,18 @@ describe("apso schema validate: the rules apso generate enforces", () => {
     test("a JWT provider with an issuer passes", async () => {
       expect(await check({ auth: JWT })).toEqual([]);
     });
+    test("[286] OAuth scopes require a JWT sign-in provider", async () => {
+      expect(await check({ auth: { scopes: true } })).toEqual([
+        expect.stringContaining("auth.scopes needs a JWT sign-in provider"),
+      ]);
+      expect(await check({ auth: { ...JWT, scopes: "true" } })).toEqual([
+        expect.stringContaining("auth.scopes must be true or false"),
+      ]);
+      expect(await check({ auth: { ...JWT, scopes: true } })).toEqual([]);
+      expect(await check({ auth: { ...JWT, scopes: true } }, "go")).toEqual([
+        expect.stringContaining("auth.scopes is supported for TypeScript services only"),
+      ]);
+    });
     test("a JWT provider with no issuer fails", async () => {
       expect(await check({ auth: { provider: "auth0", jwt: {} } })).toEqual([
         expect.stringContaining("auth.jwt.issuer is required"),

@@ -74,6 +74,15 @@ describe("apsorc.schema.json", () => {
     expect(problems(apsorc).some((p) => p.startsWith("/entities/0/appendOnly "))).toBe(true);
   });
 
+  test("[286] auth.scopes is boolean on JWT sign-in provider blocks", () => {
+    const apsorc = { version: 2, entities: [{ name: "Invoice" }] };
+    const jwt = { provider: "jwt", jwt: { issuer: "https://issuer.example" }, scopes: true };
+    expect(problems({ ...apsorc, auth: jwt })).toEqual([]);
+    expect(problems({ ...apsorc, auth: [jwt] })).toEqual([]);
+    expect(problems({ ...apsorc, auth: { ...jwt, scopes: "true" } })).not.toEqual([]);
+    expect(problems({ ...apsorc, auth: { scopes: true } })).not.toEqual([]);
+  });
+
   test("rejects a setting it does not know", () => {
     expect(
       problems({ version: 2, entities: [{ name: "A", notASetting: true }] })

@@ -1,3 +1,5 @@
+import type { TargetLanguage } from "./generator";
+
 /**
  * Supported authentication provider types. The auth block is for user sign-in
  * only: the API key check is built into every generated service and is set
@@ -25,6 +27,9 @@ export interface BaseAuthConfig {
    * exists in .apsorc. Default: "RolePermission"
    */
   permissionEntity?: string;
+
+  /** Require OAuth scopes for agent requests. Off by default. */
+  scopes?: boolean;
 }
 
 /**
@@ -296,6 +301,14 @@ const ALLOWED_ALGORITHMS = new Set([
  * JWKS, so there is no shared secret to configure or leak.
  */
 export function resolveJwtAuth(auth: AuthProviderConfig): ResolvedJwtAuth {
+  if (auth.scopes !== undefined) {
+    if (typeof auth.scopes !== "boolean") {
+      throw Object.assign(new Error("auth.scopes must be true or false"), { userError: true });
+    }
+    if (!["better-auth", "auth0", "clerk", "cognito", "jwt"].includes(auth.provider)) {
+      throw Object.assign(new Error("auth.scopes needs a JWT sign-in provider"), { userError: true });
+    }
+  }
   const betterAuth = auth.provider === "better-auth";
   const url = betterAuth ? auth.url?.trim().replace(/\/+$/, "") : undefined;
   if (betterAuth && !/^https?:\/\/[^/]/.test(url ?? ""))
@@ -389,6 +402,10 @@ export function authProviders(auth?: AuthConfig): AuthProviderConfig[] {
  * The providers of the auth block with defaults filled in. Empty for no auth
  * block.
  */
-export function resolveJwtProviders(auth?: AuthConfig): ResolvedJwtAuth[] {
-  return authProviders(auth).map((provider) => resolveJwtAuth(provider));
+export function resolveJwtProviders(auth?: AuthConfig, language?: TargetLanguage): ResolvedJwtAuth[] {
+  const providers = authProviders(auth);
+  if ((language === "python" || language === "go") && providers.some((provider) => provider.scopes)) {
+    throw Object.assign(new Error("auth.scopes is supported for TypeScript services only"), { userError: true });
+  }
+  return providers.map((provider) => resolveJwtAuth(provider));
 }
