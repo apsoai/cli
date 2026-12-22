@@ -71,6 +71,9 @@ class <%= it.name %>(Base):
         "<%= assoc.name %>",
         foreign_keys=[<%= assoc.type === 'ManyToOne' ? assoc.camelCasedId : assoc.fkColumn %>],
         <% if (assoc.biDirectional) { %>back_populates="<%= assoc.inverseSidePropertyName %>",<% } %>
+<% if (assoc.cascadeInsert) { -%>
+        cascade="save-update",
+<% } -%>
         lazy="raise"
     )
 <% } else if (assoc.type === 'ManyToMany' && assoc.secondary) { %>

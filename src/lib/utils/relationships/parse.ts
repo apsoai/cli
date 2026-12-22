@@ -951,7 +951,7 @@ export const joinColumnErrors = (
   relationshipMap: RelationshipMap | undefined,
   language: string
 ): string[] => [
-  ...cascadeInsertLanguageErrors(relationshipMap, language),
+  ...(language === "Go" ? cascadeInsertLanguageErrors(relationshipMap, language) : []),
   ...Object.entries(relationshipMap ?? {}).flatMap(([entity, relationships]) =>
     relationships
       .filter((r) => r.type === "ManyToOne" || r.type === "OneToOne")
@@ -1030,7 +1030,7 @@ function cascadeCycleErrors(relationshipMap: RelationshipMap | undefined): strin
 
 /**
  * One error per ManyToOne that sets "cascadeInsert", for a generator that
- * cannot create a nested parent yet (Python, Go).
+ * cannot create a nested parent yet.
  *
  * @param {RelationshipMap} relationshipMap - The parsed relationships.
  * @param {string} language - The generator's name, for the message.
@@ -1044,14 +1044,14 @@ export const cascadeInsertLanguageErrors = (
     Object.keys(relationshipMap ?? {}).flatMap((entity) =>
       nestedParentsOf(relationshipMap, entity).map(
         (r) =>
-          `${entity} ManyToOne ${r.name} sets "cascadeInsert". The ${language} generator cannot create a nested parent yet; remove it or generate a TypeScript service.`
+          `${entity} ManyToOne ${r.name} sets "cascadeInsert". The ${language} generator cannot create a nested parent yet; remove it or generate a TypeScript or Python service.`
       )
     )
   ),
 ];
 
 /**
- * The errors of "cascadeInsert" on a TypeScript service. A nested parent is
+ * The errors of "cascadeInsert" on a generated service. A nested parent is
  * inserted through the child's create route, so the parent's own route rules
  * do not run for it. Generation refuses each case where a rule would apply,
  * or where the generated code cannot carry the nested parent.

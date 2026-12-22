@@ -46,7 +46,7 @@ Feature: Opt-in cascadeInsert relationship key for TypeScript services
     And the database has 0 Author rows and 0 Book rows
 
   @api @critical @negative
-  Scenario Outline: [309.5] Fail generation for a Python or Go service that sets cascadeInsert
+  Scenario Outline: [309.5] Fail generation for a Go service that sets cascadeInsert
     Given the relationship <declaration> sets "cascadeInsert": true
     When I run "apso generate --language <language>"
     Then the command exits with a non-zero status
@@ -55,9 +55,7 @@ Feature: Opt-in cascadeInsert relationship key for TypeScript services
 
     Examples:
       | declaration                | language | name   |
-      | "Book" ManyToOne "Author"  | python   | Python |
       | "Book" ManyToOne "Author"  | go       | Go     |
-      | "Author" OneToMany "Book"  | python   | Python |
       | "Author" OneToMany "Book"  | go       | Go     |
 
   @api @critical @security
@@ -117,7 +115,7 @@ Feature: Opt-in cascadeInsert relationship key for TypeScript services
     When I read "apsorc.schema.json"
     Then the relationship property "cascadeInsert" has type "boolean" and default false
     And its description says the parent route's guards do not run for the nested parent
-    And the relationship key table in "src/commands/mcp/serve.ts" has a row for "cascadeInsert" that says "TypeScript only"
+    And the relationship key table in "src/commands/mcp/serve.ts" has a row for "cascadeInsert" that says "TypeScript and Python REST"
 
   @api @critical @negative
   Scenario: [309.11] Roll back the new parent when the child insert fails in the database

@@ -10,6 +10,9 @@ from sqlalchemy import inspect as sa_inspect
 <% if (it.importEnums) { -%>
 from ..models import enums
 <% } -%>
+<% it.nestedImports.forEach((name) => { -%>
+from .<%= name.toLowerCase() %> import <%= name %>Create
+<% }) -%>
 
 
 
@@ -55,7 +58,7 @@ class <%= it.entityName %>Base(BaseModel):
 <% }); -%>
 
 
-class <%= it.entityName %>Create(BaseModel):
+class <%= it.entityName %><%= it.nestedParents.length ? 'CreateFields' : 'Create' %>(BaseModel):
     """Schema for creating a new <%= it.entityName %>"""
 <% if (it.suppliesId) { -%>
     id: UUID
@@ -85,8 +88,29 @@ class <%= it.entityName %>Create(BaseModel):
 
 
 <% } -%>
+<% if (it.nestedParents.length) { -%>
+class <%= it.entityName %>Create(<%= it.entityName %>CreateFields):
+<% it.nestedParents.forEach((parent) => { -%>
+    <%= parent.camelCasedId %>: Optional[<%= parent.fkIn %>] = None
+    <%= parent.relationshipName %>: Optional[<%= parent.name %>Create] = None
+<% }) -%>
+
+    @model_validator(mode="after")
+    def _validate_nested_parents(self) -> Any:
+<% it.nestedParents.forEach((parent) => { -%>
+        if {"<%= parent.camelCasedId %>", "<%= parent.relationshipName %>"} <= self.model_fields_set:
+            raise ValueError("Send either <%= parent.camelCasedId %> or <%= parent.relationshipName %>")
+<% if (!parent.nullable) { -%>
+        if self.<%= parent.camelCasedId %> is None and self.<%= parent.relationshipName %> is None:
+            raise ValueError("Send <%= parent.camelCasedId %> or a new <%= parent.relationshipName %>")
+<% } -%>
+<% }) -%>
+        return self
+
+
+<% } -%>
 <% if (!it.appendOnly) { -%>
-class <%= it.entityName %>Replace(<%= it.entityName %>Create):
+class <%= it.entityName %>Replace(<%= it.entityName %><%= it.nestedParents.length ? 'CreateFields' : 'Create' %>):
     """Schema for replacing a <%= it.entityName %>: the path names the row, so its key columns are optional"""
 <% it.replaceKeys.forEach((name) => { -%>
     <%= name %>: Optional[Any] = None

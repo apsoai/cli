@@ -17,6 +17,9 @@ from ..auth import check_parents, nested_conditions
 <% } %>
 from ..models.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>
 from ..schemas.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>Create<% if (!it.appendOnly) { %>, <%= it.entityName %>Replace, <%= it.entityName %>Update<% } %>
+<% it.nestedImports.forEach((name) => { -%>
+from .<%= name.toLowerCase() %> import <%= name %>Service
+<% }) -%>
 from ..utils.query import QueryBuilder, QueryOptions, PaginatedResult
 
 
@@ -145,11 +148,16 @@ class <%= it.entityName %>Service:
             id, joins=[j.relation for j in options.joins], options=options,
         )
 
+<% if (it.buildsNestedRow) { -%>
+    async def _new_row(self, data: <%= it.entityName %>Create) -> <%= it.entityName %>:
+        """Prepare a new row for the caller's transaction."""
+<% } else { -%>
     async def create_one(self, data: <%= it.entityName %>Create) -> <%= it.entityName %>:
         """
         Create a new <%= it.entityName %>.
         """
-        payload = data.model_dump(exclude_unset=True)
+<% } -%>
+        payload = data.model_dump(exclude_unset=True<% if (it.nestedParents.length) { %>, exclude={<%~ it.nestedParents.map((r) => JSON.stringify(r.relationshipName)).join(", ") %>}<% } %>)
 <% if (it.scope) { %>
         payload = self._with_tenant(payload)
 <% if (it.scope.nested.length) { %>
@@ -160,6 +168,16 @@ class <%= it.entityName %>Service:
         await self._check_references([payload])
 <% } %>
         item = <%= it.entityName %>(**payload)
+<% it.nestedParents.forEach((parent) => { -%>
+        if data.<%= parent.relationshipName %> is not None:
+            item.<%= parent.relationshipName %> = await <%= parent.name %>Service(self.db, self.auth)._new_row(data.<%= parent.relationshipName %>)
+<% }) -%>
+<% if (it.buildsNestedRow) { -%>
+        return item
+
+    async def create_one(self, data: <%= it.entityName %>Create) -> <%= it.entityName %>:
+        item = await self._new_row(data)
+<% } -%>
         self.db.add(item)
         await self._commit()
         await self.db.refresh(item)
@@ -169,6 +187,9 @@ class <%= it.entityName %>Service:
         """
         Create multiple <%= it.pluralEntityName %>.
         """
+<% if (it.nestedParents.length) { -%>
+        items = [await self._new_row(item) for item in data]
+<% } else { -%>
         payloads = [item.model_dump(exclude_unset=True) for item in data]
 <% if (it.scope) { %>
         payloads = [self._with_tenant(payload) for payload in payloads]
@@ -180,6 +201,7 @@ class <%= it.entityName %>Service:
         await self._check_references(payloads)
 <% } %>
         items = [<%= it.entityName %>(**payload) for payload in payloads]
+<% } -%>
         self.db.add_all(items)
         await self._commit()
         for item in items:
