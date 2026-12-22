@@ -1058,10 +1058,10 @@ test("[404] validate the final tenant values on every generated write", async ()
   const task = files.get("services/task.py");
   expect(task).toContain('for field in ["orgId","projectId"]:');
   expect(task).toMatch(
-    /payload = self\._with_tenant\(payload\)\s+self\._require_tenant\(\[payload\], create=True\)\s+await check_parents/
+    /payload = self\._with_tenant\(payload\)\s+self\._require_tenant\(\[payload], create=True\)\s+await check_parents/
   );
   expect(task).toMatch(
-    /payloads = \[self\._with_tenant\(payload\) for payload in payloads\]\s+self\._require_tenant\(payloads, create=True\)\s+await check_parents/
+    /payloads = \[self\._with_tenant\(payload\) for payload in payloads]\s+self\._require_tenant\(payloads, create=True\)\s+await check_parents/
   );
   for (const payload of ["update_data", "replace_data"]) {
     expect(task).toMatch(new RegExp(

@@ -267,7 +267,11 @@ export async function graphqlService(apsorc: ApsorcType, model: Model, claims: R
   if (files.has("guards/scope.guard.ts")) {
     const { ScopeGuard, ENTITY_SCOPES, ROUTE_ENTITIES } = load("guards/scope.guard");
     const repositories = Object.keys(ENTITY_SCOPES).map((route) => rows.repository(ROUTE_ENTITIES[route]));
-    const moduleRef = { get() { throw new UnknownElementException(); } };
+    const moduleRef = {
+      get() {
+        throw new UnknownElementException();
+      },
+    };
     const scope = new ScopeGuard(reflector, ...repositories, dataSource, moduleRef);
     scope.onModuleInit();
     guards.push(scope);
