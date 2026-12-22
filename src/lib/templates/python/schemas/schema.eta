@@ -81,6 +81,7 @@ class <%= it.entityName %>Create(BaseModel):
 
 
 <% } -%>
+<% if (!it.appendOnly) { -%>
 class <%= it.entityName %>Replace(<%= it.entityName %>Create):
     """Schema for replacing a <%= it.entityName %>: the path names the row, so its key columns are optional"""
 <% it.replaceKeys.forEach((name) => { -%>
@@ -102,6 +103,7 @@ class <%= it.entityName %>Update(BaseModel):
 <% }); -%>
 
 
+<% } -%>
 class <%= it.entityName %>(BaseModel):
     """Full schema for <%= it.entityName %> including all fields"""
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)

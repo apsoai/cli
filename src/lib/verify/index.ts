@@ -727,7 +727,7 @@ export function keptRows(
 /**
  * List every entity, then create, read and delete one row of each: parents
  * before children on the way in, children before parents on the way out.
- * An appendOnly entity has no DELETE route, so its DELETE must answer 404
+ * An appendOnly entity has no DELETE route, so its DELETE must fail
  * and its row stays. Every row a kept row references is kept too, through
  * each foreign key the check filled, and reported as a skip.
  */
@@ -796,11 +796,11 @@ export async function checkEndpoints(
   for (const p of [...plan.order].reverse()) {
     if (!paths.has(p.name)) continue;
     const url = `${route(p.name)}/${paths.get(p.name)}`;
-    // An appendOnly row always gets its DELETE, which must answer 404.
+    // A FastAPI resource with no DELETE route answers 405.
     if (isAppendOnly(entities.find((e) => e.name === p.name)!)) {
       done({
         name: `DELETE ${url}`,
-        ...expectStatus(await request("DELETE", base + url), 404),
+        ...expectStatus(await request("DELETE", base + url), language === "python" ? 405 : 404),
       });
       continue;
     }

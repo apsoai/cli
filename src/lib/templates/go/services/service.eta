@@ -13,7 +13,7 @@ package services
 
 import (
 	"context"
-<% if (it.columns.some(c => c.gormTag.includes('serializer:json'))) { %>
+<% if (!it.appendOnly && it.columns.some(c => c.gormTag.includes('serializer:json'))) { %>
 	"encoding/json"
 <% } %>
 	"errors"
@@ -24,7 +24,7 @@ import (
 <% } %>
 	"app/autogen/models"
 	"app/autogen/utils"
-<% if (it.columns.some(c => c.type === 'array')) { %>
+<% if (!it.appendOnly && it.columns.some(c => c.type === 'array')) { %>
 	"github.com/lib/pq"
 <% } %>
 	"gorm.io/gorm"
@@ -259,6 +259,7 @@ func (s *<%= it.entityName %>Service) Create(ctx context.Context, input *dto.<%=
 	return &response, nil
 }
 
+<% if (!it.appendOnly) { -%>
 // Update updates an existing <%= it.entityName %>
 func (s *<%= it.entityName %>Service) Update(ctx context.Context, <%= keyArg %>, input *dto.<%= it.entityName %>Update) (*dto.<%= it.entityName %>Response, error) {
 	var item models.<%= it.entityName %>
@@ -375,6 +376,7 @@ func (s *<%= it.entityName %>Service) Delete(ctx context.Context, <%= keyArg %>)
 	return nil
 }
 
+<% } -%>
 // toResponse converts a model to a response DTO
 func (s *<%= it.entityName %>Service) toResponse(item *models.<%= it.entityName %>) dto.<%= it.entityName %>Response {
 	response := dto.<%= it.entityName %>Response{

@@ -462,6 +462,7 @@ func newSchema(db *gorm.DB) (graphql.Schema, error) {
 			},
 		}
 <% } -%>
+<% if (!e.appendOnly) { -%>
 		// A refused delete gives null here and leaves the rest of data.
 		mutation[<%~ JSON.stringify('delete' + e.name) %>] = &graphql.Field{
 			Type: graphql.Boolean,
@@ -480,6 +481,7 @@ func newSchema(db *gorm.DB) (graphql.Schema, error) {
 				return true, nil
 			},
 		}
+<% } -%>
 	}
 <% }) -%>
 
