@@ -1,6 +1,6 @@
 <%~ includeFile('./header.eta') %>
 
-import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %><% if (it.appendOnly) { %>, BadRequestException, ConflictException<% } %><% if ((it.nestedParents || []).length && !it.shorthandRules) { %>, ValidationPipe<% } %> } from "@nestjs/common";
+import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %><% if (it.appendOnly || (it.nestedParents || []).length) { %>, BadRequestException<% } %><% if (it.appendOnly) { %>, ConflictException<% } %><% if ((it.nestedParents || []).length && !it.shorthandRules) { %>, ValidationPipe<% } %> } from "@nestjs/common";
 <% if (it.shorthandRules) { %>
 // The field shorthand rules (values, min, max, minLength, maxLength) of the
 // create, update and replace bodies. Entity names cannot use the dollar sign.
@@ -344,6 +344,11 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
         @ParsedRequest() req: CrudRequest,
         @Body() dto: CreateManyDto<<%= it.entityName %>Create>
     ) {
+<% if (nested) { %>
+        if (!Array.isArray(dto?.bulk) || dto.bulk.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
+            throw new BadRequestException('bulk must be an array of objects');
+        }
+<% } %>
 <% if (it.appendOnly) { %>
         await this.refuseTakenKeys(Array.isArray(dto?.bulk) ? dto.bulk : []);
 <% } %>

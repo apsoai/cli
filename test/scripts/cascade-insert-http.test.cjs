@@ -48,3 +48,27 @@ test("[309.6] leaves existing parents unchanged for serial and UUID keys", () =>
 test("[309.11] rolls back a nested parent after a child insert fails", () => {
   assert.match(proof, /^PASS \[309\.11\] /m);
 });
+
+test("[340.1] accepts a numeric string with its original precision", () => {
+  assert.match(proof, /^PASS \[340\.1\] /m);
+});
+
+test("[340.2] accepts a text key for a nested parent", () => {
+  assert.match(proof, /^PASS \[340\.2\] /m);
+});
+
+test("[340.3] accepts jsonb objects and numeric aliases", () => {
+  assert.match(proof, /^PASS \[340\.3\] /m);
+});
+
+test("[340.4] requires a key or parent for a primary relationship", () => {
+  assert.match(proof, /^PASS \[340\.4\] /m);
+});
+
+test("[340.5] refuses a bulk request without rows", () => {
+  assert.match(proof, /^PASS \[340\.5\] /m);
+});
+
+test("[340.6] refuses a null bulk row", () => {
+  assert.match(proof, /^PASS \[340\.6\] /m);
+});

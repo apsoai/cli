@@ -1,4 +1,6 @@
 <%~ includeFile('./header.eta') %>
+<% const decimalInput = (f) => f.type === 'decimal' || f.type === 'numeric'; -%>
+<% const decimalBound = (n) => typeof n === 'number' && Number.isFinite(n) ? String(n) : 'undefined'; -%>
 
 import { ApiHideProperty, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
@@ -18,6 +20,23 @@ import {
 <% } -%>
 } from 'class-validator';
 import { Type } from 'class-transformer';
+<% if (it.columns.some((f) => !f.generated && decimalInput(f))) { -%>
+import { ValidateBy as $apsoValidateBy } from 'class-validator';
+
+const $apsoDecimalInput = (min = -Infinity, max = Infinity) => $apsoValidateBy({
+    name: 'decimalInput',
+    validator: {
+        validate: (value: unknown) => {
+            if (typeof value === 'number' && !Number.isFinite(value)) return false;
+            if (typeof value !== 'number' && !(typeof value === 'string' &&
+                /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()))) return false;
+            const number = Number(value);
+            return number >= min && number <= max;
+        },
+        defaultMessage: ({ property }) => `${property} must be a number or numeric string within its bounds`,
+    },
+});
+<% } -%>
 <% if ((it.nestedParents || []).length) { -%>
 import { ValidateIf, registerDecorator, ValidationArguments, ValidationOptions } from 'class-validator';
 <% it.nestedImports.forEach((name) => { -%>
@@ -62,7 +81,7 @@ export class <%= it.entityName %>Create {
 <% if (it.addDefaultPKProperty && (it.primaryKeyType === 'uuid' || it.primaryKeyType === 'text')) { %>
     @ApiPropertyOptional()
     @IsOptional()
-    @IsUUID()
+    <%= it.primaryKeyType === 'text' ? '@IsString()' : '@IsUUID()' %>
     id?: string;
 
 <% } -%>
@@ -78,11 +97,12 @@ export class <%= it.entityName %>Create {
     @ValidateIf(() => false)
 <% } -%>
 <% } else if (field.nestedBy) { -%>
-<% if (field.required) { -%>
+<% const needsKey = field.required || (field.primary && !field.nullable); -%>
+<% if (needsKey) { -%>
     // Required unless the body sends a new parent in "<%= field.nestedBy %>".
 <% } -%>
     @ApiPropertyOptional(<%~ apiOpts(field) %>)
-<% if (field.required) { -%>
+<% if (needsKey) { -%>
     @ValidateIf((o) => o.<%= field.nestedBy %> == null)
     @IsNotEmpty()
 <% } else { -%>
@@ -99,7 +119,7 @@ export class <%= it.entityName %>Create {
     @IsEnum(enums.<%= field.dataType %>)
     <%= field.name %><%= optional(field) %>: enums.<%= field.dataType %>;
 
-<% } else if (field.type === 'json' || field.type === 'json-plain') { -%>
+<% } else if (field.type === 'json' || field.type === 'jsonb' || field.type === 'json-plain') { -%>
     @IsObject()
     <%= field.name %><%= optional(field) %>: Record<string, any>;
 
@@ -144,7 +164,11 @@ export class <%= it.entityName %>Create {
     @IsBoolean()
     <%= field.name %><%= optional(field) %>: boolean;
 
-<% } else if (field.type === 'integer' || field.type === 'float' || field.type === 'decimal' || field.type === 'numeric') { -%>
+<% } else if (decimalInput(field)) { -%>
+    @$apsoDecimalInput(<%= decimalBound(field.min) %>, <%= decimalBound(field.max) %>)
+    <%= field.name %><%= optional(field) %>: number | string;
+
+<% } else if (['integer', 'smallint', 'float', 'double', 'real'].includes(field.type)) { -%>
     @IsNumber()
 <%~ shorthand(field) -%>
     <%= field.name %><%= optional(field) %>: number;
@@ -183,7 +207,7 @@ export class <%= it.entityName %>Update {
     @IsEnum(enums.<%= field.dataType %>)
     <%= field.name %>?: enums.<%= field.dataType %>;
 
-<% } else if (field.type === 'json' || field.type === 'json-plain') { -%>
+<% } else if (field.type === 'json' || field.type === 'jsonb' || field.type === 'json-plain') { -%>
     @IsObject()
     <%= field.name %>?: Record<string, any>;
 
@@ -228,7 +252,7 @@ export class <%= it.entityName %>Update {
     @IsBoolean()
     <%= field.name %>?: boolean;
 
-<% } else if (field.type === 'integer' || field.type === 'float' || field.type === 'decimal' || field.type === 'numeric') { -%>
+<% } else if (['integer', 'smallint', 'float', 'double', 'real', 'decimal', 'numeric'].includes(field.type)) { -%>
     @IsNumber()
 <%~ shorthand(field) -%>
     <%= field.name %>?: number;
@@ -252,11 +276,11 @@ export class <%= it.entityName %> {
 <% it.columns.forEach((field) => { -%>
 <% if (field.nullable) { -%>
     @ApiPropertyOptional(<%~ rowOpts(field) %>)
-    <%= field.name %>?: <% if (field.dataType.includes("Enum")) { %>enums.<%= field.dataType %><% } else if (field.type === 'json' || field.type === 'json-plain') { %>Record<string, any><% } else if (field.type === 'timestamp' || field.type === 'timestamptz') { %>Date<% } else { %><%= field.dataType %><% } %>;
+    <%= field.name %>?: <% if (field.dataType.includes("Enum")) { %>enums.<%= field.dataType %><% } else if (field.type === 'json' || field.type === 'jsonb' || field.type === 'json-plain') { %>Record<string, any><% } else if (field.type === 'timestamp' || field.type === 'timestamptz') { %>Date<% } else { %><%= field.dataType %><% } %>;
 
 <% } else { -%>
     @ApiProperty(<%~ rowOpts(field) %>)
-    <%= field.name %>: <% if (field.dataType.includes("Enum")) { %>enums.<%= field.dataType %><% } else if (field.type === 'json' || field.type === 'json-plain') { %>Record<string, any><% } else if (field.type === 'timestamp' || field.type === 'timestamptz') { %>Date<% } else { %><%= field.dataType %><% } %>;
+    <%= field.name %>: <% if (field.dataType.includes("Enum")) { %>enums.<%= field.dataType %><% } else if (field.type === 'json' || field.type === 'jsonb' || field.type === 'json-plain') { %>Record<string, any><% } else if (field.type === 'timestamp' || field.type === 'timestamptz') { %>Date<% } else { %><%= field.dataType %><% } %>;
 
 <% } -%>
 <% }) -%>

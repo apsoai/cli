@@ -95,7 +95,8 @@ const client = (base: string) => {
     /** Deletes every Book, then every Author. */
     async wipe() {
       for (const route of ["/Books", "/Authors"])
-        for (const row of await api.list(route)) await api.del(`${route}/${row.id}`);
+        for (const row of await api.list(route))
+          await api.del(`${route}/${encodeURIComponent(String(row.id ?? row.authorId))}`);
     },
   };
   return api;
@@ -236,6 +237,66 @@ const variantC: Scenario[] = [
   ],
 ];
 
+const typedBook = {
+  title: "Dune",
+  price: 12.5,
+  rating: 5,
+  weight: 1.25,
+  ratio: 2.5,
+  metadata: { binding: "paperback" },
+};
+const textAuthor = { id: "frank-herbert", name: "Frank Herbert" };
+
+const variantD: Scenario[] = [
+  [
+    "[340.1] numeric strings keep their precision on a cascade insert",
+    async (api) => {
+      const price = "12.12345678901234567890";
+      await api.create("/Books", { ...typedBook, price, author: textAuthor });
+      const row = await api.get("/Books/frank-herbert");
+      need(row.status === 200 && row.json?.price === price, `stored Book: ${row.body}`);
+    },
+  ],
+  [
+    "[340.2] a nested Author may have a non-UUID text primary key",
+    async (api) => {
+      await api.create("/Books", { ...typedBook, author: textAuthor });
+      const row = await api.get("/Authors/frank-herbert");
+      need(row.status === 200 && row.json?.name === textAuthor.name, `stored Author: ${row.body}`);
+    },
+  ],
+  [
+    "[340.3] jsonb objects and the numeric field aliases pass create validation",
+    async (api) => {
+      await api.create("/Books", { ...typedBook, author: textAuthor });
+      const row = await api.get("/Books/frank-herbert");
+      need(row.status === 200 && row.json?.metadata?.binding === "paperback" &&
+        row.json?.rating === 5 && row.json?.weight === 1.25 && row.json?.ratio === 2.5, `stored Book: ${row.body}`);
+    },
+  ],
+  [
+    "[340.4] a required primary relationship needs a key or a nested parent",
+    async (api) => {
+      const res = await api.post("/Books", typedBook);
+      need(res.status === 400 && res.body.includes("authorId"), `status ${res.status} ${res.body}`);
+    },
+  ],
+  [
+    "[340.5] bulk create requires a bulk array",
+    async (api) => {
+      const res = await api.post("/Books/bulk", {});
+      need(res.status === 400, `status ${res.status} ${res.body}`);
+    },
+  ],
+  [
+    "[340.6] bulk create refuses a null row",
+    async (api) => {
+      const res = await api.post("/Books/bulk", { bulk: [null] });
+      need(res.status === 400, `status ${res.status} ${res.body}`);
+    },
+  ],
+];
+
 type Rc = { entities: Row[]; relationships: Row[] };
 
 const variants: [string, (rc: Rc) => void, Scenario[]][] = [
@@ -260,6 +321,21 @@ const variants: [string, (rc: Rc) => void, Scenario[]][] = [
       rc.relationships[0].nullable = true;
     },
     variantC,
+  ],
+  [
+    "text Author key, primary relationship and typed Book fields",
+    (rc) => {
+      rc.entities[0].primaryKeyType = "text";
+      rc.entities[1].fields.push(
+        { name: "price", type: "numeric", precision: 24, scale: 20, min: 0, max: 100 },
+        { name: "rating", type: "smallint" },
+        { name: "weight", type: "double" },
+        { name: "ratio", type: "real" },
+        { name: "metadata", type: "jsonb" },
+      );
+      rc.relationships[0].primary = true;
+    },
+    variantD,
   ],
 ];
 
