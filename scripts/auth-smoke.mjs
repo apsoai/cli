@@ -3101,30 +3101,14 @@ async function graphqlCase(name, p, boot) {
 // FORBIDDEN, and the HTTP status stays 200. The cases name the scenarios of
 // features/316.feature.
 //
-// `apso init` clones the template tag in src/lib/utils/template.ts. When that
-// tag does not boot the GraphQL app module yet (apsoai/service-template-ts#63),
-// this leg clones the template at AUTH_SMOKE_TS_GRAPHQL_REF (default main)
-// into its own project next to the scaffold.
-function graphqlTsProject(work, project) {
-  if (fs.existsSync(path.join(project, "src", "app-module.loader.ts"))) return project;
-  const dir = path.join(work, "graphqlapp");
-  if (!fs.existsSync(dir)) {
-    const ref = process.env.AUTH_SMOKE_TS_GRAPHQL_REF || "main";
-    sh("git", ["clone", "--depth=1", `--branch=${ref}`, "https://github.com/apsoai/service-template-ts.git", dir]);
-    fs.rmSync(path.join(dir, ".git"), { recursive: true, force: true });
-    // The access marker cases ask git whether the marker is ignored.
-    sh("git", ["init", "-q"], { cwd: dir });
-  }
-  return dir;
-}
-
+// Use the pinned TypeScript template for this case.
 /** The nodes of a nestjs-query connection field in a GraphQL answer. */
 const nodes = (r, field) => (r.json?.data?.[field]?.edges ?? []).map((e) => e.node);
 
 async function graphqlTsCase(name, p, boot, project) {
   const t = checker(name);
   if (!fs.existsSync(path.join(project, "src", "app-module.loader.ts"))) {
-    t.assert("[R0] graphql [316.1]: the project's template boots the GraphQL app module (apsoai/service-template-ts#63)", false, "src/app-module.loader.ts is missing: set AUTH_SMOKE_PROJECT to a copy of the template's main branch");
+    t.assert("[R0] graphql [316.1]: the project's template boots the GraphQL app module (apsoai/service-template-ts#63)", false, "src/app-module.loader.ts is missing from the pinned template");
     return t.failures;
   }
   const { base } = await boot({ APSO_API_KEY: KEY });
@@ -3286,7 +3270,6 @@ if (language === "typescript") {
     auth: jwtProvider.auth,
     schema: GRAPHQL_SCHEMA,
     claims: jwtProvider.claims,
-    project: graphqlTsProject,
     run: (name, p, boot, project) => graphqlTsCase(name, p, boot, project),
   };
 }
@@ -3663,8 +3646,6 @@ try {
     console.log(`==> ${language} / ${name}`);
     // The process id keeps two runs on one Postgres server off each other's databases.
     const db = `auth_smoke_${language}_${name.replace(/\W/g, "_")}_${process.pid}`;
-    // A case may need a project of its own (the TypeScript GraphQL leg).
-    const caseProject = p.project ? p.project(work, project) : project;
     let server;
     let restore;
     // (Re)start the service on an empty database with these APSO_* settings.
@@ -3675,21 +3656,21 @@ try {
       }
       psql("postgres", `drop database if exists ${db} with (force)`);
       psql("postgres", `create database ${db}`);
-      server = await start(caseProject, db, env);
+      server = await start(project, db, env);
       return server;
     };
     try {
-      generate(caseProject, p.auth, p.schema, fresh || caseProject !== project);
-      restore = mutate(caseProject, language);
+      generate(project, p.auth, p.schema, fresh);
+      restore = mutate(project, language);
       {
         // The marker the hosted platform reads from the pushed source.
         const t = checker(name);
-        const manifest = JSON.parse(fs.readFileSync(path.join(caseProject, ".apso", "manifest.json"), "utf8"));
+        const manifest = JSON.parse(fs.readFileSync(path.join(project, ".apso", "manifest.json"), "utf8"));
         t.assert("[R20] apso generate writes the access marker", manifest.accessContract === 1 && /^\d+\.\d+\.\d+/.test(manifest.cliVersion), JSON.stringify(manifest));
-        t.assert("[R20] the access marker is not git-ignored", spawnSync("git", ["check-ignore", "-q", ".apso/manifest.json"], { cwd: caseProject }).status === 1);
+        t.assert("[R20] the access marker is not git-ignored", spawnSync("git", ["check-ignore", "-q", ".apso/manifest.json"], { cwd: project }).status === 1);
         failures.push(...t.failures);
       }
-      const f = p.run ? await p.run(name, p, boot, caseProject) : p.auth ? await jwtCase(name, p, boot, caseProject) : await keyCase(name, boot, caseProject, db);
+      const f = p.run ? await p.run(name, p, boot, project) : p.auth ? await jwtCase(name, p, boot, project) : await keyCase(name, boot, project, db);
       if (f.length > 0) console.log(server.log().slice(-2000));
       failures.push(...f);
     } catch (e) {

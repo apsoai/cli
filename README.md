@@ -108,6 +108,8 @@ apso dev
 
 Your API is live at `http://localhost:3000` with Swagger docs at `/api`. The generated code lives in `src/autogen/` and is standard NestJS with TypeORM -- no Apso runtime dependency.
 
+For TypeScript services, set `ALLOWED_ORIGINS` to a comma-separated list of full origins, such as `http://localhost:3000` and `https://app.example.com`.
+
 ## Querying a generated API
 
 TypeScript, Python and Go services accept only [PostgREST queries](https://docs.postgrest.org/en/v16/references/api/tables_views.html).
