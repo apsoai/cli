@@ -1,7 +1,7 @@
 <%~ includeFile('../header.eta', it) %>
 
 from __future__ import annotations
-from typing import Annotated, Literal, Optional, List, Any
+from typing import Annotated<% if (it.columns.some((field) => field.requestAnnotation?.includes('Literal['))) { %>, Literal<% } %>, Optional, List, Any
 from datetime import datetime, date
 from decimal import Decimal
 from uuid import UUID

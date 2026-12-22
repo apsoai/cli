@@ -1055,4 +1055,10 @@ test("Pydantic validates field shorthands on writes and generated routes return 
   });
   expect(content).toContain("route_class=_RequestRoute");
   expect(content).toMatch(/except RequestValidationError as exc:.*response\.status_code = status\.HTTP_400_BAD_REQUEST/s);
+  expect(content).toContain('shorthand_fields = ["state","score","title","price"]');
+  const plain = { ...entity, fields: [{ name: "title", type: "text" as const }] };
+  const [plainRouter] = await generator.generateController({
+    entity: plain, relationships: [], relationshipMap: {}, allEntities: [plain], apiType: "rest",
+  });
+  expect(plainRouter.content).not.toContain("_RequestRoute");
 });

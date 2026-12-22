@@ -630,6 +630,9 @@ export class PythonGenerator extends BaseGenerator {
       ...this.keyData(entity, relationships, options.allEntities),
       associations: [...new Set(relationshipsForTemplate)],
       appendOnly: isAppendOnly(entity),
+      shorthandFields: (entity.fields ?? [])
+        .filter((field) => shorthandAnnotation(field))
+        .map((field) => field.name),
       // Operations exposed as MCP tools, and the names the tools get.
       ...mcpToolNames(entity, options.auth),
     };

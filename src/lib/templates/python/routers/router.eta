@@ -7,9 +7,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
 from fastapi.encoders import jsonable_encoder
+<% if (it.shorthandFields.length > 0) { -%>
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+<% } -%>
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,8 +43,9 @@ const keyValue = it.ownKey ? `{${it.key.map((k) => `${JSON.stringify(k.name)}: $
 const byKey = it.ownKey ? `its key (${it.key.map((k) => k.name).join(', ')})` : 'id';
 const notFound = it.ownKey ? `"${it.entityName} not found"` : `f"${it.entityName} with id {id} not found"`;
 %>
+<% if (it.shorthandFields.length > 0) { -%>
 class _RequestRoute(APIRoute):
-    """Keep FastAPI's validation details while returning HTTP 400."""
+    """Return HTTP 400 for invalid shorthand fields in the request body."""
     def get_route_handler(self):
         handle = super().get_route_handler()
 
@@ -50,6 +53,13 @@ class _RequestRoute(APIRoute):
             try:
                 return await handle(request)
             except RequestValidationError as exc:
+                shorthand_fields = <%~ JSON.stringify(it.shorthandFields) %>
+                if not any(
+                    len(error["loc"]) > 1 and error["loc"][0] == "body"
+                    and error["loc"][-1] in shorthand_fields
+                    for error in exc.errors()
+                ):
+                    raise
                 response = await request_validation_exception_handler(request, exc)
                 response.status_code = status.HTTP_400_BAD_REQUEST
                 return response
@@ -57,8 +67,11 @@ class _RequestRoute(APIRoute):
         return validated
 
 
+<% } -%>
 router = APIRouter(
+<% if (it.shorthandFields.length > 0) { -%>
     route_class=_RequestRoute,
+<% } -%>
     prefix="/<%= it.pluralEntityName.toLowerCase() %>",
     tags=["<%= it.pluralEntityName %>"],
 )
