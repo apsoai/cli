@@ -288,9 +288,9 @@ export function authEntityNames(entities: Entity[], auth?: AuthConfig): string[]
   });
   const tool = found.find((entity) => mcpOperations(entity).length > 0);
   if (tool)
-    throw new Error(
+    throw Object.assign(new Error(
       `${tool.name}.mcp: ${tool.name} is an auth entity, which only a service caller (API key) may call, so it cannot be exposed as MCP tools`
-    );
+    ), { userError: true });
   return found.map((entity) => entity.name);
 }
 
@@ -388,9 +388,9 @@ function resolveGrants(
   const scopes = entity.scopeBy ? [entity.scopeBy].flat() : [];
   const tenantField = scopes.find((s) => !s.includes("."));
   if (!tenantField && entities.some((e) => e !== entity && e.scopeBy))
-    throw new Error(
+    throw Object.assign(new Error(
       `${name} needs a direct scopeBy field: this schema is tenant-scoped, and an unscoped grant would apply in every tenant`
-    );
+    ), { userError: true });
   return { entity: name, tenantField };
 }
 

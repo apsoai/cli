@@ -744,9 +744,9 @@ export class TypeScriptGenerator extends BaseGenerator {
     // a permissions block that is silently not enforced is worse than an error.
     const permissions = getPermissionConfig(entities, relationshipMap, auth);
     if (permissions && !hasAuth) {
-      throw new Error(
+      throw Object.assign(new Error(
         "permissions in .apsorc need an auth block: roles come from the signed-in caller"
-      );
+      ), { userError: true });
     }
 
     const scopedEntities = getScopedEntities(entities, relationshipMap).map(
