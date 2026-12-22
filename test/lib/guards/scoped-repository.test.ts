@@ -112,9 +112,9 @@ export class ExtensionController {
 export class ExtensionModule {}
 `;
 
-/** Fails to compile when a read is missing or a write method is exposed. */
+/** Type-check the generated repository's read and write contract. */
 const API_CHECK = `
-import { Repository } from 'typeorm';
+import { DeleteResult, Repository, UpdateResult } from 'typeorm';
 import { ProjectScopedRepository } from './guards';
 import { Project } from './Project/Project.entity';
 
@@ -123,12 +123,11 @@ export const rows: Promise<Project[]> = repo.find();
 export const row: Promise<Project | null> = repo.findOne({ where: { id: 'a1' } });
 export const total: Promise<number> = repo.count();
 export const raw: Repository<Project> = repo.unscoped();
-// @ts-expect-error writes are deliberately absent
-repo.save({});
-// @ts-expect-error writes are deliberately absent
-repo.update({}, {});
-// @ts-expect-error writes are deliberately absent
-repo.delete({});
+export const saved: Promise<Project> = repo.save({ title: 'draft' });
+export const updated: Promise<UpdateResult> = repo.update({ id: 'a1' }, { title: 'new' });
+export const removed: Promise<DeleteResult> = repo.delete({ id: 'a1' });
+// @ts-expect-error a bare query builder is not part of the scoped API
+repo.createQueryBuilder();
 `;
 
 const COMPILER_OPTIONS: ts.CompilerOptions = {
@@ -145,7 +144,7 @@ const root = fs.mkdtempSync(path.join(process.cwd(), "tmp", "scoped-"));
 /** A TypeORM entity for a schema entity, in its own table per variant. */
 function entitySource(variant: string, entity: any, parent?: string): string {
   const columns = entity.fields.map(
-    (field: any) => `  @Column({ type: '${field.type}' }) ${field.name}: any;`
+    (field: any) => `  @Column({ type: '${field.type}' }) ${field.name}: ${field.type === "text" ? "string" : "number"};`
   );
   const key = parent && parent[0].toLowerCase() + parent.slice(1);
   return [
@@ -502,7 +501,7 @@ describe("generated scoped repositories", () => {
   });
 
   test(
-    "[382.10] the provider has no write method",
+    "[383.8] the provider compiles with the scoped read and write API",
     () => {
       const repo = provider("Project");
       const methods = new Set<string>();
@@ -515,17 +514,127 @@ describe("generated scoped repositories", () => {
       methods.delete("constructor");
       expect([...methods].sort()).toEqual([
         "count",
+        "delete",
         "find",
         "findOne",
+        "save",
         "unscoped",
+        "update",
       ]);
       expect(Object.keys(repo)).toEqual([]);
-      for (const name of ["save", "update", "delete", "createQueryBuilder"])
-        expect(name in repo).toBe(false);
+      expect("createQueryBuilder" in repo).toBe(false);
       expect(typeErrors()).toBe("");
     },
     COMPILE_TIMEOUT
   );
+
+  test("[383.1] save sets the caller's tenant", async () => {
+    const repo = provider("Project");
+    await run(caller(), async () => {
+      const saved = await repo.save({ id: "saved-project", title: "draft" });
+      expect(saved.organizationId).toBe("A");
+      expect(await repo.findOne({ where: { id: saved.id } })).toHaveProperty("title", "draft");
+      await repo.delete({ id: saved.id });
+    });
+  });
+
+  test("[383.2] save refuses a value outside the caller's tenant", async () => {
+    const repo = provider("Project");
+    await expect(run(caller(), () => repo.save({
+      id: "another-project", organizationId: "B", title: "draft",
+    }))).rejects.toHaveProperty("name", "ForbiddenException");
+    expect(await repo.unscoped().existsBy({ id: "another-project" })).toBe(false);
+  });
+
+  test("[383.3] save refuses an existing row outside the caller's tenant", async () => {
+    const repo = provider("Project");
+    await expect(run(caller(), () => repo.save({ id: "b1", title: "draft" })))
+      .rejects.toHaveProperty("name", "ForbiddenException");
+    expect(await repo.unscoped().findOneBy({ id: "b1" })).toHaveProperty("title", "beta");
+  });
+
+  test("[383.4] update keeps changes in the caller's tenant", async () => {
+    const repo = provider("Project");
+    await run(caller(), async () => {
+      await repo.update({ id: "b1" }, { title: "draft" });
+      try {
+        await repo.update({ id: "a1" }, { title: "draft" });
+        expect(await repo.findOne({ where: { id: "a1" } })).toHaveProperty("title", "draft");
+      } finally {
+        await repo.update({ id: "a1" }, { title: "alpha" });
+      }
+    });
+    expect(await repo.unscoped().findOneBy({ id: "b1" })).toHaveProperty("title", "beta");
+  });
+
+  test("[383.5] delete keeps rows outside the caller's tenant", async () => {
+    const repo = provider("Project");
+    await run(caller(), async () => {
+      await repo.delete({ id: "b1" });
+      await repo.save({ id: "temporary", title: "draft" });
+      await repo.delete({ id: "temporary" });
+      expect(await repo.unscoped().existsBy({ id: "temporary" })).toBe(false);
+    });
+    expect(await repo.unscoped().existsBy({ id: "b1" })).toBe(true);
+  });
+
+  test("[383.6] every write requires a request and a tenant", async () => {
+    const repo = provider("Project");
+    for (const write of [
+      () => repo.save({ id: "a1", title: "draft" }),
+      () => repo.update({ id: "a1" }, { title: "draft" }),
+      () => repo.delete({ id: "a1" }),
+    ]) {
+      await expect(write()).rejects.toHaveProperty("name", "ForbiddenException");
+      await expect(run({ auth: {} }, write)).rejects.toHaveProperty("name", "ForbiddenException");
+    }
+    expect(queries).toEqual([]);
+  });
+
+  test("[383.7] a service caller and bypass role keep unfiltered write access", async () => {
+    const repo = provider("Project");
+    for (const auth of [{ serviceId: "service" }, { roles: ["admin"] }]) {
+      await run({ auth }, async () => {
+        const row = { id: "other-tenant", organizationId: "B", title: "draft" };
+        expect(await repo.save(row)).toHaveProperty("organizationId", "B");
+        try {
+          await repo.update({ id: row.id }, { title: "final" });
+          expect(await repo.findOne({ where: { id: row.id } })).toHaveProperty("title", "final");
+        } finally {
+          await repo.delete({ id: row.id });
+        }
+        expect(await repo.unscoped().existsBy({ id: row.id })).toBe(false);
+      });
+    }
+  });
+
+  test("[383.9] nested paths apply to saves, updates and deletes", async () => {
+    const repo = provider("Task");
+    await run(caller(), async () => {
+      await expect(repo.save({ id: "new-task", projectId: "b1" }))
+        .rejects.toHaveProperty("name", "ForbiddenException");
+      expect(await repo.unscoped().existsBy({ id: "new-task" })).toBe(false);
+      expect(await repo.save({ id: "new-task", projectId: "a1" })).toHaveProperty("userId", "user-a");
+      await expect(repo.update({ id: "new-task" }, { projectId: "b1" }))
+        .rejects.toHaveProperty("name", "ForbiddenException");
+      await repo.delete({ id: "t3" });
+      expect(await repo.unscoped().existsBy({ id: "t3" })).toBe(true);
+      await repo.delete({ id: "new-task" });
+      expect(await repo.unscoped().existsBy({ id: "new-task" })).toBe(false);
+    });
+  });
+
+  test("[383.10] scoped writes preserve append-only behavior", async () => {
+    const wrapped = new main.guards.ScopedRepository(db.getRepository(main.entity("Project")), {
+      ...main.guards.ENTITY_SCOPES.projects,
+      appendOnly: true,
+    });
+    await run(caller(), async () => {
+      await expect(wrapped.save({ id: "a1", title: "draft" })).rejects.toHaveProperty("name", "ConflictException");
+      await expect(wrapped.update({ id: "a1" }, { title: "draft" })).rejects.toHaveProperty("name", "ForbiddenException");
+      await expect(wrapped.delete({ id: "a1" })).rejects.toHaveProperty("name", "ForbiddenException");
+    });
+  });
 
   test("[382.11] a caller filter cannot widen the tenant scope", async () => {
     const repo = provider("Project");
