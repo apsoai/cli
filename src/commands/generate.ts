@@ -47,6 +47,7 @@ import {
   writeAccessManifest,
 } from "../lib/utils/crud-deps";
 import { upgradeOrmConfigForPglite } from "../lib/utils/pglite-upgrade";
+import { checkCompilation } from "../lib/utils/generate-compile";
 
 export default class Generate extends BaseCommand {
   static description =
@@ -581,6 +582,17 @@ export default class Generate extends BaseCommand {
       }
     } catch {
       // Never let hook installation fail the generate command.
+    }
+
+    const compilation = await checkCompilation(projectDir, language, {
+      graphql: lowerCaseApiType === "graphql",
+      mcp: entities.some((entity) => entity.mcp),
+    });
+    if (compilation.status === "skipped") {
+      this.logToStderr(`[apso] Warning: Skipped compilation. ${compilation.reason}`);
+    } else if (compilation.status === "failed") {
+      if (compilation.output) this.logToStderr(compilation.output.trimEnd());
+      this.error("Project compilation failed. See the compiler output above.", { exit: 1 });
     }
   }
 

@@ -44,7 +44,7 @@ export function run(
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv = {}
-): Promise<{ ok: boolean; output: string }> {
+): Promise<{ ok: boolean; output: string; error?: NodeJS.ErrnoException }> {
   return new Promise((resolve) => {
     const p = spawn(cmd, args, { cwd, env: { ...process.env, ...env } });
     let output = "";
@@ -54,7 +54,7 @@ export function run(
     p.stderr.on("data", (d) => {
       output += d;
     });
-    p.on("error", (e) => resolve({ ok: false, output: output + e.message }));
+    p.on("error", (e) => resolve({ ok: false, output: output + e.message, error: e }));
     p.on("close", (code) => resolve({ ok: code === 0, output }));
   });
 }
