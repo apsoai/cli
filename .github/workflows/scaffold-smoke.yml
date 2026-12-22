@@ -39,6 +39,9 @@ jobs:
           # route or DTO, and the smoke DELETE expects 404.
           - language: typescript
             fixture: test/fixtures/append-only.apsorc
+          # Nested parent inserts ("cascadeInsert"), proven over HTTP (apsoai/cli#309).
+          - language: typescript
+            fixture: test/fixtures/cascade-insert.apsorc
     name: scaffold-and-compile (${{ matrix.language }}${{ matrix.fixture && ' + fixture' || '' }})
     steps:
       - uses: actions/checkout@v4

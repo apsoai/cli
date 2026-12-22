@@ -1,10 +1,13 @@
 <%~ includeFile('./header.eta') %>
 
-import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %><% if (it.appendOnly) { %>, BadRequestException, ConflictException<% } %> } from "@nestjs/common";
+import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %><% if (it.appendOnly) { %>, BadRequestException, ConflictException<% } %><% if ((it.nestedParents || []).length && !it.shorthandRules) { %>, ValidationPipe<% } %> } from "@nestjs/common";
 <% if (it.shorthandRules) { %>
 // The field shorthand rules (values, min, max, minLength, maxLength) of the
 // create, update and replace bodies. Entity names cannot use the dollar sign.
 import { ValidationPipe as $apsoBodyPipe } from '@nestjs/common';
+<% } %>
+<% if (it.appendOnly && (it.shorthandRules || (it.nestedParents || []).length)) { %>
+import { Req as $apsoRawRequest } from '@nestjs/common';
 <% } %>
 import { Crud, <% if (it.crudAuth.length || it.crudAuthNested.length || it.appendOnly) { %>CrudAuth, <% } %>CrudController, Override, ParsedRequest, CrudRequest, ParsedBody, CreateManyDto<% if (it.keyParams.length > 1) { %>, oneRowRoute<% } %> } from '@apso/crud';
 import { ApiTags, ApiResponse, ApiOperation, ApiBody, ApiExtraModels, ApiUnauthorizedResponse<% if (it.hasAuth) { %>, ApiForbiddenResponse<% } %> } from '@nestjs/swagger';
@@ -31,6 +34,9 @@ import { DescribeRoles } from '../guards/permission.guard';
 // Postgres computes a generated column, so a value sent for one is dropped
 // before it can come back in the response as if it had been stored.
 const writable = (dto) => it.generatedFields.length ? `writable(${dto})` : dto;
+// A nested parent ("cascadeInsert") is inserted only by a create of one row.
+const nested = (it.nestedParents || []).length > 0;
+const kept = (dto) => nested ? `withoutNested(${writable(dto)})` : writable(dto);
 %>
 <% if (it.generatedFields.length) { %>
 const GENERATED = <%~ JSON.stringify(it.generatedFields) %>;
@@ -41,6 +47,15 @@ const writable = <T>(dto: T): T =>
 <% if (it.appendOnly) { %>
 // .apsorc appendOnly: the key columns a create body can name.
 const KEY_FIELDS: string[] = [<%~ it.keyParams.map((p) => `'${p.field}'`).join(', ') %>];
+
+<% } %>
+<% if (nested) { %>
+// The relations a create of one row may carry as a new parent ("cascadeInsert").
+// An update, a replace or a bulk create drops them, so those requests never
+// insert or change a parent.
+const NESTED_PARENTS = <%~ JSON.stringify(it.nestedParents) %>;
+const withoutNested = <T>(dto: T): T =>
+    Object.fromEntries(Object.entries(dto as object).filter(([key]) => !NESTED_PARENTS.includes(key))) as T;
 
 <% } %>
 <% if (it.keyParams.length > 1) { %>
@@ -312,10 +327,13 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 <% } %>
     <% if (it.appendOnly) { %>async <% } %>create(
         @ParsedRequest() req: CrudRequest,
-        @Body(<% if (it.shorthandRules) { %>new $apsoBodyPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Create,
+<% if (it.appendOnly && (it.shorthandRules || nested)) { %>
+        @$apsoRawRequest() raw: { body: unknown },
+<% } %>
+        @Body(<% if (it.shorthandRules) { %>new $apsoBodyPipe({ whitelist: true, transform: true })<% } else if (nested) { %>new ValidationPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Create,
     ) {
 <% if (it.appendOnly) { %>
-        await this.refuseTakenKeys([dto]);
+        await this.refuseTakenKeys([<%= (it.shorthandRules || nested) ? 'raw.body' : 'dto' %>]);
 <% } %>
         return this.base.createOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
     }
@@ -329,7 +347,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 <% if (it.appendOnly) { %>
         await this.refuseTakenKeys(Array.isArray(dto?.bulk) ? dto.bulk : []);
 <% } %>
-        return this.base.createManyBase(req, <%~ it.generatedFields.length ? '{ ...dto, bulk: dto.bulk.map((row) => writable(row)) }' : 'dto' %> as unknown as CreateManyDto<<%= it.entityName %>>);
+        return this.base.createManyBase(req, <%~ (it.generatedFields.length || nested) ? `{ ...dto, bulk: dto.bulk.map((row) => ${kept('row')}) }` : 'dto' %> as unknown as CreateManyDto<<%= it.entityName %>>);
     }
 <% if (it.appendOnly) { %>
 
@@ -372,7 +390,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
         @ParsedRequest() req: CrudRequest,
         @Body(<% if (it.shorthandRules) { %>new $apsoBodyPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Update,
     ) {
-        return this.base.updateOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
+        return this.base.updateOneBase(req, <%= kept('dto') %> as unknown as <%= it.entityName %>);
     }
 
     @Override('replaceOneBase')
@@ -381,7 +399,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
         @ParsedRequest() req: CrudRequest,
         @Body(<% if (it.shorthandRules) { %>new $apsoBodyPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Update,
     ) {
-        return this.base.replaceOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
+        return this.base.replaceOneBase(req, <%= kept('dto') %> as unknown as <%= it.entityName %>);
     }
 
     @Override('deleteOneBase')
