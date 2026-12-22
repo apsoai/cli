@@ -398,3 +398,51 @@ describe("cascadeInsert documentation", () => {
     expect(row).toContain("TypeScript only");
   });
 });
+
+
+const cascadeGraph = (edges: [string, string][]) =>
+  apsorc(edges.map(([from, to]) => ({
+    from, to, type: "ManyToOne", cascadeInsert: true, nullable: true,
+  })), {
+    rc: {
+      entities: [...new Set(edges.flat())].map((name) => ({
+        name, fields: [{ name: "label", type: "text" }],
+      })),
+    },
+  });
+
+describe("cascadeInsert graph validation", () => {
+  test("[341.1] generate rejects a three-entity cycle", async () => {
+    const { error } = await runGenerate(
+      cascadeGraph([["Author", "Book"], ["Book", "Chapter"], ["Chapter", "Author"]]),
+      "typescript"
+    );
+    expect(error?.message).toMatch(/Author -> Book -> Chapter -> Author.*Remove "cascadeInsert"/s);
+  });
+
+  test("[341.2] reports a four-entity cycle once", () => {
+    const errors = tsErrors(
+      cascadeGraph([["Book", "Chapter"], ["Chapter", "Draft"], ["Draft", "Author"], ["Author", "Book"]])
+    );
+    expect(errors).toEqual([
+      expect.stringContaining("Author -> Book -> Chapter -> Draft -> Author"),
+    ]);
+  });
+
+  test("[341.3] rejects a scoped child with a cascadeInsert primary relationship", async () => {
+    const rc = apsorc([
+      { ...M2O, primary: true, cascadeInsert: false },
+      O2M,
+    ], { book: { scopeBy: "tenantId", fields: [{ name: "tenantId", type: "text" }] } });
+    const { error } = await runGenerate(rc, "typescript");
+    expect(error?.message).toMatch(/Book.*Author.*primary.*scopeBy.*Remove "cascadeInsert"/s);
+  });
+
+  test("[341.4] accepts three cascadeInsert relationships without a cycle", async () => {
+    const { error } = await runGenerate(
+      cascadeGraph([["Author", "Book"], ["Book", "Chapter"], ["Chapter", "Draft"]]),
+      "typescript"
+    );
+    expect(error).toBeNull();
+  });
+});

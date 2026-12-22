@@ -995,9 +995,38 @@ const nestedParentsOf = (
   relationshipMap: RelationshipMap | undefined,
   entity: string
 ): Relationship[] =>
-  (relationshipMap?.[entity] ?? []).filter(
+  getRelationshipForTemplate(entity, relationshipMap?.[entity] ?? []).filter(
     (r) => r.type === "ManyToOne" && r.cascadeInsert === true
   );
+
+/** Report each active-path cycle once, using the order in which the edges run. */
+function cascadeCycleErrors(relationshipMap: RelationshipMap | undefined): string[] {
+  const errors = new Set<string>();
+  const visited = new Set<string>();
+  const active = new Map<string, number>();
+  const path: string[] = [];
+  function visit(entity: string): void {
+    visited.add(entity);
+    active.set(entity, path.length);
+    path.push(entity);
+    const parents = new Set(nestedParentsOf(relationshipMap, entity).map((r) => r.name));
+    for (const parent of [...parents].sort()) {
+      if (parent === entity) continue;
+      const start = active.get(parent);
+      if (start !== undefined) {
+        const cycle = [...path.slice(start), parent].join(" -> ");
+        errors.add(`"cascadeInsert" cycle: ${cycle}. Remove "cascadeInsert" from one relationship in the cycle.`);
+      } else if (!visited.has(parent)) {
+        visit(parent);
+      }
+    }
+    path.pop();
+    active.delete(entity);
+  }
+  for (const entity of Object.keys(relationshipMap ?? {}).sort())
+    if (!visited.has(entity)) visit(entity);
+  return [...errors];
+}
 
 /**
  * One error per ManyToOne that sets "cascadeInsert", for a generator that
@@ -1054,6 +1083,10 @@ export const cascadeInsertErrors = (
         ];
       const parent = byName.get(r.name);
       const found: string[] = [];
+      if (r.primary && scoped.has(entity))
+        found.push(
+          `${label} on a primary relationship, but ${entity} sets "scopeBy". Remove "cascadeInsert".`
+        );
       if (String(apiType ?? "").toLowerCase() === "graphql")
         found.push(
           `${label}, but the .apsorc sets "apiType": "graphql". The GraphQL templates do not take a nested ${r.name}; set "apiType": "Rest" or remove "cascadeInsert".`
@@ -1092,14 +1125,8 @@ export const cascadeInsertErrors = (
         found.push(
           `${label}, but ${r.name} has "http": false, so it has no create route whose rules a nested ${r.name} follows; remove "cascadeInsert".`
         );
-      if (nestedParentsOf(relationshipMap, r.name).some((back) => back.name === entity)) {
-        const [a, b] = [entity, r.name].sort();
-        found.push(
-          `${a} ManyToOne ${b} and ${b} ManyToOne ${a} both set "cascadeInsert": the two create DTOs would import each other in a cycle. Remove "cascadeInsert" from one of them.`
-        );
-      }
       return found;
     })
   );
-  return [...new Set(errors)];
+  return [...new Set([...errors, ...cascadeCycleErrors(relationshipMap)])];
 };
