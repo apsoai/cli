@@ -60,10 +60,6 @@ func resolve<%= it.entityName %>Relation(name string) utils.Relation {
 	case "<%= a.jsonName %>":
 		return utils.Relation{Route: "<%= a.readRoute %>", Columns: AllowedFields<%= a.name %>, Next: resolve<%= a.name %>Relation}
 <% }) -%>
-<% it.associations.filter(a => a.hidden).forEach((a) => { -%>
-	case "<%= a.jsonName %>":
-		return utils.Relation{Hidden: true}
-<% }) -%>
 	}
 	return utils.Relation{Embeddable: <%~ JSON.stringify(embeds.map(a => a.jsonName).sort().join(', ') || '(none)') %>}
 }

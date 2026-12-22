@@ -625,15 +625,11 @@ type Relation struct {
 	Route      string
 	Columns    map[string]bool
 	Next       RelationResolver
-	Hidden     bool
 	Embeddable string
 }
 
 func relationAccess(query *gorm.DB, resolve RelationResolver, name, path string) (map[string]bool, RelationResolver, []interface{}, error) {
 	relation := resolve(name)
-	if relation.Hidden {
-		return nil, nil, nil, nil
-	}
 	if relation.Next == nil {
 		return nil, nil, nil, queryErr("'%s' cannot be embedded here. Embeddable relations: %s", path, relation.Embeddable)
 	}
@@ -722,12 +718,6 @@ func ApplyEmbeds(query *gorm.DB, fields []SelectedColumn, embeds []Embed, allowe
 		columns, next, conds, err := relationAccess(query, resolve, embed.Relation, path)
 		if err != nil {
 			return query, err
-		}
-		if next == nil {
-			if embed.Inner || len(embed.Filters) > 0 {
-				return query, queryErr("Cannot filter on relation '%s'", path)
-			}
-			continue
 		}
 		for _, f := range embed.Filters {
 			if !columns[f.Field] {

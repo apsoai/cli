@@ -805,13 +805,11 @@ class QueryBuilder:
         predicates = []
         for name, child in options.embeds.items():
             relation = model.__mapper__.relationships.get(name)
-            if relation is None:
+            if relation is None or relation.info.get("apso_hidden"):
                 names = ", ".join(sorted(
                     r.key for r in model.__mapper__.relationships if not r.info.get("apso_hidden")
                 )) or "(none)"
                 raise QueryParseError(f"'{name}' cannot be embedded here. Embeddable relations: {names}")
-            if relation.info.get("apso_hidden"):
-                continue
             check_relation(self.auth, model.__name__, name)
             target = relation.mapper.class_
             conditions = relation_conditions(self.auth, model.__name__, name, target)
