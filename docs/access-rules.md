@@ -107,6 +107,32 @@ The route then gets the checks of the entity's generated routes. A row it names 
 - `@Scoped` applies the tenant scope only. It does not apply entity permissions (`@Permission` and `permissions` in `.apsorc`, R11) or the relation load checks, and it does not filter a query the handler runs itself.
 - An entity name that is not tenant-scoped, such as a typo, throws when the controller class is defined: `@Scoped('Projct'): Projct is not a tenant-scoped entity`. The service stops before it listens.
 
+## Tenant-scoped reads in an extension
+
+For extension code, a TypeScript service generates a read-only `<Entity>ScopedRepository` for each entity with `scopeBy`. `GuardsModule` exports it:
+
+```ts
+// src/extensions/reports/reports.service.ts
+import { Injectable } from '@nestjs/common';
+import { ProjectScopedRepository } from '../../autogen/guards';
+
+@Injectable()
+export class ReportsService {
+  constructor(private readonly projects: ProjectScopedRepository) {}
+
+  openProjects() {
+    // Only the projects of the tenant that made the current request.
+    return this.projects.find({ where: { status: 'open' } });
+  }
+}
+```
+
+- `find`, `findOne` and `count` take the TypeORM options and add the tenant scope. A `cache` with an `id` is refused with 400, because TypeORM would share the cached rows between tenants.
+- A read outside a request, or by a caller with no tenant, throws a 403, also on a `@Public()` or `@SkipScopeCheck()` route. Service callers and `scopeOptions.bypassRoles` read every tenant.
+- The filter applies to the root entity only. Rows loaded through `relations` get no tenant filter.
+- `unscoped()` returns the TypeORM repository, with every tenant's rows and writes. Your code must authorize its use.
+- A service with `"guards": false` must import `GuardsModule` itself.
+
 ## Query syntax
 
 A TypeScript service accepts the PostgREST query syntax only. Each nestjsx parameter (`fields`, `filter`, `or`, `join`, `sort`, `s`, `per_page`, `page`, `cache`) and the `X-Crud-Dialect: nestjsx` header get a 400. Python and Go services accept both syntaxes for now.

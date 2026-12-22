@@ -1,0 +1,150 @@
+<%~ includeFile('../header.eta') %>
+
+import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { FindManyOptions, FindOneOptions, ObjectLiteral, Repository, SelectQueryBuilder } from 'typeorm';
+import { RequestContext } from './request-context';
+import { ENTITY_SCOPES, ScopeConfig, scopeValue } from './scope.guard';
+<% it.scopedEntities.forEach((entity) => { %>
+import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.entity';
+<% }) %>
+
+/**
+ * Read-only access to one entity, limited to the tenant of the caller of the
+ * current request. It applies the entity's scopeBy rules as ScopeGuard does,
+ * for code in src/extensions that generated routes do not cover.
+ *
+ * A read throws ForbiddenException when there is no request, or when the
+ * caller has no value for a scope field. A service caller (valid API key) and
+ * a role in scopeOptions.bypassRoles read every tenant. @Public() and
+ * @SkipScopeCheck() change nothing here.
+ *
+ * The filter applies to the root entity only. Related rows loaded through
+ * `relations` get no tenant filter.
+ */
+export class ScopedRepository<T extends ObjectLiteral> {
+  #repository: Repository<T>;
+  #scope: ScopeConfig;
+
+  constructor(repository: Repository<T>, scope: ScopeConfig) {
+    this.#repository = repository;
+    this.#scope = scope;
+  }
+
+  async find(options?: FindManyOptions<T>): Promise<T[]> {
+    return this.#query(options).getMany();
+  }
+
+  async findOne(options: FindOneOptions<T>): Promise<T | null> {
+    if (!options?.where) {
+      throw new Error('findOne needs a where option');
+    }
+    return this.#query({ ...options, take: 1 }).getOne();
+  }
+
+  async count(options?: FindManyOptions<T>): Promise<number> {
+    return this.#query(options).getCount();
+  }
+
+  /**
+   * The TypeORM repository itself, with no tenant filter. It gives access to
+   * the rows of all tenants and to writes, inside or outside a request. The
+   * code that calls unscoped() must authorize its use.
+   */
+  unscoped(): Repository<T> {
+    return this.#repository;
+  }
+
+  #query(options: FindManyOptions<T> = {}): SelectQueryBuilder<T> {
+    const request = RequestContext.current();
+    if (!request) {
+      throw new ForbiddenException('No request context');
+    }
+    // TypeORM finds a cached result by its id alone, so one tenant could be
+    // given the rows cached for another. Without an id the key is the query.
+    const cache = options.cache;
+    if (cache !== null && typeof cache === 'object' && 'id' in cache) {
+      throw new BadRequestException('A scoped read does not take a cache id');
+    }
+    const values = this.#isLimited(request) ? this.#scopeValues(request) : [];
+
+    const alias = options.join?.alias ?? this.#repository.metadata.name;
+    const query = this.#repository.createQueryBuilder(alias).setFindOptions(options);
+    // TypeORM puts the caller's whole filter in brackets, so each andWhere
+    // holds for every branch of an OR.
+    values.forEach((value, index) => this.#limit(query, alias, index, value));
+    return query;
+  }
+
+  /** The callers ScopeGuard does not limit: a service caller, a bypass role. */
+  #isLimited(request: any): boolean {
+    if (request.auth?.serviceId) {
+      return false;
+    }
+    const roles: string[] = request.auth?.roles ?? request.user?.roles ?? request.roles ?? [];
+    return !this.#scope.bypassRoles.some((role) => roles.includes(role));
+  }
+
+  /** The caller's value for each scope rule, all known before any SQL runs. */
+  #scopeValues(request: any): (string | string[])[] {
+    return this.#scope.scopes.map((scope) => {
+      const value = scopeValue(request, scope.contextKey, scope.kind);
+      if (value === undefined) {
+        throw new ForbiddenException('No tenant in the auth context');
+      }
+      // A list is for a direct field only (apsoai/cli#293); a path refuses one.
+      if (Array.isArray(value) && !scope.direct) {
+        throw new ForbiddenException('You do not have access to this resource');
+      }
+      return value;
+    });
+  }
+
+  /** Adds one scope rule to the query. */
+  #limit(query: SelectQueryBuilder<T>, root: string, index: number, value: string | string[]): void {
+    const scope = this.#scope.scopes[index];
+    const name = `apso_scope_${index}`;
+    if (Array.isArray(value)) {
+      if (value.length > 0) {
+        query.andWhere(`${root}.${scope.field} IN (:...${name})`, { [name]: value });
+      } else {
+        query.andWhere('1 = 0');
+      }
+      return;
+    }
+    if (scope.direct) {
+      query.andWhere(`${root}.${scope.field} = :${name}`, { [name]: value });
+      return;
+    }
+
+    // A nested path (task.project.workspaceId) is followed in a subquery, so
+    // it cannot change the joins, columns or pages the caller asked for.
+    const { target, primaryColumns } = this.#repository.metadata;
+    const hops = scope.path!.split('.');
+    const field = hops.pop()!;
+    const row = query.subQuery().select('1').from(target, name);
+    let parent = name;
+    hops.forEach((hop, depth) => {
+      const next = `${name}_${depth}`;
+      row.innerJoin(`${parent}.${hop}`, next);
+      parent = next;
+    });
+    row.where(`${parent}.${field} = :${name}`, { [name]: value });
+    for (const { databaseName } of primaryColumns) {
+      const column = query.escape(databaseName);
+      row.andWhere(`${query.escape(name)}.${column} = ${query.escape(root)}.${column}`);
+    }
+    // Only the parents must exist: the outer query decides on a deleted root.
+    row.withDeleted();
+    query.andWhere(`EXISTS ${row.getQuery()}`);
+  }
+}
+
+<% it.scopedEntities.forEach((entity) => { %>
+@Injectable()
+export class <%= entity.name %>ScopedRepository extends ScopedRepository<<%= entity.name %>> {
+  constructor(@InjectRepository(<%= entity.name %>) repository: Repository<<%= entity.name %>>) {
+    super(repository, ENTITY_SCOPES['<%= entity.routeName %>']);
+  }
+}
+<% }) %>

@@ -26,5 +26,7 @@ export {
 <% } else { %>
 export * from './scope.guard';
 <% } %>
+export * from './scoped-repository';
+export * from './request-context';
 <% } %>
 export * from './guards.module';
