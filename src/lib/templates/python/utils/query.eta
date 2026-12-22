@@ -950,8 +950,10 @@ class QueryBuilder:
         for s in options.sorts:
             if s.relation:
                 name = s.relation
+                relation = self.model.__mapper__.relationships.get(name)
+                if relation is not None and relation.info.get("apso_hidden"):
+                    continue
                 if name not in joined:
-                    relation = self.model.__mapper__.relationships.get(name)
                     if relation is None or relation.uselist:
                         raise QueryParseError(f"Related order requires a to-one relation: '{name}'")
                     check_relation(self.auth, self.model.__name__, name)
@@ -995,6 +997,8 @@ class QueryBuilder:
             relation = model.__mapper__.relationships.get(name)
             if relation is None:
                 raise QueryParseError(f"Unknown relation '{name}' in select")
+            if relation.info.get("apso_hidden"):
+                continue
             check_relation(self.auth, model.__name__, name)
             target = relation.mapper.class_
             conditions = relation_conditions(self.auth, model.__name__, name, target)
@@ -1022,8 +1026,11 @@ class QueryBuilder:
         for name in options.fields or []:
             result[options.field_aliases.get(name, name)] = getattr(row, name)
         for name, child in options.embeds.items():
+            relation = mapper.relationships[name]
+            if relation.info.get("apso_hidden"):
+                continue
             value = getattr(row, name)
-            if mapper.relationships[name].uselist:
+            if relation.uselist:
                 result[name] = [self._project_row(item, child) for item in value]
             else:
                 result[name] = self._project_row(value, child) if value is not None else None
@@ -1075,6 +1082,9 @@ class QueryBuilder:
     def _load(self, query: Select, relations: Sequence[str]) -> Select:
         """Load the relations a request names (join or select embed), each checked for the caller."""
         for name in relations:
+            relation = self.model.__mapper__.relationships.get(name)
+            if relation is not None and relation.info.get("apso_hidden"):
+                continue
             check_relation(self.auth, self.model.__name__, name)
             rel = getattr(self.model, name, None)
             if rel is not None:

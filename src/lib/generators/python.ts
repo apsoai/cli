@@ -557,7 +557,10 @@ export class PythonGenerator extends BaseGenerator {
       name,
       relationships,
       allEntities
-    );
+    ).map((relation) => ({
+      ...relation,
+      hidden: hidesRelation(name, relation.name, allEntities, this.config.auth),
+    }));
     const byName = new Map(allEntities.map((e) => [e.name, e]));
     const joinTables = relationshipsForTemplate
       .filter((r) => r.type === "ManyToMany" && r.joinTable && byName.get(r.name))

@@ -64,7 +64,8 @@ class <%= it.name %>(Base):
         back_populates="<%= assoc.inverseSidePropertyName %>",
         # The foreign key's ON DELETE decides, not the ORM (it would null it).
         passive_deletes="all",
-        lazy="raise"
+        lazy="raise"<% if (assoc.hidden) { %>,
+        info={"apso_hidden": True}<% } %>
     )
 <% } else if (assoc.type === 'ManyToOne' || (assoc.type === 'OneToOne' && assoc.joinTable)) { %>
     <%= assoc.relationshipName %>: Mapped[Optional["<%= assoc.name %>"]] = relationship(
@@ -74,14 +75,16 @@ class <%= it.name %>(Base):
 <% if (assoc.cascadeInsert) { -%>
         cascade="save-update",
 <% } -%>
-        lazy="raise"
+        lazy="raise"<% if (assoc.hidden) { %>,
+        info={"apso_hidden": True}<% } %>
     )
 <% } else if (assoc.type === 'ManyToMany' && assoc.secondary) { %>
     <%= assoc.pluralizedRelationshipName %>: Mapped[List["<%= assoc.name %>"]] = relationship(
         "<%= assoc.name %>",
         secondary="<%= assoc.secondary %>",
         <% if (assoc.biDirectional) { %>back_populates="<%= assoc.inverseSidePropertyName %>",<% } %>
-        lazy="raise"
+        lazy="raise"<% if (assoc.hidden) { %>,
+        info={"apso_hidden": True}<% } %>
     )
 <% } else if (assoc.type === 'OneToOne') { %>
     <%= assoc.relationshipName %>: Mapped[Optional["<%= assoc.name %>"]] = relationship(
@@ -89,7 +92,8 @@ class <%= it.name %>(Base):
         <% if (assoc.biDirectional) { %>back_populates="<%= assoc.inverseSidePropertyName %>",<% } %>
         uselist=False,
         cascade="all, delete-orphan",
-        lazy="raise"
+        lazy="raise"<% if (assoc.hidden) { %>,
+        info={"apso_hidden": True}<% } %>
     )
 <% } %>
 <% }) %>
