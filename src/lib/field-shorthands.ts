@@ -59,15 +59,15 @@ const has = (f: ShorthandField, key: keyof ShorthandField) =>
   Object.prototype.hasOwnProperty.call(f, key) && f[key] !== undefined;
 
 /**
- * True when "values" is a shorthand: set on a field that is not an enum. An
- * empty list on a field that is not text is left over from older schema
+ * Scalar enums and enum arrays use "values" for existing enum labels.
+ * An empty list on a field that is not text is left over from older schema
  * generators, which wrote `values: []` on every field; it was always
  * ignored, so it still is.
  */
 const valuesIsShorthand = (f: ShorthandField) => {
   if (!has(f, "values")) return false;
   const kind = shorthandKind(f.type);
-  if (kind === "enum") return false;
+  if (kind === "enum" || f.type === "array") return false;
   return kind === "text" || !(Array.isArray(f.values) && f.values.length === 0);
 };
 

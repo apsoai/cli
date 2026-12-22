@@ -2006,6 +2006,8 @@ describe("GraphQL for Go (cli#318)", () => {
     },
     300_000
   );
+});
+
 // apsoai/cli#296
 test("[296.4] the Go schema sync creates the check constraint under its checkName", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-ticket-"));
