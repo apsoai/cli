@@ -31,7 +31,7 @@ import {
   toProjectPath,
   writeLock,
 } from "../lib/utils/autogen-lock";
-import { installCoAuthorHook } from "../lib/utils/git-hooks";
+import { installCoAuthorHook, installVerifyHook } from "../lib/utils/git-hooks";
 import { tenantClaimWarnings } from "../lib/guards";
 import {
   JOSE_DEP,
@@ -61,6 +61,7 @@ export default class Generate extends BaseCommand {
     `$ apso generate --skip-format`,
     `$ apso generate --force`,
     `$ apso generate --adopt`,
+    `$ apso generate --verify`,
     `$ apso generate --language typescript`,
     `$ apso generate --language python`,
     `$ apso generate --language go`,
@@ -82,6 +83,10 @@ export default class Generate extends BaseCommand {
         "On a project with no .apso/autogen.lock, write the generated code over files that differ and create the lock",
       default: false,
     }),
+    verify: Flags.boolean({
+      description: "Check that .apsorc, the lock, and generated files agree without changing project files",
+      exclusive: ["force", "adopt"],
+    }),
     language: Flags.string({
       char: "l",
       description: "Target language for code generation (typescript, python, go). If not specified, uses .apsorc config or prompts.",
@@ -94,7 +99,11 @@ export default class Generate extends BaseCommand {
   async run(): Promise<void> {
     const { flags } = await this.parse(Generate);
     const skipFormat = flags["skip-format"];
-    const { force, adopt } = flags;
+    const { force, adopt, verify } = flags;
+
+    if (verify && !fs.existsSync(".apsorc")) {
+      this.error("No .apsorc found in this directory. Run verification from the project directory.", { exit: 1 });
+    }
 
     const totalBuildStart = performance.now();
     const { rootFolder, entities, relationshipMap, apiType, auth, emitEvents, http, coAuthor, query, guards, language: configLanguage } = parseApsorc();
@@ -347,6 +356,27 @@ export default class Generate extends BaseCommand {
     const onDisk = listGeneratedDirFiles(autogenPath).map((file) => toRel(file));
 
     const lockRead = readLock(projectDir, autogenRel);
+    if (verify) {
+      if (lockRead.status !== "ok") {
+        this.error(`${LOCK_PATH} is ${lockRead.status}. Restore it or run apso generate.`, { exit: 1 });
+      }
+      const { lock } = lockRead;
+      const { drift } = checkAgainstLock(projectDir, lock, generatedRel, onDisk);
+      if (drift.length > 0) {
+        this.stopOnDrift(drift, { hasLock: true, extensionsDir });
+      }
+
+      const lockedFileCount = Object.keys(lock.files).length;
+      const matchesLock = (files: Map<string, string>): boolean =>
+        files.size === lockedFileCount &&
+        [...files].every(([file, content]) => lock.files[toRel(file)] === hashContent(content));
+      // The lock can also record output from a run with --skip-format.
+      if (!matchesLock(finalContent) && !matchesLock(generated)) {
+        this.error(`Generated output differs from ${LOCK_PATH}. Run apso generate and commit the result.`, { exit: 1 });
+      }
+      this.log("[apso] Generated files match .apsorc and the lock.");
+      return;
+    }
     if (lockRead.status === "invalid" && !force) {
       this.logToStderr(
         `[apso] apso generate stopped. ${LOCK_PATH} is not a valid lock file (for example, it has a merge conflict). Nothing was written.\n` +
@@ -564,6 +594,11 @@ export default class Generate extends BaseCommand {
     console.log(
       `[apso] Finished building all entities in ${totalBuildTime.toFixed(2)} ms`
     );
+
+    const verifyHook = installVerifyHook(projectDir);
+    if (verifyHook.reason === "custom-hookspath") {
+      this.log("[apso] To check generated files with your custom core.hooksPath, call .apso/hooks/pre-commit from your pre-commit hook.");
+    }
 
     // Best-effort: install the commit co-author hook so commits that include
     // Apso-generated files credit Apso as a co-author. Never fails the command.
