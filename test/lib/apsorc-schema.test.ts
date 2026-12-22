@@ -79,6 +79,8 @@ describe("apsorc.schema.json", () => {
     const jwt = { provider: "jwt", jwt: { issuer: "https://issuer.example" }, scopes: true };
     expect(problems({ ...apsorc, auth: jwt })).toEqual([]);
     expect(problems({ ...apsorc, auth: [jwt] })).toEqual([]);
+    expect(problems({ ...apsorc, auth: [jwt, jwt] })).not.toEqual([]);
+    expect(problems({ ...apsorc, auth: [] })).not.toEqual([]);
     expect(problems({ ...apsorc, auth: { ...jwt, scopes: "true" } })).not.toEqual([]);
     expect(problems({ ...apsorc, auth: { scopes: true } })).not.toEqual([]);
   });

@@ -298,7 +298,7 @@ The generated guard holds both checks (`authenticate` and `authenticateInternal`
 
 ### OAuth scopes for TypeScript agents
 
-Define the operation scopes at your identity provider. Then set `"scopes": true` in the `auth` provider block and run `apso generate`. If any provider in a list enables the setting, it applies to all agent requests in that service. The default is off.
+Select one sign-in provider for each service. Define the operation scopes at that provider. Set `"scopes": true` in the `auth` block. Run `apso generate`. The default is off.
 
 The guard checks the user's permission first. It then requires the operation name, such as `invoice:read`, in the token's space-separated `scope` claim. The scope can only limit the user's access. Each hand-written tool needs a permission from `@Permission` or a matching schema operation. A missing scope returns HTTP 403 with `insufficient_scope` and the scope name. A call through `/mcp` returns the same information as a tool error (R34).
 

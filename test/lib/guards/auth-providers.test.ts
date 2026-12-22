@@ -1142,12 +1142,6 @@ describe("better-auth is a JWT preset; the session providers are gone", () => {
     expect(() => authProviders({ provider: "custom-db-session" } as any)).toThrow(/"custom-db-session" was removed.*Use "jwt".*or "better-auth" with auth.url/);
   });
 
-  test("can be listed with other providers, but not with one that uses its origin as issuer", () => {
-    const staff: AuthConfig = { provider: "jwt", jwt: { issuer: "https://staff.example.com" } };
-    expect(authProviders([betterAuth, staff])).toHaveLength(2);
-    expect(() => authProviders([betterAuth, { provider: "jwt", jwt: { issuer: "https://app.example.com" } }])).toThrow(/issuer "https:\/\/app.example.com" twice/);
-  });
-
   test("every language verifies it as a JWT: both issuers, EdDSA, azp on at+jwt, no session lookup", async () => {
     for (const language of ["typescript", "python", "go"] as TargetLanguage[]) {
       const guard = await guardFile(language, betterAuth);
@@ -1275,7 +1269,7 @@ describe("guard regeneration (cli#129)", () => {
   });
 });
 
-describe("a list of providers", () => {
+describe("single-provider service configuration", () => {
   const a: AuthConfig = { provider: "jwt", jwt: { issuer: "https://staff.example.com" }, claims: { workspaceId: "org" } };
   const b: AuthConfig = { provider: "auth0", jwt: { issuer: "https://customers.example.com/", audience: "api" }, claims: { workspaceId: "tenant.id" } };
 
@@ -1285,25 +1279,22 @@ describe("a list of providers", () => {
     expect(authProviders()).toEqual([]);
   });
 
-  test("lists that cannot be generated fail with the reason", () => {
+  test("refuses an empty list or more than one provider", () => {
     expect(() => authProviders([])).toThrow(/empty list/);
-    expect(() => authProviders([a, a])).toThrow(/issuer "https:\/\/staff.example.com" twice/);
-    expect(() => authProviders([a, { provider: "api-key" } as any])).toThrow(/was removed/);
-    expect(() => authProviders([a, { ...b, jwt: { issuer: "" } }])).toThrow(/issuer is required/);
+    expect(() => authProviders([a, b])).toThrow(/only one sign-in provider/);
   });
 
-  test("every language checks each issuer with its own settings", async () => {
-    for (const language of ["typescript", "python", "go"] as TargetLanguage[]) {
-      const files = await generators[language].generateGuards(entities, [a, b]);
-      const guard = files.find((f) => /auth\.(guard\.ts|py|go)$/.test(f.path))!.content;
-      for (const text of ["https://staff.example.com", "https://customers.example.com/", "tenant.id", "AUTH_JWT_ISSUER"])
-        expect(guard).toContain(text);
+  test.each(["typescript", "python", "go"] as const)(
+    "%s accepts one provider and rejects two",
+    async (language) => {
+      expect(await generators[language].generateGuards(entities, [a])).toEqual(
+        await generators[language].generateGuards(entities, a)
+      );
+      await expect(
+        generators[language].generateGuards(entities, [a, b])
+      ).rejects.toThrow(/only one sign-in provider/);
     }
-    const files = await generators.typescript.generateGuards([{ ...entities[2], mcp: true }], [a, b]);
-    expect(files.find((f) => f.path === "guards/auth.guard.ts")!.content).toContain(
-      "authorizationServers: PROVIDERS.map((p) => p.issuer)"
-    );
-  });
+  );
 });
 
 describe("tenant-scoped entities and a provider with no tenant claim", () => {
@@ -1321,13 +1312,10 @@ describe("tenant-scoped entities and a provider with no tenant claim", () => {
       scopeOptions: { bypassRoles: ["support"] },
       fields: [],
     }));
-    const [warning, ...rest] = tenantClaimWarnings(many, [
-      plain,
-      { provider: "auth0", jwt: { issuer: "https://b.example.com/" }, claims: { workspaceId: "org" } },
-    ]);
+    const [warning, ...rest] = tenantClaimWarnings(many, [plain]);
     expect(rest).toEqual([]);
     expect(warning).toContain("but Invoice, Customer and 3 more are tenant-scoped");
-    expect(warning).toContain("Set claims.organizationId on that provider");
+    expect(warning).toContain("Set auth.claims.organizationId");
   });
 
   test("does not warn when a claim is set, by the config or by the provider's defaults", () => {

@@ -179,10 +179,7 @@ export type DbSessionAuthConfig = BetterAuthConfig;
 export type AuthProviderConfig = BetterAuthConfig | JwtAuthConfig;
 
 /**
- * The .apsorc auth block: one provider, or a list of providers when the
- * service trusts more than one issuer. A token is matched to its provider by
- * its `iss` claim and checked against that provider's keys, audience and
- * claim mapping only.
+ * A service selects one sign-in provider. Preserve the one-item list form.
  */
 export type AuthConfig = AuthProviderConfig | AuthProviderConfig[];
 
@@ -367,34 +364,24 @@ export function assertSignInProvider(auth?: { provider?: string }): void {
 }
 
 /**
- * The auth block as a list of providers, rejecting lists that cannot be
- * generated. Every provider is checked as a JWT: a token names its issuer, so
- * the guard can pick one provider before checking anything.
+ * Validate the configured provider and return it in the generator's list form.
  */
 export function authProviders(auth?: AuthConfig): AuthProviderConfig[] {
   if (!auth) return [];
   const list = Array.isArray(auth) ? auth : [auth];
   if (list.length === 0)
     throw new Error(
-      "auth is an empty list. List at least one provider, or remove the auth block."
+      "auth is an empty list. Select one provider, or remove the auth block."
     );
-  for (const provider of list) assertSignInProvider(provider);
-  const seen = new Set<string>();
-  for (const provider of list) {
-    const { issuer } = resolveJwtAuth(provider);
-    // Better Auth's JWT plugin signs with the origin of its URL.
-    const issuers =
-      provider.provider === "better-auth"
-        ? new Set([issuer, new URL(issuer).origin])
-        : [issuer];
-    for (const name of issuers) {
-      if (seen.has(name))
-        throw new Error(
-          `auth lists the issuer "${name}" twice. Each provider needs its own issuer: the token's iss claim is what picks the provider.`
-        );
-      seen.add(name);
-    }
-  }
+  if (list.length > 1)
+    throw Object.assign(new Error(
+      "A service supports only one sign-in provider. Select one provider in the auth block."
+    ), { userError: true });
+  const [provider] = list;
+  assertSignInProvider(provider);
+  const { issuer } = resolveJwtAuth(provider);
+  if (provider.provider === "better-auth" && !["http:", "https:"].includes(new URL(issuer).protocol))
+    throw Object.assign(new Error("The Better Auth issuer must use HTTP or HTTPS."), { userError: true });
   return list;
 }
 

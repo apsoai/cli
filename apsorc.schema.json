@@ -174,10 +174,10 @@
       ]
     },
     "auth": {
-      "description": "Sign-in and tenant configuration: a provider block, or a list of them. See the CLI's access rules for the fields of each provider.",
+      "description": "Configure one sign-in provider for the service. Use a provider block or a list with one provider.",
       "oneOf": [
         { "$ref": "#/definitions/authProvider" },
-        { "type": "array", "items": { "$ref": "#/definitions/authProvider" } }
+        { "type": "array", "minItems": 1, "maxItems": 1, "items": { "$ref": "#/definitions/authProvider" } }
       ]
     },
     "emitEvents": {

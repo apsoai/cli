@@ -797,12 +797,11 @@ export function tenantClaimWarnings(
     scoped.length > 2
       ? `${scoped[0]}, ${scoped[1]} and ${scoped.length - 2} more are`
       : `${scoped.join(" and ")} ${scoped.length === 1 ? "is" : "are"}`;
-  const listed = Array.isArray(auth) && auth.length > 1;
   return resolveJwtProviders(auth)
     .filter((p) => !p.claims.workspaceId && !p.claims.organizationId)
     .map(
       (p) =>
-        `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but ${names} tenant-scoped. Tokens from this provider will get 403 "No tenant in the auth context" on ${scoped.length === 1 ? "that entity" : "those entities"}. Set ${listed ? "claims.organizationId on that provider" : "auth.claims.organizationId"} to the claim that holds the tenant.`
+        `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but ${names} tenant-scoped. Tokens from this provider will get 403 "No tenant in the auth context" on ${scoped.length === 1 ? "that entity" : "those entities"}. Set auth.claims.organizationId to the claim that holds the tenant.`
     );
 }
 
