@@ -20,10 +20,18 @@ before(() => {
     { cwd: tmpDir, env, timeout: 180_000 }
   );
   fs.copyFileSync(path.join(root, "test/fixtures/cascade-insert.apsorc"), path.join(project, ".apsorc"));
+  const runtimeEnv = { ...env, NODE_ENV: "production" };
+  execFileSync(path.join(root, "bin/run"), ["generate", "--language", "typescript"], {
+    cwd: project,
+    env: runtimeEnv,
+    timeout: 60_000,
+  });
+  // Generation can raise the minimum CRUD package versions.
+  execFileSync("npm", ["install"], { cwd: project, env, timeout: 180_000 });
   const result = spawnSync(
     path.join(root, "node_modules/.bin/ts-node"),
     [path.join(__dirname, "cascade-insert-http.ts"), project],
-    { cwd: root, env: { ...env, NODE_ENV: "production" }, encoding: "utf8", timeout: 360_000 }
+    { cwd: root, env: runtimeEnv, encoding: "utf8", timeout: 360_000 }
   );
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
