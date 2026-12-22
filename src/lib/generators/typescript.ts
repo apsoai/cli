@@ -22,6 +22,28 @@ import {
   timestampTypeOf,
 } from "../types/entity";
 
+// Properties the request DTOs leave out (the database or the server fills them).
+const DTO_EXCLUDED = new Set(["id", "createdAt", "updatedAt"]);
+
+/**
+ * The request DTO fields that carry field shorthand rules (apsoai/cli#296):
+ * not left out of the DTOs, not generated, not an enum. When an entity has
+ * one, its controller checks the create, update and replace bodies with a
+ * ValidationPipe, since a service scaffolded before the template's global
+ * pipe (template commit 502a436) has none.
+ *
+ * @param {Entity} entity - An .apsorc entity.
+ * @returns {Field[]} The fields with request rules.
+ */
+const requestRuleFields = (entity: Entity): Field[] =>
+  getFieldForTemplate(entity.fields ?? [], entity.name).filter(
+    (f) =>
+      !DTO_EXCLUDED.has(f.name) &&
+      !f.generated &&
+      f.type !== "enum" &&
+      shorthandValidators(f).length > 0
+  ) as Field[];
+
 // The options of @CreateDateColumn / @UpdateDateColumn: empty for the default
 // (timestamp, NOT NULL), so entities generated before these settings are unchanged.
 const timestampArgs = (entity: Entity, column: TimestampColumn): string => {
@@ -40,6 +62,7 @@ import {
   schemaModel,
   sqlIndexStatements,
 } from "../ddl";
+import { fieldShorthandChecks, shorthandValidators } from "../field-shorthands";
 // Utilities available for future use: createFile from "../utils/file-system"
 import {
   getFieldForTemplate,
@@ -240,7 +263,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       foreignKeys,
       indexes: toProperties(indexes),
       uniques: toProperties(uniques),
-      checks: entity.checks ?? [],
+      // A field's shorthands (values, min, max, minLength, maxLength) are one more @Check.
+      checks: [...(entity.checks ?? []), ...fieldShorthandChecks(entity)],
       sqlIndexes: entity.sqlIndexes ?? [],
       createPrimaryKey,
       primaryKeyType,
@@ -377,6 +401,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       generatedFields: (entity.fields ?? [])
         .filter((f) => f.generated)
         .map((f) => f.name),
+      // The body pipe of the field shorthand rules, when a field has one.
+      shorthandRules: requestRuleFields(entity).length > 0,
       // One row is /:id for a single key, and one segment per key column in
       // key order for a composite key: /:bucket/:window_start (apsoai/cli#250).
       keyParams: oneRowParams(keyFields),
@@ -540,7 +566,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       : [];
 
     const dtoColumns = columns
-      .filter((col: any) => !["id", "createdAt", "updatedAt"].includes(col.name))
+      .filter((col: any) => !DTO_EXCLUDED.has(col.name))
       .map((col: any) => ({
         ...col,
         // A create must send it: NOT NULL with no default the database fills in.
@@ -553,6 +579,34 @@ export class TypeScriptGenerator extends BaseGenerator {
         serverSet: scopeFields.includes(col.name),
       }));
 
+    // The DTO file declares a class named like the entity, so a rule of the
+    // same name (an entity called Length, Min, Max, IsIn...) is imported as <Name>Rule.
+    const ruleName = (name: string) =>
+      name === entityName ? `${name}Rule` : name;
+    // Request validators from the field shorthands; an enum field keeps @IsEnum only.
+    const validatedColumns = dtoColumns.map((col: any) => ({
+      ...col,
+      shorthandValidators:
+        col.type === "enum"
+          ? []
+          : shorthandValidators(col).map((d) => {
+              const name = d.slice(1, d.indexOf("("));
+              return `@${ruleName(name)}${d.slice(d.indexOf("("))}`;
+            }),
+    }));
+    // The class-validator names those decorators use, imported only when used.
+    const shorthandImports = [
+      ...new Set(
+        dtoColumns.flatMap((col: any) =>
+          col.type === "enum"
+            ? []
+            : shorthandValidators(col).map((d) => d.slice(1, d.indexOf("(")))
+        )
+      ),
+    ].map((name) =>
+      ruleName(name) === name ? name : `${name} as ${ruleName(name)}`
+    );
+
     const createDtoName = `Create${pascalCase(entityName)}Dto`;
     const updateDtoName = `Update${pascalCase(entityName)}Dto`;
 
@@ -562,7 +616,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       primaryKeyType,
       createdAt,
       updatedAt,
-      columns: dtoColumns,
+      columns: validatedColumns,
+      shorthandImports,
       associations: relationshipsTemplate,
       createDtoName,
       updateDtoName,

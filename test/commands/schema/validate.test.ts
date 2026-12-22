@@ -3,9 +3,10 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import SchemaValidate, { accessRuleErrors, localSchemaCheck } from "../../../src/commands/schema/validate";
-import { parseApsorcV2, ApsorcType } from "../../../src/lib/apsorc-parser";
 import { TargetLanguage } from "../../../src/lib/types";
 import { createGenerator } from "../../../src/lib/generators";
+import { parseApsorcV2, ApsorcType, ApsorcNamingError } from "../../../src/lib/apsorc-parser";
+import { ticketApsorc, ticketProject } from "../../helpers/ticket-apsorc";
 
 const JWT = { provider: "jwt", jwt: { issuer: "https://issuer.test" } };
 
@@ -289,5 +290,37 @@ describe("apso schema validate --local on check expressions", () => {
     const output = logged.join("\n");
     expect(output).toContain("CHECK_UNKNOWN_COLUMN");
     expect(output).toContain("finish_date");
+  });
+});
+// apsoai/cli#296
+describe("apso schema validate on field shorthands", () => {
+  const cwd = process.cwd();
+  let dir: string;
+  afterEach(() => {
+    process.chdir(cwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  test("[296.11] min on a text field fails validate --local and parseApsorcV2", async () => {
+    const apsorc = ticketApsorc([{ name: "title", type: "text", min: 1 }]);
+    dir = ticketProject(apsorc);
+    process.chdir(dir);
+    const logged: string[] = [];
+    jest.spyOn(SchemaValidate.prototype, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    jest.spyOn(console, "log").mockReturnValue();
+    jest.spyOn(console, "error").mockReturnValue();
+    await expect(SchemaValidate.run(["--local"])).rejects.toThrow();
+    expect(logged.join("\n")).toContain("FIELD_SHORTHAND_TYPE");
+    let thrown: unknown;
+    try {
+      parseApsorcV2(apsorc as unknown as ApsorcType);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(ApsorcNamingError);
+    expect(thrown).toMatchObject({ code: "FIELD_SHORTHAND_TYPE", entity: "Ticket" });
   });
 });

@@ -26,7 +26,8 @@ import {
 import { writeAccessManifest } from "../../lib/utils/crud-deps";
 import { createFile } from "../../lib/utils/file-system";
 import { registerSchemaTools } from "../../lib/mcp-schema-tools";
-import { formatLintReport, lintSchema } from "@apso/schema-tools";
+import { formatLintReport } from "@apso/schema-tools";
+import { lintApsorcSchema } from "../../lib/field-shorthands";
 import { localSchemaCheck } from "../schema/validate";
 import { performance } from "perf_hooks";
 
@@ -243,7 +244,7 @@ export default class McpServe extends BaseCommand {
             const errors = validateSchemaObject(schema);
             let lintReport = "";
             if (errors.length === 0) {
-              const lint = lintSchema(schema);
+              const lint = lintApsorcSchema(schema);
               if (lint.issues.length > 0) lintReport = `${formatLintReport(lint)}\n\n`;
               if (lint.errorCount > 0) errors.push(`${lint.errorCount} lint error(s), listed above.`);
             }
@@ -1205,6 +1206,12 @@ is tracked separately.
 | primaryKeyType | entity | \`bigserial\` keeps a bigint id 64 bits wide (read and written as a string) |
 | primaryKeyDefault | entity | The SQL expression that fills a uuid id, or \`null\` when the column has no default and every create sends the id |
 | enumName | field | The Postgres enum type's own name instead of \`<table>_<column>_enum\`. Fields may share one |
+| values | field | On a text, varchar or string field: the allowed strings. One CHECK constraint, and \`@IsIn\` on TypeScript requests |
+| min | field | The lowest value of an integer, float, decimal or numeric field. CHECK constraint, and \`@Min\` on TypeScript requests |
+| max | field | The highest value of an integer, float, decimal or numeric field. CHECK constraint, and \`@Max\` on TypeScript requests |
+| minLength | field | The fewest characters of a text, varchar or string field. CHECK constraint, and \`@MinLength\` or \`@Length\` on TypeScript requests |
+| maxLength | field | The most characters of a text, varchar or string field. CHECK constraint, and \`@MaxLength\` or \`@Length\` on TypeScript requests |
+| checkName | field | The name of the CHECK constraint the shorthands above make, up to 63 bytes. Defaults to TypeORM's \`CHK_\` name |
 | timestampType | entity | \`timestamp\` (default) or \`timestamptz\` for created_at and updated_at: one value, or \`{ "created_at": ..., "updated_at": ... }\` |
 | timestampNullable | entity | Whether created_at and updated_at accept NULL: one boolean, or one per column |
 | timestampDefault | entity | \`false\` when created_at or updated_at has no \`DEFAULT now()\`: one boolean, or one per column. Migrations honor it |

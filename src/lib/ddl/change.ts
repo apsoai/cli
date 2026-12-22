@@ -29,10 +29,12 @@ import {
 
 const answered = (plan: Plan, kind: Question["kind"]) =>
   plan.questions.filter((x) => x.kind === kind && x.answer);
-/** "field:Contact.phone" -> ["Contact", "phone"]; "enum:Contact.status:archived" -> [..., "archived"]. */
+/**
+ * "field:Contact.phone" -> ["Contact", "phone"]; "enum:Contact.status:archived"
+ * -> [..., "archived"]. The value is everything after the ":" that follows the
+ * field name, so "pending.approval" and "a:b" stay whole.
+ */
 const subject = (id: string) => {
-  // Entity and field names hold no "." or ":", but an enum label can, so the
-  // value is everything after the field.
   const body = id.slice(id.indexOf(":") + 1);
   const dot = body.indexOf(".");
   const entity = dot < 0 ? body : body.slice(0, dot);
@@ -41,6 +43,12 @@ const subject = (id: string) => {
   const field = colon < 0 ? rest : rest.slice(0, colon);
   const value = colon < 0 ? undefined : rest.slice(colon + 1);
   return { entity, field, value };
+};
+
+/** The length of a varchar(n) or char(n) type; undefined for no limit. */
+const lengthOf = (type: string) => {
+  const m = /^(?:character varying|varchar|char|character)\((\d+)\)$/i.exec(type.trim());
+  return m ? Number(m[1]) : undefined;
 };
 
 /** The deployed .apsorc with every answered rename applied. */
@@ -263,6 +271,24 @@ export function changeDdl(
       if (o.generated && !c.generated) up.push(`${at} DROP EXPRESSION`);
       const enumName = typeOf(c.type);
       const retype = o.type !== c.type || (enumName && swapped.has(enumName));
+      // A text column with "values" has a CHECK, not an enum type: rows move
+      // to the answered value after the old CHECK is dropped (above) and
+      // before the new CHECK is added (at the end). A shorter column would
+      // cut the old value, so the move runs before the TYPE change; with a
+      // longer column the new value may need the room, so it runs after.
+      const valueMap = enumName ? undefined : enumMap.get(`${t.name}.${c.name}`);
+      const moveValues = valueMap?.size
+        ? `UPDATE ${q(t.name)} SET ${q(c.name)} = CASE ${q(c.name)} ${[...valueMap]
+            .map(([v, to]) => `WHEN ${literal(v)} THEN ${literal(to)}`)
+            .join(" ")} END WHERE ${q(c.name)} IN (${[...valueMap.keys()]
+            .map((v) => literal(v))
+            .join(", ")})`
+        : undefined;
+      const oldLength = lengthOf(o.type);
+      const newLength = lengthOf(c.type);
+      const shorter =
+        retype && newLength !== undefined && (oldLength === undefined || newLength < oldLength);
+      if (moveValues && shorter) up.push(moveValues);
       if (retype) {
         let using = `${q(c.name)}::${c.type}`;
         const map = enumMap.get(`${t.name}.${c.name}`);
@@ -295,6 +321,7 @@ export function changeDdl(
             : `${at} SET DEFAULT ${c.default}`
         );
       }
+      if (moveValues && !shorter) up.push(moveValues);
       if (!o.notNull && c.notNull) setNotNull.push(`${at} SET NOT NULL`);
       if (o.notNull && !c.notNull) up.push(`${at} DROP NOT NULL`);
     }

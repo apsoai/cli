@@ -1,6 +1,11 @@
 <%~ includeFile('./header.eta') %>
 
 import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %> } from "@nestjs/common";
+<% if (it.shorthandRules) { %>
+// The field shorthand rules (values, min, max, minLength, maxLength) of the
+// create, update and replace bodies. Aliased so no entity name collides.
+import { ValidationPipe as ApsoBodyPipe } from '@nestjs/common';
+<% } %>
 import { Crud, <% if (it.crudAuth.length || it.crudAuthNested.length) { %>CrudAuth, <% } %>CrudController, Override, ParsedRequest, CrudRequest, ParsedBody, CreateManyDto<% if (it.keyParams.length > 1) { %>, oneRowRoute<% } %> } from '@apso/crud';
 import { ApiTags, ApiResponse, ApiOperation, ApiBody, ApiExtraModels, ApiUnauthorizedResponse<% if (it.hasAuth) { %>, ApiForbiddenResponse<% } %> } from '@nestjs/swagger';
 <% if (it.mcp.length) { %>
@@ -283,7 +288,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 <% } %>
     create(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: <%= it.entityName %>Create,
+        @Body(<% if (it.shorthandRules) { %>new ApsoBodyPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Create,
     ) {
         return this.base.createOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
     }
@@ -304,7 +309,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 <% } %>
     update(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: <%= it.entityName %>Update,
+        @Body(<% if (it.shorthandRules) { %>new ApsoBodyPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Update,
     ) {
         return this.base.updateOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
     }
@@ -313,7 +318,7 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
     @ApiOperation({ summary: 'Replace a single <%= it.entityName %>' })
     replace(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: <%= it.entityName %>Update,
+        @Body(<% if (it.shorthandRules) { %>new ApsoBodyPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Update,
     ) {
         return this.base.replaceOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
     }

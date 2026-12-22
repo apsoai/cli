@@ -21,6 +21,18 @@ describe("sampleValue", () => {
     expect(sampleValue({ name: "a", type: "uuid" as never })).toMatch(/^[\da-f-]{36}$/);
   });
 
+  // apsoai/cli#296: the smoke row passes the field shorthands' check constraints.
+  test.each([
+    [{ name: "status", type: "varchar", values: ["open", "closed"] }, "open"],
+    [{ name: "quantity", type: "integer", min: 5, max: 10 }, 5],
+    [{ name: "quantity", type: "integer", min: -10, max: -2 }, -2],
+    [{ name: "ratio", type: "float", min: 2, max: 3 }, 2],
+    [{ name: "code", type: "varchar", minLength: 8 }, "smokexxx"],
+    [{ name: "code", type: "varchar", maxLength: 2 }, "sm"],
+  ])("[296.20] a required field %j gets the sample %j", (field, value) => {
+    expect(sampleValue(field as never)).toBe(value);
+  });
+
   test("returns undefined for a type it can't fill", () => {
     expect(sampleValue({ name: "a", type: "array" })).toBeUndefined();
   });

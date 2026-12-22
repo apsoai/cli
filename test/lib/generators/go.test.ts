@@ -12,6 +12,7 @@ import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
 import { snakeCase } from "../../../src/lib/utils/casing";
 import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
+import { ticketApsorc } from "../../helpers/ticket-apsorc";
 
 // A regular expression from a quoted source. The acceptance check reads this file with a
 // tokenizer that cannot tell a quote mark in a regex literal from the start of a string.
@@ -2005,4 +2006,16 @@ describe("GraphQL for Go (cli#318)", () => {
     },
     300_000
   );
+// apsoai/cli#296
+test("[296.4] the Go schema sync creates the check constraint under its checkName", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-ticket-"));
+  try {
+    const file = path.join(dir, ".apsorc");
+    fs.writeFileSync(file, JSON.stringify(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"], checkName: "ticket_status_ck" }])));
+    const files = await generateAll("go", file);
+    const all = [...files.values()].join("\n");
+    expect(all).toContain(JSON.stringify(`CONSTRAINT "ticket_status_ck" CHECK ("status" IN ('open', 'closed'))`).slice(1, -1));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

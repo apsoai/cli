@@ -722,12 +722,36 @@
           ]
         },
         "values": {
-          "description": "The allowed values for an enum field.",
+          "description": "The allowed values for an enum field. On a text, varchar or string field, the allowed strings: they become a CHECK constraint and an @IsIn request rule.",
           "type": "array",
           "items": {
             "type": "string",
             "minLength": 1
           }
+        },
+        "min": {
+          "description": "The lowest allowed value of an integer, float, decimal or numeric field. It becomes a CHECK constraint and a @Min request rule.",
+          "type": "number"
+        },
+        "max": {
+          "description": "The highest allowed value of an integer, float, decimal or numeric field. It becomes a CHECK constraint and a @Max request rule.",
+          "type": "number"
+        },
+        "minLength": {
+          "description": "The fewest characters a text, varchar or string field allows. It becomes a CHECK constraint and a @MinLength or @Length request rule.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxLength": {
+          "description": "The most characters a text, varchar or string field allows. It becomes a CHECK constraint and a @MaxLength or @Length request rule.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "checkName": {
+          "description": "The name of the CHECK constraint that values, min, max, minLength or maxLength makes. Defaults to the CHK_ name TypeORM derives.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63
         },
         "precision": {
           "description": "The total number of digits for decimal/numeric types.",
