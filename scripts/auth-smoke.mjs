@@ -451,8 +451,8 @@ function scaffold(dir) {
     fs.writeFileSync(
       modulePath,
       "import { InvoiceActionsController } from './controllers/invoice-actions.controller';\n" +
-        "import { REPORT_CONTROLLERS } from './extensions/reports.controller';\n" +
-        mod.replace("controllers: [HealthCheckController]", "controllers: [HealthCheckController, InvoiceActionsController, ...REPORT_CONTROLLERS]")
+        "import { REPORT_CONTROLLERS, REPORT_SERVICES } from './extensions/reports.controller';\n" +
+        mod.replace("controllers: [HealthCheckController]", "controllers: [HealthCheckController, InvoiceActionsController, ...REPORT_CONTROLLERS], providers: REPORT_SERVICES")
     );
   }
   return project;
@@ -489,9 +489,9 @@ export class InvoiceActionsController {}
  * checks that entity's generated routes. reports/raw-projects has no
  * decorator and is checked as before: not at all, its path names no entity.
  */
-const REPORTS = `import { Body, Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
+const REPORTS = `import { Body, Controller, Delete, ForbiddenException, Get, Injectable, NotFoundException, OnModuleInit, Param, ParseIntPipe, Patch, Post } from '@nestjs/common';
 import { DataSource, FindOptionsWhere } from 'typeorm';
-import { Scoped, ScopeWhere } from '../autogen/guards';
+import { ProjectScopedRepository, Scoped, ScopeWhere } from '../autogen/guards';
 
 @Controller('reports/projects')
 @Scoped('Project')
@@ -583,10 +583,53 @@ export class ReportRawProjectsController {
   one(@Param('id') id: string) { return this.repo.findOne({ where: { id: Number(id) } }); }
 }
 
-export const REPORT_CONTROLLERS = [ReportProjectsController, ReportTicketsController, ReportTasksController, ReportRawProjectsController];
+@Injectable()
+export class ScopedReportsService implements OnModuleInit {
+  backgroundReadRefused = false;
+
+  constructor(private readonly projects: ProjectScopedRepository) {}
+
+  async onModuleInit() {
+    try {
+      await this.projects.find();
+    } catch (error) {
+      if (!(error instanceof ForbiddenException)) throw error;
+      this.backgroundReadRefused = true;
+    }
+  }
+
+  list() { return this.projects.find(); }
+
+  async rename(id: number, title: string) {
+    await this.projects.update({ id }, { title });
+    const project = await this.projects.findOne({ where: { id } });
+    if (!project) throw new NotFoundException('Project not found');
+    return project;
+  }
+}
+
+@Controller('reports/scoped-repository')
+export class ScopedReportsController {
+  constructor(private readonly reports: ScopedReportsService) {}
+
+  @Get()
+  list() { return this.reports.list(); }
+
+  @Patch(':id')
+  rename(@Param('id', ParseIntPipe) id: number, @Body('title') title: string) {
+    return this.reports.rename(id, title);
+  }
+
+  @Get('background')
+  background() { return { refused: this.reports.backgroundReadRefused }; }
+}
+
+export const REPORT_CONTROLLERS = [ReportProjectsController, ReportTicketsController, ReportTasksController, ReportRawProjectsController, ScopedReportsController];
+export const REPORT_SERVICES = [ScopedReportsService];
 `;
-// @Scoped and @ScopeWhere exist only where an entity is tenant-scoped.
+// The reports need generated tenant-scoped providers.
 const NO_REPORTS = `export const REPORT_CONTROLLERS = [];
+export const REPORT_SERVICES = [];
 `;
 
 /** What the last apso generate printed. */
@@ -1095,6 +1138,54 @@ async function scopedStartup(t, project, entity) {
     if (child && child.exitCode === null) child.kill("SIGKILL");
     fs.rmSync(copy, { recursive: true, force: true });
   }
+}
+
+/** Prove that an extension service scopes its own reads and writes. */
+async function scopedRepositoryCase(name, provider, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const tenant = (organizationId) => ({
+    authorization: `Bearer ${mint(provider.claims(organizationId), provider.signWith)}`,
+  });
+  const projects = [];
+  for (const name of ["Reports A", "Reports B"]) {
+    const organization = await call("POST", base + ORGS, { headers: key(KEY), body: { name } });
+    if (!t.expect("[R6] [384] create a tenant", organization, 201)) return t.failures;
+    const headers = tenant(String(organization.json.id));
+    const project = await call("POST", base + PROJECTS, { headers, body: { title: name } });
+    if (!t.expect("[R6] [384] create a project", project, 201)) return t.failures;
+    projects.push({ headers, id: project.json.id, title: name, organizationId: String(organization.json.id) });
+  }
+  const [a, b] = projects;
+  const extension = base + "/reports/scoped-repository";
+  const own = await call("GET", extension, { headers: a.headers });
+  t.assert("[R6] [384.1] the extension returns the caller's project",
+    own.status === 200 && rows(own.json).some((row) => row.id === a.id), own.text);
+  const other = await call("GET", extension, { headers: b.headers });
+  t.assert("[R6] [384.2] each tenant sees only its own projects through the extension",
+    own.status === 200 && other.status === 200 &&
+    rows(other.json).some((row) => row.id === b.id) &&
+    rows(own.json).every((row) => String(row.organizationId) === a.organizationId) &&
+    rows(other.json).every((row) => String(row.organizationId) === b.organizationId),
+    `${own.text} ${other.text}`);
+
+  const renamed = await call("PATCH", `${extension}/${a.id}`, {
+    headers: a.headers, body: { title: "Own report" },
+  });
+  t.assert("[R8] [384] the extension updates a project in the caller's tenant",
+    renamed.status === 200 && renamed.json?.title === "Own report", renamed.text);
+  const refused = await call("PATCH", `${extension}/${b.id}`, {
+    headers: a.headers, body: { title: "Another report" },
+  });
+  const reread = await call("GET", `${base}${PROJECTS}/${b.id}`, { headers: b.headers });
+  t.assert("[R8] [384.3] the extension refuses the write and keeps the other project's title",
+    refused.status === 404 && reread.status === 200 && reread.json?.title === b.title,
+    `${refused.text} ${reread.text}`);
+
+  const background = await call("GET", `${extension}/background`, { headers: a.headers });
+  t.assert("[R9] [384.4] an extension read without a request is refused",
+    background.status === 200 && background.json?.refused === true, background.text);
+  return t.failures;
 }
 
 async function jwtCase(name, p, boot, project) {
@@ -1989,6 +2080,9 @@ PLATFORM = {
 };
 // "no-auth" is a service generated with no auth block at all.
 const cases = { "no-auth": {}, ...providers(`http://127.0.0.1:${jwksPort}`) };
+if (language === "typescript") {
+  cases["scoped-repository"] = { ...cases.jwt, run: scopedRepositoryCase };
+}
 
 // ---------- two issuers (apsoai/cli#206; rule R3) ----------
 // A service that trusts two issuers: staff (generic "jwt") and customers
