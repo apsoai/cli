@@ -46,7 +46,7 @@ const firstVersion = (range: string): number[] | undefined =>
   /^[^\d:]*(\d+)\.(\d+)\.(\d+)/.exec(range)?.slice(1).map(Number);
 
 /** True when `declared` starts at a lower version than `wanted`. */
-function startsBelow(declared: string, wanted: string): boolean {
+export function startsBelow(declared: string, wanted: string): boolean {
   const [a, b] = [firstVersion(declared), firstVersion(wanted)];
   if (!a || !b) return false;
   for (let i = 0; i < 3; i += 1) if (a[i] !== b[i]) return a[i] < b[i];

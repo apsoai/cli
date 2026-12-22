@@ -4,6 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import { TargetLanguage } from "../types";
 import { run } from "../verify";
+import { APSO_CRUD_DEPS, MCP_DEP, startsBelow } from "./crud-deps";
 
 type Compilation =
   | { status: "passed" }
@@ -23,10 +24,21 @@ function compiled(result: CommandResult, compiler: string): Compilation {
   return result.ok ? { status: "passed" } : { status: "failed", output: result.output };
 }
 
-async function checkTypeScript(dir: string): Promise<Compilation> {
+function typeScriptConfig(dir: string): string {
+  try {
+    const configured = JSON.parse(fs.readFileSync(path.join(dir, "nest-cli.json"), "utf8"))?.compilerOptions?.tsConfigPath;
+    if (typeof configured === "string" && configured.length > 0) return configured;
+  } catch {
+    // TypeScript still uses its usual config if there is no Nest config to read.
+  }
+  return "tsconfig.json";
+}
+
+async function checkTypeScript(dir: string, mcp: boolean): Promise<Compilation> {
   const manifest = path.join(dir, "package.json");
-  if (!fs.existsSync(manifest) || !fs.existsSync(path.join(dir, "tsconfig.json"))) {
-    return skip("The TypeScript project needs package.json and tsconfig.json.");
+  const config = typeScriptConfig(dir);
+  if (!fs.existsSync(manifest) || !fs.existsSync(path.resolve(dir, config))) {
+    return skip(`The TypeScript project needs package.json and ${config}.`);
   }
 
   const projectRequire = createRequire(manifest);
@@ -39,16 +51,34 @@ async function checkTypeScript(dir: string): Promise<Compilation> {
   }
 
   const pkg = JSON.parse(fs.readFileSync(manifest, "utf8"));
-  const missing = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter(
-    (name) =>
-      !projectRequire.resolve.paths(name)?.some(
-        (modules) => fs.existsSync(path.join(modules, name, "package.json"))
-      )
-  );
+  const minimums = mcp ? { ...APSO_CRUD_DEPS, ...MCP_DEP } : APSO_CRUD_DEPS;
+  const missing: string[] = [];
+  const outdated: string[] = [];
+  for (const name of Object.keys({ ...pkg.dependencies, ...pkg.devDependencies })) {
+    const installed = projectRequire.resolve.paths(name)
+      ?.map((modules) => path.join(modules, name, "package.json"))
+      .find((file) => fs.existsSync(file));
+    if (!installed) {
+      missing.push(name);
+      continue;
+    }
+    const minimum = minimums[name];
+    if (minimum) {
+      const version = JSON.parse(fs.readFileSync(installed, "utf8")).version;
+      if (typeof version === "string" && startsBelow(version, minimum)) {
+        outdated.push(`${name} ${version} (requires ${minimum.replace(/^\^/, "")} or later)`);
+      }
+    }
+  }
   if (missing.length > 0) {
     return skip(`TypeScript project dependencies are missing: ${missing.join(", ")}. Install them first.`);
   }
-  return compiled(await run(process.execPath, [tsc, "--noEmit"], dir), "Node.js");
+  if (outdated.length > 0) {
+    return skip(`TypeScript project dependencies need an update: ${outdated.join(", ")}. Install them first.`);
+  }
+  const args = [tsc, "--noEmit"];
+  if (config !== "tsconfig.json") args.push("--project", config);
+  return compiled(await run(process.execPath, args, dir), "Node.js");
 }
 
 async function checkPython(
@@ -123,7 +153,7 @@ export function checkCompilation(
   features: { graphql: boolean; mcp: boolean }
 ): Promise<Compilation> {
   switch (language) {
-    case "typescript": return checkTypeScript(dir);
+    case "typescript": return checkTypeScript(dir, features.mcp);
     case "python": return checkPython(dir, features);
     case "go": return checkGo(dir);
   }

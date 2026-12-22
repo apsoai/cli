@@ -93,6 +93,38 @@ describe("apso generate compile check (#395)", () => {
     expect(fs.existsSync("check.js")).toBe(false);
   });
 
+  test("checks the project config selected by Nest", async () => {
+    tsProject(true);
+    write("nest-cli.json", JSON.stringify({ compilerOptions: { tsConfigPath: "tsconfig.build.json" } }));
+    write("tsconfig.build.json", JSON.stringify({ extends: "./tsconfig.json" }));
+    const run = jest.spyOn(verify, "run").mockResolvedValue(success);
+    await Generate.run(["--skip-format"]);
+    installFixtureManifests();
+    await Generate.run(["--skip-format"]);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith(
+      process.execPath, [path.join(dir, "node_modules/typescript/bin/tsc"), "--noEmit", "--project", "tsconfig.build.json"], dir
+    );
+  });
+
+  test("waits for installed Apso packages to meet the generated code's minimum version", async () => {
+    tsProject(true);
+    const run = jest.spyOn(verify, "run").mockResolvedValue(success);
+    await Generate.run(["--skip-format"]);
+    installFixtureManifests();
+    const crudCore = "node_modules/@apso/crud-core/package.json";
+    write(crudCore, JSON.stringify({ version: "1.1.0" }));
+    await Generate.run(["--skip-format"]);
+    expect(run).not.toHaveBeenCalled();
+    expect(Generate.prototype.logToStderr).toHaveBeenCalledWith(
+      expect.stringContaining("@apso/crud-core 1.1.0 (requires 1.2.0 or later)")
+    );
+
+    write(crudCore, JSON.stringify({ version: "1.2.0" }));
+    await Generate.run(["--skip-format"]);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   test.each([false, true])("warns if TypeScript cannot compile a fresh clone (tsc installed: %s)", async (compiler) => {
     tsProject(compiler);
     const run = jest.spyOn(verify, "run");
