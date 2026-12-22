@@ -427,7 +427,7 @@ export const authEntityRoutes = (entities: Entity[], auth?: AuthConfig): string[
  */
 export function mcpToolNames(entity: Entity, _auth?: AuthConfig) {
   const mcp = mcpOperations(entity);
-  if (Object.values(mcpMap(entity) ?? {}).some(Array.isArray))
+  if (Object.values(mcpMap(entity) ?? {}).some((roles) => Array.isArray(roles)))
     throw new Error(`${entity.name}.mcp: agent role lists require TypeScript with a JWT auth block`);
   return {
     mcp,
@@ -544,13 +544,14 @@ export function getPermissionConfig(
     for (const op of mcpOperations(entity)) {
       const roles = map[op];
       if (!Array.isArray(roles)) continue;
-      if (!hasAgentRules && !resolveJwtProviders(auth).length)
+      if (!hasAgentRules && resolveJwtProviders(auth).length === 0)
         throw Object.assign(new Error(
           `${entity.name}.mcp.${op}: agent role lists need an auth block with a provider that issues JWTs`
         ), { userError: true });
       hasAgentRules = true;
-      const rules = (agentRoutes[toRouteName(entity.name)] ??= {});
-      rules[op] = { permission: `agent:${permissionKey(entity.name)}:${op}`, roles };
+      const route = toRouteName(entity.name);
+      agentRoutes[route] ??= {};
+      agentRoutes[route][op] = { permission: `agent:${permissionKey(entity.name)}:${op}`, roles };
     }
   }
   if (!hasAgentRules && !hasPermissions(entities)) return undefined;

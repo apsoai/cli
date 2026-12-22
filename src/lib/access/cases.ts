@@ -571,7 +571,7 @@ function callerRoles(model: AccessModel): string[] {
     ...Object.values(e.permissions ?? {}).flat(),
     ...(e.agentReaders ?? []),
   ]);
-  return [...new Set(roles)].filter((role): role is string => !!role && !bypass.has(role));
+  return [...new Set(roles)].filter((role): role is string => typeof role === "string" && role.length > 0 && !bypass.has(role));
 }
 
 /** The string message of a JSON error body, in any generated language. */

@@ -471,10 +471,11 @@ describe("R33 agent role lists", () => {
       const runWithUserScope = loadGuard(await guardOf([invoice, scopedGrant]), db);
       expect(await runWithUserScope("DELETE", path, caller, TOOL)).toBe(true);
       expect(await runWithUserScope("DELETE", path, { auth: { ...caller.auth, userId: "u2" } }, TOOL)).toBe("Forbidden");
-      for (const workspaceId of ["2", undefined]) {
+      const refused = await Promise.all(["2", undefined].map((workspaceId) => {
         const auth = { ...caller.auth, workspaceId, permissions: [grant.permission] };
-        expect(await run("DELETE", path, { auth }, TOOL)).toBe("Forbidden");
-      }
+        return run("DELETE", path, { auth }, TOOL);
+      }));
+      expect(refused).toEqual(["Forbidden", "Forbidden"]);
     } finally {
       await db.destroy();
     }
