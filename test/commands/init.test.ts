@@ -396,8 +396,8 @@ describe("apso init without valid credentials", () => {
 });
 
 describe("identity write recovery", () => {
-  test("[385.3] completes initialization and warns when the identity write is denied", async () => {
-    process.env.APSO_TOKEN = "tok-385";
+  test("[385.4] completes initialization and warns when the identity write is denied", async () => {
+    process.env.APSO_TOKEN = "tok-261";
     const write = fs.writeFileSync;
     let failures = 0;
     const identityFile = path.join(process.cwd(), "my-api", ".apsorc");

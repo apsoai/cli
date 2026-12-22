@@ -138,8 +138,8 @@ describe("apso link writes service identity", () => {
 });
 
 describe("identity write recovery", () => {
-  test("[385.4] completes linking and warns when the identity write is denied", async () => {
-    process.env.APSO_TOKEN = "tok-385";
+  test("[385.3] completes linking and warns when the identity write is denied", async () => {
+    process.env.APSO_TOKEN = "tok-261";
     fs.writeFileSync(".apsorc", JSON.stringify({ version: 2, entities: [] }));
     const create = jest
       .spyOn(servicesApi, "create")
