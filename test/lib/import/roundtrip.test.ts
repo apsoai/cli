@@ -28,6 +28,28 @@ const database = async (sql: string) => {
 };
 
 describe("import round trip", () => {
+  test("the catalog detects partition metadata lost during a round trip", async () => {
+    const original = await database(`
+      CREATE TABLE events (id integer, created_at date, PRIMARY KEY (id, created_at))
+        PARTITION BY RANGE (created_at);
+      CREATE TABLE events_dec PARTITION OF events
+        FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+    `);
+    const { apsorc } = pgToApsorc(await introspectClient(original, "public"));
+    const rebuilt = await database(
+      schemaDdl(parseApsorcV2(apsorc as unknown as ApsorcType)).join(";\n")
+    );
+    try {
+      const diff = catalogDiff(await readCatalog(original), await readCatalog(rebuilt));
+      expect(diff).toEqual([
+        "- partitions: public.events PARTITION BY RANGE (created_at)",
+        "- partitions: public.events_dec PARTITION OF public.events FOR VALUES FROM ('2026-12-01') TO ('2027-01-01')",
+      ]);
+    } finally {
+      await Promise.all([original.close(), rebuilt.close()]);
+    }
+  });
+
   test("the rebuilt schema differs from the source only in the known ways", async () => {
     const original = await database(source);
     const { apsorc, report } = pgToApsorc(await introspectClient(original, "public"));
