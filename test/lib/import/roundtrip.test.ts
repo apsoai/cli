@@ -28,6 +28,58 @@ const database = async (sql: string) => {
 };
 
 describe("import round trip", () => {
+  test("generated keys and named NOT VALID constraints survive migration and reimport", async () => {
+    const original = await database(`
+      CREATE TABLE parents (seed integer NOT NULL,
+        id integer GENERATED ALWAYS AS (seed * 2) STORED CONSTRAINT parent_key PRIMARY KEY);
+      CREATE TABLE children (id serial PRIMARY KEY, seed integer NOT NULL,
+        parent_id integer GENERATED ALWAYS AS (seed * 2) STORED);
+      ALTER TABLE children ADD CONSTRAINT pending_parent FOREIGN KEY (parent_id)
+        REFERENCES parents(id) ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED NOT VALID;
+      ALTER TABLE children ADD CONSTRAINT pending_seed CHECK (parent_id > 0) NOT VALID;
+      CREATE INDEX child_parent_idx ON children(parent_id);
+    `);
+    const rebuilt = await database("");
+    try {
+      const before = pgToApsorc(await introspectClient(original, "public")).apsorc as unknown as ApsorcType;
+      const empty = { ...before, entities: [], relationships: [] };
+      // Existing rows may violate both constraints. Add them to a populated
+      // table so an accidental validation scan fails the migration.
+      const initial = structuredClone(before);
+      const child = initial.entities.find((e) => e.name === "children")!;
+      delete child.checks;
+      delete child.foreignKeys;
+      const { up } = changeDdl(empty, initial, planMigration(empty, initial));
+      await rebuilt.exec(up.join(";\n"));
+      await rebuilt.exec("INSERT INTO children(seed) VALUES (-1)");
+      const added = changeDdl(initial, before, planMigration(initial, before)).up;
+      expect(added).toHaveLength(2);
+      expect(added.every((sql) => sql.endsWith(" NOT VALID"))).toBe(true);
+      await rebuilt.exec(added.join(";\n"));
+      expect(catalogDiff(await readCatalog(original), await readCatalog(rebuilt))).toEqual([]);
+      const after = pgToApsorc(await introspectClient(rebuilt, "public")).apsorc as unknown as ApsorcType;
+      expect(changeDdl(before, after, planMigration(before, after)).up).toEqual([]);
+      await rebuilt.exec("INSERT INTO parents(seed) VALUES (3)");
+      expect((await rebuilt.query("INSERT INTO children(seed) VALUES (3) RETURNING parent_id")).rows)
+        .toEqual([{ parent_id: 6 }]);
+
+      // Recomputing a referenced key must also restore its dependencies.
+      const next = structuredClone(before);
+      for (const entity of next.entities)
+        for (const field of entity.fields ?? [])
+          if (field.generated) field.generated = "(seed * 3)";
+      const migration = changeDdl(before, next, planMigration(before, next));
+      expect(migration.up.join("\n")).not.toMatch(/VALIDATE CONSTRAINT/i);
+      await rebuilt.exec(migration.up.join(";\n"));
+      expect((await rebuilt.query("SELECT parent_id FROM children ORDER BY id")).rows)
+        .toEqual([{ parent_id: -3 }, { parent_id: 9 }]);
+      const imported = pgToApsorc(await introspectClient(rebuilt, "public")).apsorc;
+      expect(imported).toEqual(next);
+    } finally {
+      await Promise.all([original.close(), rebuilt.close()]);
+    }
+  });
+
   test("an imported range partition layout round-trips on PostgreSQL", async () => {
     const original = await database(`
       CREATE TABLE events (id integer, created_at timestamptz, PRIMARY KEY (id, created_at))

@@ -117,9 +117,17 @@ columnsToProcess.forEach((field) => { %>
 
 <%
 // A generated column: Postgres computes it, so TypeORM never writes it.
-const columnCode = includeFile(`./entities/entity-col-${field.type}`, { field });
+// Use one @Column for computed keys too, including UUIDs which would
+// otherwise get @PrimaryGeneratedColumn and a random default.
+const computedKey = field.generated && field.primary;
+const columnCode = includeFile(`./entities/entity-col-${field.type}`, {
+  field: computedKey ? { ...field, primary: false } : field,
+});
+const keyOptions = computedKey
+  ? ' primary: true,' + (field.primaryKeyName ? ` primaryKeyConstraintName: ${JSON.stringify(field.primaryKeyName)},` : '')
+  : '';
 %>
-<%~ field.generated ? columnCode.replace(/@Column\(('\w+', )?\{/, (open) => `${open} generatedType: 'STORED', asExpression: ${JSON.stringify(field.generated)}, insert: false, update: false,`) : columnCode %>
+<%~ field.generated ? columnCode.replace(/@Column\(('\w+', )?\{/, (open) => `${open}${keyOptions} generatedType: 'STORED', asExpression: ${JSON.stringify(field.generated)}, insert: false, update: false,`) : columnCode %>
 
 <% }); %>
 

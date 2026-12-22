@@ -489,6 +489,9 @@ export function pgToApsorc(schema: IntrospectedSchema): {
     // of an imported table. Any other single-column key is reported and its
     // column stays a plain field.
     const fkColumns = new Map<string, IntrospectedTable["foreignKeys"][number]>();
+    const generatedColumns = new Set(
+      table.columns.filter((c) => c.generated).map((c) => c.name)
+    );
     const singleKeys: IntrospectedFk[] = [];
     for (const fk of table.foreignKeys) {
       if (fk.columns.length !== 1) {
@@ -507,6 +510,9 @@ export function pgToApsorc(schema: IntrospectedSchema): {
         continue;
       }
       singleKeys.push(fk);
+      // Only a field can carry a generation expression. Keep its FK as
+      // a named constraint without creating a second, writable column.
+      if (generatedColumns.has(fk.columns[0])) continue;
       // The first key on a column is the relationship's.
       if (!fkColumns.has(fk.columns[0])) fkColumns.set(fk.columns[0], fk);
     }
@@ -517,7 +523,8 @@ export function pgToApsorc(schema: IntrospectedSchema): {
     let pkAsField = false;
     if (pk.length === 1) {
       const pkCol = table.columns.find((c) => c.name === pk[0]);
-      if (pk[0] === "id" && pkCol) {
+      if (pkCol?.generated) pkAsField = true;
+      else if (pk[0] === "id" && pkCol) {
         const t = pgTypeToApsorcType(pkCol).type;
         // A varchar(n) or char(n) id is kept as a primary field, so its
         // length and the columns that reference it keep theirs.
@@ -752,7 +759,7 @@ export function pgToApsorc(schema: IntrospectedSchema): {
       const sourceColumn = fk.columns[0];
       // A relationship holds one key per column. A second key on the same
       // column (usually an exact duplicate) is kept as a constraint only.
-      if (keyed.has(sourceColumn)) {
+      if (generatedColumns.has(sourceColumn) || keyed.has(sourceColumn)) {
         // Postgres names every constraint, so the name is always there.
         (entity.foreignKeys ??= []).push({
           name: fk.name ?? "",

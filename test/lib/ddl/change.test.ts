@@ -359,9 +359,9 @@ describe("generated columns", () => {
     await db.close();
   });
 
-  test("a default or a primary key on one is refused", () => {
+  test("a default is refused but a generated column can be a primary key", () => {
     expect(lineDdl({ default: "0" })).toThrow(/sets "generated" and "default"/);
-    expect(lineDdl({ primary: true })).toThrow(/sets "generated" and "primary"/);
+    expect(lineDdl({ primary: true })().join("\n")).toContain('PRIMARY KEY ("total")');
   });
 });
 

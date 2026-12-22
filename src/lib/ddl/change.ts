@@ -183,16 +183,61 @@ export function changeDdl(
 
   const rTables = new Map(R.tables.map((t) => [t.name, t]));
   const aTables = new Map(A.tables.map((t) => [t.name, t]));
+  // On PostgreSQL 15 we must rebuild computed columns to change expressions.
+  // Drop dependent keys first (including incoming FKs), then recreate them
+  // and their indexes through the normal constraint ordering below.
+  const rebuilt = new Map<string, Set<string>>();
   for (const t of A.tables) {
     const old = rTables.get(t.name);
     if (old && JSON.stringify(old.partitionBy) !== JSON.stringify(t.partitionBy)) {
       throw new Error(`${t.name}: change an existing partition layout with an explicit SQL migration.`);
     }
+    if (!old) continue;
+    const columns = new Set<string>();
+    for (const c of t.columns) {
+      if (!c.generated) continue;
+      const o = old.columns.find((x) => x.name === c.name);
+      if (o && (o.generated !== c.generated || o.type !== c.type))
+        columns.add(c.name);
+    }
+    if (columns.size) rebuilt.set(t.name, columns);
   }
+  const dependsOnRebuild = (table: string, columns: string[], sql = "") => {
+    const names = rebuilt.get(table);
+    if (!names) return false;
+    if (columns.some((name) => names.has(name))) return true;
+    // Checks, expression indexes and partial index predicates carry raw SQL.
+    const tokens = sql.match(/'(?:''|[^'])*'|"(?:""|[^"])*"|[a-zA-Z_][a-zA-Z_0-9$]*/g);
+    return (tokens ?? []).some((token) => {
+      if (token.startsWith("'")) return false;
+      const name = token.startsWith('"')
+        ? token.slice(1, -1).replace(/""/g, '"')
+        : token.toLowerCase();
+      return names.has(name);
+    });
+  };
   const rCons = new Map(R.constraints.map((c) => [c.key, c]));
   const aCons = new Map(A.constraints.map((c) => [c.key, c]));
   const rIdx = new Map(R.indexes.map((i) => [i.key, i]));
   const aIdx = new Map(A.indexes.map((i) => [i.key, i]));
+  if (rebuilt.size) {
+    const rebuiltKeys = new Set(R.constraints
+      .filter((c) => c.kind === "pk" && dependsOnRebuild(c.table, c.columns))
+      .map((c) => c.table));
+    for (const c of R.constraints) {
+      if (dependsOnRebuild(c.table, c.columns, c.expression) ||
+          (c.references && rebuiltKeys.has(c.references))) {
+        aCons.delete(c.key);
+        rCons.delete(c.key);
+      }
+    }
+    for (const i of R.indexes) {
+      if (dependsOnRebuild(i.table, i.columns, [i.columnsSql, i.where].join(" "))) {
+        aIdx.delete(i.key);
+        rIdx.delete(i.key);
+      }
+    }
+  }
   // Drop keys and indexes that go away or change. Foreign keys first.
   for (const c of [...R.constraints].sort(
     (a, b) => (a.kind === "fk" ? -1 : 0) - (b.kind === "fk" ? -1 : 0)
@@ -262,11 +307,7 @@ export function changeDdl(
         if (needsData) setNotNull.push(`${at} SET NOT NULL`);
         continue;
       }
-      if (c.generated && (o.generated !== c.generated || o.type !== c.type)) {
-        // Postgres 15 cannot change a generated column's expression in
-        // place, and the values are derived, so the column is rebuilt.
-        // ponytail: an index or constraint on the column goes with it and is
-        // not rebuilt here; the check after the migration reports it.
+      if (rebuilt.get(t.name)?.has(c.name)) {
         up.push(
           `ALTER TABLE ${q(t.name)} DROP COLUMN ${q(c.name)}`,
           `ALTER TABLE ${q(t.name)} ADD ${c.sql}`

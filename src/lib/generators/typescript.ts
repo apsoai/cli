@@ -619,7 +619,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       : [];
 
     const dtoColumns = columns
-      .filter((col: any) => !DTO_EXCLUDED.has(col.name))
+      .filter((col: any) => col.generated || !DTO_EXCLUDED.has(col.name))
       .map((col: any) => ({
         ...col,
         // A create must send it: NOT NULL with no default the database fills in.
@@ -1208,7 +1208,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       // A serial id, or a uuid id with a default, is the database's. A text
       // key, or a uuid with "primaryKeyDefault": null, is the caller's.
       writable: primary
-        ? true
+        ? primary.writable
         : !["serial", "uuid"].includes(entity.primaryKeyType || "serial") ||
           (entity.primaryKeyType === "uuid" && entity.primaryKeyDefault === null),
       // The database has no value for a uuid with no default: a create sends it.

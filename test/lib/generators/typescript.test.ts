@@ -947,6 +947,31 @@ describe("a second foreign key on a column", () => {
 });
 
 describe("generated columns", () => {
+  test("a computed UUID key stays readable and never takes a client value", async () => {
+    const entity: Entity = {
+      name: "Line",
+      primaryKeyName: "line_key",
+      fields: [
+        { name: "seed", type: "uuid" as Field["type"] },
+        { name: "id", type: "uuid" as Field["type"], primary: true, generated: "seed" },
+      ],
+    };
+    const generator = new TypeScriptGenerator(createConfig([entity]));
+    const options = { entity, relationships: [], allEntities: [entity], apiType: "rest" };
+    const content = findFileContent(await generator.generateEntity(options), "Line.entity")!;
+    expect(content).toContain(`@Column({ primary: true, primaryKeyConstraintName: "line_key", generatedType: 'STORED', asExpression: "seed", insert: false, update: false,`);
+    expect(content).not.toContain("@PrimaryGeneratedColumn(");
+    const files = await generator.generateDto(options);
+    const [create, update, read] = files.find((f) => f.path.includes("dto"))!.content.split(/export class /).slice(1);
+    expect(create + update).not.toMatch(/\bid\??:/);
+    expect(read).toContain("id: string;");
+    const [graphql] = await generator.generateDto({ ...options, apiType: "graphql" });
+    const [output, ...inputs] = graphql.content.split("@InputType(");
+    expect(output).toContain("id!: string;");
+    expect(inputs).toHaveLength(2);
+    expect(inputs.join("")).not.toMatch(/\bid[!?]:/);
+  });
+
   test("the entity declares the expression and the request bodies leave the field out", async () => {
     const entity: Entity = {
       name: "Line",

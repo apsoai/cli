@@ -244,15 +244,10 @@ export const getFieldForTemplate = (
   fields.map((field: Field) => {
     // Validate decimal/numeric fields
     validateDecimalField(field);
-    if (field.generated !== undefined) {
-      const clash =
-        (field.primary && "primary") ||
-        (field.default !== undefined && field.default !== null && "default");
-      if (clash)
-        throw new Error(
-          `${entityName}.${field.name} sets "generated" and "${clash}". Postgres computes a generated column, so it cannot have a default or be the primary key.`
-        );
-    }
+    if (field.generated !== undefined && field.default != null)
+      throw new Error(
+        `${entityName}.${field.name} sets "generated" and "default". Postgres computes a generated column, so it cannot have a default.`
+      );
 
     if (field.enumName !== undefined && !ENUM_NAME.test(field.enumName))
       throw new Error(
