@@ -6,7 +6,7 @@ import {
   jest,
   test,
 } from "@jest/globals";
-import * as fs from "fs";
+import fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import inquirer from "inquirer";
@@ -388,5 +388,58 @@ describe("apso init without valid credentials", () => {
     expect(error).not.toBeNull();
     expect(error?.message).toContain("my-api");
     expect(createSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("identity write recovery", () => {
+  test("[385.3] completes initialization and warns when the identity write is denied", async () => {
+    process.env.APSO_TOKEN = "tok-385";
+    const write = fs.writeFileSync;
+    const identityFile = path.join(process.cwd(), "my-api", ".apsorc");
+    jest
+      .spyOn(fs, "writeFileSync")
+      .mockImplementation((file, data, options) => {
+        if (
+          String(file) === identityFile &&
+          String(data).includes('"serviceId"')
+        ) {
+          throw Object.assign(new Error("permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return write(file, data, options);
+      });
+
+    const error = await run(["--name", "my-api", "--language", "typescript"]);
+
+    expect(error).toBeNull();
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy).toHaveBeenCalledWith("7", { name: "my-api" });
+    expect(
+      readJson(path.join(process.cwd(), "my-api", ".apso", "link.json"))
+        .serviceId
+    ).toBe("42");
+    const warning = jest
+      .mocked(Init.prototype.warn)
+      .mock.calls.flat()
+      .map(String)
+      .join("\n");
+    for (const value of [
+      "serviceName",
+      "my-api",
+      "serviceId",
+      "42",
+      "workspaceId",
+      "7",
+      ".apsorc",
+      "write access",
+      "disk space",
+      "inspect",
+      "by hand",
+    ])
+      expect(warning).toContain(value);
+    expect(
+      jest.mocked(Init.prototype.log).mock.calls.flat().join("\n")
+    ).toContain("Project created at");
   });
 });
