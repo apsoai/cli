@@ -190,7 +190,10 @@ describe("identity write recovery", () => {
       ".apsorc",
       "write access",
       "disk space",
-      "inspect",
+      "complete",
+      "restore",
+      "registered and linked",
+      "could not be written",
       "by hand",
     ])
       expect(warning).toContain(value);

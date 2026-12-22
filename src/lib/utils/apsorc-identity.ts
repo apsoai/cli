@@ -84,7 +84,7 @@ export function apsorcIdentityWarning(identity: ApsorcIdentity): string {
     .join("\n");
   return (
     "Could not write the service identity into .apsorc (the file is missing, is not plain JSON, or could not be written). " +
-    "The service is registered and linked. Check file write access and available disk space, then inspect the schema before adding these keys to .apsorc by hand.\n" +
+    "The service is registered and linked. Check file write access and available disk space, then check that .apsorc is complete and restore any damaged contents before adding these keys to .apsorc by hand.\n" +
     keys
   );
 }

@@ -75,12 +75,18 @@ describe("writeApsorcIdentity", () => {
 describe("identity persistence after registration", () => {
   test("[385.1] saves identity while preserving schema fields", () => {
     const entities = [{ name: "Widget", fields: [] }];
-    const dir = tmp(JSON.stringify({ version: 2, entities }));
+    const dir = tmp(
+      JSON.stringify(
+        { version: 2, serviceName: "old", serviceId: "1", entities },
+        null,
+        4
+      ) + "\n"
+    );
     try {
       expect(writeApsorcIdentity(dir, ids)).toBe(true);
-      expect(
-        JSON.parse(fs.readFileSync(path.join(dir, ".apsorc")).toString())
-      ).toEqual({
+      const text = fs.readFileSync(path.join(dir, ".apsorc"), "utf8");
+      expect(text).toContain('\n    "serviceName": "my-api"');
+      expect(JSON.parse(text)).toEqual({
         version: 2,
         ...ids,
         entities,
