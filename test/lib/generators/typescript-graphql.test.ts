@@ -64,6 +64,20 @@ describe("TypeScript GraphQL API (apsoai/cli#316)", () => {
     jest.restoreAllMocks();
   });
 
+  test("rejects a composite key that includes a relationship column", () => {
+    const config = graphqlConfig({
+      ...TASK_UNDER_PROJECT,
+      entities: [
+        TASK_UNDER_PROJECT.entities[0],
+        { name: "Task", fields: [{ name: "slug", type: "text", primary: true }] },
+      ],
+      relationships: [{ from: "Task", to: "Project", type: "ManyToOne", primary: true }],
+    });
+    expect(new TypeScriptGenerator(config).validateConfig(config).errors).toEqual(
+      expect.arrayContaining([expect.stringContaining("composite primary key (slug, projectId)")])
+    );
+  });
+
   test("[316.1] apso generate writes a GraphQL module, DTO and guards for every entity, and no REST controller", async () => {
     jest.spyOn(console, "log").mockImplementation(jest.fn());
     jest.spyOn(console, "warn").mockImplementation(jest.fn());

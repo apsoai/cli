@@ -1,6 +1,7 @@
 import pluralize from "pluralize";
 import { ComputedField, Entity, RelationshipMap } from "../types";
 import { getScopedEntities, toRouteName } from "../guards";
+import { keyFieldsOf } from "../verify/crud-plan";
 
 /**
  * The names @ptc-org/nestjs-query-graphql gives an entity's operations when
@@ -93,10 +94,10 @@ export function graphqlSchemaErrors(entities: Entity[], relationshipMap?: Relati
         errors.push(`Entities '${other}' and '${entity.name}' both get the GraphQL field "${field}". Rename one to use apiType graphql.`);
       seen.set(field, entity.name);
     }
-    const primary = (entity.fields ?? []).filter((f) => f.primary);
+    const primary = keyFieldsOf(entity, relationshipMap ?? {});
     if (primary.length > 1)
       errors.push(
-        `Entity '${entity.name}': a GraphQL service addresses a row by one id, and ${entity.name} has a composite primary key (${primary.map((f) => f.name).join(", ")}). Use apiType rest for it.`
+        `Entity '${entity.name}': a GraphQL service addresses a row by one id, and ${entity.name} has a composite primary key (${primary.join(", ")}). Use apiType rest for it.`
       );
   }
   for (const entity of getScopedEntities(entities, relationshipMap)) {
