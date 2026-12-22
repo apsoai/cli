@@ -1,4 +1,4 @@
-import { expect, describe, test, afterEach, jest } from "@jest/globals";
+import { expect, describe, test, beforeEach, afterEach, jest } from "@jest/globals";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -104,7 +104,12 @@ function writeProject(dir: string, files: Map<string, string>, under = "app/auto
 const digest = (content: string) => createHash("sha256").update(content).digest("hex");
 
 const cwd = process.cwd();
+let exitCode: typeof process.exitCode;
+beforeEach(() => {
+  exitCode = process.exitCode;
+});
 afterEach(() => {
+  process.exitCode = exitCode;
   process.chdir(cwd);
   jest.restoreAllMocks();
 });
