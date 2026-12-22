@@ -2,7 +2,10 @@ import { describe, expect, jest, test } from "@jest/globals";
 import fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { apsorcIdentityWarning, writeApsorcIdentity } from "../../src/lib/utils/apsorc-identity";
+import {
+  apsorcIdentityWarning,
+  writeApsorcIdentity,
+} from "../../src/lib/utils/apsorc-identity";
 
 // apsoai/cli#261: init and link write the registered service's identity into .apsorc.
 const ids = { serviceName: "my-api", serviceId: "42", workspaceId: "7" };
@@ -117,5 +120,4 @@ describe("identity persistence after registration", () => {
       }
     }
   });
-
 });
