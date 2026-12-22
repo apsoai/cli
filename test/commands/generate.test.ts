@@ -1,4 +1,4 @@
-import { expect, describe, test, afterEach, jest } from "@jest/globals";
+import { expect, describe, test, beforeEach, afterEach, jest } from "@jest/globals";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
@@ -38,7 +38,14 @@ const listFiles = (dir: string): string[] =>
     .sort();
 
 const cwd = process.cwd();
-afterEach(() => process.chdir(cwd));
+let exitCode: typeof process.exitCode;
+beforeEach(() => {
+  exitCode = process.exitCode;
+});
+afterEach(() => {
+  process.exitCode = exitCode;
+  process.chdir(cwd);
+});
 
 describe("apso generate removes stale autogen files", () => {
   test.each([
