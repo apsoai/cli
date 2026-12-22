@@ -1825,6 +1825,7 @@ describe("GraphQL for Go (cli#318)", () => {
   test("[318.27] apso generate writes no file when an entity is named Query", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-graphql-query-"));
     const cwd = process.cwd();
+    const exitCode = process.exitCode;
     try {
       fs.writeFileSync(
         path.join(dir, ".apsorc"),
@@ -1840,12 +1841,13 @@ describe("GraphQL for Go (cli#318)", () => {
       process.chdir(dir);
       jest.spyOn(console, "log").mockReturnValue();
       jest.spyOn(console, "error").mockReturnValue();
+      process.exitCode = undefined;
       await expect(Generate.run(["--language", "go"])).rejects.toThrow(/Query/);
       expect(process.exitCode).toBe(1);
       expect(fs.readdirSync(dir)).toEqual([".apsorc"]);
     } finally {
       // oclif sets process.exitCode when the command fails; a leaked code makes the jest run exit 1.
-      process.exitCode = undefined;
+      process.exitCode = exitCode;
       process.chdir(cwd);
       jest.restoreAllMocks();
       fs.rmSync(dir, { recursive: true, force: true });
