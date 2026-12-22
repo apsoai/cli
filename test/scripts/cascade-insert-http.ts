@@ -240,6 +240,7 @@ const variantC: Scenario[] = [
 const typedBook = {
   title: "Dune",
   price: 12.5,
+  edition: "print",
   rating: 5,
   weight: 1.25,
   ratio: 2.5,
@@ -295,6 +296,20 @@ const variantD: Scenario[] = [
       need(res.status === 400, `status ${res.status} ${res.body}`);
     },
   ],
+  [
+    "[387.1] bulk writes enforce values, length and numeric bounds before writing",
+    async (api) => {
+      const author = await api.create("/Authors", textAuthor);
+      const valid = { ...typedBook, authorId: author.id };
+      for (const [field, value] of [["edition", "other"], ["title", "X"], ["price", -1]] as const) {
+        const res = await api.post("/Books/bulk", { bulk: [valid, { ...valid, [field]: value }] });
+        need(res.status === 400 && res.body.includes(field), `status ${res.status} ${res.body}`);
+        need(await api.count("/Books") === 0, "the invalid batch stored a Book");
+      }
+      const res = await api.post("/Books/bulk", { bulk: [valid] });
+      need(res.status === 201 && await api.count("/Books") === 1, `status ${res.status} ${res.body}`);
+    },
+  ],
 ];
 
 type Rc = { entities: Row[]; relationships: Row[] };
@@ -328,11 +343,13 @@ const variants: [string, (rc: Rc) => void, Scenario[]][] = [
       rc.entities[0].primaryKeyType = "text";
       rc.entities[1].fields.push(
         { name: "price", type: "numeric", precision: 24, scale: 20, min: 0, max: 100 },
+        { name: "edition", type: "varchar", length: 5, values: ["print", "ebook"] },
         { name: "rating", type: "smallint" },
         { name: "weight", type: "double" },
         { name: "ratio", type: "real" },
         { name: "metadata", type: "jsonb" },
       );
+      Object.assign(rc.entities[1].fields[0], { minLength: 3, maxLength: 30 });
       rc.relationships[0].primary = true;
     },
     variantD,

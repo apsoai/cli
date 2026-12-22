@@ -1623,7 +1623,7 @@ test("an entity named like a class-validator rule imports that rule under anothe
     }
   });
 
-  test("[296.24] the create, update and replace routes of an entity with a shorthand get a body pipe; other entities keep @Body()", async () => {
+  test("[296.24] all writes of an entity with a shorthand validate the body; other entities keep @Body()", async () => {
     const apsorc = ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }], { name: "ApsoBodyPipe" });
     apsorc.entities.push({ name: "Note", created_at: true, updated_at: true, fields: [{ name: "body", type: "text" }] } as never);
     const dir = ticketProject(apsorc);
@@ -1641,6 +1641,7 @@ test("an entity named like a class-validator rule imports that rule under anothe
       }
       expect(controller.split(pipe)).toHaveLength(4);
       expect(controller).toContain("@Body() dto: CreateManyDto<ApsoBodyPipeCreate>");
+      expect(controller).toContain("pipe.transform(row, { type: 'body', metatype: ApsoBodyPipeCreate })");
       expect(note).not.toContain("$apsoBodyPipe");
       expect(note).toContain("@Body() dto: NoteCreate");
       expect(dto).not.toContain("ValidationPipe");

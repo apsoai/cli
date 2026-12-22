@@ -38,9 +38,30 @@ const sampleText = (field: Field) => {
   return "smoke".slice(0, max).padEnd(typeof field.minLength === "number" ? field.minLength : 0, "x");
 };
 
+/** Keep an email within its length limits without truncating the address. */
+function sampleEmail(field: Field, local = "smoke", preferred = `${local}@example.com`): string | undefined {
+  const min = Math.max(3, field.minLength ?? 0);
+  const max = Math.min(254, field.length ?? 254, field.maxLength ?? 254);
+  if (min > max) return undefined;
+  if (preferred.length >= min && preferred.length <= max) return preferred;
+
+  const length = Math.min(max, Math.max(min, preferred.length));
+  const localLength = Math.min(64, length - 2);
+  const user = local.slice(0, localLength).padEnd(localLength, "x");
+  let domainLength = length - localLength - 1;
+  const labels: string[] = [];
+  while (domainLength > 63) {
+    const labelLength = Math.min(63, domainLength - 2);
+    labels.push("e".repeat(labelLength));
+    domainLength -= labelLength + 1;
+  }
+  labels.push("e".repeat(domainLength));
+  return `${user}@${labels.join(".")}`;
+}
+
 /** A value for a required field, or undefined when its type can't be filled. */
 export function sampleValue(field: Field): unknown {
-  if (field.is_email) return "smoke@example.com";
+  if (field.is_email) return field.values?.[0] ?? sampleEmail(field);
   switch (field.type as string) {
     case "text":
     case "string":
@@ -141,7 +162,10 @@ const uniqueFields = (entity: Entity): Set<string> =>
 /** A value for a field that no planned row has, so a second row passes a unique constraint. */
 const distinctValue = (field: Field, planned: unknown): unknown => {
   const hex = randomBytes(4).toString("hex");
-  if (field.is_email) return `smoke-${hex}@example.com`;
+  if (field.is_email)
+    return field.values?.length
+      ? field.values.find((value) => value !== planned) ?? planned
+      : sampleEmail(field, hex, `smoke-${hex}@example.com`) ?? planned;
   switch (field.type as string) {
     case "text":
     case "string":

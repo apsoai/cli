@@ -1,10 +1,11 @@
 <%~ includeFile('./header.eta') %>
 
-import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %><% if (it.appendOnly || (it.nestedParents || []).length) { %>, BadRequestException<% } %><% if (it.appendOnly) { %>, ConflictException<% } %><% if ((it.nestedParents || []).length && !it.shorthandRules) { %>, ValidationPipe<% } %> } from "@nestjs/common";
+import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %><% if (it.appendOnly || ((it.nestedParents || []).length && !it.shorthandRules)) { %>, BadRequestException<% } %><% if (it.appendOnly) { %>, ConflictException<% } %><% if ((it.nestedParents || []).length && !it.shorthandRules) { %>, ValidationPipe<% } %> } from "@nestjs/common";
 <% if (it.shorthandRules) { %>
 // The field shorthand rules (values, min, max, minLength, maxLength) of the
-// create, update and replace bodies. Entity names cannot use the dollar sign.
+// create, bulk create, update and replace bodies. Entity names cannot use the dollar sign.
 import { ValidationPipe as $apsoBodyPipe } from '@nestjs/common';
+import { BadRequestException as $apsoBulkBadRequest } from '@nestjs/common';
 <% } %>
 <% if (it.appendOnly && (it.shorthandRules || (it.nestedParents || []).length)) { %>
 import { Req as $apsoRawRequest } from '@nestjs/common';
@@ -340,19 +341,26 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 
     @Override('createManyBase')
     @ApiOperation({ summary: 'Create multiple<%= it.pluralEntityName %>' })
-    <% if (it.appendOnly) { %>async <% } %>createMany(
+    <% if (it.appendOnly || it.shorthandRules) { %>async <% } %>createMany(
         @ParsedRequest() req: CrudRequest,
         @Body() dto: CreateManyDto<<%= it.entityName %>Create>
     ) {
-<% if (nested) { %>
+<% if (nested || it.shorthandRules) { %>
         if (!Array.isArray(dto?.bulk) || dto.bulk.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
-            throw new BadRequestException('bulk must be an array of objects');
+            throw new <%= it.shorthandRules ? '$apsoBulkBadRequest' : 'BadRequestException' %>('bulk must be an array of objects');
         }
 <% } %>
 <% if (it.appendOnly) { %>
         await this.refuseTakenKeys(Array.isArray(dto?.bulk) ? dto.bulk : []);
 <% } %>
+<% if (it.shorthandRules) { %>
+        const pipe = new $apsoBodyPipe({ whitelist: true, transform: true });
+        const bulk = await Promise.all(dto.bulk.map((row) =>
+            pipe.transform(<%= kept('row') %>, { type: 'body', metatype: <%= it.entityName %>Create })));
+        return this.base.createManyBase(req, { ...dto, bulk } as unknown as CreateManyDto<<%= it.entityName %>>);
+<% } else { %>
         return this.base.createManyBase(req, <%~ (it.generatedFields.length || nested) ? `{ ...dto, bulk: dto.bulk.map((row) => ${kept('row')}) }` : 'dto' %> as unknown as CreateManyDto<<%= it.entityName %>>);
+<% } %>
     }
 <% if (it.appendOnly) { %>
 

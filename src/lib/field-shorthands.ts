@@ -42,6 +42,7 @@ type ShorthandField = {
   name: string;
   type: string;
   values?: unknown;
+  length?: unknown;
   min?: unknown;
   max?: unknown;
   minLength?: unknown;
@@ -141,6 +142,15 @@ const valueProblems = (f: ShorthandField): Problem[] => {
         message: `"minLength" (${f.minLength}) is greater than "maxLength" (${f.maxLength}).`,
       });
     else if (isValues(f.values)) {
+      if (normalizeFieldType(f.type) === "varchar") {
+        const length = isFiniteNumber(f.length) && f.length > 0 ? f.length : 255;
+        const tooWide = f.values.find((v) => codePoints(v) > length);
+        if (tooWide !== undefined)
+          out.push({
+            rule: "FIELD_SHORTHAND_RANGE",
+            message: `"values" entry ${JSON.stringify(tooWide)} exceeds the varchar column length (${length}).`,
+          });
+      }
       // Postgres char_length and class-validator Length count code points.
       const tooShort = isLength(f.minLength) ? f.values.filter((v) => codePoints(v) < (f.minLength as number)) : [];
       const tooLong = isLength(f.maxLength) ? f.values.filter((v) => codePoints(v) > (f.maxLength as number)) : [];

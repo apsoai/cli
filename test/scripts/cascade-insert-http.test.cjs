@@ -72,3 +72,7 @@ test("[340.5] refuses a bulk request without rows", () => {
 test("[340.6] refuses a null bulk row", () => {
   assert.match(proof, /^PASS \[340\.6\] /m);
 });
+
+test("[387.1] checks every row before a bulk write", () => {
+  assert.match(proof, /^PASS \[387\.1\] /m);
+});

@@ -127,6 +127,15 @@ describe("field shorthands (apsoai/cli#296)", () => {
     expect(result.issues.find((i) => i.rule === "FIELD_SHORTHAND_TYPE")).toMatchObject({ entity: "Ticket", field: "title", fixable: false });
   });
 
+  test("[387.2] varchar values fit the database column width in code points", () => {
+    expect(rules([{ name: "code", type: "varchar", length: 2, values: ["ok", "a😀b"] }]))
+      .toEqual(["FIELD_SHORTHAND_RANGE Ticket.code"]);
+    expect(rules([{ name: "code", type: "character varying", length: 2, values: ["a😀"] }])).toEqual([]);
+    expect(rules([{ name: "code", type: "varchar", values: ["a".repeat(256)] }]))
+      .toEqual(["FIELD_SHORTHAND_RANGE Ticket.code"]);
+    expect(rules([{ name: "code", type: "text", length: 2, values: ["long"] }])).toEqual([]);
+  });
+
   test("an empty values list on a field that is not text stays ignored, as older generators wrote it", () => {
     const fields = [
       { name: "done", type: "boolean", values: [] },

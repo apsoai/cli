@@ -33,6 +33,20 @@ describe("sampleValue", () => {
     expect(sampleValue(field as never)).toBe(value);
   });
 
+  test("[387.3] an email sample uses the allowed values and obeys its length constraints", () => {
+    expect(sampleValue({
+      name: "email", type: "text", is_email: true, values: ["allowed@example.com"],
+    })).toBe("allowed@example.com");
+    const field = { name: "email", type: "text" as const, is_email: true };
+    const short = sampleValue({ ...field, maxLength: 5 });
+    expect(short).toMatch(/^.{1,3}@.{1,3}$/);
+    expect(short).toHaveLength(5);
+    const long = sampleValue({ ...field, minLength: 140 });
+    expect(long).toHaveLength(140);
+    expect(long).toMatch(/^[a-z]{1,64}@[a-z]{1,63}(?:\.[a-z]{1,63})+$/);
+    expect(sampleValue({ ...field, maxLength: 2 })).toBeUndefined();
+  });
+
   test("returns undefined for a type it can't fill", () => {
     expect(sampleValue({ name: "a", type: "array" })).toBeUndefined();
   });
@@ -126,6 +140,20 @@ describe("planNestedInserts", () => {
 
   test("[342.3] uses the other boolean for a unique field", () => {
     expect(nested.active).toBe(!planned.active);
+  });
+
+  test("[387.4] a unique nested email uses a second allowed value", () => {
+    const emailAuthor: Entity = {
+      name: "Author",
+      fields: [{
+        name: "email", type: "text", is_email: true, unique: true, values: ["one@test", "two@test"],
+      }],
+    };
+    const entities = [emailAuthor, book];
+    const emailPlan = planCrud(entities, relationships);
+    expect(emailPlan.order[0].payload.email).toBe("one@test");
+    expect(planNestedInserts(entities, relationships, emailPlan)[0].payload.author)
+      .toEqual({ email: "two@test" });
   });
 
   test("[342.4] keeps the value of an ordinary field", () => {
