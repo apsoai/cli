@@ -320,13 +320,13 @@ export function checkExpression(definition: string): string {
  */
 export function valueLists(sql: string): string {
   return sql.replace(
-    /\((\w+)\)::text (=|<>) (ANY|ALL) \(\(ARRAY\[((?:'(?:[^']|'')*'::character varying(?:, )?)+)]\)::text\[]\)/g,
+    /\(("[^"]+"|[\w$]+)\)::text (=|<>) (ANY|ALL) \(\(ARRAY\[((?:'(?:[^']|'')*'::character varying(?:, )?)+)]\)::text\[]\)/g,
     (_all, column, op, quantifier, list) =>
       (op === "=" && quantifier === "ANY") ||
       (op === "<>" && quantifier === "ALL")
         ? `${column} ${op === "=" ? "IN" : "NOT IN"} (${list.replace(
-            /::character varying/g,
-            ""
+            /('(?:[^']|'')*')::character varying/g,
+            "$1"
           )})`
         : _all
   );

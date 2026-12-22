@@ -1,7 +1,9 @@
 import { expect, describe, test } from "@jest/globals";
 import * as fs from "fs";
 import * as path from "path";
-import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { changeDdl } from "../../../src/lib/ddl/change";
+import { planMigration } from "../../../src/lib/plan";
+import { ApsorcType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaDdl } from "../../../src/lib/ddl";
 import { catalogDiff, readCatalog } from "../../../src/lib/ddl/catalog";
 import { introspectClient } from "../../../src/lib/import/introspect";
@@ -29,6 +31,18 @@ describe("import round trip", () => {
   test("the rebuilt schema differs from the source only in the known ways", async () => {
     const original = await database(source);
     const { apsorc, report } = pgToApsorc(await introspectClient(original, "public"));
+    const enrollment = apsorc.entities.find((e) => e.name === "enrollments")!;
+    expect(enrollment.fields).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "status", values: ["pending", "active", "revoked"], checkName: "enrollments_status_check" }),
+      expect.objectContaining({ name: "channel", values: ["phone", "in person", "other's"], checkName: "enrollments_channel_check" }),
+      expect.objectContaining({ name: "minutes", min: 0, checkName: "enrollments_minutes_positive" }),
+      expect.objectContaining({ name: "note", minLength: 2, maxLength: 80, checkName: "note_size" }),
+      expect.objectContaining({ name: "score", min: -1.5, max: 10, checkName: "enrollments_score_check" }),
+    ]));
+    expect(enrollment.checks).toEqual([
+      expect.objectContaining({ name: "enrollments_end_after_start" }),
+      expect.objectContaining({ name: "enrollments_minutes_cap", validate: false }),
+    ]);
     // A second foreign key on a column is kept, as a constraint only.
     expect(apsorc.entities.find((e) => e.name === "enrollments")?.foreignKeys).toEqual([{ name: "enrollments_patient_id_fkey2", column: "patient_id", to: "patients", onDelete: "CASCADE", validate: false }]);
     // A key keeps its ON UPDATE rule, SET DEFAULT and DEFERRABLE, and a table
@@ -59,6 +73,10 @@ describe("import round trip", () => {
     const rebuilt = await database(
       schemaDdl(parseApsorcV2(apsorc as any)).join(";\n")
     );
+    const before = apsorc as unknown as ApsorcType;
+    const after = pgToApsorc(await introspectClient(rebuilt, "public")).apsorc as unknown as ApsorcType;
+    const migration = changeDdl(before, after, planMigration(before, after));
+    expect(migration.up.filter((sql) => /CONSTRAINT|CHECK/i.test(sql))).toEqual([]);
     const diff = catalogDiff(await readCatalog(original), await readCatalog(rebuilt));
     await Promise.all([original.close(), rebuilt.close()]);
     expect(diff).toMatchSnapshot();
