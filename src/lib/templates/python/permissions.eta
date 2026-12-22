@@ -64,6 +64,14 @@ def _joined(request: Request) -> List[str]:
             node = pending.pop()
             names.extend(node.embeds)
             pending.extend(node.embeds.values())
+    for raw in request.query_params.getlist("order"):
+        from .utils.query import QueryOptions, QueryParseError, _parse_pg_order
+        ordering = QueryOptions(dialect="postgrest")
+        try:
+            _parse_pg_order(raw, ordering)
+        except QueryParseError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        names.extend(sort.relation for sort in ordering.sorts if sort.relation)
     return [n.strip() for n in names if n.strip()]
 
 

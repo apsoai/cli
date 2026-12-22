@@ -25,18 +25,6 @@
     {
       "id": "page-count",
       "reason": "Expected HTTP 200, observed 206 [{'id': 3, 'name': 'Charlie'}, {'id': 4, 'name': 'Delta, comma'}]"
-    },
-    {
-      "id": "embed-filter",
-      "reason": "Expected HTTP 200, observed 400 {'detail': \"Embedded filter 'notes.name' is not supported yet (embedded resource filtering is deferred).\"}"
-    },
-    {
-      "id": "embed-inner",
-      "reason": "Expected HTTP 200, observed 400 {'detail': \"Embedded filter 'notes.name' is not supported yet (embedded resource filtering is deferred).\"}"
-    },
-    {
-      "id": "order-related",
-      "reason": "Expected HTTP 200, observed 400 {'detail': \"Embedded order 'category(name).asc' is not supported (embeds are deferred).\"}"
     }
   ],
   "go": [

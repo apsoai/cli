@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, TypeVar, Un
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, Numeric, and_, asc, desc, func, not_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 from sqlalchemy.sql import Select, select
 
 from ..auth import check_relation, relation_conditions
@@ -48,6 +48,7 @@ class ParsedSort:
     field: str
     direction: str  # "ASC" or "DESC"
     nulls: Optional[str] = None  # "NULLS FIRST" | "NULLS LAST" | None
+    relation: Optional[str] = None
 
 
 @dataclass
@@ -84,6 +85,7 @@ class QueryOptions:
     offset: Optional[int] = None
     groups: List[QueryGroup] = field(default_factory=list)
     embeds: Dict[str, "QueryOptions"] = field(default_factory=dict)
+    inner: bool = False
     wildcard: bool = False
     field_aliases: Dict[str, str] = field(default_factory=dict)
     # True when the raw query asked for pagination windowing (limit/offset).
@@ -506,7 +508,7 @@ def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions, depth: int =
     Plain columns become opts.fields; `alias:col` records an output-key rename
     (#57); embeds `rel(...)` form a tree of selections. `col::type` casts
     are refused, as are JSON paths and aggregates. `!inner`/`!left`
-    join-type hints are stripped (the allowlist governs access). `*` selects everything (no explicit field list).
+    control whether a child filter also restricts the parent. `*` selects everything (no explicit field list).
     """
     if not isinstance(select_raw, str) or select_raw.strip() == "":
         return
@@ -551,7 +553,7 @@ def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions, depth: int =
             rel = head.split("!")[0].strip()
             if not rel or not tok.endswith(")"):
                 raise QueryParseError(f"Invalid embed in select: {tok}")
-            child = QueryOptions(dialect="postgrest")
+            child = QueryOptions(dialect="postgrest", inner="inner" in head.strip().split("!")[1:])
             _parse_pg_select(tok[open_i + 1:-1], child, depth + 1)
             if not (child.fields or child.embeds or child.wildcard):
                 raise QueryParseError(f"Empty embed '{rel}' is not supported")
@@ -568,12 +570,14 @@ def _parse_pg_order(order_raw: Optional[str], opts: QueryOptions) -> None:
         t = raw.strip()
         if not t:
             continue
-        if "(" in t:
-            raise QueryParseError(
-                f"Embedded order '{t}' is not supported."
-            )
         parts = t.split(".")
         field_name = parts[0]
+        relation = None
+        if "(" in field_name or ")" in field_name:
+            relation, _, column = field_name.partition("(")
+            if not relation or not column.endswith(")") or not column[:-1].isidentifier():
+                raise QueryParseError(f"Invalid related order '{t}'")
+            field_name = column[:-1]
         if not field_name:
             continue
         direction = "ASC"
@@ -590,7 +594,7 @@ def _parse_pg_order(order_raw: Optional[str], opts: QueryOptions) -> None:
                 nulls = "NULLS LAST"
             else:
                 raise QueryParseError(f"Invalid order modifier: {mod}")
-        opts.sorts.append(ParsedSort(field=field_name, direction=direction, nulls=nulls))
+        opts.sorts.append(ParsedSort(field=field_name, direction=direction, nulls=nulls, relation=relation))
 
 
 def _parse_in_list(rest: str) -> List[str]:
@@ -777,19 +781,15 @@ def parse_postgrest_params(params: Any) -> QueryOptions:
                 "Negate each condition instead, for example or=(a.not.eq.1,b.not.eq.2)."
             )
         for v in _values_for_key(params, key):
-            # Embedded filters (`rel.col=op.value`) are deferred: the Python
-            # join path uses selectinload (separate SELECT) and cannot push a
-            # predicate into a JOIN ON clause. Reject dotted filter columns
-            # rather than silently ignoring them.
-            if "." in key:
-                feature = key.rsplit(".", 1)[1]
-                if feature in ("order", "limit", "offset"):
-                    raise QueryParseError(f"Embedded {feature} is not supported")
-                raise QueryParseError(
-                    f"Embedded filter '{key}' is not supported yet "
-                    "(embedded resource filtering is deferred)."
-                )
-            opts.filters.append(_parse_pg_condition(key, str(v)))
+            target = opts
+            *path, column = key.split(".")
+            if path and column in ("order", "limit", "offset"):
+                raise QueryParseError(f"Embedded {column} is not supported")
+            for name in path:
+                if name not in target.embeds:
+                    raise QueryParseError(f"Embedded filter '{key}' requires selecting '{name}'")
+                target = target.embeds[name]
+            target.filters.append(_parse_pg_condition(column, str(v)))
 
     # Pagination: limit / offset. PostgREST has no `page`.
     limit_raw = _first_value(params, "limit")
@@ -945,8 +945,25 @@ class QueryBuilder:
 
     def _apply_sorts(self, query: Select, options: QueryOptions) -> Select:
         applied = False
+        joined = {}
         for s in options.sorts:
-            col = getattr(self.model, s.field, None)
+            if s.relation:
+                name = s.relation
+                if name not in joined:
+                    relation = self.model.__mapper__.relationships.get(name)
+                    if relation is None or relation.uselist:
+                        raise QueryParseError(f"Related order requires a to-one relation: '{name}'")
+                    check_relation(self.auth, self.model.__name__, name)
+                    target = aliased(relation.mapper.class_)
+                    conditions = relation_conditions(self.auth, self.model.__name__, name, target)
+                    attr = getattr(self.model, name).of_type(target)
+                    query = query.outerjoin(attr.and_(*conditions) if conditions else attr)
+                    joined[name] = target
+                if s.field not in self.model.__mapper__.relationships[name].mapper.column_attrs:
+                    raise QueryParseError(f"Unknown column '{s.field}' in related order")
+                col = getattr(joined[name], s.field)
+            else:
+                col = getattr(self.model, s.field, None)
             if col is None:
                 if self._postgrest_mode:
                     raise QueryParseError(f"Unknown column '{s.field}' in query")
@@ -966,12 +983,13 @@ class QueryBuilder:
         """The model's primary key attributes, in key order: one "id", or each column of a composite key."""
         return [getattr(self.model, c.name) for c in self.model.__table__.primary_key.columns]
 
-    def _embed_loaders(self, model: Any, options: QueryOptions) -> List[Any]:
+    def _embed_loaders(self, model: Any, options: QueryOptions) -> Tuple[List[Any], List[Any]]:
         """Validate the entire selection before execution, even for empty results."""
         for name in options.fields or []:
             if name not in model.__mapper__.column_attrs:
                 raise QueryParseError(f"Unknown column '{name}' in query")
         loaders = []
+        predicates = []
         for name, child in options.embeds.items():
             relation = model.__mapper__.relationships.get(name)
             if relation is None:
@@ -979,10 +997,22 @@ class QueryBuilder:
             check_relation(self.auth, model.__name__, name)
             target = relation.mapper.class_
             conditions = relation_conditions(self.auth, model.__name__, name, target)
+            if child.inner and not child.filters:
+                raise QueryParseError(f"!inner on '{name}' without a column filter is not supported")
+            for f in child.filters:
+                if f.field not in target.__mapper__.column_attrs:
+                    raise QueryParseError(f"Unknown column '{name}.{f.field}' in query")
+                conditions.append(_apply_operator(target, f.field, f.operator, f.value))
+            nested, required = self._embed_loaders(target, child)
+            conditions.extend(required)
             attr = getattr(model, name)
+            # The same scoped child must satisfy every filter, including for counts.
+            if child.inner:
+                match = and_(*conditions)
+                predicates.append(attr.any(match) if relation.uselist else attr.has(match))
             loader = selectinload(attr.and_(*conditions) if conditions else attr)
-            loaders.append(loader.options(*self._embed_loaders(target, child)))
-        return loaders
+            loaders.append(loader.options(*nested))
+        return loaders, predicates
 
     def _project_row(self, row: Any, options: QueryOptions) -> Dict[str, Any]:
         """Only emit requested attributes, never implicit ORM keys or backrefs."""
@@ -1036,7 +1066,8 @@ class QueryBuilder:
         query = self._apply_sorts(query, options)
 
         if options.embeds:
-            return query.options(*self._embed_loaders(self.model, options))
+            loaders, predicates = self._embed_loaders(self.model, options)
+            return query.where(*predicates).options(*loaders)
         return self._load(query, [j.relation for j in options.joins])
 
     def _load(self, query: Select, relations: Sequence[str]) -> Select:
@@ -1054,6 +1085,9 @@ class QueryBuilder:
         count_query: Select = select(func.count()).select_from(self.model)
         for clause in self._where_clauses(options):
             count_query = count_query.where(clause)
+        if options.embeds:
+            _, predicates = self._embed_loaders(self.model, options)
+            count_query = count_query.where(*predicates)
         return count_query
 
     # -- public API --------------------------------------------------------
@@ -1172,7 +1206,8 @@ class QueryBuilder:
         )
 
         if projected and options.embeds:
-            query = query.options(*self._embed_loaders(self.model, options))
+            loaders, predicates = self._embed_loaders(self.model, options)
+            query = query.where(*predicates).options(*loaders)
             row = (await self.db.execute(query)).scalar_one_or_none()
             return self._project_row(row, options) if row is not None else None
         query = self._load(query, joins or [])

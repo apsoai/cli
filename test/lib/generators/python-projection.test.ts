@@ -29,6 +29,11 @@ async def main():
         db.add(Gadget(id=1, name="Alpha", qty=3, orgId=10,
             category=Category(name="Tools"), tags=[Tag(name="Blue")],
             notes=[Note(name="first", steps=[Step(name="Open", orgId=10), Step(name="Other", orgId=20)])]))
+        db.add_all([
+            Gadget(id=2, name="Beta", orgId=30, category=Category(name="Zinc"), notes=[Note(name="other")]),
+            Gadget(id=3, name="Gamma", orgId=30, category=Category(name="Ant"), notes=[Note(name="first"), Note(name="second")]),
+            Gadget(id=4, name="Delta", orgId=30),
+        ])
         await db.commit()
     async def get_session():
         async with session() as db:
@@ -45,8 +50,12 @@ async def main():
         results = []
         for url in json.loads(sys.argv[1]):
             for headers in ({}, {"X-Crud-Dialect": "postgrest"}):
+                if sys.argv[4] == "true":
+                    headers["Prefer"] = "count=exact"
                 response = await client.get(url, headers=headers)
                 results.append({"status":response.status_code,"body":response.json()})
+                if "Prefer" in headers:
+                    results[-1]["range"] = response.headers.get("content-range")
     print(json.dumps(results))
     await engine.dispose()
 asyncio.run(main())
@@ -127,8 +136,8 @@ class Step(Base):
 afterAll(() => {
   if (pkg) fs.rmSync(pkg, { recursive: true, force: true });
 });
-function requests(urls: string[], tenant = "10", roles = ["reader"]): any[] {
-  return JSON.parse(execFileSync(python, ["driver.py", JSON.stringify(urls), tenant, JSON.stringify(roles)], { cwd: pkg, encoding: "utf8" }));
+function requests(urls: string[], tenant = "10", roles = ["reader"], exact = false): any[] {
+  return JSON.parse(execFileSync(python, ["driver.py", JSON.stringify(urls), tenant, JSON.stringify(roles), String(exact)], { cwd: pkg, encoding: "utf8" }));
 }
 function selected(urls: string[], body: object): void {
   for (const r of requests(urls)) expect(r).toEqual({ status: 200, body });
@@ -214,4 +223,53 @@ test("[401] fixed embed cases leave the Python known-gap list", () => {
   const gaps = JSON.parse(fs.readFileSync(path.join(__dirname, "../../../scripts/postgrest-gaps.json"), "utf8"));
   const fixed = ["embed-to-one", "embed-to-many", "embed-nested", "embed-many-to-many", "embed-by-id", "unsupported-embed-null"];
   expect(gaps.python.filter(({ id }: { id: string }) => fixed.includes(id))).toEqual([]);
+});
+
+test("[402] inner filters parents before pagination and trims matching children", () => {
+  const query = "select=name,notes!inner(name)&notes.name=eq.first";
+  for (const r of requests(["/api/gadgets?" + query + "&order=id&limit=1"], "30", ["reader"], true)) {
+    expect(r).toEqual({ status: 200, range: "0-0/1", body: [{ name: "Gamma", notes: [{ name: "first" }] }] });
+  }
+  for (const r of requests(["/api/gadgets/2?" + query], "30")) expect(r.status).toBe(404);
+});
+test("[402] default embeds retain all parents and filter only children", () => {
+  for (const r of requests(["/api/gadgets?select=name,notes(name)&notes.name=eq.first&order=id"], "30")) {
+    expect(r).toEqual({ status: 200, body: [
+      { name: "Beta", notes: [] }, { name: "Gamma", notes: [{ name: "first" }] }, { name: "Delta", notes: [] },
+    ] });
+  }
+});
+test("[402] order by a to-one column keeps parents without a relation", () => {
+  for (const r of requests(["/api/gadgets?select=name,category(name)&order=category(name).asc.nullslast,name.asc"], "30")) {
+    expect(r).toEqual({ status: 200, body: [
+      { name: "Gamma", category: { name: "Ant" } }, { name: "Beta", category: { name: "Zinc" } },
+      { name: "Delta", category: null },
+    ] });
+  }
+});
+test("[402] reject unfiltered inner, invalid columns and collection ordering", () => {
+  for (const r of requests(reads("select=name,notes!inner(name)&name=eq.Alpha"))) {
+    expect(r.status).toBe(400);
+    expect(r.body.detail).toMatch(/!inner.*filter/i);
+  }
+  for (const r of requests(["/api/gadgets?select=notes(name)&order=notes(name)", "/api/gadgets?select=notes(name)&notes.bad=eq.x"])) {
+    expect(r.status).toBe(400);
+  }
+});
+test("[402] relation reads require permission for inner filters and ordering", () => {
+  for (const r of requests([...reads("select=category!inner(name)&category.name=eq.Tools"), "/api/gadgets?select=name&order=category(name)"], "10", [])) {
+    expect(r.status).toBe(403);
+    expect(r.body.detail).toContain("category:read");
+  }
+});
+test("[402] fixed relation cases leave the Python known-gap list", () => {
+  const gaps = JSON.parse(fs.readFileSync(path.join(__dirname, "../../../scripts/postgrest-gaps.json"), "utf8"));
+  const fixed = ["embed-filter", "embed-inner", "order-related"];
+  expect(gaps.python.filter(({ id }: { id: string }) => fixed.includes(id))).toEqual([]);
+});
+
+test("[402] nested inner matching observes the child tenant scope", () => {
+  selected(["/api/gadgets?select=name,notes(steps!inner(name))&notes.steps.name=eq.Other"], [
+    { name: "Alpha", notes: [] },
+  ]);
 });
