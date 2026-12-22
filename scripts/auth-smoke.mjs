@@ -766,6 +766,8 @@ const NO_SCOPED_ROUTES = `from fastapi import APIRouter
 
 router = APIRouter()
 `;
+const GO_SCOPED_FIXTURE = "cmd/scoped_reports.go";
+const GO_SCOPED_HOOK = "\n\tregisterScopedReports(api, db)";
 
 /** What the last apso generate printed. */
 let lastGenerateOutput = "";
@@ -788,6 +790,12 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
     const reports = Boolean(auth) && ["Project", "Task", "Ticket"].every((n) => schema.entities.some((e) => e.name === n && e.scopeBy));
     fs.mkdirSync(path.join(project, "src", "extensions"), { recursive: true });
     fs.writeFileSync(path.join(project, "src", "extensions", "reports.controller.ts"), reports ? REPORTS : NO_REPORTS);
+  }
+  if (language === "go") {
+    // Clear the preceding leg's extensions before the CLI compile check.
+    fs.rmSync(path.join(project, GO_SCOPED_FIXTURE), { force: true });
+    const entry = path.join(project, "cmd", "main.go");
+    fs.writeFileSync(entry, fs.readFileSync(entry, "utf8").replace(GO_SCOPED_HOOK, ""));
   }
   lastGenerateOutput = sh(CLI, generateArgs(project, fresh), { cwd: project });
   if (language === "typescript") {
@@ -816,19 +824,14 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
     sh("npm", ["install", "--no-audit", "--no-fund"], { cwd: project });
     sh("npm", ["run", "build"], { cwd: project });
   } else if (language === "go") {
-    const fixture = path.join(project, "cmd", "scoped_reports.go");
-    const entry = path.join(project, "cmd", "main.go");
-    const hook = "\n\tregisterScopedReports(api, db)";
-    let main = fs.readFileSync(entry, "utf8").replace(hook, "");
     if (auth && ["Project", "Task", "Ticket", "RolePermission"].every((n) => schema.entities.some((e) => e.name === n && e.scopeBy))) {
-      fs.copyFileSync(new URL("./fixtures/go-scoped-extensions.go", import.meta.url), fixture);
+      fs.copyFileSync(new URL("./fixtures/go-scoped-extensions.go", import.meta.url), path.join(project, GO_SCOPED_FIXTURE));
+      const entry = path.join(project, "cmd", "main.go");
+      const main = fs.readFileSync(entry, "utf8");
       const register = "routes.RegisterAllRoutes(api, db)";
       if (!main.includes(register)) throw new Error("Go smoke project has no API route registration");
-      main = main.replace(register, register + hook);
-    } else {
-      fs.rmSync(fixture, { force: true });
+      fs.writeFileSync(entry, main.replace(register, register + GO_SCOPED_HOOK));
     }
-    fs.writeFileSync(entry, main);
     sh("go", ["mod", "tidy"], { cwd: project });
     const swag = path.join(sh("go", ["env", "GOPATH"]).trim(), "bin", "swag");
     if (!fs.existsSync(swag)) sh("go", ["install", "github.com/swaggo/swag/cmd/swag@latest"]);
