@@ -15,14 +15,6 @@
   ],
   "python": [
     {
-      "id": "filter-not-ilike",
-      "reason": "body: expected 6 rows, observed 4"
-    },
-    {
-      "id": "select-star",
-      "reason": "body[0]: unexpected keys category,notes,tags"
-    },
-    {
       "id": "page-count",
       "reason": "Expected HTTP 200, observed 206 [{'id': 3, 'name': 'Charlie'}, {'id': 4, 'name': 'Delta, comma'}]"
     }

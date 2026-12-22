@@ -204,6 +204,8 @@ def _apply_operator(model: Any, field_name: str, op: str, value: Union[str, List
         "$excl": lambda: ~col.like(f"%{value}%"),
         "$like": lambda: col.like(value),
         "$ilike": lambda: col.ilike(value),
+        "$notlike": lambda: col.not_like(value),
+        "$notilike": lambda: col.not_ilike(value),
         "$in": lambda: col.in_(_coerce_list(col, items())),
         "$notin": lambda: ~col.in_(_coerce_list(col, items())),
         "$isnull": lambda: col.is_(None),
@@ -447,14 +449,13 @@ _PG_OP_MAP: Dict[str, str] = {
     "in": "$in",
 }
 
-# not.<op> -> the negated operator, where a direct negation exists. Same map
-# as NOT_MAP in @apso/postgrest-request.
+# Use the negated SQL operator with the original PostgREST pattern.
 _PG_NOT_MAP: Dict[str, str] = {
     "eq": "$ne",
     "neq": "$eq",
     "in": "$notin",
-    "like": "$excl",
-    "ilike": "$exclL",
+    "like": "$notlike",
+    "ilike": "$notilike",
     # NOT (a > b) and a <= b agree on every row, NULLs included (both drop them).
     "gt": "$lte",
     "gte": "$lt",
@@ -508,7 +509,7 @@ def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions, depth: int =
     Plain columns become opts.fields; `alias:col` records an output-key rename
     (#57); embeds `rel(...)` form a tree of selections. `col::type` casts
     are refused, as are JSON paths and aggregates. `!inner`/`!left`
-    control whether a child filter also restricts the parent. `*` selects everything (no explicit field list).
+    control whether a child filter also restricts the parent. `*` selects all columns.
     """
     if not isinstance(select_raw, str) or select_raw.strip() == "":
         return
@@ -1017,8 +1018,9 @@ class QueryBuilder:
     def _project_row(self, row: Any, options: QueryOptions) -> Dict[str, Any]:
         """Only emit requested attributes, never implicit ORM keys or backrefs."""
         mapper = row.__mapper__
-        fields = mapper.column_attrs.keys() if options.wildcard else options.fields or []
-        result = {options.field_aliases.get(k, k): getattr(row, k) for k in fields}
+        result = {name: getattr(row, name) for name in mapper.column_attrs.keys()} if options.wildcard else {}
+        for name in options.fields or []:
+            result[options.field_aliases.get(name, name)] = getattr(row, name)
         for name, child in options.embeds.items():
             value = getattr(row, name)
             if mapper.relationships[name].uselist:
@@ -1040,7 +1042,7 @@ class QueryBuilder:
                 raise QueryParseError(f"Unknown column '{name}' in query")
             if col is not None and name in self.model.__table__.columns:
                 cols.append(col)
-        if not cols:
+        if not cols or (self._postgrest_mode and options.wildcard):
             return []
         if options.joins:
             raise QueryParseError("A column list cannot be combined with a relation; leave out the column list")
@@ -1137,7 +1139,7 @@ class QueryBuilder:
                 query = query.limit(options.limit)
 
             result = await self.db.execute(query)
-            if options.embeds:
+            if options.wildcard or options.embeds:
                 return [self._project_row(row, options) for row in result.scalars()]
             items = self._rows(result, options)
             return self._apply_field_aliases(items, options)
@@ -1216,4 +1218,5 @@ class QueryBuilder:
         if cols:
             rows = self._apply_field_aliases(self._rows(result, options), options)
             return rows[0] if rows else None
-        return result.scalar_one_or_none()
+        row = result.scalar_one_or_none()
+        return self._project_row(row, options) if row is not None and projected and options.wildcard else row
