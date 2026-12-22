@@ -209,7 +209,7 @@ async def get_one(
     joins = [j.relation for j in options.joins] if options.joins else None
 
     try:
-        if options.dialect == "postgrest" and options.fields:
+        if options.dialect == "postgrest":
             item = await service.get_one_projected(<%~ keyValue %>, options)
         else:
             item = await service.get_one(<%~ keyValue %>, joins=joins)

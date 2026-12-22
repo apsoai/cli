@@ -17,7 +17,6 @@ not listed is open to any authenticated caller. A service caller (valid API
 key) is not limited by role. Every interface that calls this API (REST, SDK,
 MCP, GraphQL) goes through this check.
 """
-import re
 from typing import Any, Awaitable, Callable, Dict, List, NoReturn, Optional, Set
 
 from fastapi import Depends, HTTPException, Request, status
@@ -47,17 +46,24 @@ OPERATIONS = {
     "DELETE": "delete",
 }
 
-# A relation embedded in a PostgREST select: rel(...), alias:rel!inner(...).
-_EMBED = re.compile(r"([A-Za-z_]\w*)(?:![A-Za-z]+)?\(")
-
-
 def _joined(request: Request) -> List[str]:
     """Every relation the query asks to load, under either query dialect."""
     names: List[str] = []
     for raw in request.query_params.getlist("join"):
         names.extend(raw.split("||")[0].split("."))
     for raw in request.query_params.getlist("select"):
-        names.extend(_EMBED.findall(raw))
+        # Use the same selection tree as the loader, including nested reads.
+        from .utils.query import QueryOptions, QueryParseError, _parse_pg_select
+        selection = QueryOptions(dialect="postgrest")
+        try:
+            _parse_pg_select(raw, selection)
+        except QueryParseError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        pending = [selection]
+        while pending:
+            node = pending.pop()
+            names.extend(node.embeds)
+            pending.extend(node.embeds.values())
     return [n.strip() for n in names if n.strip()]
 
 

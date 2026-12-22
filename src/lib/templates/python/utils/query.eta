@@ -83,6 +83,8 @@ class QueryOptions:
     dialect: str = "nestjsx"  # "nestjsx" | "postgrest"
     offset: Optional[int] = None
     groups: List[QueryGroup] = field(default_factory=list)
+    embeds: Dict[str, "QueryOptions"] = field(default_factory=dict)
+    wildcard: bool = False
     field_aliases: Dict[str, str] = field(default_factory=dict)
     # True when the raw query asked for pagination windowing (limit/offset).
     # Used by the postgrest path to window the bare array.
@@ -497,22 +499,26 @@ def _split_top_level(s: str) -> List[str]:
     return out
 
 
-def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions) -> None:
+def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions, depth: int = 0) -> None:
     """
     ?select=col1,alias:col2,rel(col,...)
 
     Plain columns become opts.fields; `alias:col` records an output-key rename
-    (#57); embeds `rel(...)` become ParsedJoin eager loads. `col::type` casts
+    (#57); embeds `rel(...)` form a tree of selections. `col::type` casts
     are refused, as are JSON paths and aggregates. `!inner`/`!left`
     join-type hints are stripped (the allowlist governs access). `*` selects everything (no explicit field list).
     """
     if not isinstance(select_raw, str) or select_raw.strip() == "":
         return
+    if depth > 100:
+        raise QueryParseError("Embed nesting is too deep")
     fields: List[str] = []
     for raw in _split_top_level(select_raw):
         tok = raw.strip()
         if tok == "":
             continue
+        if tok.startswith("..."):
+            raise QueryParseError("Embed spread is not supported")
         if "::" in tok:
             raise QueryParseError("Projection casts are not supported")
         if "->" in tok:
@@ -528,7 +534,10 @@ def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions) -> None:
             no_cast = tok.split("::")[0]
             parts = no_cast.split(":")
             col = parts[-1].strip()
-            if col in ("*", ""):
+            if col == "*":
+                opts.wildcard = True
+                continue
+            if not col:
                 continue
             fields.append(col)
             if len(parts) > 1:
@@ -537,15 +546,16 @@ def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions) -> None:
                     opts.field_aliases[col] = alias
         else:
             head = tok[:open_i]
-            rel_part = head.split(":")[-1] if ":" in head else head
-            rel = rel_part.split("!")[0].strip()
-            if not rel:
+            if ":" in head:
+                raise QueryParseError("Embed aliases are not supported")
+            rel = head.split("!")[0].strip()
+            if not rel or not tok.endswith(")"):
                 raise QueryParseError(f"Invalid embed in select: {tok}")
-            # Embedded resources map to eager-loaded relations (selectinload).
-            # Embedded column projection / embedded filters are deferred; the
-            # embed simply loads the full relation, matching a nestjsx join
-            # with no column list.
-            opts.joins.append(ParsedJoin(relation=rel, fields=None))
+            child = QueryOptions(dialect="postgrest")
+            _parse_pg_select(tok[open_i + 1:-1], child, depth + 1)
+            if not (child.fields or child.embeds or child.wildcard):
+                raise QueryParseError(f"Empty embed '{rel}' is not supported")
+            opts.embeds[rel] = child
     if fields:
         opts.fields = fields
 
@@ -560,7 +570,7 @@ def _parse_pg_order(order_raw: Optional[str], opts: QueryOptions) -> None:
             continue
         if "(" in t:
             raise QueryParseError(
-                f"Embedded order '{t}' is not supported (embeds are deferred)."
+                f"Embedded order '{t}' is not supported."
             )
         parts = t.split(".")
         field_name = parts[0]
@@ -772,6 +782,9 @@ def parse_postgrest_params(params: Any) -> QueryOptions:
             # predicate into a JOIN ON clause. Reject dotted filter columns
             # rather than silently ignoring them.
             if "." in key:
+                feature = key.rsplit(".", 1)[1]
+                if feature in ("order", "limit", "offset"):
+                    raise QueryParseError(f"Embedded {feature} is not supported")
                 raise QueryParseError(
                     f"Embedded filter '{key}' is not supported yet "
                     "(embedded resource filtering is deferred)."
@@ -882,6 +895,9 @@ class QueryBuilder:
     # -- shared predicate builders ----------------------------------------
 
     def _filter_expr(self, f: ParsedFilter) -> Any:
+        if self._postgrest_mode and f.field in self.model.__mapper__.relationships:
+            feature = "null filter" if f.operator in ("$isnull", "$notnull") else "filter"
+            raise QueryParseError(f"Embed {feature} on '{f.field}' is not supported")
         col = getattr(self.model, f.field, None)
         if col is None and self._is_postgrest_unknown(f.field):
             # PostgREST answers an unknown column with a 400, not a silent drop
@@ -950,6 +966,37 @@ class QueryBuilder:
         """The model's primary key attributes, in key order: one "id", or each column of a composite key."""
         return [getattr(self.model, c.name) for c in self.model.__table__.primary_key.columns]
 
+    def _embed_loaders(self, model: Any, options: QueryOptions) -> List[Any]:
+        """Validate the entire selection before execution, even for empty results."""
+        for name in options.fields or []:
+            if name not in model.__mapper__.column_attrs:
+                raise QueryParseError(f"Unknown column '{name}' in query")
+        loaders = []
+        for name, child in options.embeds.items():
+            relation = model.__mapper__.relationships.get(name)
+            if relation is None:
+                raise QueryParseError(f"Unknown relation '{name}' in select")
+            check_relation(self.auth, model.__name__, name)
+            target = relation.mapper.class_
+            conditions = relation_conditions(self.auth, model.__name__, name, target)
+            attr = getattr(model, name)
+            loader = selectinload(attr.and_(*conditions) if conditions else attr)
+            loaders.append(loader.options(*self._embed_loaders(target, child)))
+        return loaders
+
+    def _project_row(self, row: Any, options: QueryOptions) -> Dict[str, Any]:
+        """Only emit requested attributes, never implicit ORM keys or backrefs."""
+        mapper = row.__mapper__
+        fields = mapper.column_attrs.keys() if options.wildcard else options.fields or []
+        result = {options.field_aliases.get(k, k): getattr(row, k) for k in fields}
+        for name, child in options.embeds.items():
+            value = getattr(row, name)
+            if mapper.relationships[name].uselist:
+                result[name] = [self._project_row(item, child) for item in value]
+            else:
+                result[name] = self._project_row(value, child) if value is not None else None
+        return result
+
     def _projection(self, options: QueryOptions) -> List[Any]:
         """
         The columns a fields=/select= list names. Empty means whole rows.
@@ -980,7 +1027,7 @@ class QueryBuilder:
 
     def _base_query(self, options: QueryOptions) -> Select:
         # Field selection replaces the column list; otherwise select the model.
-        cols = self._projection(options)
+        cols = [] if options.embeds else self._projection(options)
         query: Select = select(*cols).select_from(self.model) if cols else select(self.model)
 
         for clause in self._where_clauses(options):
@@ -988,6 +1035,8 @@ class QueryBuilder:
 
         query = self._apply_sorts(query, options)
 
+        if options.embeds:
+            return query.options(*self._embed_loaders(self.model, options))
         return self._load(query, [j.relation for j in options.joins])
 
     def _load(self, query: Select, relations: Sequence[str]) -> Select:
@@ -1054,6 +1103,8 @@ class QueryBuilder:
                 query = query.limit(options.limit)
 
             result = await self.db.execute(query)
+            if options.embeds:
+                return [self._project_row(row, options) for row in result.scalars()]
             items = self._rows(result, options)
             return self._apply_field_aliases(items, options)
         finally:
@@ -1112,12 +1163,18 @@ class QueryBuilder:
         # retain ORM instances. The full key and scope are independent of select.
         projected = options is not None and options.dialect == "postgrest"
         self._postgrest_mode = projected
-        cols = self._projection(options) if projected else []
+        if projected:
+            self._where_clauses(options)  # Validate unsupported filters on ID reads too.
+        cols = self._projection(options) if projected and not options.embeds else []
         query = (select(*cols).select_from(self.model) if cols else select(self.model)).where(
             *(getattr(self.model, name) == value for name, value in key.items()),
             *self.scope,
         )
 
+        if projected and options.embeds:
+            query = query.options(*self._embed_loaders(self.model, options))
+            row = (await self.db.execute(query)).scalar_one_or_none()
+            return self._project_row(row, options) if row is not None else None
         query = self._load(query, joins or [])
 
         result = await self.db.execute(query)

@@ -4,16 +4,18 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { PythonGenerator } from "../../../src/lib/generators/python";
+import type { Entity } from "../../../src/lib/types";
 
 let pkg: string;
 const python = process.env.PYTHON || "python3";
 const driver = String.raw`
 import asyncio, json, os, sys
 from types import SimpleNamespace
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
+from app.permissions import require_permission
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from app.models.gadget import Base, Gadget
+from app.models.gadget import Base, Gadget, Category, Note, Step, Tag
 from app.routers.gadget import router
 from app.database import get_db
 
@@ -24,18 +26,20 @@ async def main():
         await conn.run_sync(Base.metadata.create_all)
     session = async_sessionmaker(engine, expire_on_commit=False)
     async with session() as db:
-        db.add(Gadget(id=1, name="Alpha", qty=3, orgId=10))
+        db.add(Gadget(id=1, name="Alpha", qty=3, orgId=10,
+            category=Category(name="Tools"), tags=[Tag(name="Blue")],
+            notes=[Note(name="first", steps=[Step(name="Open", orgId=10), Step(name="Other", orgId=20)])]))
         await db.commit()
     async def get_session():
         async with session() as db:
             yield db
     app = FastAPI()
-    app.include_router(router, prefix="/api")
+    app.include_router(router, prefix="/api", dependencies=[Depends(require_permission)])
     app.dependency_overrides[get_db] = get_session
     @app.middleware("http")
     async def caller(request, call_next):
         # Trusted authentication fixture, independent of client input.
-        request.state.auth = SimpleNamespace(workspace_id=sys.argv[2], service_id=None, roles=[])
+        request.state.auth = SimpleNamespace(workspace_id=sys.argv[2], service_id=None, roles=json.loads(sys.argv[3]), permissions=[])
         return await call_next(request)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         results = []
@@ -52,8 +56,8 @@ beforeAll(async () => {
   execFileSync(python, ["-c", "import sqlalchemy, aiosqlite, fastapi, httpx"]);
   pkg = fs.mkdtempSync(path.join(os.tmpdir(), "apso-projection-"));
   const generator = new PythonGenerator({ rootFolder: pkg, entities: [], relationshipMap: {}, apiType: "rest", language: "python" });
-  const entity = { name: "Gadget", fields: [{ name: "name", type: "text" }, { name: "qty", type: "integer" }, { name: "orgId", type: "integer" }], scopeBy: "orgId" };
-  const options = { entity, relationships: [], relationshipMap: {}, allEntities: [entity], apiType: "rest", auth: { provider: "jwt" } } as any;
+  const entity: Entity = { name: "Gadget", fields: [{ name: "name", type: "text" }, { name: "qty", type: "integer" }, { name: "orgId", type: "integer" }], scopeBy: "orgId" };
+  const options = { entity, relationships: [], relationshipMap: {}, allEntities: [entity], apiType: "rest", auth: { provider: "jwt", jwt: { issuer: "https://issuer.example.com/", audience: "api" } } } as any;
   const files = [...await generator.generateQueryUtils([], "rest"), ...await generator.generateController(options), ...await generator.generateService(options)];
   for (const file of files) {
     const target = path.join(pkg, "app", file.path);
@@ -65,16 +69,66 @@ beforeAll(async () => {
     fs.writeFileSync(path.join(pkg, "app", dir, "__init__.py"), "");
   }
   fs.writeFileSync(path.join(pkg, "app/database.py"), "async def get_db():\n    yield None\n");
-  fs.writeFileSync(path.join(pkg, "app/auth.py"), "def check_relation(*args):\n    return None\ndef relation_conditions(*args):\n    return []\n");
-  fs.writeFileSync(path.join(pkg, "app/models/gadget.py"), `from sqlalchemy import Column, Integer, Text\nfrom sqlalchemy.orm import declarative_base\nBase = declarative_base()\nclass Gadget(Base):\n    __tablename__ = 'gadget'\n    id = Column(Integer, primary_key=True)\n    name = Column(Text)\n    qty = Column(Integer)\n    orgId = Column(Integer)\n`);
+  const guards = await generator.generateGuards([
+    entity, { name: "Note" }, { name: "Category", permissions: { read: ["reader"] } },
+    { name: "Step", permissions: { read: ["reader"] } },
+  ], options.auth, {
+    Gadget: [{ name: "Category", type: "ManyToOne" }, { name: "Note", type: "OneToMany" }],
+    Note: [{ name: "Step", type: "OneToMany" }],
+  });
+  fs.writeFileSync(path.join(pkg, "app/permissions.py"), guards.find(f => f.path === "permissions.py")!.content);
+  fs.writeFileSync(path.join(pkg, "app/auth.py"), `from fastapi import Request
+AuthContext = object
+def require_auth(request: Request):
+    return request.state.auth
+def check_relation(*args):
+    pass
+def relation_conditions(auth, root, name, target):
+    return [target.orgId == int(auth.workspace_id)] if (root, name) == ("Note", "steps") else []
+`);
+  fs.writeFileSync(path.join(pkg, "app/models/gadget.py"), `from sqlalchemy import Column, ForeignKey, Integer, Table, Text
+from sqlalchemy.orm import declarative_base, relationship
+Base = declarative_base()
+links = Table("links", Base.metadata, Column("gadget", ForeignKey("gadget.id")), Column("tag", ForeignKey("tag.id")))
+class Gadget(Base):
+    __tablename__ = "gadget"
+    id = Column(Integer, primary_key=True)
+    name = Column(Text)
+    qty = Column(Integer)
+    orgId = Column(Integer)
+    categoryId = Column(ForeignKey("category.id"))
+    category = relationship("Category")
+    notes = relationship("Note")
+    tags = relationship("Tag", secondary=links)
+class Category(Base):
+    __tablename__ = "category"
+    id = Column(Integer, primary_key=True)
+    name = Column(Text)
+class Tag(Base):
+    __tablename__ = "tag"
+    id = Column(Integer, primary_key=True)
+    name = Column(Text)
+class Note(Base):
+    __tablename__ = "note"
+    id = Column(Integer, primary_key=True)
+    name = Column(Text)
+    gadgetId = Column(ForeignKey("gadget.id"))
+    steps = relationship("Step")
+class Step(Base):
+    __tablename__ = "step"
+    id = Column(Integer, primary_key=True)
+    name = Column(Text)
+    orgId = Column(Integer)
+    noteId = Column(ForeignKey("note.id"))
+`);
   fs.writeFileSync(path.join(pkg, "app/schemas/gadget.py"), `from pydantic import BaseModel, ConfigDict\nclass Gadget(BaseModel):\n    model_config = ConfigDict(from_attributes=True)\n    id: int\n    name: str\n    qty: int\n    orgId: int\nGadgetCreate = GadgetReplace = GadgetUpdate = GadgetList = Gadget\n`);
   fs.writeFileSync(path.join(pkg, "driver.py"), driver);
 });
 afterAll(() => {
   if (pkg) fs.rmSync(pkg, { recursive: true, force: true });
 });
-function requests(urls: string[], tenant = "10"): any[] {
-  return JSON.parse(execFileSync(python, ["driver.py", JSON.stringify(urls), tenant], { cwd: pkg, encoding: "utf8" }));
+function requests(urls: string[], tenant = "10", roles = ["reader"]): any[] {
+  return JSON.parse(execFileSync(python, ["driver.py", JSON.stringify(urls), tenant, JSON.stringify(roles)], { cwd: pkg, encoding: "utf8" }));
 }
 function selected(urls: string[], body: object): void {
   for (const r of requests(urls)) expect(r).toEqual({ status: 200, body });
@@ -116,4 +170,48 @@ test("[400.8] projected ID retains tenant scope", () => {
     expect(r.status).toBe(404);
     expect(JSON.stringify(r.body)).not.toContain("Alpha");
   }
+});
+
+const reads = (query: string) => ["/api/gadgets?", "/api/gadgets/1?"].map(path => path + query);
+
+test("[401.1] project singular and collection relations without implicit keys", () => {
+  selected(["/api/gadgets?select=name,category(name),notes(name),tags(name)"], [
+    { name: "Alpha", category: { name: "Tools" }, notes: [{ name: "first" }], tags: [{ name: "Blue" }] },
+  ]);
+});
+test("[401.2] nested list and ID projections apply child scope and aliases", () => {
+  const [list, one] = reads("select=name,notes(name,steps(label:name))");
+  const row = { name: "Alpha", notes: [{ name: "first", steps: [{ label: "Open" }] }] };
+  selected([list], [row]);
+  selected([one], row);
+  selected(["/api/gadgets/1?select=category(name)"], { category: { name: "Tools" } });
+});
+test("[401.3] unknown relations fail even without matching records", () => {
+  for (const r of requests(reads("select=notes(missing(*))"), "20")) {
+    expect(r.status).toBe(400);
+    expect(r.body.detail).toMatch(/unknown relation.*missing/i);
+  }
+});
+test("[401.4] name unsupported embed features on both routes", () => {
+  const cases = [
+    ["select=items:notes(name)", "alias"], ["select=...category(name)", "spread"],
+    ["notes=is.null", "null"], ["notes=not.is.null", "null"], ["select=notes()", "empty"],
+    ...["order", "limit", "offset"].map(key => ["select=notes(name)&notes." + key + "=1", key]),
+  ];
+  const results = requests(cases.flatMap(([query]) => reads(query)));
+  results.forEach((r, i) => {
+    expect(r.status).toBe(400);
+    expect(r.body.detail.toLowerCase()).toContain(cases[Math.floor(i / 4)][1]);
+  });
+});
+test("[401.5] generated read rules apply at every level", () => {
+  for (const r of requests([...reads("select=category(name)"), ...reads("select=notes(steps (name))")], "10", [])) {
+    expect(r.status).toBe(403);
+    expect(r.body.detail).toMatch(/(category|step):read/);
+  }
+});
+test("[401] fixed embed cases leave the Python known-gap list", () => {
+  const gaps = JSON.parse(fs.readFileSync(path.join(__dirname, "../../../scripts/postgrest-gaps.json"), "utf8"));
+  const fixed = ["embed-to-one", "embed-to-many", "embed-nested", "embed-many-to-many", "embed-by-id", "unsupported-embed-null"];
+  expect(gaps.python.filter(({ id }: { id: string }) => fixed.includes(id))).toEqual([]);
 });

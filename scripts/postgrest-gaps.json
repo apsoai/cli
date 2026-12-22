@@ -27,26 +27,6 @@
       "reason": "Expected HTTP 200, observed 206 [{'id': 3, 'name': 'Charlie'}, {'id': 4, 'name': 'Delta, comma'}]"
     },
     {
-      "id": "embed-to-one",
-      "reason": "Expected HTTP 200, observed 400 {'detail': 'A column list cannot be combined with a relation; leave out the column list'}"
-    },
-    {
-      "id": "embed-to-many",
-      "reason": "Expected HTTP 200, observed 400 {'detail': 'A column list cannot be combined with a relation; leave out the column list'}"
-    },
-    {
-      "id": "embed-nested",
-      "reason": "Expected HTTP 200, observed 400 {'detail': 'A column list cannot be combined with a relation; leave out the column list'}"
-    },
-    {
-      "id": "embed-many-to-many",
-      "reason": "Expected HTTP 200, observed 400 {'detail': 'A column list cannot be combined with a relation; leave out the column list'}"
-    },
-    {
-      "id": "embed-by-id",
-      "reason": "body: unexpected keys active,categoryId,id,notes,price,qty,released,sku,tags"
-    },
-    {
       "id": "embed-filter",
       "reason": "Expected HTTP 200, observed 400 {'detail': \"Embedded filter 'notes.name' is not supported yet (embedded resource filtering is deferred).\"}"
     },
@@ -57,10 +37,6 @@
     {
       "id": "order-related",
       "reason": "Expected HTTP 200, observed 400 {'detail': \"Embedded order 'category(name).asc' is not supported (embeds are deferred).\"}"
-    },
-    {
-      "id": "unsupported-embed-null",
-      "reason": "Expected HTTP 400, observed 500 Internal Server Error"
     }
   ],
   "go": [
