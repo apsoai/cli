@@ -869,8 +869,11 @@ async function joinsFromShared(ctx: AccessContext, entity: AccessEntity, b: Tena
     // A relation the caller may not load is a 403 (above); a name that is no embeddable relation is a 400 that lists them.
     if (postgrestOnly(model)) {
       const missing = `${relation.property}_apso_access_absent`;
-      for (const select of [`*,${missing}(*)`, `*,${missing}!inner(*)`]) {
-        const res = await call("GET", `${base}${entity.route}?select=${enc(select)}`, { headers: asA });
+      for (const inner of [false, true]) {
+        const select = `*,${missing}${inner ? "!inner" : ""}(*)`;
+        // Give the inner embed its required filter so the case checks the relation name.
+        const query = new URLSearchParams({ select, ...(inner ? { [`${missing}.id`]: "eq.1" } : {}) });
+        const res = await call("GET", `${base}${entity.route}?${query}`, { headers: asA });
         t.assert(`[R7] ${entity.name} (not scoped): a select embed of ${select.slice(2)}, which is no relation, is a 400 that lists the embeddable relations`, notEmbeddable(res, missing), `${res.status} ${res.text.slice(0, 300)}`);
       }
     }

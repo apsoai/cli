@@ -5,48 +5,12 @@
       "reason": "body: expected 6 rows, observed 4"
     },
     {
-      "id": "select-no-primary-key",
-      "reason": "body[0]: unexpected keys id"
-    },
-    {
       "id": "select-star",
       "reason": "body[0].price: expected int, observed str"
     },
     {
       "id": "page-count",
       "reason": "Expected HTTP 200, observed 206 [{'id': 3, 'name': 'Charlie'}, {'id': 4, 'name': 'Delta, comma'}]"
-    },
-    {
-      "id": "embed-to-one",
-      "reason": "body[0]: unexpected keys id"
-    },
-    {
-      "id": "embed-to-many",
-      "reason": "body[0]: unexpected keys id"
-    },
-    {
-      "id": "embed-nested",
-      "reason": "body[0]: unexpected keys id"
-    },
-    {
-      "id": "embed-many-to-many",
-      "reason": "body[0]: unexpected keys id"
-    },
-    {
-      "id": "embed-by-id",
-      "reason": "body: unexpected keys id"
-    },
-    {
-      "id": "embed-filter",
-      "reason": "body[0]: unexpected keys id"
-    },
-    {
-      "id": "embed-inner",
-      "reason": "body[0]: unexpected keys id"
-    },
-    {
-      "id": "order-related",
-      "reason": "body[0]: unexpected keys id"
     }
   ],
   "python": [
