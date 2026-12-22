@@ -247,6 +247,8 @@ export interface AccessContext {
   user?: (caller?: Caller) => Headers;
   /** True when a user token can carry roles. */
   roles?: boolean;
+  /** Headers for a user whose token was issued for the MCP address: an agent. Leave out to skip the agent cases. */
+  agent?: (caller?: Caller) => Headers;
   /** Tokens the service must refuse. */
   badTokens?: { label: string; headers: Headers }[];
   /** Connect to the service's MCP endpoint with these headers. Leave out to skip the MCP cases. */
@@ -1308,6 +1310,62 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
   }
 }
 
+const NOT_A_TOOL = "This route is not an MCP tool";
+const refusedAsAgent = (res: Res) => res.status === 403 && res.text.includes(NOT_A_TOOL);
+
+/**
+ * R31 and R32 (apsoai/cli#285): a token issued for the MCP address reaches
+ * only the routes marked as tools; a key or a token for the service's own
+ * audience reaches every route it did before. TypeScript only: Python and Go
+ * are pending.
+ * @param {AccessContext} ctx - The service, its schema and how to call it
+ * @param {Tenant} a - The tenant the callers belong to
+ * @returns {Promise<void>} Resolves when the cases have run
+ */
+async function agentCases(ctx: AccessContext, a: Tenant): Promise<void> {
+  const { base, model, t, key } = ctx;
+  const hasTool = model.entities.some((e) => Object.keys(e.tools).length > 0);
+  if (!ctx.agent || !ctx.user || model.language !== "typescript" || !hasTool) return;
+  const roles = callerRoles(model);
+  const agent = ctx.agent({ tenant: a.value, roles });
+  const asA = ctx.user({ tenant: a.value, roles });
+  for (const entity of model.entities) {
+    const url = base + entity.route;
+    const n = entity.name;
+    const row = a.rows[n];
+    const readStatus = entity.permissions?.read?.length === 0 ? 403 : 200;
+    if (entity.tools.list) t.expect(`[R31] ${n}: an agent token lists through an opted-in operation`, await call("GET", url, { headers: agent }), readStatus);
+    if (Object.keys(entity.tools).length === 0) {
+      const res = await call("GET", url, { headers: agent });
+      t.assert(`[R31] ${n}: an agent token is refused on a route that is not a tool`, refusedAsAgent(res), `${res.status} ${res.text.slice(0, 200)}`);
+      const plain = await call("GET", url, { headers: asA });
+      t.assert(`[R32] ${n}: a token for the service's own audience is not refused as an agent`, plain.status === readStatus && !refusedAsAgent(plain), `${plain.status} ${plain.text.slice(0, 200)}`);
+      t.expect(`[R32] ${n}: an API key caller is not an agent`, await call("GET", url, { headers: key }), 200);
+    }
+    if (!entity.tools.create) {
+      const count = async () => {
+        const list = await call("GET", `${url}?limit=1000`, { headers: { ...key, prefer: "count=exact" } });
+        if (list.status !== 200) return;
+        return typeof list.json?.total === "number" ? list.json.total : rangeTotal(list);
+      };
+      const before = await count();
+      const res = await call("POST", url, { headers: agent, body: { ...payloadFor(entity, 61), ...parentsOf(entity, a) } });
+      const after = await count();
+      t.assert(`[R31] ${n}: an agent token cannot create through an operation the schema does not opt in, and no row is stored`, refusedAsAgent(res) && before !== undefined && after !== undefined && after === before, `${res.status} ${res.text.slice(0, 200)}; rows ${before} -> ${after}`);
+    }
+    // PUT (replace) carries no tool mark even where update is a tool.
+    if (entity.tools.update && row) {
+      const res = await call("PUT", `${url}/${row.id}`, { headers: agent, body: payloadFor(entity, 62) });
+      t.assert(`[R31] ${n}: an agent token cannot PUT, which is not a tool`, refusedAsAgent(res), `${res.status} ${res.text.slice(0, 200)}`);
+    }
+    // A tool route still runs the user's own permission check.
+    if (entity.tools.list && entity.permissions?.read) {
+      const res = await call("GET", url, { headers: ctx.agent({ tenant: a.value, roles: [NO_ROLE] }) });
+      t.assert(`[R31] ${n}: an agent token with a role outside read [${entity.permissions.read.join(", ")}] is refused by the permission check`, res.status === 403 && res.text.includes("Missing permission"), `${res.status} ${res.text.slice(0, 200)}`);
+    }
+  }
+}
+
 /**
  * An appendOnly entity's rows are added and read, never changed or removed:
  * PATCH, PUT and DELETE on a row answer 404 to a service caller and to a
@@ -1379,6 +1437,7 @@ export async function runAccessCases(ctx: AccessContext): Promise<void> {
         if (a.rows[entity.name]) await foreignKeys(ctx, entity, a, b, asA, asB);
       }
       await mcpCases(ctx, a, b, asA);
+      await agentCases(ctx, a);
       for (const entity of model.entities) await permissions(ctx, entity, a, b);
     }
   } finally {

@@ -8,8 +8,12 @@ import {
   SetMetadata,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-<% if (it.permissions.grants) { %>
+<% const grants = it.permissions?.grants; %>
+<% if (grants) { %>
 import { DataSource, In, IsNull } from 'typeorm';
+<% } %>
+<% if (it.mcpAuth) { %>
+import { MCP_EXTENSION } from '@apso/mcp';
 <% } %>
 import { IS_PUBLIC_KEY } from './auth.guard';
 
@@ -25,13 +29,13 @@ interface Rule {
  * Guarded operations by route, from .apsorc permissions. An operation that is
  * not listed is open to any authenticated caller.
  */
-export const ENTITY_PERMISSIONS: Record<string, Partial<Record<Operation, Rule>>> = <%~ JSON.stringify(it.permissions.routes, null, 2) %>;
+export const ENTITY_PERMISSIONS: Record<string, Partial<Record<Operation, Rule>>> = <%~ JSON.stringify(it.permissions?.routes ?? {}, null, 2) %>;
 
 /**
  * Read rules a loaded relation must satisfy, by relation name, so a caller who
  * cannot read an entity cannot read it through another entity's route either.
  */
-const JOIN_PERMISSIONS: Record<string, Rule[]> = <%~ JSON.stringify(it.permissions.joins, null, 2) %>;
+const JOIN_PERMISSIONS: Record<string, Rule[]> = <%~ JSON.stringify(it.permissions?.joins ?? {}, null, 2) %>;
 
 export const PERMISSION_KEY = 'apsoPermission';
 
@@ -74,19 +78,30 @@ const OPERATIONS: Record<string, Operation> = {
  * operation when any of these holds:
  * - one of its roles is in the .apsorc default list
  * - its token carries the permission (e.g. Auth0 RBAC "permissions")
-<% if (it.permissions.grants) { %>
- * - a <%= it.permissions.grants.entity %> row grants the permission to one of its roles<% if (it.permissions.grants.tenantField) { %>
- *   in its tenant (or in every tenant, when <%= it.permissions.grants.tenantField %> is null)<% } %>
+<% if (grants) { %>
+ * - a <%= grants.entity %> row grants the permission to one of its roles<% if (grants.tenantField) { %>
+ *   in its tenant (or in every tenant, when <%= grants.tenantField %> is null)<% } %>
 
 <% } %>
  * Grants only add access; they never take away a default.
  * Every interface that calls this API (REST, SDK, MCP) goes through it.
+<% if (it.mcpAuth) { %>
+ *
+ * An agent reaches only the routes marked as MCP tools (@McpTool): the
+ * operations .apsorc opts in under mcp, and hand-written routes marked
+ * themselves. A request is an agent's when its token was issued for the MCP
+ * address (aud is MCP_RESOURCE_URL) or when @apso/mcp dispatched it for a
+ * tool. Any other route answers 403 before the role check. Service callers and
+ * tokens for the service's own audience are not agents. The /mcp transport
+ * itself is mounted outside the global guards, so only the route a tool calls
+ * comes through here.
+<% } %>
  */
 @Injectable()
 export class PermissionGuard implements CanActivate {
   constructor(
     private reflector: Reflector,
-<% if (it.permissions.grants) { %>
+<% if (grants) { %>
     private dataSource: DataSource,
 <% } %>
   ) {}
@@ -105,6 +120,18 @@ export class PermissionGuard implements CanActivate {
     if (request.auth?.serviceId) {
       return true;
     }
+<% if (it.mcpAuth) { %>
+    // request.apso.mcp is set only by @apso/mcp on a request it dispatches for
+    // a tool; no header or body sets it.
+    const agent = Boolean(request.apso?.mcp) || request.auth?.mcp === true;
+    // @McpTool is ApiExtension(MCP_EXTENSION, options), and options defaults
+    // to {}, so a bare @McpTool() is a tool. Only the handler's own mark counts.
+    const tool = this.reflector.get<Record<string, unknown>>('swagger/apiExtension', context.getHandler())?.[MCP_EXTENSION] !== undefined;
+    if (agent && !tool) {
+      request.apso = { ...request.apso, denied: 'not an mcp tool' };
+      throw new ForbiddenException('This route is not an MCP tool');
+    }
+<% } %>
     const path: string = request.route?.path || request.path;
     const entity = path.match(/^\/([^\/]+)/)?.[1]?.toLowerCase();
     const operation = OPERATIONS[request.method];
@@ -157,14 +184,14 @@ export class PermissionGuard implements CanActivate {
       return request.apsoPermissions;
     }
     const granted = new Set<string>(request.auth?.permissions ?? []);
-<% if (it.permissions.grants) { %>
+<% if (grants) { %>
     const roles: string[] = request.auth?.roles ?? [];
     if (roles.length > 0) {
-<% if (it.permissions.grants.tenantField) { %>
+<% if (grants.tenantField) { %>
       const tenant = request.auth?.workspaceId;
-      const where: any[] = [{ role: In(roles), <%= it.permissions.grants.tenantField %>: IsNull() }];
+      const where: any[] = [{ role: In(roles), <%= grants.tenantField %>: IsNull() }];
       if (tenant != null) {
-        where.push({ role: In(roles), <%= it.permissions.grants.tenantField %>: tenant });
+        where.push({ role: In(roles), <%= grants.tenantField %>: tenant });
       }
 <% } else { %>
       const where: any = { role: In(roles) };
@@ -172,7 +199,7 @@ export class PermissionGuard implements CanActivate {
       // ponytail: one query per guarded request; cache per role and tenant
       // with a short TTL if this shows up in latency.
       const rows = await this.dataSource
-        .getRepository('<%= it.permissions.grants.entity %>')
+        .getRepository('<%= grants.entity %>')
         .find({ select: { permission: true } as any, where });
       rows.forEach((row: any) => granted.add(row.permission));
     }

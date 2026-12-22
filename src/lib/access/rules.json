@@ -217,6 +217,20 @@
       "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
       "issue": "apsoai/cli#293",
       "note": "Part 1 of apsoai/cli#272. Wildcard grants and the scope resolver hook are part 2."
+    },
+    {
+      "id": "R31",
+      "group": "MCP",
+      "rule": "Except on routes marked `@Public()`, a request from an agent reaches only the operations the schema opts in under `mcp` and hand-written routes marked as tools. A token issued for the external MCP address (its `aud` is `MCP_RESOURCE_URL`), or any request `@apso/mcp` dispatches for a tool on `/mcp`, is an agent request; on any other route it is refused with a 403. The user's own permission and tenant checks then run as for any user.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#285"
+    },
+    {
+      "id": "R32",
+      "group": "MCP",
+      "rule": "A service caller (an API key, or the gateway's service token on any route including `/mcp/internal`) and a user token issued for the service's own audience are never agent requests: they reach the same routes they did before R31.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#285"
     }
   ]
 }

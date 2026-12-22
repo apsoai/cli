@@ -68,14 +68,38 @@ export interface AuthContext {
   issuer: string;
   provider: string;
   claims: JWTPayload;
+  /**
+   * True when the token was issued for the MCP address (its aud is
+   * MCP_RESOURCE_URL, or with that unset any URL whose path is /mcp). PermissionGuard lets such a caller reach only routes
+   * marked as MCP tools.
+   */
+  mcp?: boolean;
 }
 
 <% if (it.mcpAuth) { %>
 // Public URL of the MCP endpoint (https://api.example.com/mcp). MCP clients ask
 // the identity provider for a token for this URL, so it is an accepted audience.
 const MCP_RESOURCE = process.env.MCP_RESOURCE_URL || '';
+
+/**
+ * Whether an aud value names the MCP address. When MCP_RESOURCE_URL is set only
+ * that value counts, so a service audience that also ends in /mcp stays a user's.
+ * With it unset @apso/mcp builds the address from the request's host, so any URL
+ * whose path is /mcp counts, except the verified provider's ordinary audience.
+ */
+function isMcpAudience(aud: unknown, ordinaryAudience?: string): boolean {
+  if (typeof aud !== 'string') return false;
+  if (MCP_RESOURCE) return aud === MCP_RESOURCE;
+  if (aud === ordinaryAudience) return false;
+  try {
+    return /^\/mcp\/?$/.test(new URL(aud).pathname);
+  } catch {
+    return false;
+  }
+}
 <% } else { %>
 const MCP_RESOURCE = '';
+const isMcpAudience = (_aud: unknown, _ordinaryAudience?: string): boolean => false;
 <% } %>
 
 /** One trusted issuer: its own keys, audience and claim names. */
@@ -217,6 +241,8 @@ export class AuthGuard implements CanActivate {
       issuer: payload.iss as string,
       provider: provider.provider,
       claims: payload,
+      // An aud list that names the MCP address is an agent's token, whatever else it names.
+      mcp: (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).some((aud) => isMcpAudience(aud, provider.audience)),
     };
 
     request.auth = auth;

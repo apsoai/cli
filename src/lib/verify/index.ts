@@ -592,6 +592,13 @@ const freePort = () =>
     s.on("error", reject);
   });
 
+/**
+ * The address a started service answers on; its MCP_RESOURCE_URL is built from the same string.
+ * @param {number} port - The service's port
+ * @returns {string} The base URL
+ */
+const baseUrl = (port: number) => `http://127.0.0.1:${port}`;
+
 type Res = { status: number; body: string };
 
 // The smoke test's own API key: the service is started with it and every
@@ -907,7 +914,7 @@ async function serve(
     log += e.message;
   });
   try {
-    const base = `http://127.0.0.1:${port}`;
+    const base = baseUrl(port);
     const deadline = Date.now() + timeoutMs;
     let health = await get(`${base}/health`);
     while (
@@ -1000,6 +1007,8 @@ export async function smokeTest(
         ...pgliteEnv(dataDir),
         APP_PORT: String(port),
         APSO_API_KEY: SMOKE_KEY,
+        // Tokens issued for this address are agent tokens (apsoai/cli#285).
+        MCP_RESOURCE_URL: `${baseUrl(port)}/mcp`,
         ...extraEnv,
       },
     });
@@ -1087,6 +1096,7 @@ async function smokeTestOnDatabaseUrl(
     ...env,
     PORT: String(port),
     APSO_API_KEY: SMOKE_KEY,
+    MCP_RESOURCE_URL: `${baseUrl(port)}/mcp`,
     ...extraEnv,
   };
   const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-smoke-"));

@@ -915,6 +915,9 @@ export class TypeScriptGenerator extends BaseGenerator {
       // for signed-in users when there is sign-in: tokens come from the listed issuers.
       mcp,
       mcpAuth: hasAuth && mcp,
+      // The permission guard also keeps an agent (a token for /mcp) to the
+      // routes marked as MCP tools, so it is generated with MCP sign-in too.
+      permissionGuard: Boolean(permissions) || (hasAuth && mcp),
     };
 
     // The API key check is part of every service.
@@ -947,7 +950,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       });
     }
 
-    if (permissions) {
+    if (templateData.permissionGuard) {
       files.push({
         path: "guards/permission.guard.ts",
         content: await this.renderTemplate(
