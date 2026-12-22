@@ -69,6 +69,32 @@ A direct `scopeBy` field can hold a list of the values a caller may use (R30, [a
 
 Every other `scopeBy` field keeps its single value and is still set from the caller (R8). Service callers and `scopeOptions.bypassRoles` are not limited. A nested path (`task.facilityId`) does not take a list: a list there is refused with 403. `scopeValue` in `guards/scope.guard.ts` reads the value for the guard, the controllers' filter and the relation check alike.
 
+## Tenant-scoped reads in an extension
+
+The guards limit generated routes only. For your own code, a TypeScript service generates a read-only `<Entity>ScopedRepository` for each entity with `scopeBy`. `GuardsModule` exports it:
+
+```ts
+// src/extensions/reports/reports.service.ts
+import { Injectable } from '@nestjs/common';
+import { ProjectScopedRepository } from '../../autogen/guards';
+
+@Injectable()
+export class ReportsService {
+  constructor(private readonly projects: ProjectScopedRepository) {}
+
+  openProjects() {
+    // Only the projects of the tenant that made the current request.
+    return this.projects.find({ where: { status: 'open' } });
+  }
+}
+```
+
+- `find`, `findOne` and `count` take the TypeORM options and add the tenant scope. A `cache` with an `id` is refused with 400, because TypeORM would share the cached rows between tenants.
+- A read outside a request, or by a caller with no tenant, throws a 403, also on a `@Public()` or `@SkipScopeCheck()` route. Service callers and `scopeOptions.bypassRoles` read every tenant.
+- The filter applies to the root entity only. Rows loaded through `relations` get no tenant filter.
+- `unscoped()` returns the TypeORM repository, with every tenant's rows and writes. Your code must authorize its use.
+- A service with `"guards": false` must import `GuardsModule` itself.
+
 ## Query syntax
 
 A TypeScript service accepts the PostgREST query syntax only. Each nestjsx parameter (`fields`, `filter`, `or`, `join`, `sort`, `s`, `per_page`, `page`, `cache`) and the `X-Crud-Dialect: nestjsx` header get a 400. Python and Go services accept both syntaxes for now.

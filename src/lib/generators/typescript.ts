@@ -970,6 +970,23 @@ export class TypeScriptGenerator extends BaseGenerator {
         path: "guards/scope.guard.ts",
         content: scopeGuardContent,
       });
+      // Tenant-scoped reads for extensions, bound to the current request.
+      files.push(
+        {
+          path: "guards/request-context.ts",
+          content: await this.renderTemplate(
+            "./guards/request-context.eta",
+            templateData
+          ),
+        },
+        {
+          path: "guards/scoped-repository.ts",
+          content: await this.renderTemplate(
+            "./guards/scoped-repository.eta",
+            templateData
+          ),
+        }
+      );
     }
 
     // Generate guards.module.ts
