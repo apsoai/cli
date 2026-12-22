@@ -5,6 +5,7 @@ import { NestjsQueryGraphQLModule } from '@ptc-org/nestjs-query-graphql';
 import { NestjsQueryTypeOrmModule } from '@ptc-org/nestjs-query-typeorm';
 import { <%= it.entityName %> } from './<%= it.entityName %>.entity';
 import { <%= [it.entityName + 'DTO', ...(it.hasCreate ? ['Create' + it.entityName + 'Input'] : []), ...(it.hasUpdate ? ['Update' + it.entityName + 'Input'] : [])].join(', ') %> } from './dtos/<%= it.entityName %>.dto';
+import { <%= it.entityName %>GraphqlService } from '../guards/graphql-scoped-service';
 
 /**
  * The GraphQL query and mutations for <%= it.entityName %>: <%= it.names.baseNameLower %>,
@@ -22,10 +23,11 @@ import { <%= [it.entityName + 'DTO', ...(it.hasCreate ? ['Create' + it.entityNam
   imports: [
     NestjsQueryGraphQLModule.forFeature({
       imports: [NestjsQueryTypeOrmModule.forFeature([<%= it.entityName %>])],
+      services: [<%= it.entityName %>GraphqlService],
       resolvers: [
         {
           DTOClass: <%= it.entityName %>DTO,
-          EntityClass: <%= it.entityName %>,
+          ServiceClass: <%= it.entityName %>GraphqlService,
 <% if (it.hasCreate) { %>
           CreateDTOClass: Create<%= it.entityName %>Input,
 <% } %>

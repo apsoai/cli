@@ -78,6 +78,8 @@ describe("TypeScript GraphQL API (apsoai/cli#316)", () => {
     const mod = read("Project/Project.module.ts");
     expect(mod).toContain("import { NestjsQueryGraphQLModule } from '@ptc-org/nestjs-query-graphql';");
     expect(mod).toContain("import { NestjsQueryTypeOrmModule } from '@ptc-org/nestjs-query-typeorm';");
+    expect(mod).toContain("ServiceClass: ProjectGraphqlService");
+    expect(read("Organization/Organization.module.ts")).toContain("ServiceClass: OrganizationGraphqlService");
     // The many-row mutations are off for create, update and delete.
     expect(mod.match(/many: { disabled: true }/g)).toHaveLength(3);
     expect(read("Project/dtos/Project.dto.ts")).toMatch(/@ObjectType\('Project'\)\nexport class ProjectDTO {/);

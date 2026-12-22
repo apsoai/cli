@@ -145,7 +145,7 @@ export const ROUTE_ENTITIES: Record<string, string> = {
   '<%= entity.route %>': '<%= entity.name %>',
 <% }) %>
 };
-const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
+<% if (it.graphql) { %>export <% } %>const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
   Object.entries(ROUTE_ENTITIES).map(([route, name]) => [name, route]),
 );
 

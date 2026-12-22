@@ -3225,6 +3225,9 @@ async function graphqlTsCase(name, p, boot, project) {
     }
   }
 
+  const backlog = await gql(ana, 'mutation { createOneProject(input: { project: { title: "Backlog" } }) { id } }');
+  t.assert("[R6] graphql [316.14]: a user creates a second project", clean(backlog), show(backlog));
+
   // [316.8] A write cannot name a parent row in another tenant through a nested scopeBy.
   const other = await gql(ben, 'mutation { createOneProject(input: { project: { title: "Theirs" } }) { id } }');
   if (t.assert("[R6] graphql [316.8]: another tenant creates a project", clean(other), show(other))) {
@@ -3242,12 +3245,25 @@ async function graphqlTsCase(name, p, boot, project) {
       t.assert("[R8] graphql [316.8]: the task keeps its project", clean(kept) && kept.json.data.task.projectId === roadmap, show(kept));
       const benTasks = await gql(ben, "{ tasks { edges { node { id } } } }");
       t.assert("[R6] graphql [316.8]: another tenant's task list excludes the task", clean(benTasks) && !nodes(benTasks, "tasks").some((x) => x.id === mineId), show(benTasks));
+      if (clean(backlog)) {
+        const backlogId = backlog.json.data.createOneProject.id;
+        const moved = await gql(ana, `mutation { updateOneTask(input: { id: ${mineId}, update: { projectId: ${backlogId} } }) { projectId } }`);
+        t.assert("[R6] graphql: a user moves a task between its own projects", clean(moved) && moved.json.data.updateOneTask.projectId === backlogId, show(moved));
+      }
+      const step = await gql(ana, `mutation { createOneTaskStep(input: { taskStep: { title: "Write", taskId: ${mineId} } }) { id } }`);
+      if (t.assert("[R6] graphql: a user creates a row with a two-hop scope", clean(step), show(step))) {
+        const stepId = step.json.data.createOneTaskStep.id;
+        const updated = await gql(ana, `mutation { updateOneTaskStep(input: { id: ${stepId}, update: { title: "Review" } }) { title } }`);
+        t.assert("[R6] graphql: a user updates a row with a two-hop scope", clean(updated) && updated.json.data.updateOneTaskStep.title === "Review", show(updated));
+        const read = await gql(ana, `{ taskStep(id: ${stepId}) { title } }`);
+        t.assert("[R6] graphql: a user reads a row with a two-hop scope", clean(read) && read.json.data.taskStep.title === "Review", show(read));
+        const removed = await gql(ana, `mutation { deleteOneTaskStep(input: { id: ${stepId} }) { id title } }`);
+        t.assert("[R6] graphql: a delete returns the original ID and fields", clean(removed) && removed.json.data.deleteOneTaskStep.id === stepId && removed.json.data.deleteOneTaskStep.title === "Review", show(removed));
+      }
     }
   }
 
   // [316.14] Root fields in one request keep their own scope and filter.
-  const backlog = await gql(ana, 'mutation { createOneProject(input: { project: { title: "Backlog" } }) { id } }');
-  t.assert("[R6] graphql [316.14]: a user creates a second project", clean(backlog), show(backlog));
   const many = await gql(
     as(String(id1), ["admin"]),
     '{ a: projects { edges { node { id } } } b: projects(filter: { title: { eq: "Backlog" } }) { edges { node { id } } } c: invoices { edges { node { id } } } }'
@@ -3268,9 +3284,33 @@ if (language === "typescript") {
   const jwtProvider = cases.jwt;
   cases.graphql = {
     auth: jwtProvider.auth,
-    schema: GRAPHQL_SCHEMA,
+    schema: {
+      ...GRAPHQL_SCHEMA,
+      entities: [...GRAPHQL_SCHEMA.entities, { name: "TaskStep", scopeBy: "task.project.organizationId", fields: [{ name: "title", type: "text" }] }],
+      relationships: [...GRAPHQL_SCHEMA.relationships, { from: "TaskStep", to: "Task", type: "ManyToOne" }],
+    },
     claims: jwtProvider.claims,
     run: (name, p, boot, project) => graphqlTsCase(name, p, boot, project),
+  };
+  cases["graphql-unscoped"] = {
+    schema: { apiType: "graphql", entities: [GRAPHQL_SCHEMA.entities[0]], relationships: [] },
+    async run(name, _p, boot, project) {
+      const t = checker(name);
+      const guards = fs.readFileSync(path.join(project, "src", "autogen", "guards", "guards.module.ts"), "utf8");
+      t.assert("[R0] graphql: a schema with no scope rules has request middleware", guards.includes("consumer.apply(RequestContextMiddleware)"));
+      const { base } = await boot({ APSO_API_KEY: KEY });
+      const gql = (query) => call("POST", `${base}/graphql`, { headers: key(KEY), body: { query } });
+      const made = await gql('mutation { createOneOrganization(input: { organization: { name: "Acme" } }) { id } }');
+      if (!t.assert("[R13] graphql: a service caller creates an unscoped row", gqlClean(made), gqlShow(made))) return t.failures;
+      const id = made.json.data.createOneOrganization.id;
+      const changed = await gql(`mutation { updateOneOrganization(input: { id: ${id}, update: { name: "Beta" } }) { id name } }`);
+      t.assert("[R13] graphql: a service caller updates an unscoped row", gqlClean(changed) && changed.json.data.updateOneOrganization.name === "Beta", gqlShow(changed));
+      const read = await gql(`{ organization(id: ${id}) { id name } }`);
+      t.assert("[R13] graphql: a service caller reads an unscoped row", gqlClean(read) && read.json.data.organization.name === "Beta", gqlShow(read));
+      const deleted = await gql(`mutation { deleteOneOrganization(input: { id: ${id} }) { id name } }`);
+      t.assert("[R13] graphql: an unscoped delete returns the original ID and fields", gqlClean(deleted) && deleted.json.data.deleteOneOrganization.id === id && deleted.json.data.deleteOneOrganization.name === "Beta", gqlShow(deleted));
+      return t.failures;
+    },
   };
 }
 

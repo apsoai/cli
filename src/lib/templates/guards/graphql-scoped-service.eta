@@ -1,0 +1,189 @@
+<%~ includeFile('../header.eta') %>
+
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { CountOptions, DeepPartial, DeleteOneOptions, FindByIdOptions, Filter, Query, QueryOptions, UpdateOneOptions } from '@ptc-org/nestjs-query-core';
+import { TypeOrmQueryService } from '@ptc-org/nestjs-query-typeorm';
+import { DeepPartial as EntityInput, EntityManager, EntityMetadata, FindOptionsWhere, ObjectLiteral, QueryDeepPartialEntity, Repository, SelectQueryBuilder } from 'typeorm';
+import { RequestContext } from './request-context';
+import { ENTITY_ROUTES, ENTITY_SCOPES, ScopeConfig, scopeListIncludes } from './scope.guard';
+import { applyTenantScope, callerScopeValues, isTenantLimited } from './scoped-repository';
+<% for (const entity of it.served) { %>
+import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.entity';
+<% } %>
+
+const denied = () => new ForbiddenException('You do not have access to this resource');
+
+/** Load a parent and hold its tenant fields and foreign keys until commit. */
+async function lockParent(manager: EntityManager, row: ObjectLiteral, metadata: EntityMetadata, property: string) {
+  const relation = metadata.findRelationWithPropertyPath(property);
+  if (!relation || relation.joinColumns.length === 0) throw denied();
+  const where: ObjectLiteral = {};
+  for (const join of relation.joinColumns) {
+    const ref = join.referencedColumn;
+    const value = join.getEntityValue(row);
+    if (!ref || value == null || typeof value === 'object') throw denied();
+    where[ref.propertyName] = value;
+  }
+  const parent = await manager.getRepository(relation.inverseEntityMetadata.target).findOne({
+    where,
+    lock: { mode: 'pessimistic_read' },
+  });
+  if (!parent) throw denied();
+  return { row: parent, metadata: relation.inverseEntityMetadata };
+}
+
+async function checkRow(
+  manager: EntityManager, row: ObjectLiteral, metadata: EntityMetadata, scope: ScopeConfig | undefined,
+  values: (string | string[])[], beforeInsert = false,
+): Promise<void> {
+  if (!scope) return;
+  for (const [index, expected] of values.entries()) {
+    const rule = scope.scopes[index];
+    let actual: unknown = row[rule.field];
+    if (rule.path) {
+      const hops = rule.path.split('.');
+      const field = hops.pop()!;
+      let parent = { row, metadata };
+      for (const hop of hops) parent = await lockParent(manager, parent.row, parent.metadata, hop);
+      actual = parent.row[field];
+    }
+    if (beforeInsert && rule.generated && actual == null) continue;
+    if (actual == null || (Array.isArray(expected)
+      ? !scopeListIncludes(expected, actual, rule.kind)
+      : String(actual) !== String(expected))) throw denied();
+  }
+}
+
+/** Keep a referenced scoped row in the permitted scope until the write commits. */
+async function checkReferences(
+  manager: EntityManager, input: ObjectLiteral, metadata: EntityMetadata, scope: ScopeConfig | undefined,
+  values: (string | string[])[], request: any,
+): Promise<void> {
+  if (request.auth?.serviceId || (scope && !isTenantLimited(scope, request))) return;
+  for (const relation of metadata.relations) {
+    if ((!relation.isManyToOne && !relation.isOneToOneOwner) || relation.joinColumns.length !== 1) continue;
+    const [join] = relation.joinColumns;
+    if (join.getEntityValue(input) == null) continue;
+    const ownRule = scope?.scopes.some((rule) => (rule.fkField ?? rule.field) === join.propertyName);
+    const selected = scope?.scopes.some((rule, index) => rule.direct && rule.field === join.propertyName && Array.isArray(values[index]));
+    // checkRow covers keys set or checked by the root scope.
+    if (ownRule && !selected) continue;
+    const targetScope = ENTITY_SCOPES[ENTITY_ROUTES[relation.inverseEntityMetadata.name]];
+    const targetValues = callerScopeValues(targetScope, request);
+    if (!targetValues.length) continue;
+    const parent = await lockParent(manager, input, metadata, relation.propertyName);
+    await checkRow(manager, parent.row, parent.metadata, targetScope, targetValues);
+  }
+}
+
+class GraphqlScopedService<T extends ObjectLiteral> extends TypeOrmQueryService<T> {
+  constructor(repository: Repository<T>, private readonly scope?: ScopeConfig) {
+    super(repository);
+  }
+
+  override async findById(id: string | number, options?: FindByIdOptions<T>): Promise<T | undefined> {
+    const values = callerScopeValues(this.scope, this.request());
+    const row = await this.byId(this, id, options, values).getOne();
+    if (!row && values.length) throw denied();
+    return row ?? undefined;
+  }
+
+  override async query(query: Query<T>, options?: QueryOptions<T>): Promise<T[]> {
+    const select = this.filterQueryBuilder.select(query);
+    if (options?.withDeleted) select.withDeleted();
+    return this.scopedSelect(select).getMany();
+  }
+
+  override async count(filter: Filter<T>, options?: CountOptions): Promise<number> {
+    const select = this.filterQueryBuilder.select({ filter });
+    if (options?.withDeleted) select.withDeleted();
+    return this.scopedSelect(select).getCount();
+  }
+
+  override async createOne(input: DeepPartial<T>): Promise<T> {
+    const request = this.request();
+    const values = callerScopeValues(this.scope, request);
+    try {
+      return await this.repo.manager.transaction(async (manager) => {
+        const repository = manager.getRepository<T>(this.repo.target);
+        const row = repository.create(input as EntityInput<T>);
+        await checkRow(manager, row, repository.metadata, this.scope, values, true);
+        await checkReferences(manager, row, repository.metadata, this.scope, values, request);
+        const result = await repository.insert(row as QueryDeepPartialEntity<T>);
+        const saved = await repository.findOneByOrFail(result.identifiers[0] as FindOptionsWhere<T>);
+        await checkRow(manager, saved, repository.metadata, this.scope, values);
+        return saved;
+      });
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === '23505') {
+        throw new ConflictException('A row with this key already exists');
+      }
+      throw error;
+    }
+  }
+
+  override async updateOne(id: string | number, input: DeepPartial<T>, options?: UpdateOneOptions<T>): Promise<T> {
+    if (this.repo.hasId(input as T)) throw new BadRequestException('Id cannot be specified when updating');
+    return this.withLockedRow(id, options, async (repository, row, values, request) => {
+      const destination = repository.merge(row, input as EntityInput<T>);
+      await checkRow(repository.manager, destination, repository.metadata, this.scope, values);
+      await checkReferences(repository.manager, input, repository.metadata, this.scope, values, request);
+      return repository.save(destination);
+    });
+  }
+
+  override async deleteOne(id: string | number, options?: DeleteOneOptions<T>): Promise<T> {
+    return this.withLockedRow(id, options, async (repository, row) => {
+      const key = repository.metadata.getEntityIdMap(row);
+      const deleted = await (this.useSoftDelete || options?.useSoftDelete ? repository.softRemove(row) : repository.remove(row));
+      // TypeORM clears the primary key after remove.
+      return Object.assign(deleted, key);
+    });
+  }
+
+  private request() {
+    const request = RequestContext.current();
+    if (!request) throw new ForbiddenException('No request context');
+    return request;
+  }
+
+  private scopedSelect(select: SelectQueryBuilder<T>): SelectQueryBuilder<T> {
+    return applyTenantScope(select, this.repo, this.scope, callerScopeValues(this.scope, this.request()));
+  }
+
+  private byId(service: TypeOrmQueryService<T>, id: string | number, options: FindByIdOptions<T> | undefined, values: (string | string[])[]) {
+    const select = service.filterQueryBuilder.selectById(id, options ?? {});
+    if (options?.withDeleted) select.withDeleted();
+    return applyTenantScope(select, service.repo, this.scope, values);
+  }
+
+  private async withLockedRow(
+    id: string | number, options: UpdateOneOptions<T> | DeleteOneOptions<T> | undefined,
+    write: (repository: Repository<T>, row: T, values: (string | string[])[], request: any) => Promise<T>,
+  ): Promise<T> {
+    const request = this.request();
+    const values = callerScopeValues(this.scope, request);
+    return this.repo.manager.transaction(async (manager) => {
+      const repository = manager.getRepository<T>(this.repo.target);
+      const select = this.byId(new TypeOrmQueryService(repository), id, options, values);
+      const row = await select.setLock('pessimistic_write', undefined, [select.escape(select.alias)]).getOne();
+      if (!row) {
+        if (values.length) throw denied();
+        throw new NotFoundException(`Unable to find ${this.EntityClass.name} with id: ${id}`);
+      }
+      await checkRow(manager, row, repository.metadata, this.scope, values);
+      return write(repository, row, values, request);
+    });
+  }
+}
+
+<% for (const entity of it.served) { %>
+@Injectable()
+export class <%= entity.name %>GraphqlService extends GraphqlScopedService<<%= entity.name %>> {
+  constructor(@InjectRepository(<%= entity.name %>) repository: Repository<<%= entity.name %>>) {
+    super(repository, ENTITY_SCOPES['<%= entity.route %>']);
+  }
+}
+
+<% } %>

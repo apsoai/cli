@@ -1007,8 +1007,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       });
     }
 
-    // Generate scope.guard.ts if there are scoped entities
-    if (hasScopes) {
+    // GraphQL uses the transaction service even when the scope map is empty.
+    if (hasScopes || graphql) {
       const scopeGuardContent = await this.renderTemplate(
         "./guards/scope.guard.eta",
         templateData
@@ -1034,6 +1034,17 @@ export class TypeScriptGenerator extends BaseGenerator {
           ),
         }
       );
+      if (graphql) {
+        files.push({
+          path: "guards/graphql-scoped-service.ts",
+          content: await this.renderTemplate("./guards/graphql-scoped-service.eta", {
+            served: this.graphqlEntities(entities, auth).map((entity) => ({
+              name: entity.name,
+              route: toRouteName(entity.name),
+            })),
+          }),
+        });
+      }
     }
 
     // Generate guards.module.ts
