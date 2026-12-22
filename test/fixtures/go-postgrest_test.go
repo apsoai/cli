@@ -85,7 +85,7 @@ func requestAs(t *testing.T, suffix, query, prefer string, roles []string) *http
 	return rec
 }
 func Test303_1(t *testing.T) {
-	check(t, "order=id.asc&limit=2&offset=2", "count=exact", []string{"Charlie", "Delta, comma"}, "2-3/7", 200, "")
+	check(t, "order=id.asc&limit=2&offset=2", "count=exact", []string{"Charlie", "Delta, comma"}, "2-3/7", 206, "")
 }
 func Test303_2(t *testing.T) {
 	check(t, "order=id.asc&limit=2&offset=2", "", []string{"Charlie", "Delta, comma"}, "2-3/*", 200, "")
@@ -115,10 +115,11 @@ func Test303_9(t *testing.T) {
 	check(t, "or=(qty.not.lte.50,name.eq.Beta)&order=id.asc", "", []string{"Beta", "eta"}, "", 200, "")
 }
 func Test303_10(t *testing.T) {
-	check(t, "active=is.true&or=(qty.lt.5,qty.gt.20)&order=id.asc&limit=1", "count=exact", []string{"Alpha"}, "0-0/2", 200, "")
+	check(t, "active=is.true&or=(qty.lt.5,qty.gt.20)&order=id.asc&limit=1", "count=exact", []string{"Alpha"}, "0-0/2", 206, "")
 }
 func Test303_11(t *testing.T) { check(t, "qty=gt.100000", "count=exact", []string{}, "*/0", 200, "") }
 func Test303_12(t *testing.T) {
+	check(t, "limit=2&offset=7", "count=exact", []string{}, "*/7", 206, "")
 	check(t, "limit=2&offset=50", "count=exact", []string{}, "*/7", 200, "")
 }
 func Test303_13(t *testing.T) { check(t, "qty=gt.100000", "", []string{}, "*/*", 200, "") }
@@ -148,10 +149,10 @@ func Test303_15(t *testing.T) {
 }
 func Test303_17(t *testing.T) { check(t, "order=secret.asc", "count=exact", nil, "", 400, "secret") }
 func Test303_18(t *testing.T) {
-	check(t, "select=name&order=id.asc&limit=2", "count=exact", []string{"Alpha", "Beta"}, "0-1/7", 200, "")
+	check(t, "select=name&order=id.asc&limit=2", "count=exact", []string{"Alpha", "Beta"}, "0-1/7", 206, "")
 }
 func Test303_19(t *testing.T) {
-	check(t, "order=id.asc&limit=2", "return=representation, count=exact", []string{"Alpha", "Beta"}, "0-1/7", 200, "")
+	check(t, "order=id.asc&limit=2", "return=representation, count=exact", []string{"Alpha", "Beta"}, "0-1/7", 206, "")
 }
 func Test303_20(t *testing.T) {
 	check(t, "order=id.asc", "count=exact", []string{"Alpha", "Beta", "Charlie", "Delta, comma", "Echo", "Zeta", "eta"}, "0-6/7", 200, "")
