@@ -111,14 +111,13 @@ def _parse_datetime(value: str, aware: bool) -> datetime:
     value for a `timestamp` column.
     """
     text = value.strip()
-    # A value longer than a date needs a time part (T, t or a space) at index
-    # 10, so a date-only 2024-01-01Z or 2024-01-01+05:00 is refused instead of
-    # passing as a naive time.
-    if len(text) > 10 and text[10] not in ("T", "t", " "):
-        raise ValueError(f"expected a time part in {value!r}")
-    if text[-1:] in ("Z", "z"):
-        text = text[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(text)
+    if any(separator in text for separator in ("T", "t", " ")):
+        if text[-1:] in ("Z", "z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+    else:
+        # A date without a time cannot have a UTC designator or offset.
+        parsed = datetime.combine(date.fromisoformat(text), datetime.min.time())
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc) if aware else parsed
     # Normalize to UTC here for both column kinds, so a value that overflows

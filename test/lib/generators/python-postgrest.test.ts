@@ -423,6 +423,14 @@ describe("bad timestamps and operator modifiers (#323)", () => {
     expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2024-01-01T00:00:00+00:00" });
   });
 
+  behavior("[337.1] a basic ISO timestamp on a DateTime column is accepted on Python 3.11 and later", () => {
+    const version = spawnSync("python3", ["-c", "import sys; sys.exit(sys.version_info < (3, 11))"]);
+    if (version.status !== 0) return;
+    const r = where("createdAt=lt.20240101T050000%2B0500");
+    expect(r.error).toBeUndefined();
+    expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2024-01-01T00:00:00+00:00" });
+  });
+
   test("[323.5] an offset timestamp inside the supported range on a column with no time zone is accepted", () => {
     if (!python) return;
     const r = where("updatedAt=lt.2024-01-01T05:00:00%2B05:00");
