@@ -951,7 +951,6 @@ export const joinColumnErrors = (
   relationshipMap: RelationshipMap | undefined,
   language: string
 ): string[] => [
-  ...(language === "Go" ? cascadeInsertLanguageErrors(relationshipMap, language) : []),
   ...Object.entries(relationshipMap ?? {}).flatMap(([entity, relationships]) =>
     relationships
       .filter((r) => r.type === "ManyToOne" || r.type === "OneToOne")
@@ -1027,28 +1026,6 @@ function cascadeCycleErrors(relationshipMap: RelationshipMap | undefined): strin
     if (!visited.has(entity)) visit(entity);
   return [...errors];
 }
-
-/**
- * One error per ManyToOne that sets "cascadeInsert", for a generator that
- * cannot create a nested parent yet.
- *
- * @param {RelationshipMap} relationshipMap - The parsed relationships.
- * @param {string} language - The generator's name, for the message.
- * @returns {string[]} The errors, empty when no relationship sets the key.
- */
-export const cascadeInsertLanguageErrors = (
-  relationshipMap: RelationshipMap | undefined,
-  language: string
-): string[] => [
-  ...new Set(
-    Object.keys(relationshipMap ?? {}).flatMap((entity) =>
-      nestedParentsOf(relationshipMap, entity).map(
-        (r) =>
-          `${entity} ManyToOne ${r.name} sets "cascadeInsert". The ${language} generator cannot create a nested parent yet; remove it or generate a TypeScript or Python service.`
-      )
-    )
-  ),
-];
 
 /**
  * The errors of "cascadeInsert" on a generated service. A nested parent is

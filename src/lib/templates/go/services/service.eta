@@ -28,6 +28,9 @@ import (
 	"github.com/lib/pq"
 <% } %>
 	"gorm.io/gorm"
+<% if (it.insertsNestedRow) { -%>
+	"gorm.io/gorm/clause"
+<% } -%>
 )
 
 // AllowedFields<%= it.entityName %> defines the column names that can be used in
@@ -219,6 +222,26 @@ func (s *<%= it.entityName %>Service) FindOneSelected(ctx context.Context, <%= k
 
 // Create creates a new <%= it.entityName %>
 func (s *<%= it.entityName %>Service) Create(ctx context.Context, input *dto.<%= it.entityName %>Create) (*dto.<%= it.entityName %>Response, error) {
+<% if (it.insertsNestedRow) { -%>
+<% if (it.nestedParents.length) { -%>
+	var item *models.<%= it.entityName %>
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var insertErr error
+		item, insertErr = New<%= it.entityName %>Service(tx).insert(ctx, input)
+		return insertErr
+	})
+<% } else { -%>
+	item, err := s.insert(ctx, input)
+<% } -%>
+	if err != nil {
+		return nil, err
+	}
+	response := s.toResponse(item)
+	return &response, nil
+}
+
+func (s *<%= it.entityName %>Service) insert(ctx context.Context, input *dto.<%= it.entityName %>Create) (*models.<%= it.entityName %>, error) {
+<% } -%>
 	item := models.<%= it.entityName %>{
 <% if (it.suppliesId) { %>
 		ID: input.ID,
@@ -267,12 +290,31 @@ func (s *<%= it.entityName %>Service) Create(ctx context.Context, input *dto.<%=
 	}
 <% } %>
 
+<% it.nestedParents.forEach((parent) => { -%>
+	if input.<%= parent.fieldName %> != nil {
+		parent, err := New<%= parent.name %>Service(s.db).insert(ctx, input.<%= parent.fieldName %>)
+		if err != nil {
+			return nil, err
+		}
+		if err := setNestedParentKey(ctx, s.db, &item, "<%= parent.fieldName %>", parent); err != nil {
+			return nil, err
+		}
+	}
+<% }) -%>
+<% if (it.insertsNestedRow) { -%>
+	// Use a plain insert, even if the caller enables GORM association updates.
+	if err := s.db.WithContext(ctx).Session(&gorm.Session{NewDB: true}).Omit(clause.Associations).Create(&item).Error; err != nil {
+		return nil, err
+	}
+	return &item, nil
+<% } else { -%>
 	if err := s.db.WithContext(ctx).Create(&item).Error; err != nil {
 		return nil, err
 	}
 
 	response := s.toResponse(&item)
 	return &response, nil
+<% } -%>
 }
 
 <% if (!it.appendOnly) { -%>

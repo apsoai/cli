@@ -23,11 +23,11 @@ import {
 } from "../../lib/types";
 import {
   cascadeInsertErrors,
-  cascadeInsertLanguageErrors,
   parseRelationships,
 } from "../../lib/utils/relationships";
-import { pythonCascadeInsertErrors } from "../../lib/generators/python";
 import { authEntityNames } from "../../lib/guards";
+import { goCascadeInsertErrors } from "../../lib/generators/go";
+import { pythonCascadeInsertErrors } from "../../lib/generators/python";
 import { DiagnosticContext } from "../../lib/doctor/types";
 import {
   runDiagnostics,
@@ -1130,7 +1130,7 @@ export function validateSchemaObject(schema: Record<string, unknown>): string[] 
         const apiType = schema.apiType as string | undefined;
         const http = schema.http as boolean | undefined;
         const auth = schema.auth as AuthConfig | undefined;
-        if (language === "go") errors.push(...cascadeInsertLanguageErrors(relationshipMap, "Go"));
+        if (language === "go") errors.push(...goCascadeInsertErrors(entities, relationshipMap, apiType, http, auth));
         else if (language === "python") errors.push(...pythonCascadeInsertErrors(entities, relationshipMap, apiType, http, auth));
         else errors.push(...cascadeInsertErrors(entities, relationshipMap, apiType, http, authEntityNames(entities, auth)));
       } catch (error) {
@@ -1235,7 +1235,7 @@ SET DEFAULT for foreign key ON DELETE or ON UPDATE actions. Leave \`updated_at\`
 ## Relationship keys
 | Key | Meaning |
 |-----|---------|
-| cascadeInsert | Opt-in, default false. A create of the ManyToOne entity may send a new parent as a nested object in place of its foreign key; both rows are inserted in one transaction. It never updates a stored parent. The parent route's guards do not run for the nested parent, so generation refuses a parent with \`scopeBy\`, \`permissions\` or \`http: false\`, a Better Auth entity, and a parent with a foreign key to a \`scopeBy\` entity. TypeScript and Python REST |
+| cascadeInsert | Opt-in, default false. A create of the ManyToOne entity may send a new parent as a nested object in place of its foreign key; both rows are inserted in one transaction. It never updates a stored parent. The parent route's guards do not run for the nested parent, so generation refuses a parent with \`scopeBy\`, \`permissions\` or \`http: false\`, a Better Auth entity, and a parent with a foreign key to a \`scopeBy\` entity. TypeScript, Python and Go REST |
 
 ## Mirroring an existing database
 \`apso import\` writes these so the generated service builds the database it was imported from. A new schema rarely needs them.

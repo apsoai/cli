@@ -1,0 +1,34 @@
+<%~ includeFile('../../header.eta', it) %>
+
+package services
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
+)
+
+// Copy the key of the inserted parent to the child without saving an association.
+func setNestedParentKey(ctx context.Context, db *gorm.DB, child any, name string, parent any) error {
+	stmt := &gorm.Statement{DB: db}
+	if err := stmt.Parse(child); err != nil {
+		return err
+	}
+	relation := stmt.Schema.Relationships.Relations[name]
+	if relation == nil || relation.Type != schema.BelongsTo || len(relation.References) == 0 {
+		return fmt.Errorf("%s is not a parent relationship", name)
+	}
+	for _, ref := range relation.References {
+		if ref.OwnPrimaryKey || ref.PrimaryKey == nil || ref.ForeignKey == nil {
+			return fmt.Errorf("%s has no usable parent key", name)
+		}
+		value, _ := ref.PrimaryKey.ValueOf(ctx, reflect.ValueOf(parent).Elem())
+		if err := ref.ForeignKey.Set(ctx, reflect.ValueOf(child).Elem(), value); err != nil {
+			return err
+		}
+	}
+	return nil
+}

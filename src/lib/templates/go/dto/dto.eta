@@ -113,7 +113,12 @@ type <%= it.entityName %>Create struct {
 <% }); -%>
 <% it.associations.forEach((assoc) => { -%>
 <% if (assoc.owns) { -%>
+<% if (assoc.cascadeInsert) { -%>
+	<%= assoc.fkField %> <%= assoc.dtoFkGoType %> `json:"<%= assoc.camelReferenceName %>Id,omitempty" validate:"<% if (!assoc.fkNullable) { %>required_without=<%= assoc.fieldName %>,<% } %>excluded_with=<%= assoc.fieldName %>"`
+	<%= assoc.fieldName %> *<%= assoc.name %>Create `json:"<%= assoc.jsonName %>,omitempty"`
+<% } else { -%>
 	<%= assoc.fkField %> <%= assoc.dtoFkGoType %> `json:"<%= assoc.camelReferenceName %>Id<% if (assoc.fkNullable) { %>,omitempty<% } %>"<% if (!assoc.scoped && !assoc.fkNullable) { %> validate:"required"<% } %>`
+<% } -%>
 <% } -%>
 <% }) -%>
 }

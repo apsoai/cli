@@ -7,7 +7,7 @@ import { validateSchemaObject } from "../../../src/commands/mcp/serve";
 import { parseApsorcV2, ApsorcType } from "../../../src/lib/apsorc-parser";
 import { localSchemaCheck } from "../../../src/commands/schema/validate";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
-import { GoGenerator } from "../../../src/lib/generators/go";
+import { GoGenerator, goCascadeInsertErrors } from "../../../src/lib/generators/go";
 import { stripLockHeaderLine } from "../../../src/lib/utils/autogen-lock";
 import { parseRelationships } from "../../../src/lib/utils/relationships";
 import { planCrud, planNestedInserts } from "../../../src/lib/verify/crud-plan";
@@ -264,22 +264,22 @@ describe("cascadeInsert on a TypeScript service", () => {
 
 describe("where cascadeInsert is refused", () => {
   test.each([
-    ["Book ManyToOne Author", "Go", M2O, "go", "Go"],
-    ["Author OneToMany Book", "Go", O2M, "go", "Go"],
+    ["Book ManyToOne Author", "Go GraphQL", M2O, "go", "GraphQL"],
+    ["Author OneToMany Book", "Go GraphQL", O2M, "go", "GraphQL"],
   ])("[309.5] %s in a %s service fails generation before any file is written", async (...args) => {
     const [relationship, language, name] = args.slice(2) as [object, string, string];
-    const { error, dir } = await runGenerate(apsorc([relationship]), language);
+    const { error, dir } = await runGenerate(apsorc([relationship], { rc: { apiType: "graphql" } }), language);
     expect(error).toBeInstanceOf(Error);
     expect(error!.message).toContain("cascadeInsert");
     expect(error!.message).toContain(name);
     expect(fs.readdirSync(dir)).toEqual([".apsorc"]);
   });
 
-  test("[309.5] the Go generator names cascadeInsert in its error", () => {
+  test("[309.5] the Go generator reports cascadeInsert on a GraphQL service", () => {
     const { entities, relationshipMap } = parseApsorcV2(apsorc([M2O]) as unknown as ApsorcType);
-    const config = { language: "go" as const, rootFolder: ".", apiType: "rest", entities, relationshipMap };
+    const config = { language: "go" as const, rootFolder: ".", apiType: "graphql", entities, relationshipMap };
     expect(new GoGenerator(config).validateConfig(config).errors).toEqual([
-      expect.stringMatching(/cascadeInsert.*Go/),
+      expect.stringMatching(/cascadeInsert.*graphql/),
     ]);
   });
 
@@ -350,9 +350,9 @@ describe("where cascadeInsert is refused", () => {
     expect(errors.filter((e) => e.includes("cascadeInsert"))).toEqual([expect.stringContaining("http")]);
   });
 
-  test("[309.5] MCP validate_schema reports the Go error", () => {
-    expect(validateSchemaObject({ ...apsorc([M2O]), language: "go" } as never)).toEqual([
-      expect.stringMatching(/cascadeInsert.*Go/),
+  test("[309.5] MCP validate_schema reports the Go GraphQL error", () => {
+    expect(validateSchemaObject({ ...apsorc([M2O]), language: "go", apiType: "graphql" } as never)).toEqual([
+      expect.stringMatching(/cascadeInsert.*graphql/),
     ]);
   });
 
@@ -365,6 +365,78 @@ describe("where cascadeInsert is refused", () => {
   test("a plain cascadeInsert schema passes", () => {
     expect(tsErrors(apsorc([M2O]))).toEqual([]);
     expect(validateSchemaObject(apsorc([M2O]) as never)).toEqual([]);
+  });
+});
+
+const go = (relationships: object[]) =>
+  generateAllFrom("go", apsorc(relationships) as unknown as ApsorcType);
+
+describe("cascadeInsert on a Go service", () => {
+  test.each([[M2O], [O2M]])("[311.1] Go generates a typed nested parent for either declaration", async (relationship) => {
+    const files = await go([relationship]);
+    const dto = files.get("dto/book.go")!;
+    expect(dto).toMatch(/Author \*AuthorCreate/);
+    expect(dto).toContain('validate:"required_without=Author,excluded_with=Author"');
+    expect(dto.slice(dto.indexOf("type BookUpdate"))).not.toContain("*AuthorCreate");
+    expect(files.get("services/book.go")).toContain('setNestedParentKey(ctx, s.db, &item, "Author", parent)');
+  });
+
+  test("[311.2] disabled cascadeInsert leaves Go files unchanged", async () => {
+    const plain = { from: "Book", to: "Author", type: "ManyToOne", index: true };
+    const without = await go([plain]);
+    expect(await go([{ ...plain, cascadeInsert: false }])).toEqual(without);
+    expect(without.get("dto/book.go")).not.toContain("*AuthorCreate");
+    expect(without.has("services/cascade.go")).toBe(false);
+  });
+
+  test("[311.3] nested parents use the normal binding rules", async () => {
+    const files = await go([M2O]);
+    expect(files.get("dto/author.go")).toContain('json:"name,omitempty" validate:"required"');
+    expect(files.get("handlers/book.go")).toContain("c.ShouldBindJSON(&input)");
+    expect(files.get("handlers/book.go")).toContain("h.validate.Struct(input)");
+  });
+
+  test("[311.4] parent and child are insert-only in one transaction", async () => {
+    const files = await go([M2O]);
+    const service = files.get("services/book.go")!;
+    expect(service).toContain("Transaction(func(tx *gorm.DB) error");
+    expect(service).toContain("NewBookService(tx).insert(ctx, input)");
+    expect(service).toContain("NewAuthorService(s.db).insert(ctx, input.Author)");
+    for (const file of [service, files.get("services/author.go")!])
+      expect(file).toContain("Omit(clause.Associations).Create(&item)");
+  });
+
+  test.each(["authorId", "author.workspaceId"])("[311.5] Go refuses a cascade edge that carries scopeBy %s", async (scopeBy) => {
+    const rc = apsorc([M2O], {
+      book: { scopeBy },
+      author: { fields: [...author.fields, { name: "workspaceId", type: "integer" }] },
+      rc: { auth: { provider: "jwt", jwt: { issuer: "https://issuer.example.test" } } }
+    });
+    const { error } = await runGenerate(rc, "go");
+    expect(error?.message).toContain('"authorId" carries scopeBy');
+    expect(validateSchemaObject({ ...rc, language: "go" } as never)).toEqual([
+      expect.stringContaining('"authorId" carries scopeBy'),
+    ]);
+  });
+
+  test("Go checks auth for cascade validation only when a relationship uses it", () => {
+    const { entities, relationshipMap } = parseApsorcV2(apsorc([M2O]) as unknown as ApsorcType);
+    const auth = { provider: "removed-provider" } as never;
+    expect(goCascadeInsertErrors(entities, {}, "rest", true, auth)).toEqual([]);
+    expect(goCascadeInsertErrors(entities, relationshipMap, "rest", true, auth)).toEqual([
+      expect.stringMatching(/provider/i),
+    ]);
+  });
+
+  test("[311.6] the Go MCP create schema offers a nested parent or its foreign key", async () => {
+    const schema = apsorc([M2O], { book: { mcp: true } }) as unknown as ApsorcType;
+    const files = await generateAllFrom("go", schema);
+    const mcp = files.get("routes/mcp.go")!;
+    const create = mcp.slice(mcp.indexOf('Name:        "create_book"'));
+    const raw = /InputSchema: json\.RawMessage\((.*)\),/.exec(create)![1];
+    const body = JSON.parse(JSON.parse(raw)).properties.body;
+    expect(body.properties.author).toEqual({ type: "object", properties: { name: { type: "string" } }, required: ["name"] });
+    expect(body.allOf).toEqual([{ oneOf: [{ required: ["authorId"] }, { required: ["author"] }] }]);
   });
 });
 
@@ -387,7 +459,7 @@ describe("cascadeInsert documentation", () => {
     expect(key.description).toContain("guards do not run for the nested parent");
     const serve = fs.readFileSync(path.join(ROOT, "src/commands/mcp/serve.ts"), "utf8");
     const row = serve.split("\n").find((line) => line.startsWith("| cascadeInsert |"));
-    expect(row).toContain("TypeScript and Python REST");
+    expect(row).toContain("TypeScript, Python and Go REST");
   });
 });
 
