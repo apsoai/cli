@@ -21,7 +21,7 @@ before(() => {
   );
   fs.copyFileSync(path.join(root, "test/fixtures/cascade-insert.apsorc"), path.join(project, ".apsorc"));
   const runtimeEnv = { ...env, NODE_ENV: "production" };
-  execFileSync(path.join(root, "bin/run"), ["generate", "--language", "typescript"], {
+  execFileSync(path.join(root, "bin/run"), ["generate", "--language", "typescript", "--adopt"], {
     cwd: project,
     env: runtimeEnv,
     timeout: 60_000,
