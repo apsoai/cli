@@ -110,7 +110,7 @@ Your API is live at `http://localhost:3000` with Swagger docs at `/api`. The gen
 
 ## Querying a generated API
 
-A TypeScript service reads with the [PostgREST query syntax](https://docs.postgrest.org/en/v16/references/api/tables_views.html) and no other.
+TypeScript, Python and Go services accept only [PostgREST queries](https://docs.postgrest.org/en/v16/references/api/tables_views.html).
 
 ```bash
 # Filter, choose columns, embed a related row, sort and page
@@ -128,12 +128,12 @@ curl -i -H "x-api-key: $APSO_API_KEY" -H "Prefer: count=exact" "http://localhost
 
 - A filter is `column=operator.value`. Operators: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like` and `ilike` (`*` is the wildcard), `in.(a,b)`, `is.null`, `is.not_null`, `is.true`, `is.false`. Put `not.` in front to negate.
 - A list is a JSON array. The `Content-Range` response header gives the rows returned, and the total when the request sends `Prefer: count=exact`.
-- With no `limit` a list returns 25 rows, the same default as Python and Go services. When more exist the status is 206 and `Content-Range` has the total. The largest `limit` is 100.
+- The default page holds up to 25 rows. If you request an exact count and more rows exist, a partial page returns 206. The maximum `limit` is 100 in TypeScript and 200 in Python and Go.
 - A filter on a related row needs the relation in `select`: `select=id,tasks!inner(title)&tasks.title=eq.Ship`.
-- The older nestjsx parameters (`filter`, `or` in its `field||$op||value` form, `join`, `sort`, `s`, `fields`, `page`, `per_page`, `cache`) get a 400 that names the PostgREST equivalent.
-- MCP list tools take the same arguments: one per column, plus `select`, `order`, `limit`, `offset`, `or`, `and`, and `embedded` for filters on related rows.
+- The older nestjsx parameters (`filter`, `or` in its nestjsx form, `join`, `sort`, `s`, `fields`, `page`, `per_page`, `cache`) get a 400 that names the PostgREST equivalent.
+- MCP list tools accept one filter per column plus `select`, `order`, `limit`, `offset`, `or` and `and`. TypeScript and Go also accept `embedded` for filters on related rows.
 
-The full list of what is supported and what is refused is in the `@apso/crud` package, in `docs/DIALECTS.md`. Python and Go services accept this syntax and, for now, the nestjsx syntax as well.
+Services refuse every nestjsx parameter and the `X-Crud-Dialect: nestjsx` header with a 400. Generated services have no setting to enable nestjsx. Regenerate older projects with this CLI version before you run `apso test access`. See `docs/DIALECTS.md` in `@apso/crud` for supported query features.
 
 ## MCP tools on a generated API
 

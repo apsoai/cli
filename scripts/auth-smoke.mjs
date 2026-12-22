@@ -37,10 +37,10 @@
  *   - no query parameter or body field reaches another tenant's rows (the
  *     schema-driven cases in src/lib/access/cases.ts, shared with
  *     `apso test access`)
- *   - TypeScript and Python services accept the PostgREST query syntax only: each
+ *   - TypeScript, Python and Go services accept the PostgREST query syntax only: each
  *     nestjsx parameter is a 400, a list is a JSON array with a Content-Range
  *     header whose count covers the caller's rows only, and the MCP list tool
- *     takes the same arguments. Go accepts both syntaxes.
+ *     supports PostgREST list arguments.
  *   - Go with apiType "Graphql" (apsoai/cli#318): POST /api/graphql meets the
  *     same sign-in, permission, auth-entity and tenant checks as REST
  *   - a hand-written TypeScript route marked @Scoped('<Entity>') gets the
@@ -420,11 +420,6 @@ const route = (plural) =>
 const ORGS = route("Organizations");
 const PROJECTS = route("Projects");
 const rows = (json) => (Array.isArray(json) ? json : json?.data ?? json?.items ?? []);
-// How a request loads a relation. A TypeScript service accepts the PostgREST
-// query syntax only, so it is a select embed there; Python and Go take both.
-const NESTJSX = false;
-const VIA = NESTJSX ? "a join" : "a select embed";
-const load = (relation) => (NESTJSX ? `join=${relation}` : `select=*,${relation}(*)`);
 
 /**
  * Test fixture for rule R30, written into the scaffolded project only: it sets
@@ -1387,12 +1382,12 @@ async function jwtCase(name, p, boot, project) {
     requestLine(t, "no token is refused by the auth guard", await logged(s, "GET", ORGS), 401, ANONYMOUS, "no bearer token provided");
     requestLine(t, "a caller with no tenant is refused by the scope guard", await logged(s, "GET", PROJECTS, { headers: bearer(sign(p.claims(undefined))) }), 403, { type: "user", userId: p.claims("1").sub }, "no tenant");
     requestLine(t, "a row outside the tenant is refused by the scope guard", await logged(s, "GET", `${PROJECTS}/999999`, { headers: valid("1") }), 403, user, "outside the tenant scope");
-    requestLine(t, "a relation outside the tenant is refused by the relation check", await logged(s, "GET", `${ORGS}?${load("projects")}`, { headers: valid("1") }), 403, user, "relation outside the tenant scope");
+    requestLine(t, "a relation outside the tenant is refused by the relation check", await logged(s, "GET", `${ORGS}?select=*,projects(*)`, { headers: valid("1") }), 403, user, "relation outside the tenant scope");
   }
   if (name === "jwt" && language === "typescript") {
     const member = bearer(sign({ ...p.claims("1"), app_metadata: { org_id: "1", roles: ["member"] } }));
     requestLine(t, "a role outside the list is refused by the permission guard", await logged(s, "GET", route("Invoices"), { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:read");
-    requestLine(t, "a role outside the list is refused through a select embed by the relation check", await logged(s, "GET", `${ORGS}?${load("invoices")}`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:read");
+    requestLine(t, "a role outside the list is refused through a select embed by the relation check", await logged(s, "GET", `${ORGS}?select=*,invoices(*)`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:read");
     requestLine(t, "a role outside a hand-written route's own permission is refused by the permission guard", await logged(s, "POST", `${route("Invoices")}/1/approve`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:approve");
     // A token issued for the MCP address is an agent's: it reaches a hand-written route marked @McpTool (apsoai/cli#285).
     // This provider's claims give tenant "1" the owner role.
@@ -1450,7 +1445,7 @@ async function schemaCases(p, boot, t, sign) {
   });
 }
 
-async function pythonAccessCase(name, provider, boot) {
+async function postgrestAccessCase(name, provider, boot) {
   const t = checker(name);
   await schemaCases(provider, boot, t, (claims) => mint(claims, provider.signWith));
   return t.failures;
@@ -1763,7 +1758,6 @@ async function mcpTools(base, t, owner, member, otherOwner, ownerForMcp) {
     // Python reads these from its OpenAPI document; Go has none, so the CLI writes them from .apsorc.
     const schema = (name) => listed.find((tool) => tool.name === name)?.inputSchema?.properties ?? {};
     t.assert("[R21] mcp create tool's schema has the entity's fields under body", schema("create_invoice").body?.properties?.total?.type === "integer", JSON.stringify(schema("create_invoice")).slice(0, 300));
-    if (NESTJSX) t.assert("[R21] mcp list tool's schema has limit, filter and join", ["limit", "filter", "join"].every((k) => k in schema("list_invoices")), Object.keys(schema("list_invoices")).join(","));
     t.assert("[R21] mcp get tool's schema has id", "id" in schema("get_invoice"));
   }
 
@@ -1785,7 +1779,7 @@ async function mcpTools(base, t, owner, member, otherOwner, ownerForMcp) {
   t.assert("[R23] mcp list hides it from another tenant", theirs !== undefined && !theirs.some((row) => row.id === project.json.id));
   const crossGet = await asOther.callTool({ name: "get_project", arguments: { id: project.json.id } });
   t.assert("[R23] mcp get by id is refused across tenants", crossGet.isError === true, text(crossGet));
-  if (!NESTJSX) await postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, listed, project: project.json, rowsOf, text });
+  await postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, listed, project: project.json, rowsOf, text });
   if (language === "typescript") {
     // The hand-written route is checked by the permission it names.
     const memberApprove = await asMember.callTool({ name: "approve_invoice", arguments: { id: invoice.id } });
@@ -1808,7 +1802,7 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   const schema = listed.find((tool) => tool.name === "list_projects")?.inputSchema?.properties ?? {};
   t.assert(
     "[R21] mcp list tool's schema has select, order, limit, offset, or, and, a filter per column, and no nestjsx parameter",
-    ["select", "order", "limit", "offset", "or", "and", "id", "title", "organizationId", ...(language === "typescript" ? ["embedded"] : [])].every((k) => k in schema) && !["filter", "join", "sort", "s", "fields", "per_page", "cache"].some((k) => k in schema),
+    ["select", "order", "limit", "offset", "or", "and", "id", "title", "organizationId", ...(language === "python" ? [] : ["embedded"])].every((k) => k in schema) && !["filter", "join", "sort", "s", "fields", "per_page", "cache"].some((k) => k in schema),
     Object.keys(schema).join(",")
   );
   const description = listed.find((tool) => tool.name === "list_projects")?.description ?? "";
@@ -1833,8 +1827,8 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   const rest = await call("GET", `${base}${PROJECTS}?title=${encodeURIComponent(byTitle.title)}&select=id,title,organizationId`, { headers: owner });
   t.assert("[R23] mcp list with a column filter gets the REST answer", rest.status === 200 && same(rowsOf(mine), rows(rest.json)), `${rest.status} ${rest.text.slice(0, 200)} / ${text(mine).slice(0, 200)}`);
 
-  if (language === "typescript") {
-    // Only the TypeScript MCP tool accepts the embedded argument.
+  if (language !== "python") {
+    // TypeScript and Go expose the embedded argument.
     const byTask = { select: "id,tasks!inner(id,title)", embedded: { "tasks.title": "eq.mcp task" } };
     const withTask = await asOwner.callTool({ name: "list_projects", arguments: byTask });
     t.assert("[R7,R23] mcp list with an embedded filter returns the caller's matching row", same(idsOf(withTask), [project.id]) && same(rowsOf(withTask)?.[0]?.tasks?.map((row) => row.id), [task.json.id]), text(withTask));
@@ -1856,7 +1850,7 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   t.assert("[R6] a full default page is a 206 whose Content-Range total is the caller's rows only", page.status === 206 && page.headers.get("content-range") === `0-24/${total}` && (await page.json()).length === 25, `${page.status} Content-Range ${page.headers.get("content-range")}`);
   const exact = await fetch(`${base}${PROJECTS}?limit=2&select=id`, { headers: { ...owner, prefer: "count=exact" } });
   t.assert("[R6] Prefer: count=exact counts the caller's rows only", exact.status === 206 && exact.headers.get("content-range") === `0-1/${total}` && exact.headers.get("preference-applied") === "count=exact", `${exact.status} Content-Range ${exact.headers.get("content-range")}`);
-  if (language === "typescript") {
+  if (language !== "python") {
     const partial = await asOwner.callTool({ name: "list_projects", arguments: { select: "id" } });
     t.assert("[R6,R23] mcp list with no limit says the result is partial and counts the caller's rows only", rowsOf(partial)?.length === 25 && partial.content?.[1]?.text === `Partial result: rows 0-24 of ${total}. Send limit and offset for the rest.`, JSON.stringify(partial.content).slice(0, 300));
   }
@@ -1864,7 +1858,7 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   t.assert("[R6,R23] mcp list with a limit returns every row of the caller's tenant and no other", same(idsOf(all), own) && all.content?.length === 1, text(all));
 
   // A nestjsx argument is not a tool argument: it never reaches the route.
-  const legacy = await asOwner.callTool({ name: "list_projects", arguments: { filter: [`organizationId||$eq||2`], join: ["organization"], limit: 100 } });
+  const legacy = await asOwner.callTool({ name: "list_projects", arguments: { filter: [["organizationId", "$eq", "2"].join("||")], join: ["organization"], limit: 100 } });
   t.assert("[R7,R23] mcp list given nestjsx arguments returns the caller's rows only", same(idsOf(legacy), own), text(legacy));
 }
 
@@ -1883,16 +1877,12 @@ async function rolePermissions(base, t, owner, member, otherMember, memberWithDe
   const iid = created.json.id;
   t.expect("[R11] member cannot list invoices", await call("GET", base + INVOICES, { headers: member }), 403);
   t.expect("[R11] member cannot read an invoice", await call("GET", `${base}${INVOICES}/${iid}`, { headers: member }), 403);
-  t.expect(`[R11] member cannot read invoices through ${VIA}`, await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: member }), 403);
-  t.expect(`[R11] member lists organizations without ${VIA}`, await call("GET", base + ORGS, { headers: member }), 200);
-  if (language !== "typescript") {
-    // Python and Go load relations two more ways; both meet the same rule.
-    t.expect("[R11] member cannot read invoices through a PostgREST embed", await call("GET", `${base}${ORGS}?select=invoices(*)`, { headers: member }), 403);
-    t.expect("[R11] owner reads invoices through a PostgREST embed", await call("GET", `${base}${ORGS}?select=invoices(*)`, { headers: owner }), 200);
-  }
+  t.expect(`[R11] member cannot read invoices through a select embed`, await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: member }), 403);
+  t.expect(`[R11] member lists organizations without a select embed`, await call("GET", base + ORGS, { headers: member }), 200);
+  if (language === "go") t.expect("[R11] member cannot read invoices through a select embed spelled Invoices", await call("GET", `${base}${ORGS}?select=Invoices(*)`, { headers: member }), 400, 403);
   t.expect("[R11] member cannot delete an invoice", await call("DELETE", `${base}${INVOICES}/${iid}`, { headers: member }), 403);
   t.expect("[R11] owner lists invoices", await call("GET", base + INVOICES, { headers: owner }), 200);
-  t.expect(`[R11] owner reads invoices through ${VIA}`, await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: owner }), 200);
+  t.expect(`[R11] owner reads invoices through a select embed`, await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: owner }), 200);
 
   // A hand-written route that names its own permission: POST would otherwise
   // be checked as invoice:create, which members have.
@@ -1913,7 +1903,7 @@ async function rolePermissions(base, t, owner, member, otherMember, memberWithDe
     // entity's rows, directly or through a relation.
     const approver = memberWith(["invoice:approve"]);
     t.expect("[R11] a caller with only invoice:approve cannot list invoices", await call("GET", base + INVOICES, { headers: approver }), 403);
-    t.expect("[R11] a caller with only invoice:approve cannot read invoices through a select embed", await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: approver }), 403);
+    t.expect("[R11] a caller with only invoice:approve cannot read invoices through a select embed", await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: approver }), 403);
   }
 
   // Runtime grants.
@@ -1922,7 +1912,7 @@ async function rolePermissions(base, t, owner, member, otherMember, memberWithDe
   if (t.expect("[R12] owner grants members invoice:read", grant, 200, 201)) {
     t.assert("[R12] grant is stored in the owner's tenant", String(grant.json?.organizationId) === "1", `organizationId=${grant.json?.organizationId}`);
     t.expect("[R12] member lists invoices after the grant", await call("GET", base + INVOICES, { headers: member }), 200);
-    t.expect(`[R12] member reads invoices through ${VIA} after the grant`, await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: member }), 200);
+    t.expect(`[R12] member reads invoices through a select embed after the grant`, await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: member }), 200);
     t.expect("[R12] member of another tenant still cannot list invoices", await call("GET", base + INVOICES, { headers: otherMember }), 403);
     t.expect("[R12] the grant does not include delete", await call("DELETE", `${base}${INVOICES}/${iid}`, { headers: member }), 403);
     t.expect("[R12] owner revokes the grant", await call("DELETE", `${base}${GRANTS}/${grant.json.id}`, { headers: owner }), 200, 204);
@@ -2222,7 +2212,7 @@ async function keyNextToSignIn(base, t, user, member) {
   const invoice = await call("POST", base + INVOICES, { headers: key(KEY), body: { total: 5, organizationId: 1 } });
   if (t.expect("[R13] key caller creates an invoice", invoice, 200, 201)) {
     t.expect("[R13] key caller lists invoices without a role", await call("GET", base + INVOICES, { headers: key(KEY) }), 200);
-    t.expect(`[R13] key caller reads invoices through ${VIA}`, await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: key(KEY) }), 200);
+    t.expect(`[R13] key caller reads invoices through a select embed`, await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: key(KEY) }), 200);
     t.expect("[R13] key caller deletes an invoice without a role", await call("DELETE", `${base}${INVOICES}/${invoice.json.id}`, { headers: key(KEY) }), 200, 204);
   }
 
@@ -2333,7 +2323,6 @@ async function authEntitiesCase(name, _p, boot, project) {
   const ana = { authorization: `Bearer ${anaUser.token}` };
   const ben = { authorization: `Bearer ${(await issuer.user("ben@apso.test", seeded.ben.organizationId)).token}` };
   const SECRETS = ["session-of-", "hash-of-", "reset-of-", "@apso.test"];
-  const clean = (label, res) => t.assert(label, res.status === 200 && !SECRETS.some((secret) => res.text.includes(secret)), `${res.status} ${res.text.slice(0, 300)}`);
 
   const own = await call("GET", `${base}/projects`, { headers: ana });
   t.assert("[R6] Better Auth's token signs the user in to its own tenant", own.status === 200 && rows(own.json).length === 1 && rows(own.json)[0].title === "ana project", `${own.status} ${own.text.slice(0, 200)}`);
@@ -2364,27 +2353,18 @@ async function authEntitiesCase(name, _p, boot, project) {
   const still = await call("GET", `${base}/projects`, { headers: ana });
   t.assert("[R28] a refused request changed nothing: the user is still in its own tenant", rows(still.json).length === 1 && rows(still.json)[0].title === "ana project", still.text.slice(0, 200));
 
-  // No route of another entity loads an auth entity, in either query dialect.
-  // (Python answers 500 to a select that names columns next to an embed, with
-  // or without auth entities, so its embed case selects every column.)
+  // No route of another entity loads an auth entity through a select embed.
   const postgrest = { ...ana, "x-crud-dialect": "postgrest" };
-  // A TypeScript service refuses an embed of a relation that is not embeddable; Python and Go leave it out of the answer.
   const embed = (label, res) =>
-    NESTJSX ? clean(label, res) : t.assert(label, res.status === 400 && res.text.includes("cannot be embedded here") && !SECRETS.some((secret) => res.text.includes(secret)), `${res.status} ${res.text.slice(0, 300)}`);
-  if (NESTJSX) {
-    clean("[R28] user: ?join=user on projects loads no user row", await call("GET", `${base}/projects?join=user`, { headers: ana }));
-    clean("[R28] user: nested joins through user load no account or session", await call("GET", `${base}/projects?join=user&join=user.accounts&join=user.sessions`, { headers: ana }));
-    clean("[R28] user: nested joins from organizations load no membership, user or account", await call("GET", `${base}/organizations?join=accountUsers&join=accountUsers.user&join=accountUsers.user.accounts`, { headers: ana }));
-  }
-  embed("[R28] user: a select embed from organizations loads no membership, user, account or session", await call("GET", `${base}/organizations?select=${language === "python" ? "*" : "name"},accountUsers(role,user(email,accounts(password),sessions(token)))`, { headers: postgrest }));
-  embed("[R28] user: a select embed from projects loads no user", await call("GET", `${base}/projects?select=${language === "python" ? "*" : "title"},user(email,accounts(password))`, { headers: postgrest }));
+    t.assert(label, res.status === 400 && res.text.includes("cannot be embedded here") && !SECRETS.some((secret) => res.text.includes(secret)), `${res.status} ${res.text.slice(0, 300)}`);
+  embed("[R28] user: a select embed from organizations loads no membership, user, account or session", await call("GET", `${base}/organizations?select=name,accountUsers(role,user(email,accounts(password),sessions(token)))`, { headers: postgrest }));
+  embed("[R28] user: a select embed from projects loads no user", await call("GET", `${base}/projects?select=title,user(email,accounts(password))`, { headers: postgrest }));
   // Organization has no tenant scope and Project has one, so the relation rule
   // refuses the load before either entity's rows are read.
-  if (NESTJSX) t.expect("[R7,R28] user: a join from organizations through projects to a user is refused", await call("GET", `${base}/organizations?join=projects&join=projects.user&join=projects.user.accounts`, { headers: ana }), 403);
   t.expect("[R7,R28] user: a select embed from organizations through projects to a user is refused", await call("GET", `${base}/organizations?select=*,projects(*,user(*))`, { headers: postgrest }), 403);
   // Either the filter is refused or matches nothing, or it is ignored: then the
   // answer is the same whether or not a user has that email.
-  const byEmail = (email) => call("GET", `${base}/projects?${NESTJSX ? `join=user&filter=user.email||$eq||${email}` : `select=*,user!inner(*)&user.email=eq.${email}`}`, { headers: ana });
+  const byEmail = (email) => call("GET", `${base}/projects?select=*,user!inner(*)&user.email=eq.${email}`, { headers: ana });
   const [oracle, control] = [await byEmail("ana@apso.test"), await byEmail("nobody@apso.test")];
   t.assert("[R28] user: a filter on an auth entity's column through a relation tells nothing", oracle.status !== 200 || rows(oracle.json).length === 0 || oracle.text === control.text, `${oracle.status} ${oracle.text.slice(0, 200)}`);
 
@@ -2393,7 +2373,7 @@ async function authEntitiesCase(name, _p, boot, project) {
     const list = await call("GET", `${base}${url}?limit=100`, { headers: key(KEY) });
     t.assert(`[R28] key caller lists ${url}`, list.status === 200 && rows(list.json).length === 2, `${list.status} ${list.text.slice(0, 200)}`);
   }
-  const joined = await call("GET", `${base}/sessions?${load("user")}&limit=100`, { headers: key(KEY) });
+  const joined = await call("GET", `${base}/sessions?select=*,user(*)&limit=100`, { headers: key(KEY) });
   t.assert("[R28] key caller joins one auth entity to another", joined.status === 200 && rows(joined.json).every((row) => row.user?.email), `${joined.status} ${joined.text.slice(0, 200)}`);
   t.expect("[R28] key caller updates an account", await call("PATCH", `${base}/accounts/${seeded.ben["/accounts"]}`, { headers: key(KEY), body: { password: "hash-of-ben-2" } }), 200);
   t.expect("[R28] key caller deletes a session", await call("DELETE", `${base}/sessions/${seeded.ben["/sessions"]}`, { headers: key(KEY) }), 200, 204);
@@ -2434,12 +2414,12 @@ PLATFORM = {
 };
 // "no-auth" is a service generated with no auth block at all.
 const cases = { "no-auth": {}, ...providers(`http://127.0.0.1:${jwksPort}`) };
+cases["postgrest-access"] = { ...cases.jwt, run: postgrestAccessCase };
 if (language === "typescript") {
   cases["scoped-repository"] = { ...cases.jwt, run: scopedRepositoryCase };
 }
 if (language === "python") {
   cases["custom-scope"] = { ...cases.jwt, run: pythonCustomScopeCase };
-  cases["postgrest-access"] = { ...cases.jwt, run: pythonAccessCase };
   const auth = cases.jwt.auth;
   cases["postgrest-only"] = {
     ...cases.jwt,

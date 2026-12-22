@@ -39,9 +39,9 @@ The tenant filter limits the entity a request starts from. Which relations a req
 | Python | `relation_refused` in `auth.py`, called by the query builder for every relation a request names. Every relation is `lazy="raise"` in the model, so one loads only when a request names it, and a response carries only the relations its query loaded. |
 | Go | `RelationLoads` in `middleware/auth.go`, called where the query preloads relations |
 
-A TypeScript service accepts the PostgREST query syntax only, so a relation is loaded there by a `select` embed and by nothing else. Python and Go services accept `join` as well.
+A `select` embed is the only way to load a relation in every language.
 
-A user caller may load a relation onto a tenant-scoped entity when it holds a role that skips that entity's scope, or when it is limited to its tenant on the entity the relation starts from and the target is scoped by the same keys (`Project.tasks`). Any other load answers 403, for `join`, a `select` embed and every nesting depth. A filter or sort on a related entity's field needs the relation loaded, so it meets the same check. A service caller is not limited. In TypeScript the same place checks `permissions.read` of the related entity (R11).
+A user caller may load a relation onto a tenant-scoped entity when it holds a role that skips that entity's scope, or when it is limited to its tenant on the entity the relation starts from and the target is scoped by the same keys (`Project.tasks`). Any other load answers 403, for a `select` embed and every nesting depth. A filter or sort on a related entity's field needs the relation loaded, so it meets the same check. A service caller is not limited. In TypeScript the same place checks `permissions.read` of the related entity (R11).
 
 A same-key relation does not rely on the stored foreign key. The rows it loads are limited to the caller's tenant by the target's own `scopeBy` fields: as a condition on the join in TypeScript (so a filter or sort on the related entity's fields, an `!inner` embed and the count in `Content-Range` meet it too), on the relation's own query in Python (`relation_conditions`) and on the preload in Go. A row whose foreign key names another tenant's row, for example one a service caller wrote, loads that relation as empty. The exception is a target scoped through a parent (`project.organizationId`, TypeScript only), which has no tenant column of its own: it counts as same-key only when loaded from that parent through the one relation between the two, and is refused with 403 from anywhere else.
 
@@ -197,13 +197,13 @@ Run `node scripts/auth-smoke.mjs python custom-scope` to check the generated ser
 
 ## Query syntax
 
-A TypeScript service accepts the PostgREST query syntax only. Each nestjsx parameter (`fields`, `filter`, `or`, `join`, `sort`, `s`, `per_page`, `page`, `cache`) and the `X-Crud-Dialect: nestjsx` header get a 400. Python and Go services accept both syntaxes for now.
+TypeScript, Python and Go services accept the PostgREST query syntax only. They refuse every nestjsx parameter (`fields`, `filter`, `or` in its nestjsx form, `join`, `sort`, `s`, `per_page`, `page`, `cache`) and the `X-Crud-Dialect: nestjsx` header with a 400. Generated services have no setting to enable nestjsx.
 
-The suite follows that. Every way a query could reach another tenant's rows is written in PostgREST form, and where it has one in nestjsx form too. The nestjsx forms carry `nestjsx: true` in `cases.ts`. Python and Go run both forms. TypeScript runs the PostgREST forms, and one case per nestjsx parameter that asserts the 400. On TypeScript the suite also checks the count: the total in `Content-Range` under a tenant-scoped caller covers that caller's rows only, for a plain list, a count-only request and a filter that names another tenant.
+Every case that tests access sends PostgREST queries only. The suite checks that each nestjsx parameter returns 400 in every language. It also checks that the total in `Content-Range` under a tenant-scoped caller covers that caller's rows only, for a plain list, a count-only request and a filter that names another tenant.
 
-MCP list tools go through the same routes. The suite checks that a list tool refuses each embed REST refuses, with the same message: 403 for a relation the caller may not load, and on TypeScript 400 for a name that is no embeddable relation, with the list of embeddable relations.
+MCP list tools go through the same routes. The suite checks that a list tool refuses each embed REST refuses, with the same message: 403 for a relation the caller may not load, and 400 for a name that is no embeddable relation, with the list of embeddable relations.
 
-A new case that sends a query needs a PostgREST form. Add a nestjsx form beside it, marked with `nx(...)`, only while Python and Go still accept that syntax.
+Use PostgREST to add an access case.
 
 ## Go custom routes and scoped repositories
 

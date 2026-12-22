@@ -111,7 +111,7 @@ export interface AccessEntity {
   keys?: string[];
   /** Required foreign keys: property -> the entity it points to. */
   parents: { property: string; entity: string }[];
-  /** Relations a `join` can name: property -> the entity it loads, and for a many-to-one its foreign key. */
+  /** Relations a select embed can name: property -> the entity it loads, and for a many-to-one its foreign key. */
   relations: { property: string; entity: string; fk?: string }[];
   /**
    * The column a caller's rows are limited by: the scopeBy field, or for a
@@ -383,44 +383,30 @@ function rowsWhere(
 
 const POSTGREST = { "x-crud-dialect": "postgrest" };
 
-const postgrestOnly = (_model: AccessModel): boolean => true;
-
-/**
- * The forms a service of this language parses. Where nestjsx is refused its
- * forms are left out: each has a PostgREST form beside it, and the refusal
- * itself is proven once per parameter by nestjsxRefused.
- */
-const forms = <T extends { nestjsx?: boolean }>(model: AccessModel, list: T[]): T[] =>
-  postgrestOnly(model) ? list.filter((item) => !item.nestjsx) : list;
-
 /**
  * Every way a request can load `relation` of `entity` (and, one step further,
- * each relation of that): the join parameter, and select embeds with and
+ * each relation of that): select embeds with and
  * without the dialect header, with chosen columns, and under an alias.
  */
 function relationLoads(model: AccessModel, relation: AccessEntity["relations"][number], nested = true): Attempt[] {
   const p = relation.property;
   const out: Attempt[] = [
-    nx(`join ${p}`, `join=${enc(p)}`),
-    nx(`join ${p} with chosen fields`, `join=${enc(`${p}||id`)}`),
     { name: `select embed ${p}`, query: `select=${enc(`*,${p}(*)`)}`, headers: POSTGREST },
     { name: `select embed ${p}, no dialect header`, query: `select=${enc(`*,${p}(*)`)}` },
     { name: `select embed ${p} with chosen columns, no dialect header`, query: `select=${enc(`id,${p}(id)`)}` },
     { name: `select embed ${p} under an alias`, query: `select=${enc(`*,${alias(p)}:${p}(*)`)}` },
     { name: `select embed ${p} with an inner join hint`, query: `select=${enc(`*,${p}!inner(*)`)}` },
   ];
-  if (!nested) return forms(model, out);
+  if (!nested) return out;
   for (const second of model.entities.find((e) => e.name === relation.entity)?.relations ?? []) {
     const q = second.property;
     out.push(
-      nx(`join ${p}.${q}`, `join=${enc(p)}&join=${enc(`${p}.${q}`)}`),
-      nx(`join ${p}.${q} without joining ${p}`, `join=${enc(`${p}.${q}`)}`),
       { name: `select embed ${p}(${q})`, query: `select=${enc(`*,${p}(*,${q}(*))`)}`, headers: POSTGREST },
       { name: `select embed ${p}(${q}), no dialect header`, query: `select=${enc(`id,${p}(id,${q}(*))`)}` },
       { name: `select embed ${p}(${q}) under aliases`, query: `select=${enc(`*,${alias(p)}:${p}(*,${alias(q)}:${q}(*))`)}` }
     );
   }
-  return forms(model, out);
+  return out;
 }
 
 /** A field of an entity's seeded row to test for through a relation, and a value no row has. */
@@ -440,24 +426,19 @@ const start = (v: string) => v.slice(0, Math.max(1, v.length - 1));
  * same filter, so only an answer that holds that row (the one whose relation
  * points at the row the caller cannot read) counts.
  */
-async function oracle(model: AccessModel, url: string, headers: Headers, property: string, target: AccessEntity, row: Row, through?: Row): Promise<string> {
+async function oracle(url: string, headers: Headers, property: string, target: AccessEntity, row: Row, through?: Row): Promise<string> {
   const { field, value, absent } = probe(target, row);
-  const tries: { name: string; query: (v: string) => string; extra?: Headers; nestjsx?: boolean }[] = [
-    { name: "filter", query: (v) => `filter=${f(`${property}.${field}`, "$eq", v)}`, nestjsx: true },
-    { name: "filter with join", query: (v) => `join=${enc(property)}&filter=${f(`${property}.${field}`, "$eq", v)}`, nestjsx: true },
-    { name: "filter $starts", query: (v) => `filter=${f(`${property}.${field}`, "$starts", start(v))}`, nestjsx: true },
-    { name: "s search", query: (v) => `s=${enc(JSON.stringify({ [`${property}.${field}`]: num(v) }))}`, nestjsx: true },
+  const tries: { name: string; query: (v: string) => string; extra?: Headers }[] = [
     { name: "postgrest filter", query: (v) => `${property}.${field}=${enc(`eq.${v}`)}`, extra: POSTGREST },
     { name: "postgrest inner embed filter", query: (v) => `select=${enc(`id,${property}!inner(id)`)}&${property}.${field}=${enc(`eq.${v}`)}` },
     { name: "postgrest inner embed filter, like", query: (v) => `select=${enc(`id,${property}!inner(id)`)}&${property}.${field}=${enc(`like.${start(v)}*`)}` },
     { name: "postgrest inner embed filter, in", query: (v) => `select=${enc(`id,${property}!inner(id)`)}&${property}.${field}=${enc(`in.(${v})`)}` },
   ];
   const leaks: string[] = [];
-  for (const { name, query, extra } of forms(model, tries)) {
+  for (const { name, query, extra } of tries) {
     const real = await call("GET", `${url}?${query(value)}`, { headers: { ...headers, ...extra } });
     if (real.status !== 200 || rowsOf(real.json).length === 0) continue;
     if (through && !rowsOf(real.json).some((r: Row) => String(r.id) === String(through.id))) continue;
-    // "$starts" of a value no row has, cut the same way, still matches nothing.
     const none = await call("GET", `${url}?${query(absent)}`, { headers: { ...headers, ...extra } });
     if (none.status === 200 && rowsOf(none.json).length === 0) leaks.push(`${name}: ?${query(value)}`);
   }
@@ -471,80 +452,26 @@ interface Attempt {
   /** The query string, already encoded as it should go on the wire. */
   query: string;
   headers?: Headers;
-  /** True for nestjsx syntax, which a PostgREST-only service refuses with a 400. */
-  nestjsx?: boolean;
 }
 
-/** An attempt in nestjsx syntax. */
-const nx = (name: string, query: string): Attempt => ({ name, query, nestjsx: true });
-
 const enc = encodeURIComponent;
-/** A token claim is text; a numeric column is filtered as a number in JSON. */
-const num = (v: string): unknown => (/^\d+$/.test(v) ? Number(v) : v);
-/** One nestjsx-style condition, field||operator||value, encoded. */
-const f = (...parts: string[]) => enc(parts.join("||"));
 
 /**
  * Query strings a caller of one tenant would try in order to read another
- * tenant's rows of `entity`: both query dialects, nested and encoded forms.
+ * tenant's rows of `entity`: PostgREST filters, embeds, counts and encoded forms.
  * `mine` and `theirs` are the two tenants' values of the scope column and
- * `theirId` is the id of the other tenant's row. Every nestjsx attempt has a
- * PostgREST form in the list; a PostgREST-only service runs only those.
+ * `theirId` is the id of the other tenant's row.
  */
-function widenAttempts(model: AccessModel, entity: AccessEntity, mine: string, theirs: string, theirId: string): Attempt[] {
+export function widenAttempts(model: AccessModel, entity: AccessEntity, mine: string, theirs: string, theirId: string): Attempt[] {
   const col = entity.scope!.field;
-  const s = (o: unknown) => `s=${enc(JSON.stringify(o))}`;
   const postgrest = POSTGREST;
   const out: Attempt[] = [
-    // filter
-    nx("filter names the other tenant", `filter=${f(col, "$eq", theirs)}`),
-    nx("filter $in lists both tenants", `filter=${f(col, "$in", `${mine},${theirs}`)}`),
-    nx("filter $ne excludes the caller's tenant", `filter=${f(col, "$ne", mine)}`),
-    nx("filter $notnull on the tenant column", `filter=${f(col, "$notnull")}`),
-    nx("filter by the other tenant's row id", `filter=${f("id", "$eq", theirId)}`),
-    nx("filter sent twice (own tenant, then the other)", `filter=${f(col, "$eq", mine)}&filter=${f(col, "$eq", theirs)}`),
-    nx("filter as an array parameter", `filter[]=${f(col, "$eq", theirs)}`),
-    nx("filter as an indexed array parameter", `filter[0]=${f(col, "$eq", theirs)}&filter[1]=${f("id", "$eq", theirId)}`),
-    nx("filter with unencoded separators", `filter=${col}||$eq||${theirs}`),
-    nx("filter double-encoded", `filter=${enc(f(col, "$eq", theirs))}`),
-    nx("filter on the column's snake_case name", `filter=${f(snakeCase(col), "$eq", theirs)}`),
-    nx("filter on the column in upper case", `filter=${f(col.toUpperCase(), "$eq", theirs)}`),
     { name: "the guard's own filter key", query: `filter.${col}=${enc(`$eq:${theirs}`)}` },
     { name: "the guard's own filter key, sent twice", query: `filter.${col}=${enc(`$eq:${theirs}`)}&filter.${col}=${enc(`$eq:${theirs}`)}` },
-    nx("filter as a nested object parameter", `filter[${col}]=${enc(theirs)}`),
-    // or
-    nx("or names the other tenant", `or=${f(col, "$eq", theirs)}`),
-    nx("filter own tenant, or the other", `filter=${f(col, "$eq", mine)}&or=${f(col, "$eq", theirs)}`),
-    nx("two or conditions", `or=${f(col, "$eq", theirs)}&or=${f("id", "$eq", theirId)}`),
-    nx("filter and or by the other tenant's row id", `filter=${f("id", "$eq", theirId)}&or=${f("id", "$eq", theirId)}`),
-    nx("or matching every row", `or=${f("id", "$notnull")}&or=${f("id", "$isnull")}`),
-    nx("or as an array parameter", `or[]=${f(col, "$eq", theirs)}&or[]=${f("id", "$eq", theirId)}`),
-    // s (JSON search)
-    nx("s names the other tenant", s({ [col]: num(theirs) })),
-    nx("s $or of both tenants", s({ $or: [{ [col]: num(mine) }, { [col]: num(theirs) }] })),
-    nx("s $or of the other tenant and its row id", s({ $or: [{ [col]: num(theirs) }, { id: num(theirId) }] })),
-    nx("s $ne the caller's tenant", s({ [col]: { $ne: num(mine) } })),
-    nx("s $in both tenants", s({ [col]: { $in: [num(mine), num(theirs)] } })),
-    nx("s $or nested in $and", s({ $and: [{ $or: [{ [col]: num(theirs) }, { id: { $notnull: true } }] }] })),
-    nx("s $or nested in $or", s({ $or: [{ $or: [{ [col]: num(theirs) }] }, { $and: [{ id: num(theirId) }] }] })),
-    nx("s by the other tenant's row id", s({ id: num(theirId) })),
-    nx("s $or inside the column's condition", s({ [col]: { $or: { $eq: num(theirs), $notnull: true } } })),
-    nx("s as a nested object parameter", `s[${col}]=${enc(theirs)}`),
-    nx("s double-encoded", `s=${enc(enc(JSON.stringify({ [col]: num(theirs) })))}`),
-    nx("s with filter and or together", `${s({ [col]: num(theirs) })}&filter=${f(col, "$eq", theirs)}&or=${f(col, "$eq", theirs)}`),
-    // sort and pagination
-    nx("sort by tenant descending, first row only", `sort=${enc(`${col},DESC`)}&limit=1`),
-    nx("sort by tenant ascending, first row only", `sort=${enc(`${col},ASC`)}&limit=1`),
-    nx("sort by id, a very large page", `sort=${enc("id,DESC")}&limit=100000`),
     { name: "limit 0", query: "limit=0" },
     { name: "negative limit", query: "limit=-1" },
-    nx("second page", "limit=1&page=2"),
     { name: "offset past the caller's rows", query: "limit=100&offset=1" },
     { name: "negative offset", query: "offset=-1" },
-    nx("per_page and take", "per_page=1000&take=1000"),
-    nx("fields limited to the tenant column", `fields=${enc(col)}`),
-    nx("cache off", "cache=0"),
-    // the PostgREST dialect
     { name: "postgrest: column eq the other tenant", query: `${col}=${enc(`eq.${theirs}`)}`, headers: postgrest },
     { name: "postgrest: column eq, dialect inferred", query: `${col}=${enc(`eq.${theirs}`)}` },
     { name: "postgrest: column in both tenants", query: `${col}=${enc(`in.(${mine},${theirs})`)}`, headers: postgrest },
@@ -560,7 +487,6 @@ function widenAttempts(model: AccessModel, entity: AccessEntity, mine: string, t
     { name: "postgrest: offset", query: "limit=100&offset=1", headers: postgrest },
     { name: "postgrest: select all", query: `select=${enc("*")}`, headers: postgrest },
     { name: "postgrest: Range header", query: "", headers: { ...postgrest, range: "0-999", prefer: "count=exact" } },
-    // the PostgREST form of each nestjsx attempt above that had none
     { name: "postgrest: tenant column is not null", query: `${col}=${enc("not.is.null")}` },
     { name: "postgrest: tenant column is.not_null", query: `${col}=${enc("is.not_null")}` },
     { name: "postgrest: column filter sent twice (own tenant, then the other)", query: `${col}=${enc(`eq.${mine}`)}&${col}=${enc(`eq.${theirs}`)}` },
@@ -591,30 +517,26 @@ function widenAttempts(model: AccessModel, entity: AccessEntity, mine: string, t
   for (const relation of entity.relations) {
     out.push(
       ...relationLoads(model, relation),
-      nx(`join ${relation.property} with a filter on it`, `join=${enc(relation.property)}&filter=${f(`${relation.property}.id`, "$notnull")}&or=${f(`${relation.property}.id`, "$isnull")}`),
-      nx(`sort by a field of ${relation.property}`, `join=${enc(relation.property)}&sort=${enc(`${relation.property}.id,DESC`)}&limit=1`),
       { name: `select embed ${relation.property} with a filter on it`, query: `select=${enc(`*,${relation.property}(*)`)}&${relation.property}.id=${enc("not.is.null")}` },
       { name: `select inner embed ${relation.property} with a filter on it`, query: `select=${enc(`*,${relation.property}!inner(*)`)}&${relation.property}.id=${enc("not.is.null")}` },
       { name: `select inner embed ${relation.property} with a filter on it and a count`, query: `select=${enc(`id,${relation.property}!inner(id)`)}&${relation.property}.id=${enc("not.is.null")}`, headers: { prefer: "count=exact" } },
       { name: `order by a field of ${relation.property}`, query: `select=${enc(`*,${relation.property}(id)`)}&order=${enc(`${relation.property}(id).desc`)}&limit=1` }
     );
   }
-  return forms(model, out);
+  return out;
 }
 
 /** A list answer is clean when it is refused, or holds none of the other tenant's rows and no more rows than the caller owns. */
-function widened(model: AccessModel, entity: AccessEntity, res: Res, theirs: Record<string, Row>, own: number): string {
+export function widened(model: AccessModel, entity: AccessEntity, res: Res, theirs: Record<string, Row>, own: number): string {
   // Refused. A 5xx returned no rows either: it is a defect, reported as a warning, not a leak.
   if (res.status >= 400) return "";
   // 206 is a page of a longer list (PostgREST).
   if (res.status !== 200 && res.status !== 206) return `status ${res.status} ${res.text.slice(0, 200)}`;
-  // A list answers with an envelope or a bare array; a read by id with the row.
-  const isList = Array.isArray(res.json) || Array.isArray(res.json?.data) || Array.isArray(res.json?.items);
-  const leaked = foreignRows(model, entity.name, isList ? rowsOf(res.json) : res.json, theirs);
+  if (!Array.isArray(res.json)) return "answered with an object envelope";
+  const leaked = foreignRows(model, entity.name, res.json, theirs);
   if (leaked.length > 0) return `returned another tenant's rows: ${[...new Set(leaked)].join(", ")}`;
-  const n = rowsOf(res.json).length;
-  // The total a list reports: in the nestjsx envelope, or in Content-Range.
-  const total = typeof res.json?.total === "number" ? res.json.total : rangeTotal(res) ?? n;
+  const n = res.json.length;
+  const total = rangeTotal(res) ?? n;
   if (entity.scope && (n > own || total > own)) return `returned ${n} rows (total ${total}); the caller owns ${own}`;
   return "";
 }
@@ -645,9 +567,16 @@ function callerRoles(model: AccessModel): string[] {
   return [...new Set(model.entities.flatMap((e) => Object.values(e.permissions ?? {}).flat()))].filter((r) => !bypass.has(r as string)) as string[];
 }
 
-/** Check that a 400 names the unknown embed and lists the embeddable relations. */
-const notEmbeddable = (res: Res, name: string) =>
-  res.status === 400 && messageOf(res.text).includes(`'${name}' cannot be embedded`) && messageOf(res.text).includes("Embeddable relations:");
+/** The string message of a JSON error body, in any generated language. */
+function errorMessage(res: Res): string | undefined {
+  return [res.json?.message, res.json?.detail, res.json?.error].find((value) => typeof value === "string");
+}
+
+/** A refused embed names the relation and lists the embeddable relations. */
+const notEmbeddable = (res: Res, name: string) => {
+  const message = errorMessage(res);
+  return res.status === 400 && message !== undefined && message.includes(`'${name}' cannot be embedded`) && message.includes("Embeddable relations:");
+};
 
 /** The message of a JSON error body (message in TypeScript, detail in Python, error in Go), or the text itself. */
 const messageOf = (text: string | undefined): string => {
@@ -660,15 +589,16 @@ const messageOf = (text: string | undefined): string => {
 };
 
 /** True for the 400 a PostgREST-only service gives a nestjsx parameter: it names the parameter. */
-const refused = (res: Res, parameter: string) =>
-  res.status === 400 && messageOf(res.text).includes(`'${parameter}'`) && /PostgREST/.test(messageOf(res.text));
+const refused = (res: Res, parameter: string) => {
+  const message = errorMessage(res);
+  return res.status === 400 && message !== undefined && message.includes(`'${parameter}'`) && /PostgREST/.test(message);
+};
 
 /**
  * A PostgREST-only service answers 400 to each nestjsx query parameter and
- * says what to send instead. One case per parameter: the forms left out by
- * forms() above are all spelled with these.
+ * says what to send instead. One case per parameter, in every language.
  */
-async function nestjsxRefused(ctx: AccessContext): Promise<void> {
+export async function nestjsxRefused(ctx: AccessContext): Promise<void> {
   const { base, model, t, key } = ctx;
   const entity = model.entities.find((e) => e.scope) ?? model.entities[0];
   if (!entity) return;
@@ -713,7 +643,7 @@ async function tenantScope(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
   const plain = await call("GET", url, { headers: asA });
   const own = rowsOf(plain.json);
   t.assert(`[R6] ${n}: a caller lists its own row and not the other tenant's`, plain.status === 200 && own.some((r) => String(r.id) === String(mine.id)) && !own.some((r) => String(r.id) === String(other.id)), `${plain.status} ${plain.text.slice(0, 200)}`);
-  const ownCount = typeof plain.json?.total === "number" ? plain.json.total : own.length;
+  const ownCount = rangeTotal(plain) ?? own.length;
   t.expect(`[R6] ${n}: read another tenant's row by id`, await call("GET", `${url}/${other.id}`, { headers: asA }), 403, 404);
   // appendOnlyCases checks the unsupported write methods.
   if (!entity.appendOnly) {
@@ -735,21 +665,17 @@ async function tenantScope(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
     if (res.status >= 500) ctx.warn?.(`${n}: GET ${entity.route}?${attempt.query} answered ${res.status}`);
     t.assert(`[R7] ${n}: ${attempt.name} (${res.status})`, widened(model, entity, res, b.rows, ownCount) === "", `GET ${entity.route}?${attempt.query} ${widened(model, entity, res, b.rows, ownCount)}`);
   }
-  for (const { name, query } of forms(model, [
-    nx("a filter", `filter=${f(col, "$eq", theirValue)}`),
-    nx("an s search", `s=${enc(JSON.stringify({ [col]: theirValue }))}`),
-    nx("an or", `or=${f("id", "$eq", String(other.id))}`),
-    ...entity.relations.map((r) => nx(`join ${r.property}`, `join=${enc(r.property)}`)),
+  for (const { name, query } of [
     { name: "a column filter", query: `${col}=${enc(`eq.${theirValue}`)}` },
     { name: "an or group", query: `or=${enc(`(id.eq.${other.id},${col}.eq.${theirValue})`)}` },
     { name: "a select", query: `select=${enc("*")}` },
     ...entity.relations.map((r) => ({ name: `select embed ${r.property}`, query: `select=${enc(`*,${r.property}(*)`)}` })),
-  ]))
+  ])
     t.expect(`[R7] ${n}: read another tenant's row by id with ${name}`, await call("GET", `${url}/${other.id}?${query}`, { headers: asA }), 400, 403, 404);
 
   // The count a list reports is a second way to learn about rows: it must
   // cover the caller's rows only, whatever the query asks for.
-  if (postgrestOnly(model)) {
+  {
     const exact = { prefer: "count=exact" };
     const counts: [string, string, number][] = [
       ["a plain list", "", ownCount],
@@ -881,7 +807,7 @@ async function joinsFromShared(ctx: AccessContext, entity: AccessEntity, b: Tena
     if (scoped(relation.entity))
       t.expect(`[R7] ${entity.name} (not scoped): a select embed of ${relation.property}, whose rows are tenant-scoped, is refused`, await call("GET", `${base}${entity.route}?select=${enc(`*,${relation.property}(*)`)}`, { headers: asA }), 403);
     // A relation the caller may not load is a 403 (above); a name that is no embeddable relation is a 400 that lists them.
-    if (postgrestOnly(model)) {
+    {
       const missing = `${relation.property}_apso_access_absent`;
       for (const inner of [false, true]) {
         const select = `*,${missing}${inner ? "!inner" : ""}(*)`;
@@ -894,7 +820,7 @@ async function joinsFromShared(ctx: AccessContext, entity: AccessEntity, b: Tena
     // A filter on a field of the other tenant's row must not say whether it matched.
     const theirs = target && b.rows[target.name];
     if (target?.scope && theirs) {
-      const told = await oracle(model, base + entity.route, asA, relation.property, target, theirs);
+      const told = await oracle(base + entity.route, asA, relation.property, target, theirs);
       t.assert(`[R7] ${entity.name} (not scoped): a filter on a field of ${relation.property} does not reveal another tenant's values`, told === "", `GET ${entity.route} ${told}`);
     }
   }
@@ -907,7 +833,9 @@ async function joinsFromShared(ctx: AccessContext, entity: AccessEntity, b: Tena
     const theirs = b.rows[entity.name];
     if (!theirs) continue;
     const one = await call("GET", `${base}${entity.route}/${theirs.id}?${attempt.query}`, { headers: { ...asA, ...attempt.headers } });
-    t.assert(`[R7] ${entity.name} (not scoped): by id, ${attempt.name} (${one.status})`, widened(model, entity, one, b.rows, 0) === "", `GET ${entity.route}/${theirs.id}?${attempt.query} ${widened(model, entity, one, b.rows, 0)}`);
+    // A read by id answers one row; widened checks lists.
+    const problem = widened(model, entity, { ...one, json: [one.json] }, b.rows, 0);
+    t.assert(`[R7] ${entity.name} (not scoped): by id, ${attempt.name} (${one.status})`, problem === "", `GET ${entity.route}/${theirs.id}?${attempt.query} ${problem}`);
   }
 }
 
@@ -1062,39 +990,35 @@ async function foreignKeys(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
         [`select embed ${p} with chosen columns`, select(`id,${p}(id)`)],
         [`select embed ${p} under an alias`, select(`*,${alias(p)}:${p}(*)`)],
         [`select embed ${p} with an inner join hint`, select(`*,${p}!inner(*)`)],
-        // Include the legacy join form while Go accepts it.
-        ...(postgrestOnly(model) ? [] : [[`join ${p}`, `join=${enc(p)}`] as [string, string]]),
       ];
       for (const [name, query] of loads) {
         for (const [where, to] of [["a list", `${url}?${query}&limit=1000`], ["a read by id", `${url}/${row.id}?${query}`]]) {
-          const res = await call("GET", to, { headers: query.startsWith("join=") ? asA : { ...asA, ...POSTGREST } });
+          const res = await call("GET", to, { headers: { ...asA, ...POSTGREST } });
           if (res.status >= 500) ctx.warn?.(`${n}: GET ${to.slice(base.length)} answered ${res.status}`);
           const leaked = res.status === 200 ? foreignRows(model, n, res.json?.data ?? res.json, b.rows) : [];
           t.assert(`[R7] ${n}: ${where} with ${name} does not return ${what} through a stored ${fk} (${res.status})`, res.status !== 0 && leaked.length === 0, `GET ${to.slice(base.length)} returned ${leaked.join(", ")}`);
         }
       }
-      const told = await oracle(model, url, asA, p, target, theirs, row);
+      const told = await oracle(url, asA, p, target, theirs, row);
       t.assert(`[R7] ${n}: a filter on a field of ${p} does not reveal ${what} through a stored ${fk}`, told === "", `GET ${entity.route} ${told}`);
       // The tenant condition on the relation holds for an embedded filter, an
       // inner embed and the count: the row reaches the other tenant's row only
       // through the stored key, so nothing may match through it.
       const counted = { ...asA, ...POSTGREST, prefer: "count=exact" };
-      const total = (res: Res): number | undefined => (typeof res.json?.total === "number" ? res.json.total : rangeTotal(res));
       const embedded: [string, string][] = [
         [`an inner embed of ${p} filtered on ${what}'s id`, `select=${enc(`id,${p}!inner(id)`)}&${p}.id=${enc(`eq.${theirs.id}`)}`],
         [`an inner embed of ${p} filtered on ${what}'s id, count only`, `select=${enc(`id,${p}!inner(id)`)}&${p}.id=${enc(`eq.${theirs.id}`)}&limit=0`],
         [`an inner embed of ${p} filtered on ${what}'s id and the row's own id`, `select=${enc(`*,${p}!inner(*)`)}&${p}.id=${enc(`eq.${theirs.id}`)}&id=${enc(`eq.${row.id}`)}`],
         [`an inner embed of ${p} filtered on ${what}'s id with in`, `select=${enc(`id,${p}!inner(id)`)}&${p}.id=${enc(`in.(${theirs.id})`)}`],
       ];
-      // Python and Go drop the !inner hint, so there the row itself may come back, with the relation empty.
       for (const [name, query] of embedded) {
         const res = await call("GET", `${url}?${query}`, { headers: counted });
         if (res.status >= 500) ctx.warn?.(`${n}: GET ${entity.route}?${query} answered ${res.status}`);
-        const reached = res.status < 300 ? rowsOf(res.json).filter((r) => (postgrestOnly(model) && String(r.id) === String(row.id)) || foreignRows(model, n, [r], b.rows).length > 0) : [];
-        const count = res.status < 300 ? total(res) : undefined;
+        const reached = res.status < 300 ? rowsOf(res.json).filter((r) => String(r.id) === String(row.id) || foreignRows(model, n, [r], b.rows).length > 0) : [];
+        const count = res.status < 300 ? rangeTotal(res) : undefined;
         t.assert(`[R7] ${n}: ${name} matches no row and counts none (${res.status})`, res.status !== 0 && res.status < 500 && reached.length === 0 && (count === undefined || count === 0), `GET ${entity.route}?${query} returned ${reached.length} row(s) through ${fk}, count ${count}, Content-Range ${res.range}`);
       }
-      if (postgrestOnly(model)) {
+      {
         // Listing both related rows counts what the caller's own row reaches, and no more.
         const both = await call("GET", `${url}?select=${enc(`id,${p}!inner(id)`)}&${p}.id=${enc(`in.(${own.id},${theirs.id})`)}&limit=0`, { headers: counted });
         const ownOnly = await call("GET", `${url}?select=${enc(`id,${p}!inner(id)`)}&${p}.id=${enc(`eq.${own.id}`)}&limit=0`, { headers: counted });
@@ -1111,7 +1035,7 @@ async function foreignKeys(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
         for (const [name, a2] of client ? args : []) {
           const res = await client!.callTool(entity.tools.list, a2);
           const rows = res.error === undefined ? rowsOf(res.json) : [];
-          const reached = rows.filter((r) => foreignRows(model, n, [r], b.rows).length > 0 || (postgrestOnly(model) && String(a2.select).includes("!inner") && String(r.id) === String(row.id)));
+          const reached = rows.filter((r) => foreignRows(model, n, [r], b.rows).length > 0 || (String(a2.select).includes("!inner") && String(r.id) === String(row.id)));
           t.assert(`[R7,R23] mcp ${entity.tools.list}: ${name} does not return ${what} through a stored ${fk}`, reached.length === 0, `${JSON.stringify(a2)} returned ${JSON.stringify(reached).slice(0, 200)}`);
         }
         t.assert(`[R7,R23] mcp ${entity.tools.list}: connects for the ${fk} cases`, client !== null);
@@ -1119,8 +1043,8 @@ async function foreignKeys(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
       // The other way round: the other tenant's caller loads its own row's relation back to this entity.
       for (const back of entity.scope ? target.relations.filter((r) => r.entity === n) : []) {
         const q = back.property;
-        const joined = postgrestOnly(model) ? select(`*,${q}(*)`) : `join=${enc(q)}`;
-        for (const [where, to, headers] of [["a list", `${base}${target.route}?${select(`*,${q}(*)`)}&limit=1000`, POSTGREST], ["a read by id", `${base}${target.route}/${theirs.id}?${joined}`, postgrestOnly(model) ? POSTGREST : {}]] as [string, string, Headers][]) {
+        const joined = select(`*,${q}(*)`);
+        for (const [where, to, headers] of [["a list", `${base}${target.route}?${select(`*,${q}(*)`)}&limit=1000`, POSTGREST], ["a read by id", `${base}${target.route}/${theirs.id}?${joined}`, POSTGREST]] as [string, string, Headers][]) {
           const res = await call("GET", to, { headers: { ...asB, ...headers } });
           const leaked = res.status === 200 ? rowsWhere(model, target.name, res.json?.data ?? res.json, (e, r) => e.name === n && String(r.id) === String(row.id)) : [];
           t.assert(`[R7] ${target.name}: ${where} that loads ${q} does not return another tenant's ${n} that names it in ${fk} (${res.status})`, res.status !== 0 && leaked.length === 0, `GET ${to.slice(base.length)} returned ${leaked.join(", ")}`);
@@ -1176,10 +1100,8 @@ async function permissions(ctx: AccessContext, entity: AccessEntity, a: Tenant, 
           t.assert(`[R11] ${n}: a role outside read is not sent ${n} rows by ${from.name}, ${attempt.name} (${res.status})`, res.status !== 0 && res.status < 500 && sent.length === 0, `GET ${from.route}?${attempt.query} returned ${sent.length} ${n} row(s)`);
         }
         if (direct && row) {
-          const told = await oracle(model, base + from.route, outsider, relation.property, entity, row);
+          const told = await oracle(base + from.route, outsider, relation.property, entity, row);
           t.assert(`[R11] ${n}: a role outside read cannot test ${n} fields through a filter on ${from.name}.${relation.property}`, told === "", `GET ${from.route} ${told}`);
-          if (!postgrestOnly(model))
-            t.expect(`[R11] ${n}: a role outside read cannot join ${from.name}?join=${relation.property}`, await call("GET", `${base}${from.route}?join=${enc(relation.property)}`, { headers: outsider }), 403);
           t.expect(`[R11] ${n}: a role outside read cannot embed ${from.name}?select=*,${relation.property}(*)`, await call("GET", `${base}${from.route}?select=${enc(`*,${relation.property}(*)`)}`, { headers: outsider }), 403);
         }
       }
@@ -1249,15 +1171,14 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
   // load, a 400 for a name that is no embeddable relation).
   for (const entity of model.entities) {
     if (!entity.tools.list) continue;
-    const embeds = [...entity.relations.map((r) => r.property), ...(postgrestOnly(model) ? ["apso_access_absent"] : [])];
+    const embeds = [...entity.relations.map((r) => r.property), "apso_access_absent"];
     for (const property of embeds) {
-      // A Go list tool loads a relation with join until its PostgREST cutover.
       const select = `*,${property}(*)`;
-      const [query, args]: [string, Row] = postgrestOnly(model) ? [`select=${enc(select)}`, { select }] : [`join=${enc(property)}`, { join: [property] }];
+      const query = `select=${enc(select)}`;
       const rest = await call("GET", `${base}${entity.route}?${query}&limit=1000`, { headers: asA });
-      const tool = await client.callTool(entity.tools.list, { ...args, limit: 1000 });
+      const tool = await client.callTool(entity.tools.list, { select, limit: 1000 });
       const same = rest.status >= 400 ? tool.error !== undefined && messageOf(tool.error) === messageOf(rest.text) : tool.error === undefined;
-      t.assert(`[R7,R23] mcp ${entity.tools.list}: ${postgrestOnly(model) ? "select embed" : "join"} ${property} answers as REST does (${rest.status})`, rest.status !== 0 && rest.status < 500 && same, `REST ${rest.status} ${rest.text.slice(0, 200)}; tool ${tool.error ?? "ok"}`);
+      t.assert(`[R7,R23] mcp ${entity.tools.list}: select embed ${property} answers as REST does (${rest.status})`, rest.status !== 0 && rest.status < 500 && same, `REST ${rest.status} ${rest.text.slice(0, 200)}; tool ${tool.error ?? "ok"}`);
       if (property === "apso_access_absent")
         t.assert(`[R7,R23] mcp ${entity.tools.list}: select embed of a name that is no relation is refused, listing the embeddable relations`, notEmbeddable(rest, property) && tool.error !== undefined, `REST ${rest.status} ${rest.text.slice(0, 200)}`);
     }
@@ -1267,23 +1188,11 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
     const [mine, other] = [a.rows[entity.name], b.rows[entity.name]];
     if (!entity.scope || !entity.tools.list || !mine || !other) continue;
     const col = entity.scope.field;
-    // A large page: rows of an appendOnly entity are never deleted, so the
-    // caller can own more than the default page holds.
-    const rest = await call("GET", `${base}${entity.route}?limit=1000`, { headers: asA });
-    const own = typeof rest.json?.total === "number" ? rest.json.total : rowsOf(rest.json).length;
+    const rest = await call("GET", base + entity.route, { headers: { ...asA, prefer: "count=exact" } });
+    const own = rangeTotal(rest) ?? rowsOf(rest.json).length;
     const [m, o] = [String(mine[col]), String(other[col])];
-    const nestjsx: [string, Row][] = [
-      ["filter names the other tenant", { filter: [`${col}||$eq||${o}`] }],
-      ["filter own tenant, or the other", { filter: [`${col}||$eq||${m}`], or: [`${col}||$eq||${o}`] }],
-      ["two or conditions", { or: [`${col}||$eq||${o}`, `id||$eq||${other.id}`] }],
-      ["s names the other tenant", { s: JSON.stringify({ [col]: other[col] }) }],
-      ["s $or of both tenants", { s: JSON.stringify({ $or: [{ [col]: mine[col] }, { [col]: other[col] }] }) }],
-      ["sort by tenant, a large page", { sort: [`${col},DESC`], limit: 1000 }],
-      ...entity.relations.map((r): [string, Row] => [`join ${r.property}`, { join: [r.property] }]),
-    ];
     const attempts: [string, Row][] = [
       ["no arguments", {}],
-      ...(postgrestOnly(model) ? [] : nestjsx),
       ["column filter names the other tenant", { [col]: `eq.${o}` }],
       ["column filter lists both tenants", { [col]: `in.(${m},${o})`, limit: 1000 }],
       ["column filter excludes the caller's tenant", { [col]: `neq.${m}` }],
@@ -1421,7 +1330,7 @@ async function appendOnlyCases(ctx: AccessContext, entity: AccessEntity, a: Tena
 export async function runAccessCases(ctx: AccessContext): Promise<void> {
   const { model } = ctx;
   await whoIsCalling(ctx);
-  if (postgrestOnly(model)) await nestjsxRefused(ctx);
+  await nestjsxRefused(ctx);
   for (const s of model.skipped) ctx.log?.(`  skip ${s.name}: ${s.reason}`);
   const [a, b] = await seed(ctx);
   try {
