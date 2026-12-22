@@ -177,15 +177,19 @@ export class PermissionGuard implements CanActivate {
   private async agentAllowed(request: any, rule: Rule): Promise<boolean> {
     const roles: string[] = request.auth?.roles ?? [];
     if (rule.roles.some((role) => roles.includes(role))) return true;
-<% if (grants?.tenantField && !['email', 'userId'].includes(grants.tenantField)) { %>
+<% if (grants?.agentScope) { %>
     // Ordinary permissions also include token claims and global grants.
     // Only a role grant in this exact tenant can extend an agent list.
-    const tenant = request.auth?.workspaceId;
-    if (!roles.length || tenant == null || tenant === '') return false;
+    const scope = {
+<% grants.agentScope.forEach(({ field, source }) => { -%>
+      <%~ JSON.stringify(field) %>: request.auth?.<%= source === 'tenant' ? 'workspaceId' : source %>,
+<% }) -%>
+    };
+    if (!roles.length || Object.values(scope).some((value) => value == null || value === '')) return false;
     return this.dataSource.getRepository('<%= grants.entity %>').existsBy({
       role: In(roles),
       permission: rule.permission,
-      <%= grants.tenantField %>: tenant,
+      ...scope,
     });
 <% } else { %>
     return false;

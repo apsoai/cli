@@ -458,7 +458,7 @@ export interface PermissionConfig {
    */
   joins: Record<string, PermissionRule[]>;
   /** The entity whose rows grant permissions to roles at runtime, if declared. */
-  grants?: { entity: string; tenantField?: string };
+  grants?: { entity: string; tenantField?: string; agentScope?: DirectScopeField[] };
 }
 
 const permissionKey = (entityName: string): string =>
@@ -485,7 +485,8 @@ export function mcpScopeConfig(entities: Entity[]) {
  */
 function resolveGrants(
   entities: Entity[],
-  auth?: AuthConfig
+  auth: AuthConfig | undefined,
+  agentRoleGrants: boolean
 ): PermissionConfig["grants"] {
   // One grants entity per service, whichever provider signed the caller in.
   const named = [
@@ -517,7 +518,11 @@ function resolveGrants(
     throw Object.assign(new Error(
       `${name} needs a direct scopeBy field: this schema is tenant-scoped, and an unscoped grant would apply in every tenant`
     ), { userError: true });
-  return { entity: name, tenantField };
+  const fieldsForAgent = agentRoleGrants && scopes.every((s) => !s.includes("."))
+    ? entityScope(entity, true)?.fields
+    : undefined;
+  const agentScope = fieldsForAgent?.some((field) => field.source === "tenant") ? fieldsForAgent : undefined;
+  return { entity: name, tenantField, ...(agentScope ? { agentScope } : {}) };
 }
 
 /**
@@ -588,7 +593,7 @@ export function getPermissionConfig(
       }
     }
   }
-  return { routes, joins, ...(hasAgentRules && { agentRoutes }), grants: resolveGrants(entities, auth) };
+  return { routes, joins, ...(hasAgentRules && { agentRoutes }), grants: resolveGrants(entities, auth, hasAgentRules) };
 }
 
 /** A direct scopeBy field and the auth context value that fills it. */

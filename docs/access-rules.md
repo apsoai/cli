@@ -288,7 +288,7 @@ In TypeScript, use an operation map on an entity to limit which roles can use ea
 
 Here any role can use the read and create tools, subject to ordinary permissions and tenant scope. Update is omitted, so it has no tool. Owners and admins can delete in the app. Only an owner's agent can delete by default. An agent outside the list gets a plain 403. R31 identifies agent requests, including direct API calls with an MCP audience. When a provider issues only the ordinary service audience, the agent limit applies through MCP dispatch.
 
-A row in the configured grants entity (default `RolePermission`) with `role: "admin"`, `permission: "agent:invoice:delete"` and the caller's tenant on the direct tenant scope field also permits that tenant's admin agents to delete. Grants only add access. An empty list requires such a grant. A global grant, an unscoped table, a missing tenant or a token permission cannot satisfy the agent list. The user must still have ordinary delete access.
+A row in the configured grants entity (default `RolePermission`) with `role: "admin"` and `permission: "agent:invoice:delete"` can permit admin agents to delete. The row must match the caller's tenant and all other direct scope fields on the grants entity. An empty list requires such a grant. Agent grants require direct scope fields. The user must still have ordinary delete access.
 
 Both `apso generate` and `apso schema validate` require a JWT sign-in provider for any role list (R27). Python and Go support is pending. Without sign-in, use `"mcp": true` for every available operation, `"mcp": ["read", "create"]` for selected operations, or a map with only `true` values. These tools remain available to service callers at `/mcp/internal`.
 

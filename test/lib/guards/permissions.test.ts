@@ -440,11 +440,12 @@ describe("R33 agent role lists", () => {
   });
 
   test("only a matching role grant in the caller's tenant extends defaults", async () => {
-    const grants = new EntitySchema<{ id: number; organizationId: number | null; role: string; permission: string }>({
+    const grants = new EntitySchema<{ id: number; organizationId: number | null; userId: string | null; role: string; permission: string }>({
       name: "RolePermission",
       columns: {
         id: { type: Number, primary: true, generated: true },
         organizationId: { type: Number, nullable: true },
+        userId: { type: String, nullable: true },
         role: { type: String },
         permission: { type: String },
       },
@@ -453,7 +454,7 @@ describe("R33 agent role lists", () => {
     await db.initialize();
     try {
       const repo = db.getRepository(grants);
-      const grant = { role: "admin", permission: "agent:invoice:delete" };
+      const grant = { role: "admin", permission: "agent:invoice:delete", userId: "u1" };
       await repo.insert([
         { ...grant, organizationId: 1 },
         { ...grant, organizationId: null },
@@ -466,6 +467,10 @@ describe("R33 agent role lists", () => {
       expect(await run("DELETE", path, agent(["member"]), TOOL)).toBe("Missing permission invoice:delete");
       const caller = agent(["staff", "admin"]);
       expect(await run("DELETE", path, caller, TOOL)).toBe(true);
+      const scopedGrant = grantsEntity({ scopeBy: ["userId", "organizationId"] });
+      const runWithUserScope = loadGuard(await guardOf([invoice, scopedGrant]), db);
+      expect(await runWithUserScope("DELETE", path, caller, TOOL)).toBe(true);
+      expect(await runWithUserScope("DELETE", path, { auth: { ...caller.auth, userId: "u2" } }, TOOL)).toBe("Forbidden");
       for (const workspaceId of ["2", undefined]) {
         const auth = { ...caller.auth, workspaceId, permissions: [grant.permission] };
         expect(await run("DELETE", path, { auth }, TOOL)).toBe("Forbidden");
