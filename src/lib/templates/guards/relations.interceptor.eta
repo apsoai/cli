@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { PARSED_CRUD_REQUEST_KEY } from '@apso/crud';
+import { requestOf } from './request';
 <% if (it.scopeGuard) { %>
 import { scopeValue } from './scope.guard';
 <% } else { %>
@@ -104,7 +105,9 @@ export class RelationAccess implements NestInterceptor {
   ) {}
 
   async intercept(context: ExecutionContext, next: CallHandler) {
-    const request = context.switchToHttp().getRequest();
+    // Only on REST controllers: a GraphQL resolver has no parsed CRUD request
+    // and no relation fields, and is not given this interceptor.
+    const request = requestOf(context);
     const parsed = request[PARSED_CRUD_REQUEST_KEY]?.parsed;
     const root = this.reflector.get<string>(RELATION_ROOT, context.getClass());
     if (!parsed || !root) {

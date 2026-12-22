@@ -167,10 +167,14 @@ describe("apso schema validate: the rules apso generate enforces", () => {
   });
 
   describe("configuration", () => {
-    test("a GraphQL API type fails, as it does at generate", async () => {
-      const parsed = parseApsorcV2({ version: 2, entities: [], relationships: [] } as unknown as ApsorcType);
+    test("[316.2] a GraphQL API type on a TypeScript schema reports no GraphQL error, as generate accepts it", async () => {
+      const parsed = parseApsorcV2({
+        version: 2,
+        entities: [{ name: "Project", fields: [{ name: "title", type: "text" }] }],
+        relationships: [],
+      } as unknown as ApsorcType);
       const errors = await accessRuleErrors({ ...parsed, rootFolder: "src", apiType: "Graphql", language: "typescript" });
-      expect(errors.join(" ")).toMatch(/graphql/i);
+      expect(errors).toEqual([]);
     });
 
     test("[318.24] apso schema validate and apso generate agree when top-level http is false", async () => {

@@ -37,6 +37,7 @@ import {
   JOSE_DEP,
   PYJWT_DEP,
   PYTHON_GRAPHQL_DEP,
+  TS_GRAPHQL_DEPS,
   addMissingDeps,
   addMissingPythonDep,
   ensureCrudDeps,
@@ -537,6 +538,18 @@ export default class Generate extends BaseCommand {
       console.log(
         "[apso] Added jose to package.json (the generated guards import it). Run npm install before building."
       );
+    if (language === "typescript" && lowerCaseApiType === "graphql") {
+      const added = addMissingDeps(process.cwd(), TS_GRAPHQL_DEPS);
+      if (added.length > 0)
+        console.log(
+          `[apso] Added ${added.join(", ")} to package.json (the generated GraphQL modules import them). Run npm install before building.`
+        );
+      // The template boots the GraphQL app module from apsoai/service-template-ts#63 on.
+      if (!fs.existsSync(path.join(process.cwd(), rootFolder, "app-module.loader.ts")))
+        console.warn(
+          `[apso] ${rootFolder}/app-module.loader.ts is missing, so this project's entry point boots the REST app module and serves none of the generated resolvers. Start it with the GraphQL app module (app.module.graphql.ts), as the service template does from apsoai/service-template-ts#63 on.`
+        );
+    }
     if (
       language === "python" &&
       addMissingPythonDep(process.cwd(), PYJWT_DEP)
