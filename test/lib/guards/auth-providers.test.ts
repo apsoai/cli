@@ -272,7 +272,7 @@ describe("a scopeBy value that is a list (apsoai/cli#293)", () => {
     const nested: Entity[] = [...entities, { name: "Task", scopeBy: "project.organizationId", fields: [{ name: "title", type: "text" }] }];
     const files = await generators.typescript.generateGuards(nested, jwt("jwt"), { Task: [{ name: "Project", type: "ManyToOne" }] });
     const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
-    const listCheck = guard.indexOf("this.checkListScopes(request, entityType, scopeConfig, scopeMethod, path);");
+    const listCheck = guard.indexOf("this.checkListScopes(request, entityType, scopeConfig, method, path);");
     expect(listCheck).toBeGreaterThan(-1);
     expect(listCheck).toBeLessThan(guard.indexOf("await this.checkBody(request, entityType, scopeConfig, operation, scoped?.key);"));
     expect(guard).not.toContain("getScopeValue");

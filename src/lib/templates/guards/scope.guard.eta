@@ -375,7 +375,7 @@ export class ScopeGuard implements CanActivate {
       return true;
     }
 
-    const method = request.method;
+    const requestMethod = request.method;
     const path = request.route?.path || request.path;
     let entityType: string;
     if (scoped) {
@@ -392,7 +392,7 @@ export class ScopeGuard implements CanActivate {
 
     // Check if this is a scoped entity
     const scopeConfig = ENTITY_SCOPES[entityType];
-    const writes = method === 'POST' || method === 'PUT' || method === 'PATCH';
+    const writes = requestMethod === 'POST' || requestMethod === 'PUT' || requestMethod === 'PATCH';
     if (!scopeConfig) {
       // Not a scoped entity; its body still must not reach a scoped row.
       if (writes) {
@@ -423,14 +423,14 @@ export class ScopeGuard implements CanActivate {
     // row (an action such as :id/archive) is a change to that row.
     // Any other method that names a row (HEAD, which Express sends to the
     // @Get handler) is a read of that row, never a list.
-    let operation = this.mapMethodToOperation(method, Boolean(rowKey));
-    if (scoped && rowKey && method === 'POST') operation = 'update';
+    let operation = this.mapMethodToOperation(requestMethod, Boolean(rowKey));
+    if (scoped && rowKey && requestMethod === 'POST') operation = 'update';
     if (scoped && rowKey && operation === 'find') operation = 'get';
 
     // A body must not reach another entity's rows or write over an existing row.
     if (writes) {
-      const scopeMethod = scoped && operation === 'update' && method === 'POST' ? 'PATCH' : method;
-      this.checkListScopes(request, entityType, scopeConfig, scopeMethod, path);
+      const method = scoped && operation === 'update' && requestMethod === 'POST' ? 'PATCH' : requestMethod;
+      this.checkListScopes(request, entityType, scopeConfig, method, path);
       await this.checkBody(request, entityType, scopeConfig, operation, scoped?.key);
     }
 

@@ -12,7 +12,7 @@ const JWT = { provider: "jwt", jwt: { issuer: "https://issuer.test" } };
 
 /** accessRuleErrors for an .apsorc with one Invoice entity. */
 const check = (
-  rc: { auth?: unknown; invoice?: object; entities?: object[] },
+  rc: { auth?: unknown; invoice?: object; entities?: object[]; relationships?: object[] },
   language: TargetLanguage = "typescript"
 ) => {
   const entities = [
@@ -25,7 +25,7 @@ const check = (
     },
     ...(rc.entities ?? []),
   ];
-  const parsed = parseApsorcV2({ version: 2, entities, relationships: [] } as unknown as ApsorcType);
+  const parsed = parseApsorcV2({ version: 2, entities, relationships: rc.relationships ?? [] } as unknown as ApsorcType);
   return accessRuleErrors({ ...parsed, rootFolder: "src", apiType: "Rest", auth: rc.auth as never, language });
 };
 
@@ -55,6 +55,13 @@ describe("apso schema validate: the rules apso generate enforces", () => {
         expect(await check({ auth: { provider: "better-auth" } }, language)).toEqual([
           expect.stringContaining("auth.url is required"),
         ]);
+    });
+    test("Python cascade validation returns the invalid auth error", async () => {
+      const entities = [{ name: "Workspace", fields: [{ name: "name", type: "text" }] }];
+      const relationships = [{ from: "Invoice", to: "Workspace", type: "ManyToOne", cascadeInsert: true }];
+      expect(await check({ auth: { provider: "better-auth" }, entities, relationships }, "python")).toEqual([
+        expect.stringContaining("auth.url is required"),
+      ]);
     });
     test("the removed providers fail with what replaced them", async () => {
       for (const language of ["typescript", "python", "go"] as TargetLanguage[]) {

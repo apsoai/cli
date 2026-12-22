@@ -326,9 +326,14 @@ export function pythonCascadeInsertErrors(
   http?: boolean,
   auth?: AuthConfig
 ): string[] {
-  const errors = cascadeInsertErrors(
-    entities, relationshipMap, apiType, http, authEntityNames(entities, auth)
-  );
+  if (!Object.values(relationshipMap).some((relations) => relations.some((r) => r.cascadeInsert))) return [];
+  let protectedEntities: string[];
+  try {
+    protectedEntities = authEntityNames(entities, auth);
+  } catch (error) {
+    return [error instanceof Error ? error.message : String(error)];
+  }
+  const errors = cascadeInsertErrors(entities, relationshipMap, apiType, http, protectedEntities);
   for (const entity of entities) {
     const nested = (relationshipMap[entity.name] ?? []).filter((r) => r.type === "ManyToOne" && r.cascadeInsert);
     if (nested.length === 0) continue;
