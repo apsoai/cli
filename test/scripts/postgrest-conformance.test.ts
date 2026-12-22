@@ -8,7 +8,7 @@ const run = (source: string) =>
       [
         "--input-type=module",
         "-e",
-        `import {cases, classify, executeCases, runSuite} from './scripts/postgrest-cases.mjs'; ${source}`,
+        `import {cases, makeCases, classify, executeCases, runSuite} from './scripts/postgrest-cases.mjs'; ${source}`,
       ],
       { encoding: "utf8" }
     )
@@ -38,6 +38,13 @@ describe("shared read conformance", () => {
     );
     expect(result.exitCode).toBe(1);
     expect(result.unexpectedFailures[0].id).toBe("filter-eq");
+  });
+  it("[403] rejects extra columns when sorting by a relation omitted from select", () => {
+    const result = run(
+      'const c=makeCases(undefined,1,2).find(c=>c.id==="order-related-without-embed"); const body=[...c.expected.body]; body[0]={...body[0],category:{name:"Accessories"}}; console.log(JSON.stringify({first:c.expected.body[0],report:classify([c],[],[{id:c.id,...c.expected,body}])}))'
+    );
+    expect(result.first).toEqual({ id: 7, name: "eta" });
+    expect(result.report.unexpectedFailures[0].id).toBe("order-related-without-embed");
   });
   it("[300.4] rejects an unlisted server error", () => {
     expect(

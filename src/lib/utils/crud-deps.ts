@@ -3,26 +3,17 @@ import * as fs from "fs";
 import * as path from "path";
 
 /**
- * Runtime packages the generated TypeScript code imports (entities, services,
- * controllers, guards). These are the first releases with the `dialects`
- * option, Content-Range counts and PostgREST OpenAPI parameters, which the
- * generated controllers rely on. The service template declares the same
- * ranges (see TEMPLATE_REFS in ./template.ts); bump both together.
- * @apso/crud and @apso/crud-typeorm start at 1.2.0: the routes that address
- * one row take a path segment per key column, and a tenant-scoped create
- * keeps a key the caller sends and never writes over the row that has it.
- * @apso/crud-core 1.2.0 has the CrudAuth insertOnly option the controllers set.
- *
- * @apso/postgrest-request is not imported by generated code. It is listed so
- * a project whose lockfile holds an older copy moves to the one @apso/crud
- * needs.
+ * Minimum runtime versions for generated TypeScript services. The parser
+ * and TypeORM engine carry both PostgREST projection and relation-query
+ * fixes. They share the CRUD Core 1.3.1 request contract. Keep direct
+ * minimums so regeneration also upgrades projects with older lockfiles.
  */
 export const APSO_CRUD_DEPS: Record<string, string> = {
-  "@apso/crud": "^1.2.0",
-  "@apso/crud-core": "^1.2.0",
-  "@apso/crud-request": "^1.0.1",
-  "@apso/crud-typeorm": "^1.2.0",
-  "@apso/postgrest-request": "^1.1.0",
+  "@apso/crud": "^1.5.0",
+  "@apso/crud-core": "^1.3.1",
+  "@apso/crud-request": "^1.0.4",
+  "@apso/crud-typeorm": "^1.5.2",
+  "@apso/postgrest-request": "^1.2.2",
 };
 
 /**

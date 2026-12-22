@@ -117,10 +117,10 @@ describe("apso generate compile check (#395)", () => {
     await Generate.run(["--skip-format"]);
     expect(run).not.toHaveBeenCalled();
     expect(Generate.prototype.logToStderr).toHaveBeenCalledWith(
-      expect.stringContaining("@apso/crud-core 1.1.0 (requires 1.2.0 or later)")
+      expect.stringContaining("@apso/crud-core 1.1.0 (requires 1.3.1 or later)")
     );
 
-    write(crudCore, JSON.stringify({ version: "1.2.0" }));
+    write(crudCore, JSON.stringify({ version: "1.3.1" }));
     await Generate.run(["--skip-format"]);
     expect(run).toHaveBeenCalledTimes(1);
   });

@@ -45,8 +45,14 @@ export const seed = [
   sku,
   released,
 }));
-export function makeCases(ids = seed.map((_, i) => i + 1), categoryId = 1) {
-  const full = seed.map((row, i) => ({ id: ids[i], ...row, categoryId }));
+export const orderCategory = { name: "Accessories", gadgetIndex: 6 };
+
+export function makeCases(ids = seed.map((_, i) => i + 1), categoryId = 1, orderCategoryId) {
+  const category = (index) =>
+    orderCategoryId !== undefined && index === orderCategory.gadgetIndex
+      ? { id: orderCategoryId, name: orderCategory.name }
+      : { id: categoryId, name: "Tools" };
+  const full = seed.map((row, i) => ({ id: ids[i], ...row, categoryId: category(i).id }));
   const names = (indexes) =>
     indexes.map((i) => ({ id: ids[i], name: seed[i].name }));
   const all = [0, 1, 2, 3, 4, 5, 6];
@@ -198,14 +204,18 @@ export function makeCases(ids = seed.map((_, i) => i + 1), categoryId = 1) {
     [0]
   );
   list.at(-1).expected.body = [{ name: "Alpha", notes: [{ name: "first" }] }];
-  add("order-related", {
-    select: "name,category(name)",
-    order: "category(name).asc,name.asc",
-  });
-  list.at(-1).expected.body = seed.map((r) => ({
-    name: r.name,
-    category: { name: "Tools" },
+  const relatedOrder = orderCategoryId === undefined
+    ? all
+    : [orderCategory.gadgetIndex, ...all.filter((i) => i !== orderCategory.gadgetIndex)];
+  const relatedSort = "category(name).asc,name.asc";
+  add("order-related", { select: "name,category(name)", order: relatedSort }, relatedOrder);
+  list.at(-1).expected.body = relatedOrder.map((i) => ({
+    name: seed[i].name,
+    category: { name: category(i).name },
   }));
+  add("order-related-without-embed", { order: relatedSort }, relatedOrder);
+  add("embed-inner-no-filter", { select: "name,notes!inner(name)" });
+  list.at(-1).expected = { status: 400 };
   const unsupported = {
     match: { name: "match.^[AB]" },
     imatch: { name: "imatch.^[ab]" },

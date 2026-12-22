@@ -39,7 +39,7 @@ describe("ensureCrudDeps", () => {
   });
 
   test("leaves a v2 project untouched", () => {
-    const dir = projectWith({ dependencies: { ...APSO_CRUD_DEPS, "@apso/crud": "^1.2.0" } });
+    const dir = projectWith({ dependencies: { ...APSO_CRUD_DEPS } });
     const before = fs.readFileSync(path.join(dir, "package.json"), "utf8");
 
     expect(ensureCrudDeps(dir)).toEqual([]);
@@ -51,7 +51,7 @@ describe("ensureCrudDeps", () => {
       dependencies: { "@apso/crud": "^1.0.1", "@apso/crud-core": "1.0.3", "@apso/crud-request": "^1.0.1", "@apso/crud-typeorm": "~1.0.2" },
     });
 
-    expect(ensureCrudDeps(dir)).toEqual(["@apso/crud", "@apso/crud-core", "@apso/crud-typeorm", "@apso/postgrest-request"]);
+    expect(ensureCrudDeps(dir)).toEqual(Object.keys(APSO_CRUD_DEPS));
     expect(readPkg(dir).dependencies).toEqual(APSO_CRUD_DEPS);
     expect(ensureCrudDeps(dir)).toEqual([]);
   });
