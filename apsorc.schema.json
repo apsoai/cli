@@ -464,7 +464,7 @@
           }
         },
         "mcp": {
-          "description": "Expose the entity's operations as MCP tools: true for all, or a list of operations.",
+          "description": "Expose the entity's operations as MCP tools: true for all, a list of operations, or an operation map with true or allowed agent roles. Role lists require JWT sign-in.",
           "anyOf": [
             {
               "type": "boolean"
@@ -479,6 +479,18 @@
                   "update",
                   "delete"
                 ]
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "patternProperties": {
+                "^(read|create|update|delete)$": {
+                  "anyOf": [
+                    { "const": true },
+                    { "type": "array", "items": { "type": "string", "pattern": "\\S" } }
+                  ]
+                }
               }
             }
           ]

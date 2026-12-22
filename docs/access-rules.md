@@ -252,7 +252,7 @@ An entity with `mcp` in `.apsorc` is served as MCP tools. A TypeScript service h
 | For | The app's end users | The owner's team, agents and scripts |
 | Credential | `Authorization: Bearer <token>` from a sign-in provider in the `auth` block | The service's API key in `x-api-key`, or the platform gateway's `x-apso-service-token` |
 | Caller | The signed-in user, under scope and permission rules | A service caller: every tool, no tenant scope, no role check |
-| Exists when | `.apsorc` has an `auth` block | Always. `mcp` does not need an `auth` block |
+| Exists when | `.apsorc` has an `auth` block | Always for configured tools |
 
 - `/mcp` never makes a caller a service caller. A key or a service token sent there is not checked, and it is not passed on to the route a tool calls.
 - `/mcp/internal` uses the key source the REST routes use (R14). The `Authorization` header is not read there.
@@ -264,7 +264,25 @@ An entity with `mcp` in `.apsorc` is served as MCP tools. A TypeScript service h
 
 The generated guard holds both checks (`authenticate` and `authenticateInternal` in `guards/key.guard.ts`) and hands them to `@apso/mcp` 0.3.0 or later, which serves the two addresses.
 
-Python and Go services serve the same two addresses with the same rules, in their own MCP module. `apso generate` no longer refuses `mcp` without an `auth` block in any language.
+Python and Go services serve the same two addresses with the same rules, in their own MCP module.
+
+## Agent roles per operation
+
+In TypeScript, use an operation map on an entity to limit which roles can use each tool (R33).
+
+```json
+{
+  "name": "Invoice",
+  "permissions": { "delete": ["owner", "admin"] },
+  "mcp": { "read": true, "create": true, "delete": ["owner"] }
+}
+```
+
+Here any role can use the read and create tools, subject to ordinary permissions and tenant scope. Update is omitted, so it has no tool. Owners and admins can delete in the app. Only an owner's agent can delete by default. An agent outside the list gets a plain 403. R31 identifies agent requests, including direct API calls with an MCP audience. When a provider issues only the ordinary service audience, the agent limit applies through MCP dispatch.
+
+A row in the configured grants entity (default `RolePermission`) with `role: "admin"`, `permission: "agent:invoice:delete"` and the caller's tenant on the direct tenant scope field also permits that tenant's admin agents to delete. Grants only add access. An empty list requires such a grant. A global grant, an unscoped table, a missing tenant or a token permission cannot satisfy the agent list. The user must still have ordinary delete access.
+
+Both `apso generate` and `apso schema validate` require a JWT sign-in provider for any role list (R27). Python and Go support is pending. Without sign-in, use `"mcp": true` for every available operation, `"mcp": ["read", "create"]` for selected operations, or a map with only `true` values. These tools remain available to service callers at `/mcp/internal`.
 
 ## Running it
 

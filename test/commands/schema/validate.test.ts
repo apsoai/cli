@@ -123,6 +123,15 @@ describe("apso schema validate: the rules apso generate enforces", () => {
   });
 
   describe("mcp", () => {
+    test("R27 requires JWT sign-in only for operation maps with role lists", async () => {
+      const invoice = { mcp: { read: true, delete: ["owner"] } };
+      expect(await check({ invoice })).toEqual([expect.stringContaining("Invoice.mcp.delete: agent role lists need an auth block")]);
+      expect(await check({ invoice, auth: JWT })).toEqual([]);
+      expect(await check({ invoice: { mcp: { read: true } } })).toEqual([]);
+      expect(await check({ invoice: { mcp: { read: false } }, auth: JWT })).toEqual([
+        expect.stringContaining("Invoice.mcp.read must be true or a list of role names"),
+      ]);
+    });
     test("opted-in operations with sign-in pass", async () => {
       expect(await check({ auth: JWT, invoice: { mcp: ["read"] } })).toEqual([]);
       expect(await check({ auth: JWT, invoice: { mcp: true } })).toEqual([]);

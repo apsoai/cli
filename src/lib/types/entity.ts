@@ -157,9 +157,9 @@ export interface Entity {
    * create, update and delete; a list exposes only those operations. Off by
    * default. The tools are served to service callers (API key) at
    * /mcp/internal, and to signed-in users at /mcp when `auth` is set.
-   * Example: ["read", "create"]
+   * An operation map exposes each named operation to all agents (true) or listed roles.
    */
-  mcp?: boolean | PermissionOperation[];
+  mcp?: boolean | PermissionOperation[] | Partial<Record<PermissionOperation, true | string[]>>;
 
   /**
    * Rows of this entity can be added and read but never changed or removed:

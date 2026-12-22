@@ -1,5 +1,7 @@
 import { expect, describe, test } from "@jest/globals";
 import * as ts from "typescript";
+import { DataSource, EntitySchema, In, IsNull } from "typeorm";
+import { PGliteDriver } from "typeorm-pglite";
 import { getPermissionConfig } from "../../../src/lib/guards";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { PythonGenerator } from "../../../src/lib/generators/python";
@@ -214,6 +216,7 @@ class ForbiddenException extends Error {}
 const noDecoration = () => null;
 const nestStubs: Record<string, unknown> = {
   "@nestjs/common": { Injectable: () => noDecoration, SetMetadata: (key: string, value: unknown) => ({ key, value }), ForbiddenException },
+  typeorm: { In, IsNull },
   "@nestjs/core": { Reflector: class {} },
   "./auth.guard": { IS_PUBLIC_KEY: "isPublic" },
   "@apso/mcp": { MCP_EXTENSION: "x-apso-mcp" },
@@ -228,14 +231,14 @@ const TOOL: Meta = { "swagger/apiExtension": { "x-apso-mcp": {} } };
  * @param {string} source - The rendered guard
  * @returns {Function} A call that answers true, or the refusal's message, and leaves the request in `last`
  */
-function loadGuard(source: string) {
+function loadGuard(source: string, dataSource?: DataSource) {
   const js = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
   }).outputText;
   const mod = { exports: {} as any };
   // eslint-disable-next-line no-new-func
   new Function("require", "exports", "module", js)((name: string) => nestStubs[name], mod.exports, mod);
-  const guard = new mod.exports.PermissionGuard(reflector);
+  const guard = new mod.exports.PermissionGuard(reflector, dataSource);
   // `last` is the request of the latest call.
   const call: GuardCall = async (method, path, request, meta = {}) => {
     const req: Record<string, any> = { method, path, route: { path }, ...request };
@@ -403,5 +406,72 @@ describe("TypeScript agent limit (apsoai/cli#285)", () => {
     // ApiKeyGuard sets serviceId for a verified gateway token, as for a key.
     const run = loadGuard(await guardOf(agentEntities));
     expect(await run("GET", "/Notes", { auth: { serviceId: "key_1", roles: [], mcp: false } })).toBe(true);
+  });
+});
+
+describe("R33 agent role lists", () => {
+  const invoice: Entity = {
+    name: "Invoice",
+    permissions: { delete: ["admin", "owner"] },
+    mcp: { read: true, delete: ["owner"] },
+  };
+  const path = "/Invoices/:id";
+
+  test("the agent limit is additional to the user's permission", async () => {
+    const run = loadGuard(await guardOf([invoice]));
+    expect(await run("DELETE", path, agent(["admin", "owner"]), TOOL)).toBe(true);
+    expect(await run("DELETE", path, agent(["admin"]), TOOL)).toBe("Forbidden");
+    expect(await run("DELETE", path, { ...user(["admin"]), apso: { mcp: true } }, TOOL)).toBe("Forbidden");
+    expect(await run("DELETE", path, user(["admin"]), TOOL)).toBe(true);
+    expect(await run("DELETE", path, { auth: { serviceId: "key" }, apso: { mcp: true } }, TOOL)).toBe(true);
+    expect(await run("DELETE", path, agent(["member"]), TOOL)).toBe("Missing permission invoice:delete");
+    expect(await run("GET", path, agent(), TOOL)).toBe(true);
+  });
+
+  test("an empty list applies without ordinary permission rules", async () => {
+    const run = loadGuard(await guardOf([{ name: "Invoice", mcp: { read: [] } }]));
+    expect(await run("GET", path, agent(["owner"]), TOOL)).toBe("Forbidden");
+    expect(await run("GET", path, user(), TOOL)).toBe(true);
+  });
+
+  test("an unscoped grant table cannot extend an agent role list", async () => {
+    const run = loadGuard(await guardOf([invoice, grantsEntity({ scopeBy: undefined })]));
+    expect(await run("DELETE", path, agent(["admin"]), TOOL)).toBe("Forbidden");
+  });
+
+  test("only a matching role grant in the caller's tenant extends defaults", async () => {
+    const grants = new EntitySchema<{ id: number; organizationId: number | null; role: string; permission: string }>({
+      name: "RolePermission",
+      columns: {
+        id: { type: Number, primary: true, generated: true },
+        organizationId: { type: Number, nullable: true },
+        role: { type: String },
+        permission: { type: String },
+      },
+    });
+    const db = new DataSource({ type: "postgres", driver: new PGliteDriver().driver, entities: [grants], synchronize: true });
+    await db.initialize();
+    try {
+      const repo = db.getRepository(grants);
+      const grant = { role: "admin", permission: "agent:invoice:delete" };
+      await repo.insert([
+        { ...grant, organizationId: 1 },
+        { ...grant, organizationId: null },
+        { ...grant, organizationId: 2, role: "owner" },
+        { ...grant, organizationId: 2, permission: "agent:invoice:read" },
+        { ...grant, organizationId: 1, role: "member" },
+      ]);
+      const run = loadGuard(await guardOf([invoice, grantsEntity()]), db);
+      expect(await run("DELETE", path, agent(["owner"]), TOOL)).toBe(true);
+      expect(await run("DELETE", path, agent(["member"]), TOOL)).toBe("Missing permission invoice:delete");
+      const caller = agent(["staff", "admin"]);
+      expect(await run("DELETE", path, caller, TOOL)).toBe(true);
+      for (const workspaceId of ["2", undefined]) {
+        const auth = { ...caller.auth, workspaceId, permissions: [grant.permission] };
+        expect(await run("DELETE", path, { auth }, TOOL)).toBe("Forbidden");
+      }
+    } finally {
+      await db.destroy();
+    }
   });
 });

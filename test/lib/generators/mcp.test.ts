@@ -48,6 +48,28 @@ describe("mcp in .apsorc", () => {
     expect(readOnly).not.toContain("delete_line_item");
   });
 
+  test("an operation map exposes just the named tools", async () => {
+    const item = invoice({ read: true, delete: ["owner"] });
+    expect(mcpOperations(item)).toEqual(["read", "delete"]);
+    const source = await controller(item, jwt);
+    expect(source).toContain("list_line_items");
+    expect(source).toContain("delete_line_item");
+    expect(source).not.toContain("create_line_item");
+    expect(() => mcpOperations({ ...item, appendOnly: true })).toThrow("appendOnly");
+  });
+
+  test("role lists require JWT sign-in even when empty", async () => {
+    const gen = generator("typescript", []);
+    await expect(gen.generateGuards([invoice({ read: [] })])).rejects.toThrow("auth block");
+    await expect(gen.generateGuards([invoice({ read: true })])).resolves.toBeDefined();
+  });
+
+  test.each([{ write: true }, { read: false }, { delete: "owner" }, { create: [" "] }, { update: [1] }])(
+    "rejects malformed operation map %j", (map) => {
+      expect(() => mcpOperations(invoice(map))).toThrow("LineItem.mcp");
+    }
+  );
+
   test("the controller accepts PostgREST only, and the list tool's text comes from the library", async () => {
     const all = await controller(invoice(true), jwt);
     expect(all).toContain("dialects: ['postgrest'],");

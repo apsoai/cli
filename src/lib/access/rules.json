@@ -194,7 +194,7 @@
     {
       "id": "R27",
       "group": "Build time",
-      "rule": "A schema that cannot be enforced fails at generate: permissions without sign-in, an unprotected grants entity. A tenant scope whose provider maps no tenant claim does not fail: generate warns, and at run time a token with no tenant gets the \"no tenant\" 403 on tenant-scoped entities, in every language.",
+      "rule": "A schema that cannot be enforced fails at generate: permissions without sign-in, an MCP role list without a JWT sign-in provider, an unprotected grants entity. A tenant scope whose provider maps no tenant claim does not fail: generate warns, and at run time a token with no tenant gets the \"no tenant\" 403 on tenant-scoped entities, in every language.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" }
     },
     {
@@ -231,6 +231,13 @@
       "rule": "A service caller (an API key, or the gateway's service token on any route including `/mcp/internal`) and a user token issued for the service's own audience are never agent requests: they reach the same routes they did before R31.",
       "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
       "issue": "apsoai/cli#285"
+    },
+    {
+      "id": "R33",
+      "group": "MCP",
+      "rule": "For an agent request under R31, an operation with an mcp role list additionally requires a listed role or an agent:<entity>:<operation> grant for a caller role in the caller's tenant. Otherwise it returns 403. Ordinary user permissions and tenant checks still apply.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#287"
     }
   ]
 }

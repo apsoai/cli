@@ -382,7 +382,7 @@ const entities = (auth) => {
       created_at: true,
       updated_at: true,
       ...(full ? { permissions: { read: ["owner"], delete: ["owner"] } } : {}),
-      ...mcp(true),
+      ...mcp(full && language === "typescript" ? { read: true, create: true, update: ["owner"], delete: true } : true),
       fields: [{ name: "total", type: "integer" }],
     },
     // A direct scopeBy field whose caller value is a list (R30): TypeScript only.
@@ -1372,6 +1372,24 @@ async function jwtCase(name, p, boot, project) {
   if (name === "jwt") {
     const as = (roles, org = "1", extra = {}) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }));
     await rolePermissions(base, t, as(["owner"]), as(["member"]), as(["member"], "2"), as(["member"], "1", { permissions: ["invoice:delete", "invoice:approve"] }), (permissions) => as(["member"], "1", { permissions }));
+    if (language === "typescript") {
+      const invoices = base + route("Invoices");
+      const owner = as(["owner"]);
+      const agent = (role, org = "1") => as([role], org, { aud: `${base}/mcp` });
+      const row = await call("POST", invoices, { headers: owner, body: { total: 100, organizationId: 1 } });
+      if (t.expect("[R33] owner creates an invoice", row, 201, 200)) {
+        const patch = (headers) => call("PATCH", `${invoices}/${row.json.id}`, { headers, body: { total: 120 } });
+        t.expect("[R33] listed owner's agent updates", await patch(agent("owner")), 200);
+        t.expect("[R33] admin updates directly", await patch(as(["admin"])), 200);
+        t.expect("[R33] admin's agent needs a grant", await patch(agent("admin")), 403);
+        const grant = await call("POST", base + route("RolePermissions"), {
+          headers: owner, body: { role: "admin", permission: "agent:invoice:update" },
+        });
+        t.expect("[R33] owner grants agent updates", grant, 201, 200);
+        t.expect("[R33] admin's agent updates in the granting tenant", await patch(agent("admin")), 200);
+        t.expect("[R33] admin's agent in another tenant is refused", await patch(agent("admin", "2")), 403);
+      }
+    }
     await mcpTools(base, t, as(["owner"]), as(["member"]), as(["owner"], "2"), as(["owner"], "1", { aud: `${base}/mcp` }));
     if (language === "typescript") await customRoutes(base, t, (roles, org) => as(roles, org), bearer(sign(p.claims(undefined))), key(KEY), project);
   }
@@ -1690,6 +1708,8 @@ function buildTimeCases(project, fresh) {
     }
   }
   // Permissions and MCP tools are generated in every language, so their schema checks run in each.
+  if (language === "typescript")
+    refuses("[R27] generate refuses mcp role lists without JWT sign-in", { entities: [doc({ mcp: { read: ["owner"] } })] }, /agent role lists need an auth block/);
   refuses("[R27] generate refuses permissions without sign-in", { entities: [doc({ permissions: { read: ["owner"] } })] }, /permissions.*auth block/);
   refuses("[R27] generate refuses a grants entity anyone can write", { auth: jwtAuth, entities: [doc({ permissions: { read: ["owner"] } }), { name: "RolePermission", fields: [{ name: "role", type: "text" }, { name: "permission", type: "text" }] }] }, /grant themselves any permission/);
   refuses("[R27] generate refuses a grants entity with no tenant in a tenant-scoped schema", { auth: jwtAuth, entities: [org, doc({ scopeBy: "organizationId", permissions: { read: ["owner"] } }), { name: "RolePermission", permissions: { create: ["owner"], update: ["owner"], delete: ["owner"] }, fields: [{ name: "role", type: "text" }, { name: "permission", type: "text" }] }], relationships: [{ from: "Organization", to: "Doc", type: "OneToMany" }] }, /every tenant/);
@@ -1709,7 +1729,7 @@ function buildTimeCases(project, fresh) {
 }
 
 /**
- * mcp: true on Invoice and mcp: ["read"] on Project. Tools are the API's own
+ * All operations on Invoice and mcp: ["read"] on Project. Tools are the API's own
  * routes, so every call below has to pass the same guards a REST call does.
  */
 async function mcpTools(base, t, owner, member, otherOwner, ownerForMcp) {

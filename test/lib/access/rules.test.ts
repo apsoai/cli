@@ -238,6 +238,20 @@ describe("the schema as the cases see it", () => {
     ],
   } as any);
 
+  it("R33 keeps agent read roles separate from ordinary read permissions", () => {
+    const model = buildModel([{
+      name: "Invoice",
+      fields: [{ name: "total", type: "integer" }],
+      permissions: { read: ["owner", "admin"] },
+      mcp: { read: ["owner"], create: true },
+    }], {}, "typescript", {});
+    expect(model.entities[0]).toMatchObject({
+      permissions: { read: ["owner", "admin"] },
+      agentReaders: ["owner"],
+      tools: { list: "list_invoices", get: "get_invoice", create: "create_invoice" },
+    });
+  });
+
   it("finds the tenant, each entity's scope column, its joins and its tools", () => {
     const model = buildModel(entities, relationshipMap, "typescript", {});
     expect(model.tenantRoot).toBe("Organization");

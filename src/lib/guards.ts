@@ -321,22 +321,29 @@ export function appendOnlyErrors(entities: Entity[], relationshipMap: Relationsh
  * or delete is an error.
  */
 export function mcpOperations(entity: Entity): PermissionOperation[] {
-  if (!entity.mcp) return [];
+  if (entity.mcp === undefined || entity.mcp === false) return [];
   const appendOnly = isAppendOnly(entity);
   if (entity.mcp === true)
     return PERMISSION_OPERATIONS.filter((op) => !appendOnly || !APPEND_ONLY_REMOVED.includes(op));
-  const bad =
-    !Array.isArray(entity.mcp) ||
-    entity.mcp.find((op) => !PERMISSION_OPERATIONS.includes(op));
-  if (bad)
+  const map = mcpMap(entity);
+  const ops = map ? (Object.keys(map) as PermissionOperation[]) : entity.mcp;
+  if (!Array.isArray(ops) || ops.some((op) => !PERMISSION_OPERATIONS.includes(op)))
     throw new Error(
-      `${entity.name}.mcp must be true or a list of ${PERMISSION_OPERATIONS.join(", ")}`
+      `${entity.name}.mcp must be true or a list of ${PERMISSION_OPERATIONS.join(", ")}, or a map keyed by those operations`
     );
-  if (appendOnly && entity.mcp.some((op) => APPEND_ONLY_REMOVED.includes(op)))
+  for (const [op, value] of Object.entries(map ?? {})) {
+    if (value !== true && (!Array.isArray(value) || value.some((r) => typeof r !== "string" || !r.trim())))
+      throw new Error(`${entity.name}.mcp.${op} must be true or a list of role names`);
+  }
+  if (appendOnly && ops.some((op) => APPEND_ONLY_REMOVED.includes(op)))
     throw new Error(
       `${entity.name}.mcp: ${entity.name} is appendOnly, so it has no update or delete tool. Remove update and delete from mcp.`
     );
-  return [...new Set(entity.mcp)];
+  return [...new Set(ops)];
+}
+
+export function mcpMap({ mcp }: Entity) {
+  return mcp && typeof mcp === "object" && !Array.isArray(mcp) ? mcp : undefined;
 }
 
 /**
@@ -416,12 +423,14 @@ export const authEntityRoutes = (entities: Entity[], auth?: AuthConfig): string[
 /**
  * An entity's MCP operations and the names its tools get, the same in every
  * language: list_line_items, get_line_item, create_line_item and so on.
- * `mcp` does not need an auth block: without one the tools are served to
- * service callers only. The second argument is no longer read.
+ * Python and Go use this helper and cannot enforce agent role lists yet.
  */
 export function mcpToolNames(entity: Entity, _auth?: AuthConfig) {
+  const mcp = mcpOperations(entity);
+  if (Object.values(mcpMap(entity) ?? {}).some(Array.isArray))
+    throw new Error(`${entity.name}.mcp: agent role lists require TypeScript with a JWT auth block`);
   return {
-    mcp: mcpOperations(entity),
+    mcp,
     mcpName: snakeCase(entity.name),
     mcpPluralName: snakeCase(pluralize(entity.name)),
   };
@@ -439,6 +448,8 @@ export interface PermissionRule {
 
 /** What the permission guard template needs. */
 export interface PermissionConfig {
+  /** Additional role lists for agent requests only, keyed by the same route names. */
+  agentRoutes?: PermissionConfig["routes"];
   /** Guarded operations by route name (projects). */
   routes: Record<string, Partial<Record<PermissionOperation, PermissionRule>>>;
   /**
@@ -499,14 +510,31 @@ function resolveGrants(
  * Validates every entity's permissions and resolves them to permission names
  * ("invoice:delete") by route and by join name, so a role that cannot read
  * Task cannot read it through /projects?join=tasks either. Undefined when no
- * entity has permissions.
+ * entity has permissions or agent role lists.
  */
 export function getPermissionConfig(
   entities: Entity[],
   relationshipMap?: RelationshipMap,
   auth?: AuthConfig
 ): PermissionConfig | undefined {
-  if (!hasPermissions(entities)) return undefined;
+  const agentRoutes: PermissionConfig["routes"] = {};
+  let hasAgentRules = false;
+  for (const entity of entities) {
+    const map = mcpMap(entity);
+    if (!map) continue;
+    for (const op of mcpOperations(entity)) {
+      const roles = map[op];
+      if (!Array.isArray(roles)) continue;
+      if (!hasAgentRules && !resolveJwtProviders(auth).length)
+        throw Object.assign(new Error(
+          `${entity.name}.mcp.${op}: agent role lists need an auth block with a provider that issues JWTs`
+        ), { userError: true });
+      hasAgentRules = true;
+      const rules = (agentRoutes[toRouteName(entity.name)] ??= {});
+      rules[op] = { permission: `agent:${permissionKey(entity.name)}:${op}`, roles };
+    }
+  }
+  if (!hasAgentRules && !hasPermissions(entities)) return undefined;
   const byEntity: Record<string, Partial<Record<PermissionOperation, PermissionRule>>> = {};
   for (const entity of entities) {
     if (!entity.permissions) continue;
@@ -546,7 +574,7 @@ export function getPermissionConfig(
       }
     }
   }
-  return { routes, joins, grants: resolveGrants(entities, auth) };
+  return { routes, joins, ...(hasAgentRules && { agentRoutes }), grants: resolveGrants(entities, auth) };
 }
 
 /** A direct scopeBy field and the auth context value that fills it. */

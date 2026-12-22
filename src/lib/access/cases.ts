@@ -10,7 +10,7 @@
 
 import { randomUUID } from "crypto";
 import pluralize from "pluralize";
-import { getScopedEntities, isAppendOnly, mcpOperations } from "../guards";
+import { getScopedEntities, isAppendOnly, mcpMap, mcpOperations } from "../guards";
 import { Entity, EntityPermissions } from "../types/entity";
 import { RelationshipMap } from "../types/relationship";
 import { kebabCase, snakeCase } from "../utils/casing";
@@ -119,6 +119,7 @@ export interface AccessEntity {
    */
   scope?: { field: string; parent?: string; bypassRoles: string[] };
   permissions?: EntityPermissions;
+  agentReaders?: string[];
   /** MCP tool names by operation, for the operations the schema opts in. */
   tools: { list?: string; get?: string; create?: string; update?: string; delete?: string };
   /**
@@ -198,6 +199,7 @@ export function buildModel(
       skipped.push({ name: entity.name, reason: "its scopeBy is the caller's user id or email, which these cases do not cover" });
     }
     const ops = mcpOperations(entity);
+    const readers = mcpMap(entity)?.read;
     const one = snakeCase(entity.name);
     return {
       name: entity.name,
@@ -210,6 +212,7 @@ export function buildModel(
       relations,
       scope,
       permissions: auth ? entity.permissions : undefined,
+      ...(Array.isArray(readers) && { agentReaders: readers }),
       ...(isAppendOnly(entity) && { appendOnly: true }),
       tools: {
         ...(ops.includes("read") ? { list: `list_${snakeCase(pluralize(entity.name))}`, get: `get_${one}` } : {}),
@@ -564,7 +567,11 @@ async function whoIsCalling(ctx: AccessContext): Promise<void> {
  */
 function callerRoles(model: AccessModel): string[] {
   const bypass = new Set(model.entities.flatMap((e) => e.scope?.bypassRoles ?? []));
-  return [...new Set(model.entities.flatMap((e) => Object.values(e.permissions ?? {}).flat()))].filter((r) => !bypass.has(r as string)) as string[];
+  const roles = model.entities.flatMap((e) => [
+    ...Object.values(e.permissions ?? {}).flat(),
+    ...(e.agentReaders ?? []),
+  ]);
+  return [...new Set(roles)].filter((role): role is string => !!role && !bypass.has(role));
 }
 
 /** The string message of a JSON error body, in any generated language. */
@@ -1169,8 +1176,16 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
   // A list tool loads relations through the same route: refused where REST
   // refuses, with the same message (a 403 for a relation the caller may not
   // load, a 400 for a name that is no embeddable relation).
+  const roles = callerRoles(model);
+  const canList = (entity: AccessEntity) =>
+    !entity.agentReaders || entity.agentReaders.some((role) => roles.includes(role));
   for (const entity of model.entities) {
     if (!entity.tools.list) continue;
+    if (!canList(entity)) {
+      const result = await client.callTool(entity.tools.list, {});
+      t.assert(`[R33] mcp ${entity.tools.list}: the caller lacks an agent read role`, result.error !== undefined);
+      continue;
+    }
     const embeds = [...entity.relations.map((r) => r.property), "apso_access_absent"];
     for (const property of embeds) {
       const select = `*,${property}(*)`;
@@ -1186,7 +1201,7 @@ async function mcpCases(ctx: AccessContext, a: Tenant, b: Tenant, asA: Headers):
 
   for (const entity of model.entities) {
     const [mine, other] = [a.rows[entity.name], b.rows[entity.name]];
-    if (!entity.scope || !entity.tools.list || !mine || !other) continue;
+    if (!entity.scope || !entity.tools.list || !canList(entity) || !mine || !other) continue;
     const col = entity.scope.field;
     const rest = await call("GET", base + entity.route, { headers: { ...asA, prefer: "count=exact" } });
     const own = rangeTotal(rest) ?? rowsOf(rest.json).length;
@@ -1242,7 +1257,17 @@ async function agentCases(ctx: AccessContext, a: Tenant): Promise<void> {
     const n = entity.name;
     const row = a.rows[n];
     const readStatus = entity.permissions?.read?.length === 0 ? 403 : 200;
-    if (entity.tools.list) t.expect(`[R31] ${n}: an agent token lists through an opted-in operation`, await call("GET", url, { headers: agent }), readStatus);
+    const readers = entity.agentReaders;
+    if (readers) {
+      const listed = readers.some((role) => roles.includes(role));
+      t.expect(`[R33] ${n}: read requires both user and agent access`, await call("GET", url, { headers: agent }), listed ? readStatus : 403);
+      const outside = roles.filter((role) => !readers.includes(role));
+      if (!entity.permissions?.read || entity.permissions.read.some((role) => outside.includes(role))) {
+        const caller = { tenant: a.value, roles: [...outside, NO_ROLE] };
+        t.expect(`[R33] ${n}: an unlisted user can read directly`, await call("GET", url, { headers: ctx.user(caller) }), 200, 206);
+        t.expect(`[R33] ${n}: the same user's agent cannot read`, await call("GET", url, { headers: ctx.agent(caller) }), 403);
+      }
+    } else if (entity.tools.list) t.expect(`[R31] ${n}: an agent token lists through an opted-in operation`, await call("GET", url, { headers: agent }), readStatus);
     if (Object.keys(entity.tools).length === 0) {
       const res = await call("GET", url, { headers: agent });
       t.assert(`[R31] ${n}: an agent token is refused on a route that is not a tool`, refusedAsAgent(res), `${res.status} ${res.text.slice(0, 200)}`);
