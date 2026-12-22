@@ -243,7 +243,7 @@ const scopeValueOf = async (auth?: AuthConfig) => {
   const start = guard.indexOf("function scopeListText(");
   const end = guard.indexOf("\n}\n", guard.indexOf("export function scopeValue(")) + 3;
   const ts = require("typescript");
-  const js = ts.transpileModule(guard.slice(start, end).replace("export ", ""), { compilerOptions: { target: "es2020" } }).outputText;
+  const js = ts.transpileModule(guard.slice(start, end).replace(/^export /gm, ""), { compilerOptions: { target: "es2020" } }).outputText;
   // eslint-disable-next-line no-new-func
   return new Function(`${js}; return scopeValue;`)() as (request: any, key: string) => string | string[] | undefined;
 };
