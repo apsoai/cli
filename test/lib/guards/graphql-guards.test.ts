@@ -29,7 +29,7 @@ beforeEach(async () => {
   svc.rows.insert("Organization", { name: "Beta" });
 });
 afterEach(async () => {
-  await svc.close();
+  await svc?.close();
   jest.restoreAllMocks();
 });
 

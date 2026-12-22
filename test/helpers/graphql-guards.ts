@@ -44,6 +44,7 @@ const NEST_COMMON = {
   Global: decorator,
   Module: decorator,
   SetMetadata: decorator,
+  createParamDecorator: decorator,
   BadRequestException: exception(400, "Bad Request"),
   UnauthorizedException: exception(401, "Unauthorized"),
   ForbiddenException: exception(403, "Forbidden"),

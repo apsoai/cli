@@ -118,6 +118,20 @@ describe("TypeScript GraphQL API (apsoai/cli#316)", () => {
     expect(result.valid).toBe(true);
   });
 
+  test("an append-only entity requires REST for insert-only writes", () => {
+    const config = graphqlConfig({
+      version: 2,
+      rootFolder: "src",
+      entities: [{ name: "AuditRecord", appendOnly: true, fields: [{ name: "title", type: "text" }] }],
+      relationships: [],
+    });
+    const generator = new TypeScriptGenerator(config);
+    expect(generator.validateConfig(config).errors).toContain(
+      "TypeScript GraphQL does not support append-only entities. Set apiType to rest to enforce append-only writes."
+    );
+    expect(generator.validateConfig({ ...config, apiType: "rest" }).valid).toBe(true);
+  });
+
   test("[316.9] auth entities are not in the GraphQL schema", async () => {
     const config = graphqlConfig(
       {
