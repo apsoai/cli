@@ -16,14 +16,18 @@ const atLeast = (version: string, floor: string) => {
   return true;
 };
 
+// apsoai/cli#274: 0.4.6 warns about softDelete on append-only entities.
+const schemaToolsFloor = "0.4.6";
+
 describe("@apso/schema-tools pin", () => {
-  test("[295.7] [291.6] every lockfile installs a @apso/schema-tools release that has the rules", () => {
+  test("[295.7] [291.6] [274] every lockfile installs a @apso/schema-tools release that has the rules", () => {
     const pkg = JSON.parse(read("package.json"));
-    expect(pkg.dependencies["@apso/schema-tools"]).toBe("^0.4.3");
+    expect(pkg.dependencies["@apso/schema-tools"]).toBe(`^${schemaToolsFloor}`);
 
     const shrinkwrap = JSON.parse(read("npm-shrinkwrap.json"));
+    expect(shrinkwrap.packages[""].dependencies["@apso/schema-tools"]).toBe(pkg.dependencies["@apso/schema-tools"]);
     const npmVersion: string = shrinkwrap.packages["node_modules/@apso/schema-tools"].version;
-    expect(atLeast(npmVersion, "0.4.3")).toBe(true);
+    expect(atLeast(npmVersion, schemaToolsFloor)).toBe(true);
 
     const bunMatch = read("bun.lock").match(/"@apso\/schema-tools": \["@apso\/schema-tools@(\d+\.\d+\.\d+)"/);
     expect(bunMatch?.[1]).toBe(npmVersion);
@@ -31,11 +35,11 @@ describe("@apso/schema-tools pin", () => {
 
   test("[328.7] every lockfile installs a @apso/schema-tools release that has the check-expression rule", () => {
     const pkg = JSON.parse(read("package.json"));
-    expect(pkg.dependencies["@apso/schema-tools"]).toBe("^0.4.3");
+    expect(pkg.dependencies["@apso/schema-tools"]).toBe(`^${schemaToolsFloor}`);
 
     const shrinkwrap = JSON.parse(read("npm-shrinkwrap.json"));
     const npmVersion: string = shrinkwrap.packages["node_modules/@apso/schema-tools"].version;
-    expect(atLeast(npmVersion, "0.4.3")).toBe(true);
+    expect(atLeast(npmVersion, schemaToolsFloor)).toBe(true);
 
     const bunMatch = read("bun.lock").match(/"@apso\/schema-tools": \["@apso\/schema-tools@(\d+\.\d+\.\d+)"/);
     expect(bunMatch?.[1]).toBe(npmVersion);
