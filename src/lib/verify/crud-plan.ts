@@ -7,6 +7,7 @@ import { randomUUID } from "crypto";
 import { Entity } from "../types/entity";
 import { Field } from "../types/field";
 import { RelationshipMap } from "../types/relationship";
+import { suppliesOwnId } from "../generators/key";
 import {
   getRelationshipForTemplate,
   getRelationshipIdField,
@@ -94,7 +95,7 @@ export interface PlannedEntity {
   payload: Record<string, unknown>;
   /** Foreign keys to fill from parents created earlier: property -> parent entity. */
   parents: { property: string; entity: string }[];
-  /** The uuid id has no default ("primaryKeyDefault": null): each create sends one. */
+  /** The id has no default (a text id, or a uuid id with "primaryKeyDefault": null): each create sends one. */
   suppliesId?: boolean;
 }
 
@@ -138,8 +139,7 @@ export function planCrud(
       payload,
       parents,
       ...(keys.length === 0 &&
-        entity.primaryKeyType === "uuid" &&
-        entity.primaryKeyDefault === null && { suppliesId: true }),
+        suppliesOwnId(entity) && { suppliesId: true }),
     });
   }
 

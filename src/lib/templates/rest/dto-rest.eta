@@ -28,7 +28,8 @@ export class <%= it.entityName %>Create {
 <% if (it.addDefaultPKProperty && (it.primaryKeyType === 'uuid' || it.primaryKeyType === 'text')) { %>
     @ApiPropertyOptional()
     @IsOptional()
-    @IsUUID()
+    <%= it.primaryKeyType === 'text' ? '@IsString()' : '@IsUUID()' %>
+
     id?: string;
 
 <% } -%>

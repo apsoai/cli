@@ -513,7 +513,8 @@ describe("list-scoped values written by TypeORM (apsoai/cli#293, rescue)", () =>
       const links = (ids: number[]) => single ? (ids.length > 0 ? { id: ids[0] } : null) : ids.map((id) => ({ id }));
       const create = (callerId: string, submittedId: string, allowed = ["f1"]) => ({
         ...listRequest("POST", { id: submittedId, [relation]: links([visit.id]) }, allowed),
-        id: callerId,
+        // As a scope resolver sets it: a single request.id is not a tenant (apsoai/cli#414).
+        scope: { id: callerId },
       });
       // Scope injection will replace f1 with f9 before TypeORM writes the child.
       await expect(check(create("f9", "f1"), "/Facilities")).rejects.toBeInstanceOf(Forbidden);
@@ -536,17 +537,17 @@ describe("list-scoped values written by TypeORM (apsoai/cli#293, rescue)", () =>
       const visit = await visits.save({ organizationId: 1, facilityId: "f2" });
       const links = (ids: number[]) => single ? (ids.length > 0 ? { id: ids[0] } : null) : ids.map((id) => ({ id }));
       for (const method of ["PATCH", "PUT"]) {
-        const remove = { ...listRequest(method, { [relation]: links([]) }, ["f2"], { id: "f2" }), id: "f2" };
+        const remove = { ...listRequest(method, { [relation]: links([]) }, ["f2"], { id: "f2" }), scope: { id: "f2" } };
         await expect(check(remove, "/Facilities/:id")).rejects.toBeInstanceOf(Forbidden);
         expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f2" });
       }
-      const keep = { ...listRequest("PATCH", { [relation]: links([visit.id]) }, ["f2"], { id: "f2" }), id: "f2" };
+      const keep = { ...listRequest("PATCH", { [relation]: links([visit.id]) }, ["f2"], { id: "f2" }), scope: { id: "f2" } };
       await check(keep, "/Facilities/:id");
       await facilities.save(keep.body);
       expect(await visits.findOneByOrFail({ id: visit.id })).toMatchObject({ facilityId: "f2" });
       if (!single) {
         const second = await visits.save({ organizationId: 1, facilityId: "f2" });
-        const partial = { ...listRequest("PATCH", { visits: [{ id: visit.id }] }, ["f2"], { id: "f2" }), id: "f2" };
+        const partial = { ...listRequest("PATCH", { visits: [{ id: visit.id }] }, ["f2"], { id: "f2" }), scope: { id: "f2" } };
         await expect(check(partial, "/Facilities/:id")).rejects.toBeInstanceOf(Forbidden);
         expect(await visits.findOneByOrFail({ id: second.id })).toMatchObject({ facilityId: "f2" });
       }
@@ -973,6 +974,28 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
     const check = (body: any) => () => g.checkListScopes({ method: "POST", body, id: ["s1"] }, "sites", scope, "POST", "/sites");
     expect(check({ id: "s1" })).not.toThrow();
     expect(check({ id: "s2" })).toThrow(exported.Forbidden);
+  });
+
+  test("[414.4] an entity scoped by its own id is scoped by the caller's tenant, not by the user or the request id", async () => {
+    const exported = await compiledGuard([{ name: "Clinic", primaryKeyType: "text", scopeBy: "id", fields: [{ name: "name", type: "text" }] }]);
+    const scope = exported.ENTITY_SCOPES.clinics;
+    // As AuthGuard and the request logger leave the request.
+    const auth = { userId: "user_1", workspaceId: "org_a", organizationId: "org_a" };
+    const request = (extra: any = {}) => ({ id: "org_b", user: { id: "user_1", ...auth }, auth, organizationId: "org_a", workspaceId: "org_a", ...extra });
+    expect(exported.scopeValue(request(), "id", "text")).toBe("org_a");
+    expect(exported.scopeValue({ id: "org_b", user: { id: "user_1" }, auth: { userId: "user_1" } }, "id", "text")).toBeUndefined();
+    // A list the app sets for the id still counts (apsoai/cli#293).
+    expect(exported.scopeValue(request({ id: ["org_a", "org_c"] }), "id", "text")).toEqual(["org_a", "org_c"]);
+
+    const guard = Object.create(exported.ScopeGuard.prototype);
+    guard.clinicRepository = memoryRepo([{ id: "org_a" }, { id: "org_b" }, { id: "user_1" }]);
+    const reads = (id: string) => guard.verifyResourceAccess("clinics", { id }, request(), scope);
+    expect(await reads("org_a")).toBe(true);
+    expect(await reads("org_b")).toBe(false);
+    expect(await reads("user_1")).toBe(false);
+    const create = request({ body: { id: "org_b", name: "North" } });
+    guard.injectScopeValues(create, scope);
+    expect((create as any).body.id).toBe("org_a");
   });
 
   test("a uuid primary key with primaryKeyDefault null is chosen by the client, so a list-scoped write is checked, not refused", async () => {

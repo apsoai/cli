@@ -350,7 +350,16 @@ const LIST_SCOPED_RELATIONSHIPS = [
   { from: "Visit", to: "VisitNote", type: "OneToMany" },
   { from: "Visit", to: "VisitComment", type: "OneToMany" },
 ];
-const LIST_SCOPED_NAMES = new Set(LIST_SCOPED.map((e) => e.name));
+/**
+ * A tenant table keyed by the organization ID of the sign-in (apsoai/cli#414):
+ * a text id, scoped by that id, and a scoped entity linked to it. textTenant
+ * checks it with text IDs, so the schema-driven cases (integer tenants) skip it.
+ */
+const TEXT_TENANT = [
+  { name: "Clinic", created_at: true, updated_at: true, primaryKeyType: "text", scopeBy: "id", fields: [{ name: "name", type: "text" }] },
+  { name: "Patient", created_at: true, updated_at: true, scopeBy: "clinicId", fields: [{ name: "name", type: "text" }] },
+];
+const OWN_CASES = new Set([...LIST_SCOPED, ...TEXT_TENANT].map((e) => e.name));
 
 // Permissions need sign-in. MCP tools do not where the service has an internal address.
 const entities = (auth) => {
@@ -381,6 +390,7 @@ const entities = (auth) => {
     },
     // A direct scopeBy field whose caller value is a list (R30): TypeScript only.
     ...(language === "typescript" ? LIST_SCOPED : []),
+    ...TEXT_TENANT,
     // Runtime grants: an owner gives a role a permission in its own tenant.
     ...(full
       ? [{
@@ -396,6 +406,7 @@ const entities = (auth) => {
 };
 const relationships = (auth) => [
   ...(language === "typescript" ? LIST_SCOPED_RELATIONSHIPS : []),
+  { from: "Clinic", to: "Patient", type: "OneToMany" },
   { from: "Organization", to: "Project", type: "OneToMany" },
   { from: "Project", to: "Task", type: "OneToMany" },
   { from: "Task", to: "Step", type: "OneToMany" },
@@ -636,6 +647,49 @@ async function crudAndScope(base, t, auth, auth2, noTenant, support) {
   t.expect("[R6] delete project", await call("DELETE", `${base}${PROJECTS}/${pid}`, { headers: as1 }), 200, 204);
 }
 
+/**
+ * A tenant table whose id is the organization ID of the sign-in, which is text
+ * (apsoai/cli#414). Both callers are the same user (one sub), so a scope that
+ * reads the user instead of the tenant fails here.
+ */
+async function textTenant(base, t, as1, as2, noTenant) {
+  const CLINICS = base + route("Clinics");
+  const PATIENTS = base + route("Patients");
+  const [id1, id2] = ["org_2NNEqL2nrIRd", "org_9ybsU1dN2dKf"];
+  const shown = (res) => `${res.status} ${res.text.slice(0, 200)}`;
+  const ids = (res) => JSON.stringify(rows(res.json).map((r) => r.id));
+
+  const mine = await call("POST", CLINICS, { headers: as1, body: { name: "North", id: id2 } });
+  t.assert("[R8] a create of the tenant table takes its id from the caller, not the body", mine.status === 201 && mine.json?.id === id1, shown(mine));
+  const theirs = await call("POST", CLINICS, { headers: as2, body: { name: "South" } });
+  t.assert("[R8] a create of the tenant table needs no id in the body", theirs.status === 201 && theirs.json?.id === id2, shown(theirs));
+  t.expect("[R8] a second row for the same tenant is refused", await call("POST", CLINICS, { headers: as1, body: { name: "Again" } }), 409);
+  const list = await call("GET", CLINICS, { headers: as1 });
+  t.assert("[R6] the tenant table lists only the caller's row", list.status === 200 && ids(list) === JSON.stringify([id1]), shown(list));
+  t.expect("[R6] the caller reads its tenant row by a text id", await call("GET", `${CLINICS}/${id1}`, { headers: as1 }), 200);
+  t.expect("[R6] the caller updates its tenant row", await call("PATCH", `${CLINICS}/${id1}`, { headers: as1, body: { name: "North 2" } }), 200);
+  t.expect("[R6] another tenant's row cannot be read", await call("GET", `${CLINICS}/${id2}`, { headers: as1 }), 403, 404);
+  t.expect("[R6] another tenant's row cannot be updated", await call("PATCH", `${CLINICS}/${id2}`, { headers: as1, body: { name: "Taken" } }), 403, 404);
+  t.expect("[R6] another tenant's row cannot be deleted", await call("DELETE", `${CLINICS}/${id2}`, { headers: as1 }), 403, 404);
+  const kept = await call("GET", `${CLINICS}/${id2}`, { headers: as2 });
+  t.assert("[R6] the other tenant's row did not change", kept.status === 200 && kept.json?.name === "South", shown(kept));
+  t.expect("[R9] a caller with no tenant cannot list the tenant table", await call("GET", CLINICS, { headers: noTenant }), 403);
+
+  const patient = await call("POST", PATIENTS, { headers: as1, body: { name: "Ana", clinicId: id2 } });
+  t.assert("[R8] a create through a text link stores the caller's tenant", patient.status === 201 && patient.json?.clinicId === id1, shown(patient));
+  const one = `${PATIENTS}/${patient.json?.id}`;
+  const patients = await call("GET", PATIENTS, { headers: as1 });
+  t.assert("[R6] a list through a text link returns the caller's rows", patients.status === 200 && ids(patients) === JSON.stringify([patient.json?.id]), shown(patients));
+  const none = await call("GET", PATIENTS, { headers: as2 });
+  t.assert("[R6] a list through a text link hides them from another tenant", none.status === 200 && ids(none) === "[]", shown(none));
+  t.expect("[R6] another tenant cannot read a row through a text link", await call("GET", one, { headers: as2 }), 403, 404);
+  t.expect("[R6] the caller reads a row through a text link", await call("GET", one, { headers: as1 }), 200);
+  const moved = await call("PATCH", one, { headers: as1, body: { name: "Ana 2", clinicId: id2 } });
+  t.assert("[R8] an update cannot move a row to another text tenant", moved.status === 200 && moved.json?.name === "Ana 2" && moved.json?.clinicId === id1, shown(moved));
+  t.expect("[R6] the caller deletes a row through a text link", await call("DELETE", one, { headers: as1 }), 200, 204);
+  t.expect("[R6] the caller deletes its tenant row", await call("DELETE", `${CLINICS}/${id1}`, { headers: as1 }), 200, 204);
+}
+
 /** scopeOptions.bypassRoles: a support caller sees other tenants' tickets; a member does not. */
 async function bypassScope(base, t, as1, as2, asSupport) {
   const TICKETS = route("Tickets");
@@ -863,6 +917,7 @@ async function jwtCase(name, p, boot) {
   // Only the Supabase-shaped case maps a roles array we can set per token.
   const support = name === "jwt" ? (org) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles: ["support"] } })) : undefined;
   await crudAndScope(base, t, valid, valid, bearer(sign(p.claims(undefined))), support);
+  await textTenant(base, t, valid("org_2NNEqL2nrIRd"), valid("org_9ybsU1dN2dKf"), bearer(sign(p.claims(undefined))));
   if (name === "jwt" && language === "typescript") await listScope(base, t, valid, support, key(KEY));
   if (name === "jwt") {
     const as = (roles, org = "1", extra = {}) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }));
@@ -913,8 +968,8 @@ async function schemaCases(p, boot, t, sign) {
   const { entities: parsed, relationshipMap } = parser.parseApsorcV2({
     version: 2,
     rootFolder: "src",
-    entities: entities(p.auth).filter((e) => !LIST_SCOPED_NAMES.has(e.name)),
-    relationships: relationships(p.auth).filter((r) => !LIST_SCOPED_NAMES.has(r.from)),
+    entities: entities(p.auth).filter((e) => !OWN_CASES.has(e.name)),
+    relationships: relationships(p.auth).filter((r) => !OWN_CASES.has(r.from)),
   });
   await access.runAccessCases({
     base,

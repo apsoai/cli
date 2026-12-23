@@ -42,3 +42,14 @@ export function keyColumns(
  */
 export const hasOwnKey = (key: ModelColumn[]): boolean =>
   key.length !== 1 || key[0].name !== "id";
+
+/**
+ * True when the generated "id" has no database default, so a create must bring
+ * it: a text id, or a uuid id with "primaryKeyDefault": null.
+ *
+ * @param {Entity} entity - The entity.
+ * @returns {boolean} Whether a create carries the id.
+ */
+export const suppliesOwnId = (entity: Entity): boolean =>
+  entity.primaryKeyType === "text" ||
+  (entity.primaryKeyType === "uuid" && entity.primaryKeyDefault === null);

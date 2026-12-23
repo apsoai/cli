@@ -58,7 +58,8 @@ class <%= it.entityName %>Base(BaseModel):
 class <%= it.entityName %>Create(BaseModel):
     """Schema for creating a new <%= it.entityName %>"""
 <% if (it.suppliesId) { -%>
-    id: UUID
+<% const idType = it.primaryKeyType === 'text' ? 'str' : 'UUID'; -%>
+    id: <%~ it.idScoped ? `Optional[${idType}] = None` : idType %>
 <% } -%>
 <% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).forEach((field) => { -%>
 <%~ includeFile(`./schema-col-${field.schemaTemplate || field.type}`, { field, entityName: it.entityName, forCreate: true }) %>
@@ -114,7 +115,7 @@ class <%= it.entityName %>(BaseModel):
 <% if (it.addDefaultPKProperty) { -%>
 <% if (it.primaryKeyType === 'uuid') { -%>
     id: UUID
-<% } else if (it.primaryKeyType === 'bigserial') { -%>
+<% } else if (it.primaryKeyType === 'bigserial' || it.primaryKeyType === 'text') { -%>
     id: str
 <% } else { -%>
     id: int

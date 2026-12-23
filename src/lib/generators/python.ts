@@ -57,7 +57,7 @@ import {
   tableName,
 } from "../ddl";
 import { legacyGuardSql, legacyTable, legacyType, LegacyName } from "../ddl/sync";
-import { hasOwnKey, keyColumns } from "./key";
+import { hasOwnKey, keyColumns, suppliesOwnId } from "./key";
 import pluralize from "pluralize";
 
 // Postgres array element type -> [SQLAlchemy column type, Python type]. The
@@ -184,7 +184,7 @@ const INT_RANGE: Record<string, [string, string]> = {
 };
 
 const idParamType = (c: ModelColumn) =>
-  c.type === "uuid"
+  c.type === "uuid" || c.type === "text"
     ? "str"
     : c.type === "bigint"
     ? `Annotated[str, Path(pattern=${JSON.stringify(BIGINT_PATTERN)})]`
@@ -576,7 +576,7 @@ export class PythonGenerator extends BaseGenerator {
       ownKey,
       // The caller sends these on create, and no update may change them.
       keyFields:
-        ownKey || entity.primaryKeyDefault === null ? key.map((c) => c.name) : [],
+        ownKey || suppliesOwnId(entity) ? key.map((c) => c.name) : [],
       key: key.map((c, i) => ({
         name: c.name,
         param: ownKey ? `key_${i}` : "id",
@@ -640,6 +640,7 @@ export class PythonGenerator extends BaseGenerator {
       pluralEntityName,
       primaryKeyType,
       keyFields: this.keyData(entity, relationships, options.allEntities).keyFields,
+      suppliesId: suppliesOwnId(entity),
       associations: [...new Set(relationshipsForTemplate)],
       scope: entityScope(
         entity,
@@ -712,8 +713,8 @@ export class PythonGenerator extends BaseGenerator {
         const referencedPrimaryKeyType =
           referencedEntity?.primaryKeyType || "serial";
         const fkDataType =
-          referencedPrimaryKeyType === "uuid" ? "string" : "number";
-        const fkType = referencedPrimaryKeyType === "uuid" ? "text" : "integer";
+          ["uuid", "text"].includes(referencedPrimaryKeyType) ? "string" : "number";
+        const fkType = fkDataType === "string" ? "text" : "integer";
 
         if (!columns.some((col) => col.name === fkName)) {
           columns.push({
@@ -753,8 +754,8 @@ export class PythonGenerator extends BaseGenerator {
           hidden: hidesRelation(entityName, r.name, allEntities, options.auth),
           // A key onto a bigint id is a string of digits in the API document,
           // in a request as in a response. A JSON number is read too.
-          fkIn: keyType === "uuid" ? "UUID" : keyType === "bigserial" ? "BigIntKey" : "int",
-          fkOut: keyType === "uuid" ? "UUID" : keyType === "bigserial" ? "str" : "int",
+          fkIn: keyType === "uuid" ? "UUID" : keyType === "text" ? "str" : keyType === "bigserial" ? "BigIntKey" : "int",
+          fkOut: keyType === "uuid" ? "UUID" : ["text", "bigserial"].includes(keyType) ? "str" : "int",
         };
       }),
       bigintPattern: BIGINT_PATTERN,
@@ -762,7 +763,7 @@ export class PythonGenerator extends BaseGenerator {
       // router matches the decoded path, so a value with "/" is refused.
       slashFreeKeys: (() => {
         const columns = keyColumns(entity, relationships, allEntities, this.config.relationshipMap);
-        return hasOwnKey(columns)
+        return hasOwnKey(columns) || (addDefaultPKProperty && primaryKeyType === "text")
           ? columns.filter((c) => /^(text|character|varchar|citext)/i.test(c.type)).map((c) => c.name)
           : [];
       })(),
@@ -770,13 +771,15 @@ export class PythonGenerator extends BaseGenerator {
       // body need not repeat these columns.
       replaceKeys: (() => {
         const { ownKey, keyFields } = this.keyData(entity, relationships, allEntities);
-        return ownKey ? keyFields : [];
+        return ownKey || (addDefaultPKProperty && primaryKeyType === "text") ? keyFields : [];
       })(),
-      // A uuid id with no database default: the caller sends it on create.
-      suppliesId:
-        addDefaultPKProperty &&
-        primaryKeyType === "uuid" &&
-        entity.primaryKeyDefault === null,
+      // An id with no database default (a text id, or a uuid id that says so):
+      // the caller sends it on create.
+      suppliesId: addDefaultPKProperty && suppliesOwnId(entity),
+      // The service sets a scopeBy id from the caller on create.
+      idScoped: Boolean(
+        entityScope(entity, Boolean(options.auth))?.fields.some((f) => f.field === "id")
+      ),
       apiType: apiType ?? "rest",
       importEnums: typeExistsInEntity(entity, "enum") !== -1,
     };
@@ -943,7 +946,7 @@ ${downStatements || "    pass"}
         // Direct scopeBy fields: the service sets them from the caller, so a create may leave them out.
         const tenantFields = (entityScope(entity, Boolean(auth), relationshipMap)?.fields ?? []).map((f) => f.field);
         const id = dto.addDefaultPKProperty
-          ? [{ name: "id", type: dto.primaryKeyType === "uuid" ? "UUID" : dto.primaryKeyType === "bigserial" ? "str" : "int", optional: false }]
+          ? [{ name: "id", type: dto.primaryKeyType === "uuid" ? "UUID" : ["text", "bigserial"].includes(dto.primaryKeyType) ? "str" : "int", optional: false }]
           : [];
         const output = lastWins([
           ...id,
@@ -953,7 +956,7 @@ ${downStatements || "    pass"}
           ...keys.map((a: any) => ({ name: a.camelCasedId, type: GRAPHQL_KEY_TYPES[a.fkOut], optional: true })),
         ]);
         const create = lastWins([
-          ...(dto.suppliesId ? [{ name: "id", type: "UUID", optional: false }] : []),
+          ...(dto.suppliesId ? [{ name: "id", type: dto.primaryKeyType === "text" ? "str" : "UUID", optional: false }] : []),
           ...columns.map((c: any) => ({ name: c.name, type: graphqlType(entity.name, c), optional: !c.required })),
           ...keys.map((a: any) => ({
             name: a.camelCasedId,
@@ -971,7 +974,7 @@ ${downStatements || "    pass"}
           return {
             name: c.name,
             param: ownKey ? `key_${i}` : "id",
-            type: c.type === "uuid" ? "UUID" : asText ? "str" : c.type === "bigint" ? "BigInt" : ownKey ? pyKeyType(c) : "int",
+            type: c.type === "uuid" ? "UUID" : asText || (!ownKey && c.type === "text") ? "str" : c.type === "bigint" ? "BigInt" : ownKey ? pyKeyType(c) : "int",
             bigintId: asText,
           };
         });

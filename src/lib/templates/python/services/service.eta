@@ -89,6 +89,11 @@ class <%= it.entityName %>Service:
             except (NotImplementedError, TypeError, ValueError):
                 pass
             payload[field] = value
+<% if (it.suppliesId && it.scope.fields.some((f) => f.field === 'id')) { -%>
+        # A caller with no tenant scope (an API key, a bypass role) names the id.
+        if not payload.get("id"):
+            raise HTTPException(status_code=422, detail="id is required")
+<% } -%>
         return payload
 <% } else { %>
 

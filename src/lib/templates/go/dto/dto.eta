@@ -19,7 +19,7 @@ import (
 // <%= it.entityName %>Response represents the response DTO for <%= it.entityName %>
 type <%= it.entityName %>Response struct {
 <% if (it.addDefaultPKProperty) { -%>
-<% if (it.primaryKeyType === 'uuid') { -%>
+<% if (it.primaryKeyType === 'uuid' || it.primaryKeyType === 'text') { -%>
 	ID        string    `json:"id"`
 <% } else if (it.primaryKeyType === 'bigserial') { -%>
 	ID        models.BigInt `json:"id"`
@@ -52,7 +52,7 @@ type <%= it.entityName %>Response struct {
 type <%= it.entityName %>Create struct {
 <% if (it.suppliesId) { -%>
 	// The id has no database default: the caller sends it.
-	ID string `json:"id" validate:"required,uuid"`
+	ID string `json:"id" validate:"<%= it.idScoped ? 'omitempty' : 'required' %>,<%= it.primaryKeyType === 'text' ? 'excludesall=/' : 'uuid' %>"`
 <% } -%>
 <% it.columns.forEach((column) => { -%>
 <%~ includeFile('./dto-col-' + column.dtoTemplate + '.eta', { column, mode: 'create' }) %>

@@ -5,9 +5,10 @@
 // the key is the entity's own (several columns, or one not named "id"). The
 // row is matched on the whole key, on top of the caller's tenant scope.
 const keyArg = it.ownKey ? 'key map[string]interface{}' : 'id string';
+const stringId = it.primaryKeyType === 'uuid' || it.primaryKeyType === 'text';
 const first = (q) => it.ownKey
   ? `${q}.Where(key).First(&item)`
-  : it.primaryKeyType === 'uuid' ? `${q}.Where("id = ?", id).First(&item)` : `${q}.First(&item, id)`;
+  : stringId ? `${q}.Where("id = ?", id).First(&item)` : `${q}.First(&item, id)`;
 %>
 package services
 
@@ -228,6 +229,12 @@ func (s *<%= it.entityName %>Service) Create(ctx context.Context, input *dto.<%=
 		}
 	}
 <% }) %>
+<% if (it.suppliesId && it.scope.fields.some((f) => f.column === 'id')) { -%>
+	// A caller with no tenant scope (an API key, a bypass role) names the id.
+	if item.ID == "" {
+		return nil, &utils.QueryError{Msg: "id is required"}
+	}
+<% } -%>
 <% if (it.scope.nested.length > 0) { %>
 	// A parent this entity is scoped through must be in the caller's tenant.
 	if err := middleware.CheckParents(ctx, s.db, <%~ JSON.stringify(it.entityName) %>, map[string]interface{}{
@@ -361,7 +368,7 @@ func (s *<%= it.entityName %>Service) Delete(ctx context.Context, <%= keyArg %>)
 <% } %>
 <% if (it.ownKey) { %>
 	result := deleteQuery.Where(key).Delete(&models.<%= it.entityName %>{})
-<% } else if (it.primaryKeyType === 'uuid') { %>
+<% } else if (stringId) { %>
 	result := deleteQuery.Where("id = ?", id).Delete(&models.<%= it.entityName %>{})
 <% } else { %>
 	result := deleteQuery.Delete(&models.<%= it.entityName %>{}, id)
