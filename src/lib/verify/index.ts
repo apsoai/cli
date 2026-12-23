@@ -903,10 +903,12 @@ async function serve(
   port: number,
   timeoutMs: number,
   done: (s: Step) => boolean,
-  check: (base: string) => Promise<void>
+  check: NonNullable<SmokeOptions["check"]>
 ): Promise<void> {
   let log = "";
+  let stdout = "";
   server.stdout?.on("data", (d) => {
+    stdout += d;
     log += d;
   });
   server.stderr?.on("data", (d) => {
@@ -938,7 +940,7 @@ async function serve(
         output: health.status === 200 ? undefined : tail(log),
       })
     )
-      await check(base);
+      await check(base, done, () => stdout);
   } finally {
     server.kill();
   }
@@ -952,7 +954,11 @@ export interface SmokeOptions {
   /** Added to the service's environment. */
   env?: NodeJS.ProcessEnv;
   /** Runs against the started service in place of the endpoint checks. */
-  check?: (base: string, done: (s: Step) => boolean) => Promise<void>;
+  check?: (
+    base: string,
+    done: (s: Step) => boolean,
+    readStdout: () => string
+  ) => Promise<void>;
 }
 
 /**
@@ -1015,7 +1021,7 @@ export async function smokeTest(
         ...extraEnv,
       },
     });
-    await serve(server, port, timeoutMs, done, (base) => check(base, done));
+    await serve(server, port, timeoutMs, done, check);
     return { ok: steps.every((s) => s.ok), steps };
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -1135,7 +1141,7 @@ async function smokeTestOnDatabaseUrl(
         { cwd: projectDir, env: serverEnv }
       );
     }
-    await serve(server, port, timeoutMs, done, (base) => check(base, done));
+    await serve(server, port, timeoutMs, done, check);
     return { ok: steps.every((s) => s.ok), steps };
   } finally {
     fs.rmSync(binDir, { recursive: true, force: true });
