@@ -42,6 +42,7 @@ const CLI = path.join(
   "bin",
   "run"
 );
+const NEW_TEST_PROJECT = fileURLToPath(new URL("./new-test-project.mjs", import.meta.url));
 const PYTHON = process.env.PYTHON || "python3";
 
 function sh(cmd, args, opts = {}) {
@@ -243,8 +244,8 @@ try {
   psql("postgres", 'CREATE DATABASE "' + db + '"');
   created = true;
   sh(
-    CLI,
-    ["init", "--name", "readapp", "--language", language, "--skip-platform"],
+    process.execPath,
+    [NEW_TEST_PROJECT, "--name", "readapp", "--language", language],
     { cwd: dir }
   );
   const project = path.join(dir, "readapp");
