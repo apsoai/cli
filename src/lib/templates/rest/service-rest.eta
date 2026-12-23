@@ -4,7 +4,7 @@ import { Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { TypeOrmCrudService } from "@apso/crud-typeorm";
 import { QueryOptions } from '@apso/crud';
-import type { ParsedRequestParams } from '@apso/crud-core';
+import <%~ it.postgrestOnly ? "type " : "" %>{ ParsedRequestParams } from '<%~ it.postgrestOnly ? "@apso/crud-core" : "@apso/crud-request" %>';
 import { Repository } from 'typeorm';
 
 import {<%= it.entityName %>} from './<%= it.entityName%>.entity'

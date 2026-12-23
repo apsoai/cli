@@ -1,6 +1,7 @@
 import { spawnSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
+import type { QueryConfig } from "../types/generator";
 
 /**
  * Minimum runtime versions for generated TypeScript services. The parser
@@ -15,6 +16,11 @@ export const APSO_CRUD_DEPS: Record<string, string> = {
   "@apso/crud-typeorm": "^1.5.3",
   "@apso/postgrest-request": "^1.2.3",
 };
+
+export function isPostgrestOnly(query?: QueryConfig): boolean {
+  const dialects = query?.dialects;
+  return dialects !== undefined && dialects.length > 0 && dialects.every((dialect) => dialect === "postgrest");
+}
 
 /**
  * Declare the @apso/crud runtime packages in the project's package.json, and

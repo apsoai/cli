@@ -140,7 +140,7 @@ describe("ensureCrudDeps", () => {
 // failed the in-browser build (9 entities, 13 relationships, 5 FKs on one
 // entity) so the import surface is broad.
 describe("generated TypeScript imports", () => {
-  test("only import @apso packages listed in APSO_CRUD_DEPS", async () => {
+  test.each([false, true])("only import declared @apso packages (PostgREST-only=%s)", async (postgrestOnly) => {
     const rc = JSON.parse(
       // eslint-disable-next-line unicorn/prefer-json-parse-buffer -- JSON.parse's TS type requires a string
       fs.readFileSync(path.join(__dirname, "../../fixtures/inventory-multi-fk.apsorc"), "utf8")
@@ -163,6 +163,7 @@ describe("generated TypeScript imports", () => {
         allEntities: entities,
         apiType: "rest",
         relationshipMap,
+        postgrestOnly,
       };
       files.push(
         ...(await generator.generateEntity(args)),
@@ -180,7 +181,7 @@ describe("generated TypeScript imports", () => {
       for (const m of f.content.matchAll(/from ["'](@apso\/[\w-]+)/g)) imported.add(m[1]);
     }
     expect(imported.size).toBeGreaterThan(0);
-    expect(imported.has("@apso/crud-request")).toBe(false);
+    expect(imported.has("@apso/crud-request")).toBe(!postgrestOnly);
     for (const name of imported) expect(Object.keys(APSO_CRUD_DEPS)).toContain(name);
   });
 });

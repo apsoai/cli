@@ -41,6 +41,7 @@ import {
   addMissingDeps,
   addMissingPythonDep,
   ensureCrudDeps,
+  isPostgrestOnly,
   ensureAppMcpWiring,
   ensureGoLogging,
   ensureLoggingWiring,
@@ -114,6 +115,7 @@ export default class Generate extends BaseCommand {
     const totalBuildStart = performance.now();
     const { rootFolder, entities, relationshipMap, apiType, auth, emitEvents, http, coAuthor, query, guards, language: configLanguage } = parseApsorc();
     const lowerCaseApiType = apiType.toLowerCase();
+    const postgrestOnly = isPostgrestOnly(query);
     const emptyRestTemplate = entities.length === 0 && lowerCaseApiType === "rest" && (adopt || verify);
     if (emptyRestTemplate && !hasProjectSchema) {
       this.error("No .apsorc found in this directory. Run adoption from the project directory.", { exit: 1 });
@@ -292,6 +294,7 @@ export default class Generate extends BaseCommand {
           apiType: lowerCaseApiType,
           relationshipMap,
           auth,
+          postgrestOnly,
         }),
         generator.generateModule({
           entity,
@@ -490,7 +493,6 @@ export default class Generate extends BaseCommand {
     // PostgREST-only option the controllers set. Declare the packages, or
     // raise their range, so the next install picks them up.
     if (language === "typescript" && generatedFileCount > 0) {
-      const postgrestOnly = query?.dialects?.every((dialect) => dialect === "postgrest") === true;
       const added = ensureCrudDeps(process.cwd(), postgrestOnly);
       if (added.length > 0) {
         console.log(
