@@ -374,13 +374,20 @@ export function ensurePythonLogging(projectDir: string): void {
   const file = path.join(projectDir, "app", "main.py");
   const source = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   if (/^install_request_logging\(app\)/m.test(source)) return;
-  const anchor = /^app\.include_router\(autogen_router\)/m;
+  // Keep the router and logger imports in one block.
+  const anchor = /^(?:(from app\.autogen import autogen_router\b[^\n\r]*\r?\n)(?:[\t ]*\r?\n)*)?(app\.include_router\(autogen_router\))/m;
   if (!anchor.test(source)) {
     console.warn("[apso] In app/main.py import install_request_logging from app.autogen.request_logging and call install_request_logging(app) after creating the FastAPI app.");
     return;
   }
-  const setup = "from app.autogen.request_logging import install_request_logging  # noqa: E402\n\ninstall_request_logging(app)\n";
-  fs.writeFileSync(file, source.replace(anchor, setup + "$&"));
+  const lineEnding = source.match(/\r?\n/)?.[0] ?? "\n";
+  const setup = [
+    "from app.autogen.request_logging import install_request_logging  # noqa: E402",
+    "",
+    "install_request_logging(app)",
+    "",
+  ].join(lineEnding);
+  fs.writeFileSync(file, source.replace(anchor, `$1${setup}$2`));
 }
 
 /** Generate SQLAlchemy models, Pydantic schemas, and FastAPI routers. */

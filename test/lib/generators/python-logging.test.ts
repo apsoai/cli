@@ -17,7 +17,16 @@ test.each(["rest", "graphql"])("Python %s logging wiring survives regeneration w
   try {
     fs.mkdirSync(path.join(root, "app"));
     const main = path.join(root, "app/main.py");
-    fs.writeFileSync(main, "app = FastAPI()\napp.include_router(autogen_router)\n");
+    fs.writeFileSync(main, [
+      "from fastapi import FastAPI",
+      "",
+      "app = FastAPI()",
+      "",
+      "from app.autogen import autogen_router  # noqa: E402",
+      "",
+      "app.include_router(autogen_router)",
+      "",
+    ].join("\n"));
     fs.writeFileSync(path.join(root, ".apsorc"), JSON.stringify({
       version: 2, rootFolder: "app", language: "python", apiType,
       entities: [{ name: "Item", fields: [{ name: "title", type: "text" }] }],
@@ -28,7 +37,15 @@ test.each(["rest", "graphql"])("Python %s logging wiring survives regeneration w
     await Generate.run(["--skip-format"]);
     await Generate.run(["--skip-format"]);
     expect(fs.existsSync(path.join(root, "app/autogen/request_logging.py"))).toBe(true);
-    expect(fs.readFileSync(main, "utf8").match(/^install_request_logging\(app\)$/gm)).toHaveLength(1);
+    const source = fs.readFileSync(main, "utf8");
+    expect(source).toContain([
+      "from app.autogen import autogen_router  # noqa: E402",
+      "from app.autogen.request_logging import install_request_logging  # noqa: E402",
+      "",
+      "install_request_logging(app)",
+      "app.include_router(autogen_router)",
+    ].join("\n"));
+    expect(source.match(/^install_request_logging\(app\)$/gm)).toHaveLength(1);
   } finally {
     process.chdir(cwd);
     fs.rmSync(root, { recursive: true });
