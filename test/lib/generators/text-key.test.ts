@@ -42,8 +42,9 @@ describe("primaryKeyType text (apsoai/cli#414)", () => {
     // The service sets a scopeBy id, so a create may leave it out.
     expect(clinic.at("schemas/")).toMatch(/class ClinicCreate\(BaseModel\):[^\n]*\n[^\n]*\n {4}id: Optional\[str] = None\n/);
     expect(clinic.at("services/")).toContain('if not payload.get("id"):');
+    // An empty id is refused with 422: no URL can reach a row with an empty key.
     const region = await generate("python", "Region");
-    expect(region.at("schemas/")).toMatch(/class RegionCreate\(BaseModel\):[^\n]*\n[^\n]*\n {4}id: str\n/);
+    expect(region.at("schemas/")).toMatch(/class RegionCreate\(BaseModel\):[^\n]*\n[^\n]*\n {4}id: Annotated\[str, Field\(min_length=1\)]\n/);
     const patient = await generate("python", "Patient");
     expect(patient.at("schemas/")).toContain("    clinicId: str\n");
     expect(patient.at("schemas/")).not.toMatch(/clinicId: (Optional\[)?int/);
