@@ -14,7 +14,7 @@ export const APSO_CRUD_DEPS: Record<string, string> = {
   "@apso/crud-core": "^1.3.2",
   "@apso/crud-request": "^1.0.4",
   "@apso/crud-typeorm": "^1.5.3",
-  "@apso/postgrest-request": "^1.2.3",
+  "@apso/postgrest-request": "^1.2.4",
 };
 
 export function isPostgrestOnly(query?: QueryConfig): boolean {
