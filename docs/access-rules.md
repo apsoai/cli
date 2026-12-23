@@ -229,7 +229,7 @@ Run `node scripts/auth-smoke.mjs python custom-scope` to check the generated ser
 
 ## Query syntax
 
-TypeScript, Python and Go services accept the PostgREST query syntax only. They refuse every nestjsx parameter (`fields`, `filter`, `or` in its nestjsx form, `join`, `sort`, `s`, `per_page`, `page`, `cache`) and the `X-Crud-Dialect: nestjsx` header with a 400. Generated services have no setting to enable nestjsx.
+The default test service uses PostgREST only in all three languages. PostgREST-only routes return 400 for nestjsx parameters and the `X-Crud-Dialect: nestjsx` header. Existing TypeScript projects can set `query.dialects` in `.apsorc` to accept nestjsx during migration.
 
 Every case that tests access sends PostgREST queries only. The suite checks that each nestjsx parameter returns 400 in every language. It also checks that the total in `Content-Range` under a tenant-scoped caller covers that caller's rows only, for a plain list, a count-only request and a filter that names another tenant.
 

@@ -132,10 +132,10 @@ curl -i -H "x-api-key: $APSO_API_KEY" -H "Prefer: count=exact" "http://localhost
 - A list is a JSON array. The `Content-Range` response header gives the rows returned, and the total when the request sends `Prefer: count=exact`.
 - The default page holds up to 25 rows. If you request an exact count and more rows exist, a partial page returns 206. The maximum `limit` is 100 in TypeScript and 200 in Python and Go.
 - A filter on a related row needs the relation in `select`: `select=id,tasks!inner(title)&tasks.title=eq.Ship`.
-- The older nestjsx parameters (`filter`, `or` in its nestjsx form, `join`, `sort`, `s`, `fields`, `page`, `per_page`, `cache`) get a 400 that names the PostgREST equivalent.
+- PostgREST-only routes return 400 for nestjsx parameters (`filter`, legacy `or`, `join`, `sort`, `s`, `fields`, `page`, `per_page`, `cache`). The error names the PostgREST equivalent.
 - MCP list tools accept one filter per column plus `select`, `order`, `limit`, `offset`, `or` and `and`. TypeScript and Go also accept `embedded` for filters on related rows.
 
-Services refuse every nestjsx parameter and the `X-Crud-Dialect: nestjsx` header with a 400. Generated services have no setting to enable nestjsx. Regenerate older projects with this CLI version before you run `apso test access`. See `docs/DIALECTS.md` in `@apso/crud` for supported query features.
+Python and Go accept PostgREST only. TypeScript uses PostgREST by default. An existing TypeScript project can set `query.dialects` in `.apsorc` to accept nestjsx during migration. PostgREST-only routes return 400 for the `X-Crud-Dialect: nestjsx` header. See `docs/DIALECTS.md` in `@apso/crud` for supported query features.
 
 ## MCP tools on a generated API
 
