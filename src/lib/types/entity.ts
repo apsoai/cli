@@ -81,6 +81,12 @@ export interface Entity {
    * (e.g. an entity `Order` deriving to the reserved word `order`).
    */
   table?: string;
+  /**
+   * The deployed name of this entity, when it was renamed. `apso migrate` then
+   * suggests the rename, so the rows stay, also when its fields changed.
+   * Code generation ignores it.
+   */
+  renamedFrom?: string;
   /* eslint-disable-next-line  camelcase */
   created_at?: boolean;
   /* eslint-disable-next-line  camelcase */

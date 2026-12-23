@@ -251,6 +251,8 @@ apso migrate --seed seed.sql --check checks.sql
 
 In a terminal it asks each question. Without one (or with `--json`) it prints the open questions as JSON and exits 2, so a coding agent can answer them with `--answer` or in `.apso/migration-plan.json` and run it again. The same answers always produce the same SQL.
 
+If you rename an entity, set `"renamedFrom": "OldName"` on it. `apso migrate` then suggests the rename, also when its fields changed in the same step, and asks about the fields after you answer.
+
 The steps are also separate commands: `apso migrate plan`, `apso migrate generate` and `apso migrate verify`. `apso migrate sandbox` is the older snapshot preview on an empty database (`--apply`, `--reset`, `--sql`).
 
 ### `apso deploy`

@@ -38,6 +38,30 @@ const listFiles = (dir: string): string[] =>
 const cwd = process.cwd();
 afterEach(() => process.chdir(cwd));
 
+describe("apso generate ignores renamedFrom (#411)", () => {
+  test.each([
+    ["typescript", "src"],
+    ["python", "app"],
+    ["go", "."],
+  ])("[411.5] %s: the same files with and without it", async (language, rootFolder) => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const generated = async (mark: object) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
+      process.chdir(dir);
+      writeApsorc(dir, language, rootFolder, ["Room"]);
+      const apsorc = JSON.parse(fs.readFileSync(".apsorc", "utf8"));
+      Object.assign(apsorc.entities[0], mark);
+      fs.writeFileSync(".apsorc", JSON.stringify(apsorc));
+      await Generate.run(["--skip-format"]);
+      const autogen = path.join(dir, rootFolder, "autogen");
+      return listFiles(autogen).map((f) => [f, fs.readFileSync(path.join(autogen, f), "utf8")]);
+    };
+    const plain = await generated({});
+    expect(plain.length).toBeGreaterThan(0);
+    expect(await generated({ renamedFrom: "Channel" })).toEqual(plain);
+  });
+});
+
 describe("apso generate removes stale autogen files", () => {
   test.each([
     ["typescript", "src"],

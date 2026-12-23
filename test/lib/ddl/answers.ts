@@ -11,6 +11,11 @@ export const answers: Record<
   >
 > = {
   "rename-entity": { "entity:Company": "rename:Organization" },
+  "rename-entity-and-fields": {
+    "entity:Company": "rename:Organization",
+    "field:Organization.site": "rename:website",
+    "backfill:Organization.region": { answer: "sql", sql: "'us'" },
+  },
   "rename-field": { "field:Contact.phone": "rename:mobilePhone" },
   "split-field": {
     "field:Contact.fullName": {
