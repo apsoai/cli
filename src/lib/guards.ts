@@ -140,13 +140,20 @@ export function removedScopeOptionErrors(entities: Entity[]): string[] {
  * A scope on "id", or on a path that ends in ".id", does not say whose id it
  * is, so scopeOptions.idIs must. One error per entity that leaves it out while
  * the API has sign-in, gives another value, or sets it with no scope on an id.
+ * One value cannot name two IDs, so more than one scope on an id is an error.
  */
 export function idScopeErrors(entities: Entity[], hasAuth: boolean): string[] {
   return entities.flatMap((entity) => {
-    const scope = [entity.scopeBy ?? []].flat().find((s) => s.split(".").pop() === "id");
+    const idScopes = [entity.scopeBy ?? []].flat().filter((s) => s.split(".").pop() === "id");
+    const scope = idScopes[0];
     const idIs = entity.scopeOptions?.idIs;
     if (idIs !== undefined && !scope)
       return [`${entity.name}.scopeOptions.idIs is only for a scopeBy that is "id" or ends in ".id"; remove it.`];
+    if (hasAuth && idScopes.length > 1)
+      return [
+        `${entity.name}.scopeBy has more than one scope on an id (${idScopes.map((s) => `"${s}"`).join(", ")}), and scopeOptions.idIs can name only one ID. ` +
+          'Use the link keys instead: "userId" for the caller\'s user ID, "organizationId" for the caller\'s tenant ID.',
+      ];
     if (!scope || idIs === "user" || idIs === "tenant" || (idIs === undefined && !hasAuth)) return [];
     const line = (value: string) => `"scopeOptions": ${JSON.stringify({ ...entity.scopeOptions, idIs: value })}`;
     return [
