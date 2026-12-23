@@ -40,11 +40,12 @@ describe("primaryKeyType text (apsoai/cli#414)", () => {
   test("[414.1] Python: the id and a link to it are strings, and the path takes any text", async () => {
     const clinic = await generate("python", "Clinic");
     expect(clinic.at("routers/")).toContain("    id: str,");
-    expect(clinic.at("schemas/")).toMatch(/class Clinic\(BaseModel\):[\s\S]*\n {4}id: str\n/);
+    expect(clinic.at("schemas/")).toMatch(/class Clinic\(BaseModel\):[\S\s]*\n {4}id: str\n/);
     // The service sets a scopeBy id, so a create may leave it out.
-    expect(clinic.at("schemas/")).toMatch(/class ClinicCreate\(BaseModel\):[^\n]*\n[^\n]*\n {4}id: Optional\[str\] = None\n/);
+    expect(clinic.at("schemas/")).toMatch(/class ClinicCreate\(BaseModel\):[^\n]*\n[^\n]*\n {4}id: Optional\[str] = None\n/);
     expect(clinic.at("services/")).toContain('if not payload.get("id"):');
-    expect((await generate("python", "Region")).at("schemas/")).toMatch(/class RegionCreate\(BaseModel\):[^\n]*\n[^\n]*\n {4}id: str\n/);
+    const region = await generate("python", "Region");
+    expect(region.at("schemas/")).toMatch(/class RegionCreate\(BaseModel\):[^\n]*\n[^\n]*\n {4}id: str\n/);
     const patient = await generate("python", "Patient");
     expect(patient.at("schemas/")).toContain("    clinicId: str\n");
     expect(patient.at("schemas/")).not.toMatch(/clinicId: (Optional\[)?int/);
@@ -59,29 +60,32 @@ describe("primaryKeyType text (apsoai/cli#414)", () => {
     // A key from the path is always bound as a value, never read as SQL.
     expect(clinic.at("services/")).not.toContain("(&item, id)");
     expect(clinic.at("services/")).not.toContain("{}, id)");
-    expect((await generate("go", "Region")).at("dto/")).toContain('ID string `json:"id" validate:"required,excludesall=/"`');
+    const region = await generate("go", "Region");
+    expect(region.at("dto/")).toContain('ID string `json:"id" validate:"required,excludesall=/"`');
     const patient = await generate("go", "Patient");
     expect(patient.at("models/")).toContain('ClinicID string `gorm:"column:clinicId;type:text;not null"');
     expect(patient.at("dto/")).not.toMatch(/ClinicID \*?uint/);
   });
 
   test("[414.3] TypeScript: the create DTO takes a text id that is not a uuid", async () => {
-    const dto = (await generate("typescript", "Clinic")).at("dtos/");
+    const clinic = await generate("typescript", "Clinic");
+    const dto = clinic.at("dtos/");
     expect(dto).toMatch(/@IsOptional\(\)\s+@IsString\(\)\s+id\?: string;/);
   });
 });
+
+const link = (from: string, to: string) => ({ from, to, type: "OneToMany" });
+const errorsOf = (language: keyof typeof classes, entityList: any[], relationships: any[], signIn: any = auth) => {
+  const parsed = parseApsorcV2({ version: 2, rootFolder: "src", entities: entityList, relationships } as any);
+  const config = { rootFolder: "src", language, apiType: "rest", entities: parsed.entities, relationshipMap: parsed.relationshipMap, auth: signIn } as any;
+  return new classes[language](config).validateConfig(config).errors;
+};
 
 // scopeBy "id" is the caller's own row on a user table and the tenant's row on
 // a tenant table (apsoai/cli#414).
 describe("what scopeBy id means", () => {
   const field = [{ name: "name", type: "text" }];
   const table = (name: string, more: any = {}) => ({ name, primaryKeyType: "uuid", scopeBy: "id", fields: field, ...more });
-  const link = (from: string, to: string) => ({ from, to, type: "OneToMany" });
-  const errorsOf = (language: keyof typeof classes, entityList: any[], relationships: any[], signIn: any = auth) => {
-    const parsed = parseApsorcV2({ version: 2, rootFolder: "src", entities: entityList, relationships } as any);
-    const config = { rootFolder: "src", language, apiType: "rest", entities: parsed.entities, relationshipMap: parsed.relationshipMap, auth: signIn } as any;
-    return new classes[language](config).validateConfig(config).errors;
-  };
   const note = { name: "Note", scopeBy: "userId", fields: field };
   const ticket = { name: "Ticket", scopeBy: "organizationId", fields: field };
 
@@ -103,6 +107,7 @@ describe("what scopeBy id means", () => {
     for (const entity of parsed.entities) {
       const options = { entity, relationships: parsed.relationshipMap[entity.name] ?? [], relationshipMap: parsed.relationshipMap, allEntities: parsed.entities, apiType: "rest", auth } as any;
       for (const part of ["Entity", "Dto", "Service", "Controller", "Module"])
+        // eslint-disable-next-line no-await-in-loop
         files.push(...(await (generator as any)[`generate${part}`](options)));
     }
     const text = files.map((f) => `${f.path}\n${f.content}`).sort().join("\n");
