@@ -14,7 +14,7 @@ import { parseApsorcV2 } from "../apsorc-parser";
 import { ApsorcType } from "../apsorc-parser";
 import { Entity } from "../types";
 import { camelCase } from "../utils/casing";
-import { entityRenames, openQuestions, Plan, planMigration, Question } from "../plan";
+import { entityRenames, linkName, linkRenames, openQuestions, Plan, planMigration, Question } from "../plan";
 import {
   Model,
   ModelColumn,
@@ -60,8 +60,6 @@ function applyRenames(
   plan: Plan
 ): ApsorcType {
   const copy: ApsorcType = JSON.parse(JSON.stringify(before));
-  // A scope path can hold an old name; it makes no SQL, only a lint error.
-  for (const e of copy.entities) delete e.scopeBy;
   // Entities first: a field question names its entity as it is now.
   for (const [from, to] of entityRenames(plan.questions)) {
     const e = copy.entities.find((y) => y.name === from);
@@ -87,6 +85,22 @@ function applyRenames(
     }
     for (const k of copy.entities.flatMap((y) => y.foreignKeys ?? []))
       if (k.to === from) k.to = to;
+  }
+  // Then the links of those entities: a new "to_name" is a new column name.
+  const moved = new Set(entityRenames(plan.questions).values());
+  for (const [i, next] of linkRenames(copy, after, moved, plan.questions).links) {
+    const r = copy.relationships![i];
+    const holder = copy.entities.find((y) => y.name === r.from);
+    const own = new Set(holder?.fields?.map((f) => f.name));
+    const [was, now] = [linkName(r), linkName(next)];
+    if (holder && was !== now)
+      renameColumns(
+        holder,
+        new Map([[was, now], [`${was}Id`, `${now}Id`]].filter(([x]) => !own.has(x)) as [string, string][])
+      );
+    for (const k of ["to_name", "joinColumnName"] as const)
+      if (next[k]) r[k] = next[k];
+      else delete r[k];
   }
   for (const x of answered(plan, "removedField")) {
     if (!x.answer!.startsWith("rename:")) continue;
@@ -473,7 +487,16 @@ export function downDdl(
       return from && { answer: subject(from.id).value };
     }
     if (x.kind === "cast") return { answer: "cast" };
-    if (x.kind === "relation") return { answer: "drop-links" };
+    if (x.kind === "relation") {
+      const from = [...fwd.values()].find(
+        (f) =>
+          f.kind === "relation" &&
+          f.answer === `rename:${value}` &&
+          subject(f.id).entity === forwardEntity(entity) &&
+          subject(f.id).field === forwardEntity(field)
+      );
+      return { answer: from ? `rename:${subject(from.id).value}` : "drop-links" };
+    }
     if (x.kind === "backfill") {
       const split = fwd.get(`field:${forwardEntity(entity)}.${field}`);
       if (split?.answer?.startsWith("split:")) {

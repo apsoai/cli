@@ -200,6 +200,91 @@ describe("names that follow the entity (#411)", () => {
   });
 });
 
+type Link = Record<string, unknown>;
+const messages = (db: Db, ...cols: string[]) => rowsOf(db, `SELECT "body", ${cols.map((c) => `"${c}"`).join(", ")} FROM "message" ORDER BY "id"`);
+const prop = (l: Link, column: string) => (l.joinColumnName ? `${l.to_name}Id` : column);
+
+describe("links whose own name changes with the entity (#411)", () => {
+  const chat = (target: string, links: Link[], keys: string[], more = {}) =>
+    schema(
+      [entity(target, [text("name"), ...(more as { extra?: object[] }).extra ?? []], target === "Room" ? mark : {}), entity("Message", [text("body")], {
+        indexes: [{ fields: keys }],
+        uniques: [{ fields: ["body", keys[0]] }],
+      })],
+      links.map((l) => ({ from: "Message", to: target, type: "ManyToOne", ...l }))
+    );
+  const rows = `INSERT INTO "channel" ("name") VALUES ('a'), ('b'); INSERT INTO "message" ("body", `;
+  const color = { extra: [text("color", { nullable: true })] };
+
+  const names: Array<[string, Link, string, Link, string]> = [
+    ["to_name changes", { to_name: "channel" }, "channelId", { to_name: "room" }, "roomId"],
+    ["to_name goes away", { to_name: "source" }, "sourceId", {}, "roomId"],
+    ["to_name keeps the old column", {}, "channelId", { to_name: "channel" }, "channelId"],
+    ["to_name is new", {}, "channelId", { to_name: "place" }, "placeId"],
+    ["joinColumnName changes too", { to_name: "channel", joinColumnName: "channel_ref" }, "channel_ref", { to_name: "room", joinColumnName: "room_ref" }, "room_ref"],
+  ];
+  test.each(names.flatMap((n) => [true, false].map((nullable) => [nullable ? "nullable" : "required", ...n, nullable] as const)))(
+    "%s link, %s: the links stay through up and down",
+    async (_kind, _name, was, wasColumn, now, nowColumn, nullable) => {
+      const before = chat("Channel", [{ ...was, nullable }], [prop(was, wasColumn)]);
+      const after = chat("Room", [{ ...now, nullable }], [prop(now, nowColumn)], color);
+      const plan = planWithAnswers(before, after, undefined, ["entity:Channel=rename:Room"]);
+      expect(openQuestions(plan)).toEqual([]);
+      const db = await built(before);
+      await db.exec(`${rows}"${wasColumn}") VALUES ('x', 2), ('y', 1)`);
+      const { up } = changeDdl(before, after, plan);
+      expect(up.join("\n")).not.toMatch(/DROP COLUMN/);
+      await db.exec(up.join(";\n"));
+      await noDrift(db, after);
+      expect(await messages(db, nowColumn)).toEqual([{ body: "x", [nowColumn]: 2 }, { body: "y", [nowColumn]: 1 }]);
+      await db.exec((downDdl(before, after, plan) as { down: string[] }).down.join(";\n"));
+      await noDrift(db, before);
+      expect(await messages(db, wasColumn)).toEqual([{ body: "x", [wasColumn]: 2 }, { body: "y", [wasColumn]: 1 }]);
+      await db.close();
+    }
+  );
+
+  test("two links to the renamed entity, both with a new name: each one is a question", async () => {
+    const before = chat("Channel", [{ to_name: "source" }, { to_name: "target" }], ["sourceId"]);
+    const after = chat("Room", [{ to_name: "origin" }, { to_name: "goal" }], ["originId"]);
+    const first = planWithAnswers(before, after, undefined, ["entity:Channel=rename:Room"]);
+    expect(openQuestions(first).map((x) => [x.id, x.options, x.suggested, x.deployedEntity])).toEqual([
+      ["relation:Message.Room:source", ["rename:origin", "rename:goal", "drop-links"], undefined, undefined],
+      ["relation:Message.Room:target", ["rename:origin", "rename:goal", "drop-links"], undefined, undefined],
+    ]);
+    const plan = planWithAnswers(before, after, first, ["relation:Message.Room:source=rename:origin", "relation:Message.Room:target=rename:goal"]);
+    expect(openQuestions(plan)).toEqual([]);
+    const db = await built(before);
+    await db.exec(`${rows}"sourceId", "targetId") VALUES ('x', 2, 1)`);
+    await db.exec(changeDdl(before, after, plan).up.join(";\n"));
+    await noDrift(db, after);
+    expect(await messages(db, "originId", "goalId")).toEqual([{ body: "x", originId: 2, goalId: 1 }]);
+    await db.exec((downDdl(before, after, plan) as { down: string[] }).down.join(";\n"));
+    await noDrift(db, before);
+    expect(await messages(db, "sourceId", "targetId")).toEqual([{ body: "x", sourceId: 2, targetId: 1 }]);
+    await db.close();
+  });
+
+  test("two links, one of them gone: it is a question, never a silent drop", () => {
+    const before = chat("Channel", [{ to_name: "source" }, { to_name: "target" }], ["sourceId"]);
+    const after = chat("Room", [{ to_name: "source" }], ["sourceId"]);
+    const plan = planWithAnswers(before, after, undefined, ["entity:Channel=rename:Room"]);
+    expect(openQuestions(plan).map((x) => [x.id, x.options])).toEqual([["relation:Message.Room:target", ["drop-links"]]]);
+  });
+});
+
+test("a question about a renamed entity names the deployed entity (#411)", () => {
+  const after = room([name, status(["open"]), { name: "score", type: "integer", nullable: true }, text("region")], mark);
+  const plan = planWithAnswers(deployed, after, undefined, ["entity:Channel=rename:Room"]);
+  const open = openQuestions(plan).map((x) => [x.id, x.deployedEntity]);
+  expect(open).toEqual([
+    ["field:Room.topic", "Channel"],
+    ["enum:Room.status:shut", "Channel"],
+    ["cast:Room.score", "Channel"],
+  ]);
+  expect(planMigration(deployed, after).questions[0]).not.toHaveProperty("deployedEntity");
+});
+
 describe("the question for a removed entity (#411)", () => {
   const plain = [name, topic, status(["open", "shut"]), score];
   test("[411.1] renamedFrom is suggested when fields changed, and field questions wait for the answer", () => {

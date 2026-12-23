@@ -34,6 +34,14 @@ Feature: Rename an entity and change its fields in one migration
     And an entity that one answer took is no longer an option for the other question
 
   @positive
+  Scenario: [411.6] A link gets a new name together with its entity
+    Given "Message" has one link to "Channel" with to_name "channel"
+    And the new schema has that link to "Room" with to_name "room"
+    When the migration runs up and down
+    Then every link is kept
+    And two links with new names are a question each, never a silent drop
+
+  @positive
   Scenario: [411.5] apso generate accepts renamedFrom
     When I run "apso generate" for TypeScript, Python or Go
     Then it writes the same code as without renamedFrom

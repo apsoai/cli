@@ -49,7 +49,7 @@ describe("apso generate ignores renamedFrom (#411)", () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
       process.chdir(dir);
       writeApsorc(dir, language, rootFolder, ["Room"]);
-      const apsorc = JSON.parse(fs.readFileSync(".apsorc", "utf8"));
+      const apsorc = JSON.parse(fs.readFileSync(".apsorc"));
       Object.assign(apsorc.entities[0], mark);
       fs.writeFileSync(".apsorc", JSON.stringify(apsorc));
       await Generate.run(["--skip-format"]);
