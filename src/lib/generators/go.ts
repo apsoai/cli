@@ -1380,7 +1380,13 @@ ${modelRefs}
       ),
     };
     const content = await this.renderTemplate("./middleware/auth", data);
-    const files: GeneratedFile[] = [{ path: "middleware/auth.go", content }];
+    const files: GeneratedFile[] = [
+      { path: "middleware/auth.go", content },
+      {
+        path: "middleware/request_log.go",
+        content: await this.renderTemplate("./middleware/request-log", {}),
+      },
+    ];
     if (Object.values(relationshipMap).some((rs) => rs.some((r) => r.cascadeInsert))) {
       files.push({
         path: "services/cascade.go",

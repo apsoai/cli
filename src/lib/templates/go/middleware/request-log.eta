@@ -1,0 +1,148 @@
+<%~ includeFile('../header.eta', it) %>
+
+package middleware
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+const (
+	deniedKey     = "apso.denied"
+	deniedUserKey = "apso.deniedUser"
+)
+
+var validRequestID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
+func ensureRequestID(c *gin.Context) string {
+	values := c.Request.Header.Values(requestIDHeader)
+	if len(values) != 1 || !validRequestID.MatchString(values[0]) {
+		var b [16]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(err)
+		}
+		b[6] = b[6]&0x0f | 0x40
+		b[8] = b[8]&0x3f | 0x80
+		id := fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+		c.Request.Header.Set(requestIDHeader, id)
+	}
+	id := c.GetHeader(requestIDHeader)
+	c.Header(requestIDHeader, id)
+	return id
+}
+
+type requestLogKey struct{}
+
+type requestState struct {
+	id   string
+	tool atomic.Pointer[string]
+}
+
+// MarkMCPTool records the registered tool selected by the SDK. Its callback
+// runs in another goroutine and inherits the outer HTTP request context.
+func MarkMCPTool(ctx context.Context, name string) {
+	if state, ok := ctx.Value(requestLogKey{}).(*requestState); ok {
+		state.tool.Store(&name)
+	}
+}
+
+type logCaller struct {
+	Type     string `json:"type"`
+	UserID   string `json:"userId,omitempty"`
+	TenantID string `json:"tenantId,omitempty"`
+	KeyID    string `json:"keyId,omitempty"`
+}
+
+type requestLine struct {
+	Time       string    `json:"time"`
+	Level      string    `json:"level"`
+	Type       string    `json:"type"`
+	RequestID  string    `json:"requestId"`
+	Method     string    `json:"method"`
+	Route      string    `json:"route,omitempty"`
+	Path       string    `json:"path"`
+	Status     int       `json:"status"`
+	DurationMs int64     `json:"durationMs"`
+	Caller     logCaller `json:"caller"`
+	ClientID   string    `json:"clientId,omitempty"`
+	MCPTool    *string   `json:"mcpTool,omitempty"`
+	Denied     string    `json:"denied,omitempty"`
+	Aborted    bool      `json:"aborted,omitempty"`
+}
+
+func (line *requestLine) setCaller(c *gin.Context) {
+	a, _ := GetAuthContext(c)
+	if a == nil {
+		v, _ := c.Get(deniedUserKey)
+		a, _ = v.(*AuthContext)
+	}
+	if a == nil {
+		return
+	}
+	if a.UserID != "" {
+		tenant := a.WorkspaceID
+		if tenant == "" {
+			tenant = a.OrganizationID
+		}
+		line.Caller = logCaller{Type: "user", UserID: a.UserID, TenantID: tenant, KeyID: a.ServiceID}
+		line.ClientID, _ = a.Claims["azp"].(string)
+		if line.ClientID == "" {
+			line.ClientID, _ = a.Claims["client_id"].(string)
+		}
+	} else if user, ok := strings.CutPrefix(a.ServiceID, "user:"); ok {
+		// The gateway vouches for an Apso user on /mcp/internal.
+		line.Caller = logCaller{Type: "service", UserID: user}
+	} else if a.ServiceID != "" {
+		line.Caller = logCaller{Type: "service", KeyID: a.ServiceID}
+	}
+}
+
+// RequestLog may also be installed on the engine before registering routes.
+// In-process MCP dispatch re-enters Gin with the same state and runs all
+// guards, but only the outer request writes a line.
+func RequestLog(c *gin.Context) {
+	ctx := c.Request.Context()
+	if state, ok := ctx.Value(requestLogKey{}).(*requestState); ok {
+		c.Request.Header.Set(requestIDHeader, state.id)
+		c.Header(requestIDHeader, state.id)
+		c.Next()
+		return
+	}
+	start := time.Now()
+	state := &requestState{id: ensureRequestID(c)}
+	c.Request = c.Request.WithContext(context.WithValue(ctx, requestLogKey{}, state))
+	line := requestLine{
+		Type: "request", Level: "info", RequestID: state.id,
+		Method: c.Request.Method, Path: c.Request.URL.Path, Route: c.FullPath(),
+		Caller: logCaller{Type: "anonymous"},
+	}
+	completed := false
+	defer func() {
+		line.DurationMs = time.Since(start).Milliseconds()
+		line.Time = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+		line.Status = c.Writer.Status()
+		if !completed && !c.Writer.Written() {
+			// Gin's outer recovery middleware will send the 500.
+			line.Status = 500
+		}
+		if line.Status >= 500 {
+			line.Level = "error"
+		}
+		line.Aborted = ctx.Err() == context.Canceled
+		line.MCPTool = state.tool.Load()
+		line.Denied = c.GetString(deniedKey)
+		line.setCaller(c)
+		_ = json.NewEncoder(os.Stdout).Encode(line)
+	}()
+	c.Next()
+	completed = true
+}

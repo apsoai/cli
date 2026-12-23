@@ -15,6 +15,7 @@ import (
 // RegisterAllRoutes registers all entity routes
 func RegisterAllRoutes(r *gin.RouterGroup, db *gorm.DB) {
 	models.UseNames(db)
+	r.Use(middleware.RequestLog)
 	// Every route in this group needs a valid API key or a signed-in user.
 	r.Use(middleware.AuthMiddleware(db))
 <% if (it.permissions) { %>

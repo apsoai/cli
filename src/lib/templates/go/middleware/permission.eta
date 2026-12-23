@@ -177,6 +177,7 @@ func PermissionMiddleware(db *gorm.DB, basePath string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		a, ok := GetAuthContext(c)
 		if !ok {
+			c.Set(deniedKey, "Forbidden")
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "Forbidden"})
 			return
 		}
@@ -187,7 +188,9 @@ func PermissionMiddleware(db *gorm.DB, basePath string) gin.HandlerFunc {
 		rest := strings.TrimPrefix(strings.TrimPrefix(c.FullPath(), basePath), "/")
 		entity := strings.SplitN(rest, "/", 2)[0]
 		if r := deniedRule(db, a, entity, permissionOperations[c.Request.Method], joinedRelations(c)); r != nil {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "Missing permission " + r.permission})
+			reason := "Missing permission " + r.permission
+			c.Set(deniedKey, reason)
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": reason})
 			return
 		}
 		c.Next()

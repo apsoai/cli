@@ -8,7 +8,7 @@ import Generate from "../../../src/commands/generate";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { GeneratorConfig, Entity, Relationship } from "../../../src/lib/types";
 import { generateAll, generateAllFrom } from "../../helpers/generate-all";
-import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { ApiType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
 import { snakeCase } from "../../../src/lib/utils/casing";
 import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
@@ -1500,7 +1500,8 @@ const restBaseline: Record<string, string> = {
   "models/project.go": "9a86b9b5debea82bb192f9f766cb8ba1c7b0a989c8312f286b0c1f60923ea9fb",
   "models/registry.go": "c2562728ad1fe4d0b2aaa3eb32a0a32ba1c1c610b34dd66174615a42b0502f94",
   "models/schema.go": "ce7a0dce3ce7f0859c533650e29f925572bb75d4c66dc28131cf17ef1ed0b9e5",
-  "routes/routes.go": "dfe8dfc38570fe5fccd3c0421d53ab4635d2ce029e687deb5f86098f2ac5d0b7",
+  "middleware/request_log.go": "6abd33bf0b8c4ee8dccbbeb2bbd3590ec737d546f068002df0f5c0a0024b3e01",
+  "routes/routes.go": "8167879b39f4208d65e004a67fd547695d84ff8b958fd4e4dcd72fb2e80b4534",
   "services/organization.go": "be9d70904feccd77b6ce7542834ae88565807a5c06c53eea781671e769cdc43f",
   "services/project.go": "742b3ccac0100a623a07cc948ba5267811903a24513c61b51c3376061ff5e4de",
   "services/scope.go": "e06d81da7440a2441c545fb9a79e3a0842a88e4a15ed969dadbd110be82afb87",
@@ -1564,7 +1565,8 @@ const goBuild = (files: Map<string, string>, testPackage?: string) => {
     }
     fs.writeFileSync(path.join(dir, "go.mod"), "module app\n\ngo 1.23\n");
     const env = { ...process.env, GOFLAGS: "-mod=mod", GOPROXY: process.env.GOPROXY || "https://proxy.golang.org,direct" };
-    execFileSync("go", ["mod", "tidy"], { cwd: dir, env, stdio: "pipe" });
+    const tidy = spawnSync("go", ["mod", "tidy"], { cwd: dir, env, encoding: "utf8" });
+    if (tidy.status !== 0) throw new Error(tidy.stderr || tidy.error?.message);
     const result = spawnSync("go", testPackage ? ["test", testPackage] : ["build", "./..."], { cwd: dir, env, encoding: "utf8" });
     if (result.status !== 0) throw new Error(result.error?.message ?? (result.stdout + result.stderr));
     return fs.readFileSync(path.join(dir, "go.mod"), "utf8");
@@ -1572,6 +1574,24 @@ const goBuild = (files: Map<string, string>, testPackage?: string) => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 };
+
+(spawnSync("go", ["version"]).status === 0 ? test : test.skip)(
+  "[406] generated Go request logs cover REST and MCP once per HTTP request",
+  async () => {
+    const files = await generateAllFrom("go", {
+      version: 2,
+      apiType: ApiType.Rest,
+      rootFolder: "src",
+      entities: [{ name: "Sample", mcp: ["read"], fields: [{ name: "title", type: "text" }] }],
+      relationships: [],
+    });
+    files.set("routes/request_log_test.go", fs.readFileSync(
+      path.join(__dirname, "../../fixtures/go-request-log_test.go"), "utf8"
+    ));
+    goBuild(files, "./autogen/routes");
+  },
+  120_000
+);
 
 // apiType "Graphql" (apsoai/cli#318): a GraphQL endpoint at POST /api/graphql
 // whose resolvers call the generated services and the shared access check.

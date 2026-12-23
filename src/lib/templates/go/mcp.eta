@@ -183,6 +183,7 @@ func mcpString(v interface{}) string {
 
 // mcpCall sends a tool call through the engine's own HTTP pipeline, in memory.
 func mcpCall(ctx context.Context, engine http.Handler, base string, t MCPTool, req *mcp.CallToolRequest) *mcp.CallToolResult {
+	middleware.MarkMCPTool(ctx, t.Name)
 	args := map[string]interface{}{}
 	if len(req.Params.Arguments) > 0 {
 		// Numbers keep their digits: a large id must not turn into 1e+21.
@@ -314,6 +315,7 @@ func MountMCP(r *gin.Engine, api *gin.RouterGroup) {
 	// tool's route never sees it either.
 	serve := func(suffix string, challenge bool, ignored ...string) {
 		r.Any(mcpPath+suffix,
+			middleware.RequestLog,
 			func(c *gin.Context) {
 				if c.Request.Method != http.MethodPost {
 					c.Header("Allow", http.MethodPost)
@@ -357,11 +359,11 @@ func MountMCP(r *gin.Engine, api *gin.RouterGroup) {
 	internalIssuer := os.Getenv("APSO_INTERNAL_AUTH_ISSUER")
 	serve(mcpInternal, internalIssuer != "", "Authorization")
 	if internalIssuer != "" {
-		r.GET(prmPath+mcpPath+mcpInternal, metadata(mcpInternal, []string{internalIssuer}))
+		r.GET(prmPath+mcpPath+mcpInternal, middleware.RequestLog, metadata(mcpInternal, []string{internalIssuer}))
 	}
 <% if (it.issuers.length > 0) { %>
 	serve("", true, "x-api-key", "x-apso-service-token")
-	r.GET(prmPath, metadata("", mcpIssuers))
-	r.GET(prmPath+mcpPath, metadata("", mcpIssuers))
+	r.GET(prmPath, middleware.RequestLog, metadata("", mcpIssuers))
+	r.GET(prmPath+mcpPath, middleware.RequestLog, metadata("", mcpIssuers))
 <% } %>
 }
