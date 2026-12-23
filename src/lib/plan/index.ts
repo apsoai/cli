@@ -257,11 +257,10 @@ export function planMigration(
   const nameNow = (name: string) => renamed.get(name) ?? name;
   const before: PlanSchema = {
     // The table name too: a join table takes its name from it.
-    entities: deployed.entities.map((e) =>
-      renamed.has(e.name)
-        ? { ...e, name: nameNow(e.name), table: byName(after.entities, nameNow(e.name))?.table }
-        : e
-    ),
+    entities: deployed.entities.map((e) => {
+      const now = byName(after.entities, nameNow(e.name));
+      return now ? { ...e, name: now.name, table: now.table } : e;
+    }),
     relationships: (deployed.relationships ?? []).map((r) => ({
       ...r,
       from: nameNow(r.from),
