@@ -88,6 +88,40 @@ describe("a scope on an id must be explicit", () => {
     expect(errorsOf({ scopeBy: "id" }, null)).toEqual([]);
   });
 
+  test.each(languages)("%s: generate and schema validate stop for two scopes on an id, and the link keys work", async (language) => {
+    const memo = async (entity: string, scopeBy: string[], scopeOptions?: any) => {
+      const base = { version: 2, rootFolder: "src", apiType: "Rest", language, auth };
+      const parsed = parseApsorcV2({
+        ...base,
+        entities: ["Organization", "User", "Memo"].map((n) => ({ name: n, fields: name, ...(n === entity ? { scopeBy, scopeOptions } : {}) })),
+        relationships: [["User", "Memo"], ["Organization", "Memo"], ["Organization", "User"]].map(([from, to]) => ({ from, to, type: "OneToMany" })),
+      } as any);
+      const config = { language, rootFolder: "src", apiType: "rest", entities: parsed.entities, relationshipMap: parsed.relationshipMap, auth } as any;
+      const generator = new classes[language](config);
+      return { parsed, generator, errors: generator.validateConfig(config).errors, validate: await accessRuleErrors({ ...parsed, ...base } as any) };
+    };
+    for (const [entity, scopeBy] of [["Memo", ["user.id", "organization.id"]], ["User", ["id", "organization.id"]]] as const)
+      for (const options of [undefined, idIsUser, idIsTenant]) {
+        // eslint-disable-next-line no-await-in-loop
+        const { errors, validate } = await memo(entity, [...scopeBy], options);
+        expect(errors).toEqual([
+          `${entity}.scopeBy has more than one scope on an id ("${scopeBy[0]}", "organization.id"), and scopeOptions.idIs can name only one ID. Use the link keys instead: "userId" for the caller's user ID, "organizationId" for the caller's tenant ID.`,
+        ]);
+        expect(validate).toEqual(expect.arrayContaining(errors));
+      }
+    const mixed = await memo("User", ["id", "organizationId"], idIsUser);
+    expect(mixed.errors).toEqual([]);
+    const { parsed, generator, errors, validate } = await memo("Memo", ["userId", "organizationId"]);
+    expect([errors, validate]).toEqual([[], []]);
+    const entity = parsed.entities.find((e) => e.name === "Memo")!;
+    const options = { entity, relationships: parsed.relationshipMap.Memo ?? [], relationshipMap: parsed.relationshipMap, allEntities: parsed.entities, apiType: "rest", auth } as any;
+    const files = [...(await generator.generateController(options)), ...(await generator.generateService(options))];
+    const text = files.map((f) => f.content).join("\n");
+    const [user, tenant] = { typescript: ["scopeFilter(req, 'userId'", "scopeFilter(req, 'organizationId'"], python: ['"userId": a.user_id', '"organizationId": a.workspace_id'], go: ['"userId": a.UserID', '"organizationId": a.WorkspaceID'] }[language];
+    expect(text).toContain(user);
+    expect(text).toContain(tenant);
+  });
+
   test("TypeScript: the guard, the list filter, the create and the relation check use the ID that idIs names", async () => {
     const at = await build("typescript");
     const { ENTITY_SCOPES, ScopeGuard, scopeValue } = compile(at("guards/scope.guard.ts"));
