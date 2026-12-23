@@ -667,7 +667,7 @@ async function crudAndScope(base, t, auth, auth2, noTenant, support) {
  * (apsoai/cli#414). Both callers are the same user (one sub), so a scope that
  * reads the user instead of the tenant fails here.
  */
-async function textTenant(base, t, as1, as2, noTenant) {
+async function textTenant(base, t, as1, as2, noTenant, service) {
   const CLINICS = base + route("Clinics");
   const PATIENTS = base + route("Patients");
   const [id1, id2] = ["org_2NNEqL2nrIRd", "org_9ybsU1dN2dKf"];
@@ -701,6 +701,15 @@ async function textTenant(base, t, as1, as2, noTenant) {
   t.expect("[R6] the caller reads a row through a text link", await call("GET", one, { headers: as1 }), 200);
   const moved = await call("PATCH", one, { headers: as1, body: { name: "Ana 2", clinicId: id2 } });
   t.assert("[R8] an update cannot move a row to another text tenant", moved.status === 200 && moved.json?.name === "Ana 2" && moved.json?.clinicId === id1, shown(moved));
+  if (service) {
+    // A link to a row that does not exist: its own code, and no database text.
+    const missing = (label, res) =>
+      t.assert(`[R8] ${label} that links to a missing row answers 422 and names the entity`, res.status === 422 && res.text.includes("PARENT_NOT_FOUND") && res.text.includes("The Clinic of this row does not exist. Create it first."), shown(res));
+    const orphan = { name: "Bo", clinicId: "org_none" };
+    missing("a create", await call("POST", PATIENTS, { headers: service, body: orphan }));
+    missing("an update", await call(language === "go" ? "PUT" : "PATCH", one, { headers: service, body: orphan }));
+    if (language !== "go") missing("a bulk create", await call("POST", `${PATIENTS}/bulk`, { headers: service, body: language === "python" ? [orphan] : { bulk: [orphan] } }));
+  }
   t.expect("[R6] the caller deletes a row through a text link", await call("DELETE", one, { headers: as1 }), 200, 204);
   t.expect("[R6] the caller deletes its tenant row", await call("DELETE", `${CLINICS}/${id1}`, { headers: as1 }), 200, 204);
 }
@@ -976,7 +985,7 @@ async function jwtCase(name, p, boot) {
   // Only the Supabase-shaped case maps a roles array we can set per token.
   const support = name === "jwt" ? (org) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles: ["support"] } })) : undefined;
   await crudAndScope(base, t, valid, valid, bearer(sign(p.claims(undefined))), support);
-  await textTenant(base, t, valid("org_2NNEqL2nrIRd"), valid("org_9ybsU1dN2dKf"), bearer(sign(p.claims(undefined))));
+  await textTenant(base, t, valid("org_2NNEqL2nrIRd"), valid("org_9ybsU1dN2dKf"), bearer(sign(p.claims(undefined))), name === "jwt" ? key(KEY) : undefined);
   const asUser = (sub, tenant) => bearer(sign({ ...p.claims(tenant), sub }));
   await idScope(base, t, asUser(ID_1, ID_2), asUser(ID_2, ID_1), bearer(sign({ ...p.claims(undefined), sub: ID_1 })));
   if (name === "jwt" && language === "typescript") await listScope(base, t, valid, support, key(KEY));
