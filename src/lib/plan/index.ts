@@ -178,14 +178,16 @@ function entityQuestions(
   const added = after.entities.filter((e) => !byName(before.entities, e.name));
   // Old name -> new name, for the entities that say what they were. The mark
   // keeps the first name of a chain, so a deployed entity with the same mark
-  // is the same entity too (Channel, deployed as Room, now Hall).
+  // is the same entity too (Channel, deployed as Room, now Hall). If two
+  // removed entities fit the mark, it does not say which one: no guess.
   const marked = new Map<string, string>();
   for (const e of added) {
     if (!e.renamedFrom) continue;
-    const old =
-      byName(removed, e.renamedFrom) ??
-      removed.find((o) => o.renamedFrom === e.renamedFrom);
-    if (old && !marked.has(old.name)) marked.set(old.name, e.name);
+    const fits = removed.filter(
+      (o) => o.name === e.renamedFrom || o.renamedFrom === e.renamedFrom
+    );
+    if (fits.length === 1 && !marked.has(fits[0].name))
+      marked.set(fits[0].name, e.name);
   }
   const markedNew = new Set(marked.values());
   const unmarked = {
@@ -277,7 +279,7 @@ export function linkRenames(
     for (const x of was.filter((y) => named(now, y)))
       links.set(all.indexOf(x), named(now, x)!);
     const free = now.filter((x) => !named(was, x));
-    // The ManyToOne on the other side holds the column, and asks for both.
+    // The ManyToOne on the other side asks. A new to_name here moves no column.
     if (r.type === "OneToMany" && all.some((x) => x.type === "ManyToOne" && x.from === r.to && x.to === r.from))
       continue;
     const taken = new Set<string>();

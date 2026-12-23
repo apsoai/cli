@@ -244,6 +244,45 @@ describe("links whose own name changes with the entity (#411)", () => {
     }
   );
 
+  const withLinks = (target: string, links: Link[]) =>
+    schema([entity(target, [text("name")], target === "Room" ? mark : {}), entity("Message", [text("body")])], links);
+  test.each<[string, (e: string, i: number) => Link[], string, string, string, object[]]>([
+    [
+      "many-to-many",
+      (e, i) => [{ from: "Message", to: e, type: "ManyToMany", to_name: ["sources", "origins"][i] }],
+      `INSERT INTO "message" ("body") VALUES ('x'), ('y'); INSERT INTO "message_sources_channel" VALUES (1, 2), (2, 1)`,
+      'SELECT "messageId", "channelId" AS "other" FROM "message_sources_channel" ORDER BY 1',
+      'SELECT "messageId", "roomId" AS "other" FROM "message_origins_room" ORDER BY 1',
+      [{ messageId: 1, other: 2 }, { messageId: 2, other: 1 }],
+    ],
+    [
+      "one-to-many pair",
+      (e, i) => [
+        { from: e, to: "Message", type: "OneToMany", to_name: ["posts", "entries"][i] },
+        { from: "Message", to: e, type: "ManyToOne" },
+      ],
+      `INSERT INTO "message" ("body", "channelId") VALUES ('x', 2), ('y', 1)`,
+      'SELECT "id", "channelId" AS "other" FROM "message" ORDER BY 1',
+      'SELECT "id", "roomId" AS "other" FROM "message" ORDER BY 1',
+      [{ id: 1, other: 2 }, { id: 2, other: 1 }],
+    ],
+  ])("%s with a new name: every link row stays through up and down", async (_kind, links, link, was, now, expected) => {
+    const before = withLinks("Channel", links("Channel", 0));
+    const after = withLinks("Room", links("Room", 1));
+    const plan = planWithAnswers(before, after, undefined, ["entity:Channel=rename:Room"]);
+    expect(openQuestions(plan)).toEqual([]);
+    const db = await built(before);
+    await db.exec(`INSERT INTO "channel" ("name") VALUES ('a'), ('b'); ${link}`);
+    expect(await rowsOf(db, was)).toEqual(expected);
+    await db.exec(changeDdl(before, after, plan).up.join(";\n"));
+    await noDrift(db, after);
+    expect(await rowsOf(db, now)).toEqual(expected);
+    await db.exec((downDdl(before, after, plan) as { down: string[] }).down.join(";\n"));
+    await noDrift(db, before);
+    expect(await rowsOf(db, was)).toEqual(expected);
+    await db.close();
+  });
+
   test("two links to the renamed entity, both with a new name: each one is a question", async () => {
     const before = chat("Channel", [{ to_name: "source" }, { to_name: "target" }], ["sourceId"]);
     const after = chat("Room", [{ to_name: "origin" }, { to_name: "goal" }], ["originId"]);
@@ -339,6 +378,18 @@ describe("the question for a removed entity (#411)", () => {
       expect(entityQuestions(only("Room", mark), only(now, { ...mark, fields: [text("title")] })).map((x) => [x.id, x.suggested])).toEqual([["entity:Room", `rename:${now}`]]);
     // A new Channel with no mark can be another entity.
     expect(entityQuestions(only("Room", mark), only("Channel", { fields: [text("title")] }))[0]).not.toHaveProperty("suggested");
+  });
+
+  test("[411.7] two removed entities fit one mark: both offer the rename, and only an exact match is suggested", () => {
+    // Channel became Room and was deployed. Then a new, different Channel was deployed.
+    const before = two(entity("Room", [text("name")], mark), entity("Channel", [text("code")]));
+    const ask = (fields: object[]) =>
+      entityQuestions(before, schema([entity("Hall", fields, mark)], [])).map((x) => [x.id, x.options, x.suggested]);
+    expect(ask([text("name")])).toEqual([
+      ["entity:Room", ["rename:Hall", "drop"], "rename:Hall"],
+      ["entity:Channel", ["rename:Hall", "drop"], undefined],
+    ]);
+    expect(ask([text("name"), text("color")]).map((x) => x[2])).toEqual([undefined, undefined]);
   });
 
   test("a renamedFrom that is already deployed, or still exists, asks nothing", () => {

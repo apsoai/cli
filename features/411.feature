@@ -41,6 +41,14 @@ Feature: Rename an entity and change its fields in one migration
     Then every link is kept
     And two links with new names are a question each, never a silent drop
 
+  @negative
+  Scenario: [411.7] Two removed entities fit one renamedFrom
+    Given the deployed schema has "Room" with renamedFrom "Channel", and a new "Channel"
+    And the new schema has only "Hall" with renamedFrom "Channel"
+    When I run "apso migrate plan"
+    Then the questions for "Room" and "Channel" both offer "rename:Hall"
+    And only an entity with the same fields as "Hall" gets the suggestion
+
   @positive
   Scenario: [411.5] apso generate accepts renamedFrom
     When I run "apso generate" for TypeScript, Python or Go
