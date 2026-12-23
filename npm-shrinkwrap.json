@@ -9,7 +9,7 @@
       "version": "1.7.0",
       "license": "Apache-2.0",
       "dependencies": {
-        "@apso/schema-tools": "^0.4.3",
+        "@apso/schema-tools": "^0.4.6",
         "@biomejs/biome": "^1.9.4",
         "@electric-sql/pglite": "^0.2.17",
         "@modelcontextprotocol/sdk": "^1.29.0",
@@ -137,9 +137,9 @@
       }
     },
     "node_modules/@apso/schema-tools": {
-      "version": "0.4.4",
-      "resolved": "https://registry.npmjs.org/@apso/schema-tools/-/schema-tools-0.4.4.tgz",
-      "integrity": "sha512-7X/0jlarmk/leQVfGmA1Oes6D4uuWWf5pFurpf01wow29vqsFL0oMLPqUXccA/djPj/1B0AP666ucocvs1TFcg==",
+      "version": "0.4.6",
+      "resolved": "https://registry.npmjs.org/@apso/schema-tools/-/schema-tools-0.4.6.tgz",
+      "integrity": "sha512-sngIxBfpO/F9oxDCWcKy1BIkiYxEPAzUE2/NgtIOQkeQBfn7hKlVGl03QKzmDjg7Ck36gFuSqBAahlvfBwIV4Q==",
       "license": "Apache-2.0",
       "dependencies": {
         "pluralize": "^8.0.0"
