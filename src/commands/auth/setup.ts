@@ -1,11 +1,11 @@
 import inquirer from "inquirer";
 import BaseCommand from "../../lib/base-command";
+import { ApiClientError } from "../../lib/api/client";
 import { envApi, schemaApi, servicesApi, SERVICE_ENVS, type ServiceEnv } from "../../lib/api/services";
 import type { Service } from "../../lib/api/types";
 import { credentials } from "../../lib/config";
-import { authProviders, type JwtAuthConfig } from "../../lib/types/auth";
+import { authProviders } from "../../lib/types/auth";
 import { isInteractive } from "../../lib/utils/interactive";
-import { computeSchemaHash } from "../../lib/utils/schema-convert";
 
 export default class AuthSetup extends BaseCommand {
   static description = "Configure Clerk for a service and save its environment secret";
@@ -50,10 +50,10 @@ export default class AuthSetup extends BaseCommand {
       this.error("Correct the sign-in configuration in the service schema.");
     }
 
-    let auth = configured?.provider === "clerk" ? configured : undefined;
-    const configure = !auth;
-    if (!auth) {
-      const { issuer } = await inquirer.prompt<{ issuer: string }>([{
+    let issuer = configured?.provider === "clerk" ? configured.jwt.issuer.trim() : undefined;
+    const configure = issuer === undefined;
+    if (issuer === undefined) {
+      const selected = await inquirer.prompt<{ issuer: string }>([{
         type: "input",
         name: "issuer",
         message: "Clerk Frontend API URL",
@@ -68,13 +68,14 @@ export default class AuthSetup extends BaseCommand {
           return "Enter the HTTPS Frontend API URL from your Clerk dashboard.";
         },
       }]);
-      auth = { provider: "clerk", jwt: { issuer: issuer.trim() } } satisfies JwtAuthConfig;
+      issuer = selected.issuer.trim();
     }
 
     const action = configured && configure ? `Replace ${configured.provider} with Clerk for ${service.slug}`
       : `Configure Clerk for ${service.slug}`;
-    const message = configure ? `${action} and store CLERK_SECRET_KEY in ${environment}?`
+    const message = configure ? `${action} in all environments and store CLERK_SECRET_KEY in ${environment}?`
       : `Set CLERK_SECRET_KEY for ${service.slug} (${environment})?`;
+    let providerChanged: boolean;
     try {
       const { confirmed } = await inquirer.prompt<{ confirmed: boolean }>([{
         type: "confirm",
@@ -90,26 +91,25 @@ export default class AuthSetup extends BaseCommand {
         message: `CLERK_SECRET_KEY for ${service.slug} (${environment})`,
         validate: (value: string) => Boolean(value.trim()) || "Enter a non-empty secret.",
       }]);
-      await envApi.setProtectedSecret(service.id, environment, "CLERK_SECRET_KEY", key.trim());
-    } catch {
+      providerChanged = await envApi.configureClerk(service.id, environment, {
+        issuer, expectedAuth: schema.auth ?? null, secret: key.trim(),
+      });
+    } catch (error) {
       // Prompt and API exceptions can include input. Keep them out of telemetry too.
-      this.error("Could not confirm registration of CLERK_SECRET_KEY.");
+      if (error instanceof ApiClientError && error.statusCode === 409) {
+        this.error("The service sign-in settings changed. Reload the current settings and retry.");
+      }
+      this.error("Could not confirm the Clerk save. Reload the current settings before you retry.");
     }
-    this.log(`Registered CLERK_SECRET_KEY for ${service.slug} (${environment}).`);
-    if (!configure) return;
+    const saved = `Saved CLERK_SECRET_KEY for ${service.slug} (${environment}).`;
+    if (!providerChanged) {
+      this.log(`${saved} Select Apply Changes for ${environment} in the service dashboard.`);
+      return;
+    }
 
-    const current = await schemaApi.get("", service.id).catch(() =>
-      this.error("Could not reload the service schema. Run this command again to configure Clerk.")
+    this.log(
+      `${saved} Configured Clerk for ${service.slug}. ` +
+      "Run 'apso schema pull' in the linked project. Regenerate the service. Deploy the regenerated code."
     );
-    if (!current || computeSchemaHash(current) !== computeSchemaHash(schema)) {
-      this.error("The service schema changed. Run this command again to configure Clerk.");
-    }
-    const updated = await schemaApi.update("", service.id, { ...current, auth }).catch(() =>
-      this.error("Could not confirm the Clerk configuration. Check the service schema before you retry.")
-    );
-    if (computeSchemaHash(updated?.auth ?? null) !== computeSchemaHash(auth)) {
-      this.error("Could not confirm the Clerk configuration. Check the service schema before you retry.");
-    }
-    this.log(`Configured Clerk for ${service.slug}. Sync the schema before you generate the service again.`);
   }
 }

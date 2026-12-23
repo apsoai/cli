@@ -419,12 +419,20 @@ export interface PromotePreview {
 }
 
 export const envApi = {
-  async setProtectedSecret(serviceId: string, environment: ServiceEnv, key: string, value: string): Promise<void> {
-    await api.post<unknown>(
-      `/api/services/${serviceId}/environment-variables`,
-      { key, value, isSecret: true },
-      environment === "staging" ? { params: { environment } } : undefined
+  async configureClerk(
+    serviceId: string,
+    environment: ServiceEnv,
+    settings: { issuer: string; expectedAuth: NonNullable<ApsorcType["auth"]> | null; secret: string }
+  ): Promise<boolean> {
+    const result = await api.patch<{ provider: string; providerChanged: boolean }>(
+      `/api/services/${serviceId}/environment-variables/clerk-provider`,
+      settings,
+      { params: { environment } }
     );
+    if (result?.provider !== "clerk" || typeof result.providerChanged !== "boolean") {
+      throw new Error("The platform did not confirm the Clerk configuration.");
+    }
+    return result.providerChanged;
   },
 
   async list(serviceId: string): Promise<Environment[]> {
