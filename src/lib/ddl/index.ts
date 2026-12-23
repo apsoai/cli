@@ -628,6 +628,7 @@ export function schemaModel(input: SchemaInput): Model {
       if (spec.unique)
         unique(table, [f.name], constraintName.unique(table, [f.name]));
       if (spec.index) index(table, [f.name]);
+      if (f.blindIndex) t.columns.push(column(f.name + "_bidx", "text", false));
     }
 
     // "indexes" and "uniques" may name a foreign key by its relationship.

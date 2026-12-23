@@ -19,6 +19,8 @@ export interface Field {
   type: FieldType;
   values?: string[];
   nullable?: boolean;
+  encrypted?: boolean;
+  blindIndex?: boolean;
   index?: boolean;
   primary?: boolean;
   unique?: boolean;

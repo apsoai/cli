@@ -8,6 +8,8 @@
  * entity and DTO generators all read it, so they agree on every field.
  */
 import { LintIssue, LintResult, lintSchema, Schema } from "@apso/schema-tools";
+import { encryptionIssues } from "./field-encryption";
+import type { Entity } from "./types/entity";
 import { Check } from "./types/constraints";
 import { literal, q, schemaModel, tableName } from "./ddl";
 import { parseRelationships } from "./utils/relationships";
@@ -346,7 +348,11 @@ export const fieldShorthandIssues = (schema: Schema): LintIssue[] => {
  */
 export const lintApsorcSchema = (schema: Schema): LintResult => {
   const base = lintSchema(schema);
-  const issues = [...base.issues, ...fieldShorthandIssues(schema)];
+  const issues = [
+    ...base.issues,
+    ...fieldShorthandIssues(schema),
+    ...encryptionIssues((schema?.entities ?? []) as unknown as Entity[]),
+  ];
   const errorCount = issues.filter((i) => i.severity === "error").length;
   return { issues, errorCount, warningCount: issues.length - errorCount };
 };

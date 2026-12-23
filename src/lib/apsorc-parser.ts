@@ -1,3 +1,4 @@
+import { encryptionErrors } from "./field-encryption";
 import * as fs from "fs";
 import * as path from "path";
 import rc from "rc";
@@ -83,6 +84,8 @@ export type ParsedApsorc = {
 
 export const parseApsorcV1 = (apsorc: ApsorcType): ParsedApsorcData => {
   const { entities } = apsorc;
+  const errors = encryptionErrors(entities);
+  if (errors.length > 0) throw new Error(errors.join("\n"));
   const relationshipMap = parseV1Relationships(entities);
   for (const entity of entities) {
     delete entity.associations;

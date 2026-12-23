@@ -1,3 +1,4 @@
+import { encryptionErrors, blindColumns, encryptionManifest } from "../field-encryption";
 import * as path from "path";
 import * as Eta from "eta";
 import { BaseGenerator } from "./base";
@@ -163,6 +164,14 @@ export class TypeScriptGenerator extends BaseGenerator {
     // Validate that entities are provided
     if (!config.entities || config.entities.length === 0) {
       errors.push("No entities defined in configuration");
+    }
+    errors.push(...encryptionErrors(config.entities ?? [], this.getLanguage()));
+    if (errors.length === 0) {
+      try {
+        encryptionManifest(config.entities, config.relationshipMap ?? {});
+      } catch (error) {
+        errors.push((error as Error).message);
+      }
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     // appendOnly settings that would leave a way to change or remove rows.
@@ -459,6 +468,7 @@ export class TypeScriptGenerator extends BaseGenerator {
         for (const handler of handlers[op] ?? [])
           roleDocs[handler] = roleRuleText(rule!, auth);
 
+    const hidden = blindColumns(entity.fields);
     const data = {
       appendOnly,
       hasAuth: Boolean(auth),
@@ -468,9 +478,11 @@ export class TypeScriptGenerator extends BaseGenerator {
       entityName,
       pluralEntityName,
       primaryKeyType,
-      generatedFields: (entity.fields ?? [])
-        .filter((f) => f.generated)
-        .map((f) => f.name),
+      blindColumns: hidden,
+      generatedFields: [
+        ...(entity.fields ?? []).filter((f) => f.generated).map((f) => f.name),
+        ...hidden,
+      ],
       // The body pipe of the field shorthand rules, when a field has one.
       shorthandRules: requestRuleFields(entity).length > 0,
       // One row is /:id for a single key, and one segment per key column in
@@ -815,6 +827,7 @@ export class TypeScriptGenerator extends BaseGenerator {
     // Listing GuardsModule is what turns the global guards on; every service
     // has at least the API key check. `.apsorc` "guards": false leaves it out.
     // "sqlIndexes" are created by a generated module, after TypeORM's sync.
+    const manifest = encryptionManifest(entities, this.config.relationshipMap ?? {});
     const statements = entities.flatMap((e) => sqlIndexStatements(e));
     const schemaExtras = apiType === "rest" && statements.length > 0;
     const content = await this.renderTemplate(
@@ -837,6 +850,10 @@ export class TypeScriptGenerator extends BaseGenerator {
         path: "index.ts",
         content,
       },
+      ...(Object.keys(manifest).length > 0 ? [{
+        path: "encryption/field-encryption.manifest.ts",
+        content: await this.renderTemplate("./encryption/field-encryption.manifest.eta", { manifest }),
+      }] : []),
       ...(schemaExtras
         ? [
             {

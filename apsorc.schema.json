@@ -831,6 +831,14 @@
           "minimum": 0,
           "maximum": 16383
         },
+        "encrypted": {
+          "description": "Include this text field in the TypeScript @apso/field-encryption manifest. Requires a direct tenant scopeBy column and library registration.",
+          "type": "boolean"
+        },
+        "blindIndex": {
+          "description": "Generate a hidden text column for the encrypted field's blind index.",
+          "type": "boolean"
+        },
         "index": {
           "description": "Index this field.",
           "type": "boolean"
@@ -877,6 +885,16 @@
       "required": [
         "name",
         "type"
+      ],
+      "allOf": [
+        {
+          "if": { "anyOf": [{ "required": ["encrypted"] }, { "required": ["blindIndex"] }] },
+          "then": { "properties": { "type": { "const": "text" } } }
+        },
+        {
+          "if": { "required": ["blindIndex"], "properties": { "blindIndex": { "const": true } } },
+          "then": { "required": ["encrypted"], "properties": { "encrypted": { "const": true } } }
+        }
       ],
       "if": {
         "properties": {

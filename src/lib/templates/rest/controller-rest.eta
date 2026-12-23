@@ -152,6 +152,9 @@ const skipScope = (req: any) => {
 <% }) %>
     },
     query: {
+<% if (it.blindColumns.length) { %>
+        exclude: <%~ JSON.stringify(it.blindColumns) %>,
+<% } %>
         // The default page: a list with no limit returns at most this many
         // rows. When more exist the answer is a 206 and its Content-Range
         // header has the total (0-24/42). The largest limit is 100.

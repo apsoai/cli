@@ -129,6 +129,13 @@ const keyOptions = computedKey
 %>
 <%~ field.generated ? columnCode.replace(/@Column\(('\w+', )?\{/, (open) => `${open}${keyOptions} generatedType: 'STORED', asExpression: ${JSON.stringify(field.generated)}, insert: false, update: false,`) : columnCode %>
 
+<% if (field.blindIndex) { %>
+    // The subscriber sets this on save. Keep it out of JSON even before reload.
+    @Column({ type: "text", nullable: true, select: false })
+    set <%= field.name %>_bidx(value: string | null) {
+        Object.defineProperty(this, "<%= field.name %>_bidx", { value, writable: true, configurable: true });
+    }
+<% } %>
 <% }); %>
 
 // Associations    

@@ -24,6 +24,8 @@ export interface ApsorcSnapshot {
       unique?: boolean;
       default?: unknown;
       index?: boolean;
+      encrypted?: boolean;
+      blindIndex?: boolean;
     }>;
     primaryKeyType?: string;
     created_at?: boolean;
@@ -60,6 +62,8 @@ export interface ComparableSchema {
       unique?: boolean;
       default?: unknown;
       index?: boolean;
+      encrypted?: boolean;
+      blindIndex?: boolean;
     }>;
     primaryKeyType?: string;
     created_at?: boolean;

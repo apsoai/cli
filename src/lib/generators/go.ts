@@ -1,3 +1,4 @@
+import { encryptionErrors } from "../field-encryption";
 import { validShorthands } from "../field-shorthands";
 import * as path from "path";
 import * as Eta from "eta";
@@ -350,6 +351,7 @@ export class GoGenerator extends BaseGenerator {
     if (!config.entities || config.entities.length === 0) {
       errors.push("No entities defined in configuration");
     }
+    errors.push(...encryptionErrors(config.entities ?? [], this.getLanguage()));
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
     errors.push(...goCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
