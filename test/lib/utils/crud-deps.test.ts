@@ -48,7 +48,13 @@ describe("ensureCrudDeps", () => {
 
   test("raises a range that starts below the release the generated code needs", () => {
     const dir = projectWith({
-      dependencies: { "@apso/crud": "^1.0.1", "@apso/crud-core": "1.0.3", "@apso/crud-request": "^1.0.1", "@apso/crud-typeorm": "~1.0.2" },
+      dependencies: {
+        "@apso/crud": "^1.0.1",
+        "@apso/crud-core": "^1.3.1",
+        "@apso/crud-request": "^1.0.1",
+        "@apso/crud-typeorm": "^1.5.2",
+        "@apso/postgrest-request": "^1.2.2",
+      },
     });
 
     expect(ensureCrudDeps(dir)).toEqual(Object.keys(APSO_CRUD_DEPS));

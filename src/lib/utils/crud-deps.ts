@@ -4,16 +4,16 @@ import * as path from "path";
 
 /**
  * Minimum runtime versions for generated TypeScript services. The parser
- * and TypeORM engine carry both PostgREST projection and relation-query
- * fixes. They share the CRUD Core 1.3.1 request contract. Keep direct
- * minimums so regeneration also upgrades projects with older lockfiles.
+ * and TypeORM engine share the CRUD Core contract for projection,
+ * relation queries, and negated wildcard patterns. Regeneration raises
+ * these minimums in older projects.
  */
 export const APSO_CRUD_DEPS: Record<string, string> = {
   "@apso/crud": "^1.5.0",
-  "@apso/crud-core": "^1.3.1",
+  "@apso/crud-core": "^1.3.2",
   "@apso/crud-request": "^1.0.4",
-  "@apso/crud-typeorm": "^1.5.2",
-  "@apso/postgrest-request": "^1.2.2",
+  "@apso/crud-typeorm": "^1.5.3",
+  "@apso/postgrest-request": "^1.2.3",
 };
 
 /**
