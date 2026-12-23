@@ -393,6 +393,10 @@
                 "type": "string",
                 "minLength": 1
               }
+            },
+            "idIs": {
+              "description": "Which ID a scopeBy 'id', or a path that ends in '.id', means: 'user' for the caller's user ID, 'tenant' for the caller's tenant ID. Required for such a scopeBy when auth is set.",
+              "enum": ["user", "tenant"]
             }
           },
           "additionalProperties": false

@@ -41,6 +41,8 @@ export interface ScopeFieldConfig {
    */
   kind?: ScopeColumnKind;
   generated?: boolean;
+  /** A scope on an id: whose id it is, from scopeOptions.idIs. */
+  idIs?: ScopeOptions["idIs"];
 }
 
 /**
@@ -110,7 +112,7 @@ export interface ScopedEntityConfig {
 /**
  * Default scope options when not specified
  */
-const DEFAULT_SCOPE_OPTIONS: Required<ScopeOptions> = {
+const DEFAULT_SCOPE_OPTIONS: Required<Omit<ScopeOptions, "idIs">> = {
   bypassRoles: [],
 };
 
@@ -135,21 +137,46 @@ export function removedScopeOptionErrors(entities: Entity[]): string[] {
 }
 
 /**
+ * A scope on "id", or on a path that ends in ".id", does not say whose id it
+ * is, so scopeOptions.idIs must. One error per entity that leaves it out while
+ * the API has sign-in, gives another value, or sets it with no scope on an id.
+ */
+export function idScopeErrors(entities: Entity[], hasAuth: boolean): string[] {
+  return entities.flatMap((entity) => {
+    const scope = [entity.scopeBy ?? []].flat().find((s) => s.split(".").pop() === "id");
+    const idIs = entity.scopeOptions?.idIs;
+    if (idIs !== undefined && !scope)
+      return [`${entity.name}.scopeOptions.idIs is only for a scopeBy that is "id" or ends in ".id"; remove it.`];
+    if (!scope || idIs === "user" || idIs === "tenant" || (idIs === undefined && !hasAuth)) return [];
+    const line = (value: string) => `"scopeOptions": ${JSON.stringify({ ...entity.scopeOptions, idIs: value })}`;
+    return [
+      `${entity.name}.scopeBy "${scope}" must say which ID it means. Add this line to ${entity.name}: ` +
+        `${line("user")} for the caller's user ID, or ${line("tenant")} for the caller's tenant ID.`,
+    ];
+  });
+}
+
+/** What the last name of a scopeBy path is compared with: scopeOptions.idIs decides for an id. */
+const contextKeyOf = (name: string, idIs?: ScopeOptions["idIs"]): string =>
+  name === "id" && idIs ? (idIs === "user" ? "userId" : "workspaceId") : name;
+
+/**
  * Parses scopeBy configuration and returns structured scope fields.
  */
-function parseScopeBy(scopeBy: string | string[]): ScopeFieldConfig[] {
+function parseScopeBy(scopeBy: string | string[], idIs?: ScopeOptions["idIs"]): ScopeFieldConfig[] {
   const scopes = Array.isArray(scopeBy) ? scopeBy : [scopeBy];
 
   return scopes.map((scope) => {
     const isDirect = !scope.includes(".");
     const field = isDirect ? scope : scope.split(".")[0];
-    const contextKey = isDirect ? scope : scope.split(".").pop()!;
+    const last = isDirect ? scope : scope.split(".").pop()!;
 
     return {
       field,
-      contextKey,
+      contextKey: contextKeyOf(last, idIs),
       direct: isDirect,
       path: isDirect ? undefined : scope,
+      ...(last === "id" && idIs ? { idIs } : {}),
     };
   });
 }
@@ -200,7 +227,7 @@ export function getScopedEntities(
     .filter((entity) => entity.scopeBy)
     .map((entity) => {
       const options = { ...DEFAULT_SCOPE_OPTIONS, ...entity.scopeOptions };
-      const scopes = parseScopeBy(entity.scopeBy!);
+      const scopes = parseScopeBy(entity.scopeBy!, options.idIs);
 
       return {
         name: entity.name,
@@ -514,7 +541,7 @@ export function nestedScopes(
         field: hops[0].field,
         parents: hops.map((h, i) => ({ entity: h.entity, field: hops[i + 1]?.field })),
         tenantField,
-        source: scopeSource(tenantField),
+        source: scopeSource(contextKeyOf(tenantField, entity.scopeOptions?.idIs)),
       };
     });
 }
