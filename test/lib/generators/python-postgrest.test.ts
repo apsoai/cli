@@ -34,7 +34,8 @@ let python: string | undefined;
 const DRIVER = String.raw`
 import asyncio, json, sys
 from datetime import date, datetime
-from sqlalchemy import Boolean, Column, Date, DateTime, Integer, JSON, Text
+from decimal import Decimal
+from sqlalchemy import Boolean, Column, Date, DateTime, Float, Integer, JSON, Numeric, Text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import declarative_base
 from starlette.datastructures import QueryParams
@@ -50,6 +51,8 @@ class Gadget(Base):
     name = Column(Text)
     sku = Column(Text, nullable=True)
     qty = Column(Integer)
+    precise = Column(Numeric(38, 18))
+    measurement = Column(Float)
     page = Column(Integer)
     active = Column(Boolean)
     released = Column(Date, nullable=True)
@@ -60,6 +63,8 @@ class Gadget(Base):
 def plain(v):
     if isinstance(v, (date, datetime)):
         return {"type": type(v).__name__, "iso": v.isoformat()}
+    if isinstance(v, Decimal):
+        return {"type": "Decimal", "value": str(v)}
     if isinstance(v, (list, tuple)):
         return [plain(x) for x in v]
     return v
@@ -207,6 +212,21 @@ describe("Content-Range and Prefer: count=exact", () => {
 });
 
 describe("filters", () => {
+  behavior("binds decimal filters exactly and keeps floating-point filters as floats", () => {
+    const precise = "9007199254740993.123456789012345678";
+    const upper = "9007199254740993.123456789012345679";
+    const range = where(`precise=gte.${precise}&precise=lt.${upper}&measurement=eq.1.25`);
+    expect(range.params.precise_1).toEqual({ type: "Decimal", value: precise });
+    expect(range.params.precise_2).toEqual({ type: "Decimal", value: upper });
+    expect(range.params.measurement_1).toBe(1.25);
+
+    const list = where(`precise=in.(${precise},${upper})`);
+    expect(list.params.precise_1).toEqual([
+      { type: "Decimal", value: precise },
+      { type: "Decimal", value: upper },
+    ]);
+  });
+
   test("[301.4] in.() keeps a quoted value that holds a comma as one value", () => {
     expect(query).toContain("def _parse_in_list(rest: str) -> List[str]:");
     if (!python) return;

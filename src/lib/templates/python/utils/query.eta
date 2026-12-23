@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, TypeVar, Union
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, Numeric, and_, asc, desc, func, not_, or_
@@ -137,8 +138,8 @@ def _coerce_value(col: Any, value: str) -> Any:
             return value
     if isinstance(col_type, (Float, Numeric)):
         try:
-            return float(value)
-        except (ValueError, TypeError):
+            return float(value) if isinstance(col_type, Float) else Decimal(value)
+        except (InvalidOperation, ValueError, TypeError):
             return value
     return value
 
