@@ -1,0 +1,112 @@
+<%~ includeFile('./header.eta', it) %>
+
+"""Write one JSON line per outer HTTP response."""
+import json
+import logging
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import FastAPI
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+
+def _identity(state: dict) -> dict:
+    auth = state.get("auth")
+    caller = {"type": "anonymous"}
+    fields = {"caller": caller}
+    user_id = getattr(auth, "user_id", None)
+    if isinstance(user_id, str) and user_id:
+        caller.update(type="user", userId=user_id)
+        tenant = getattr(auth, "workspace_id", None) or getattr(auth, "organization_id", None)
+        if isinstance(tenant, str) and tenant:
+            caller["tenantId"] = tenant
+        claims = getattr(auth, "claims", None)
+        if isinstance(claims, dict):
+            client = claims.get("client_id") or claims.get("azp")
+            if isinstance(client, str) and client:
+                fields["clientId"] = client
+    key_id = getattr(auth, "service_id", None)
+    if isinstance(key_id, str) and key_id:
+        if "userId" not in caller:
+            caller["type"] = "service"
+        caller["keyId"] = key_id
+    return fields
+
+
+def _request_logging(app: ASGIApp) -> ASGIApp:
+    async def handle(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("apso.mcp_dispatch"):
+            await app(scope, receive, send)
+            return
+
+        started = time.monotonic_ns()
+        state = scope.setdefault("state", {})
+        headers = MutableHeaders(scope=scope)
+        ids = headers.getlist("x-request-id")
+        request_id = ids[0] if len(ids) == 1 and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", ids[0]) else str(uuid.uuid4())
+        headers["x-request-id"] = request_id
+        state["request_id"] = request_id
+        status = 500
+        finished = False
+        trailers = False
+
+        def write(aborted: bool = False) -> None:
+            line = {
+                "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                "level": "error" if status >= 500 else "info",
+                "type": "request",
+                "requestId": request_id,
+                "method": scope["method"],
+                "path": scope["path"],
+                "status": status,
+                "durationMs": (time.monotonic_ns() - started) // 1_000_000,
+                **_identity(state),
+            }
+            route = getattr(scope.get("route"), "path", None) or state.get("apso_mcp_route")
+            if route:
+                line["route"] = route
+            if state.get("apso_mcp_tool"):
+                line["mcpTool"] = state["apso_mcp_tool"]
+            if state.get("apso_denied"):
+                line["denied"] = state["apso_denied"]
+            if aborted:
+                line["aborted"] = True
+            print(json.dumps(line, separators=(",", ":")), flush=True)
+
+        async def send_response(message: Message) -> None:
+            nonlocal status, finished, trailers
+            kind = message["type"]
+            if kind == "http.response.start":
+                status = message["status"]
+                trailers = message.get("trailers", False)
+                MutableHeaders(scope=message)["x-request-id"] = request_id
+            await send(message)
+            complete = (
+                (kind in ("http.response.body", "http.response.pathsend") and not trailers and not message.get("more_body"))
+                or (kind == "http.response.trailers" and not message.get("more_trailers"))
+            )
+            if complete and not finished:
+                finished = True
+                write()
+
+        try:
+            await app(scope, receive, send_response)
+        finally:
+            if not finished:
+                write(aborted=True)
+
+    return handle
+
+
+def install_request_logging(app: FastAPI) -> None:
+    if getattr(app.state, "apso_request_logging_installed", False):
+        return
+    app.state.apso_request_logging_installed = True
+    # Replace Uvicorn's access line, which can include the query string.
+    logging.getLogger("uvicorn.access").disabled = True
+    # Wrap the lazy stack so ServerErrorMiddleware's 500 response passes through.
+    build = app.build_middleware_stack
+    app.build_middleware_stack = lambda: _request_logging(build())

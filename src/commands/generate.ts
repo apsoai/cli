@@ -47,6 +47,7 @@ import {
   removeAppMcpWiring,
   writeAccessManifest,
 } from "../lib/utils/crud-deps";
+import { ensurePythonLogging } from "../lib/generators/python";
 import { upgradeOrmConfigForPglite } from "../lib/utils/pglite-upgrade";
 import { checkCompilation } from "../lib/utils/generate-compile";
 import { hasLegacyRestBootstrap } from "../lib/utils/typescript-graphql-bootstrap";
@@ -535,6 +536,10 @@ export default class Generate extends BaseCommand {
               : "Run go mod tidy before building; the MCP SDK needs Go 1.25."
           }`
         );
+    }
+
+    if (language === "python" && generatedFileCount > 0) {
+      ensurePythonLogging(process.cwd());
     }
 
     // Request logging: who called, the request id, and why a guard refused.

@@ -1,5 +1,6 @@
 import { encryptionErrors } from "../field-encryption";
 import { validShorthands } from "../field-shorthands";
+import * as fs from "fs";
 import * as path from "path";
 import * as Eta from "eta";
 import { BaseGenerator } from "./base";
@@ -363,6 +364,23 @@ export function pythonCascadeInsertErrors(
     }
   }
   return errors;
+}
+
+/**
+ * Install logging at the application entry point.
+ * @param {string} projectDir - The root of the Python service.
+ */
+export function ensurePythonLogging(projectDir: string): void {
+  const file = path.join(projectDir, "app", "main.py");
+  const source = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  if (/^install_request_logging\(app\)/m.test(source)) return;
+  const anchor = /^app\.include_router\(autogen_router\)/m;
+  if (!anchor.test(source)) {
+    console.warn("[apso] In app/main.py import install_request_logging from app.autogen.request_logging and call install_request_logging(app) after creating the FastAPI app.");
+    return;
+  }
+  const setup = "from app.autogen.request_logging import install_request_logging  # noqa: E402\n\ninstall_request_logging(app)\n";
+  fs.writeFileSync(file, source.replace(anchor, setup + "$&"));
 }
 
 /** Generate SQLAlchemy models, Pydantic schemas, and FastAPI routers. */
@@ -1244,6 +1262,7 @@ ${downStatements || "    pass"}
     };
     const files: GeneratedFile[] = [
       { path: "auth.py", content: await this.renderTemplate("./auth", data) },
+      { path: "request_logging.py", content: await this.renderTemplate("./request_logging", {}) },
     ];
     if (permissions)
       files.push({

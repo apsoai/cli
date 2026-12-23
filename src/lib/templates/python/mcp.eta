@@ -210,7 +210,11 @@ async def _call_tool(app: FastAPI, tool: dict, args: Dict[str, Any], caller_head
         if key.lower() not in NOT_FORWARDED:
             headers[key] = value
 
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async def dispatch(scope: Any, receive: Any, send: Any) -> None:
+        scope["apso.mcp_dispatch"] = True
+        await app(scope, receive, send)
+
+    transport = httpx.ASGITransport(app=dispatch, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://mcp.internal") as client:
         response = await client.request(
             tool["method"],
@@ -259,6 +263,8 @@ def mount_mcp(app: FastAPI) -> None:
         tool = tools.get(params.name)
         if tool is None:
             return _text(f"Unknown tool {params.name}", True)
+        if ctx.request is not None:
+            ctx.request.state.apso_mcp_tool = tool["name"]
         # No caller headers means no credentials, and the route refuses the call.
         return await _call_tool(app, tool, params.arguments or {}, getattr(ctx.request, "headers", {}))
 
@@ -276,6 +282,7 @@ def mount_mcp(app: FastAPI) -> None:
             self.ignored = {b"authorization"} if suffix else {b"x-api-key", b"x-apso-service-token"}
 
         async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            scope.setdefault("state", {})["apso_mcp_route"] = MCP_PATH + self.suffix
             sent_token = any(h[0].lower() == b"authorization" for h in scope["headers"])
             scope = {**scope, "headers": [h for h in scope["headers"] if h[0].lower() not in self.ignored]}
             request = Request(scope, receive)
@@ -300,6 +307,7 @@ def mount_mcp(app: FastAPI) -> None:
 
     def metadata(suffix: str, issuers: List[str]) -> Any:
         async def document(request: Request) -> Response:
+            request.state.apso_mcp_route = request.scope["path"]
             # Tells an MCP client where to sign in. Public by design, and readable
             # from a browser-based client on another origin.
             return JSONResponse(

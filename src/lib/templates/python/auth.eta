@@ -338,7 +338,7 @@ else:
 def _refuse(request: Request, reason: str) -> NoReturn:
     """401. The reason goes to the log, and to the caller only on a developer's machine."""
     request_id = request.state.request_id
-    print(f"[apso] 401 {request.method} {request.url.path} request={request_id}: {reason}", flush=True)
+    request.state.apso_denied = reason
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail={"message": reason if LOCAL else "Unauthorized", "requestId": request_id},
@@ -426,7 +426,9 @@ async def require_auth(request: Request, response: Response) -> AuthContext:
 <% if (it.authRoutes.length > 0) { %>
         # Auth entities are for service callers only.
         if request.url.path.split("/")[2:3] and request.url.path.split("/")[2].lower() in AUTH_ENTITY_ROUTES:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This route is for service callers only")
+            request.state.auth = ctx
+            request.state.apso_denied = "This route is for service callers only"
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=request.state.apso_denied)
 <% } %>
 <% } else { %>
         _refuse(request, NO_CREDENTIAL if _KEYS or _SERVICE_JWKS else NO_SOURCE)
