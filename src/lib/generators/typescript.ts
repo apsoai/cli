@@ -60,11 +60,12 @@ import {
   authEntityRoutes,
   getPermissionConfig,
   getScopedEntities,
+  ScopedEntityConfig,
   hasPermissions,
   hasScopedEntities,
   relationScopes,
+  idScopeErrors,
   removedScopeOptionErrors,
-  tenantTableErrors,
   scopeColumnOf,
   toRouteName,
   mcpOperations,
@@ -79,6 +80,16 @@ import {
   resolveJwtProviders,
 } from "../types/auth";
 
+/**
+ * Scopes with the key the generated scopeValue reads for a scope on an id:
+ * "id:user" or "id:tenant" (scopeOptions.idIs). Without sign-in there is
+ * neither, and the key stays "id", which the app sets on the request.
+ */
+const withIdKeys = (scoped: ScopedEntityConfig[], hasAuth: boolean): ScopedEntityConfig[] =>
+  scoped.map((entity) => ({
+    ...entity,
+    scopes: entity.scopes.map((s) => (s.idIs ? { ...s, contextKey: hasAuth ? `id:${s.idIs}` : "id" } : s)),
+  }));
 
 /**
  * TypeScript/NestJS generator that wraps the existing generation functions.
@@ -113,7 +124,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       errors.push("No entities defined in configuration");
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
-    errors.push(...tenantTableErrors(config.entities ?? [], config.relationshipMap, Boolean(config.auth)));
+    errors.push(...idScopeErrors(config.entities ?? [], Boolean(config.auth)));
 
     // Validate each entity
     for (const entity of config.entities) {
@@ -338,7 +349,7 @@ export class TypeScriptGenerator extends BaseGenerator {
     const pluralEntityName = pluralize(entityName);
     const primaryKeyType = entity.primaryKeyType || "serial";
     const scoped = auth
-      ? getScopedEntities([entity], relationshipMap)[0]
+      ? withIdKeys(getScopedEntities([entity], relationshipMap), true)[0]
       : undefined;
     const scopes = scoped?.scopes ?? [];
     // Which requests the tenant filter covers; a service caller (API key)
@@ -711,7 +722,7 @@ export class TypeScriptGenerator extends BaseGenerator {
   ) {
     const table = relationScopes(entities, relationshipMap, hasAuth);
     if (!table) return table;
-    const scoped = new Map(getScopedEntities(entities, relationshipMap).map((s) => [s.name, s]));
+    const scoped = new Map(withIdKeys(getScopedEntities(entities, relationshipMap), true).map((s) => [s.name, s]));
     return Object.fromEntries(
       Object.entries(table).map(([name, entry]) => {
         const config = scoped.get(name);
@@ -723,7 +734,9 @@ export class TypeScriptGenerator extends BaseGenerator {
           name,
           {
             ...entry,
-            ...(entry.scope ? { kinds } : {}),
+            ...(entry.scope
+              ? { scope: Object.fromEntries(config!.scopes.filter((s) => s.direct).map((s) => [s.field, s.contextKey])), kinds }
+              : {}),
             ...(nestedKeys.length > 0 ? { nestedKeys } : {}),
           },
         ];
@@ -751,7 +764,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       );
     }
 
-    const scopedEntities = getScopedEntities(entities, relationshipMap).map(
+    const scopedEntities = withIdKeys(getScopedEntities(entities, relationshipMap), hasAuth).map(
       (scoped) => ({
         ...scoped,
         // How a list of allowed values compares with each direct column, and

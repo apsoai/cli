@@ -41,6 +41,8 @@ export interface ScopeFieldConfig {
    */
   kind?: ScopeColumnKind;
   generated?: boolean;
+  /** A scope on an id: whose id it is, from scopeOptions.idIs. */
+  idIs?: ScopeOptions["idIs"];
 }
 
 /**
@@ -110,9 +112,8 @@ export interface ScopedEntityConfig {
 /**
  * Default scope options when not specified
  */
-const DEFAULT_SCOPE_OPTIONS: Required<ScopeOptions> = {
+const DEFAULT_SCOPE_OPTIONS: Required<Omit<ScopeOptions, "idIs">> = {
   bypassRoles: [],
-  tenantTable: false,
 };
 
 /** scopeOptions keys that no longer exist, and what `apso generate` says about each. */
@@ -136,63 +137,46 @@ export function removedScopeOptionErrors(entities: Entity[]): string[] {
 }
 
 /**
- * What "scopeBy": "id" means must be clear (apsoai/cli#414): the id of the
- * tenant (scopeOptions.tenantTable) or, in TypeScript, the caller's user id.
- * An entity that a tenant link points to, in TypeScript with sign-in, must say
- * which one. Python and Go always compare it with the tenant.
+ * A scope on "id", or on a path that ends in ".id", does not say whose id it
+ * is, so scopeOptions.idIs must. One error per entity that leaves it out while
+ * the API has sign-in, gives another value, or sets it with no scope on an id.
  */
-export function tenantTableErrors(
-  entities: Entity[],
-  relationshipMap: RelationshipMap = {},
-  mustChoose = false
-): string[] {
-  // Entity -> the first tenant scope that ends on its id, as Entity.scopeBy "path".
-  const tenantLinks = new Map<string, string>();
-  const link = (from: string, field: string, scope: string) => {
-    if (scopeSource(field) !== "tenant") return;
-    const target = (relationshipMap[from] ?? []).find(
-      (r) => (r.type === "ManyToOne" || r.type === "OneToOne") && getRelationshipIdField(r) === field
-    )?.name;
-    if (target && target !== from && !tenantLinks.has(target)) tenantLinks.set(target, scope);
-  };
-  if (mustChoose)
-    for (const entity of entities) {
-      if (!entity.scopeBy) continue;
-      for (const s of parseScopeBy(entity.scopeBy))
-        if (s.direct) link(entity.name, s.field, `${entity.name}.scopeBy "${s.field}"`);
-      for (const n of nestedScopes(entity, relationshipMap))
-        link(n.parents[n.parents.length - 1].entity, n.tenantField, `${entity.name}.scopeBy, which ends on "${n.tenantField}",`);
-    }
+export function idScopeErrors(entities: Entity[], hasAuth: boolean): string[] {
   return entities.flatMap((entity) => {
-    const byId = [entity.scopeBy ?? []].flat().includes("id");
-    const setting = entity.scopeOptions?.tenantTable;
-    if (setting && !byId)
-      return [`${entity.name}.scopeOptions.tenantTable needs "scopeBy": "id" on ${entity.name}.`];
-    const from = tenantLinks.get(entity.name);
-    if (!byId || setting !== undefined || !from) return [];
+    const scope = [entity.scopeBy ?? []].flat().find((s) => s.split(".").pop() === "id");
+    const idIs = entity.scopeOptions?.idIs;
+    if (idIs !== undefined && !scope)
+      return [`${entity.name}.scopeOptions.idIs is only for a scopeBy that is "id" or ends in ".id"; remove it.`];
+    if (!scope || idIs === "user" || idIs === "tenant" || (idIs === undefined && !hasAuth)) return [];
+    const line = (value: string) => `"scopeOptions": ${JSON.stringify({ ...entity.scopeOptions, idIs: value })}`;
     return [
-      `${entity.name}.scopeBy "id" is not clear: ${from} links to ${entity.name}. ` +
-        `Set ${entity.name}.scopeOptions.tenantTable to true if the id is the caller's tenant, or to false if it is the caller's user id.`,
+      `${entity.name}.scopeBy "${scope}" must say which ID it means. Add this line to ${entity.name}: ` +
+        `${line("user")} for the caller's user ID, or ${line("tenant")} for the caller's tenant ID.`,
     ];
   });
 }
 
+/** What the last name of a scopeBy path is compared with: scopeOptions.idIs decides for an id. */
+const contextKeyOf = (name: string, idIs?: ScopeOptions["idIs"]): string =>
+  name === "id" && idIs ? (idIs === "user" ? "userId" : "workspaceId") : name;
+
 /**
  * Parses scopeBy configuration and returns structured scope fields.
  */
-function parseScopeBy(scopeBy: string | string[]): ScopeFieldConfig[] {
+function parseScopeBy(scopeBy: string | string[], idIs?: ScopeOptions["idIs"]): ScopeFieldConfig[] {
   const scopes = Array.isArray(scopeBy) ? scopeBy : [scopeBy];
 
   return scopes.map((scope) => {
     const isDirect = !scope.includes(".");
     const field = isDirect ? scope : scope.split(".")[0];
-    const contextKey = isDirect ? scope : scope.split(".").pop()!;
+    const last = isDirect ? scope : scope.split(".").pop()!;
 
     return {
       field,
-      contextKey,
+      contextKey: contextKeyOf(last, idIs),
       direct: isDirect,
       path: isDirect ? undefined : scope,
+      ...(last === "id" && idIs ? { idIs } : {}),
     };
   });
 }
@@ -243,10 +227,7 @@ export function getScopedEntities(
     .filter((entity) => entity.scopeBy)
     .map((entity) => {
       const options = { ...DEFAULT_SCOPE_OPTIONS, ...entity.scopeOptions };
-      // The id of a tenant table is compared with the tenant, not with request.user.id.
-      const scopes = parseScopeBy(entity.scopeBy!).map((s) =>
-        options.tenantTable && s.field === "id" ? { ...s, contextKey: "workspaceId" } : s
-      );
+      const scopes = parseScopeBy(entity.scopeBy!, options.idIs);
 
       return {
         name: entity.name,
@@ -560,7 +541,7 @@ export function nestedScopes(
         field: hops[0].field,
         parents: hops.map((h, i) => ({ entity: h.entity, field: hops[i + 1]?.field })),
         tenantField,
-        source: scopeSource(tenantField),
+        source: scopeSource(contextKeyOf(tenantField, entity.scopeOptions?.idIs)),
       };
     });
 }

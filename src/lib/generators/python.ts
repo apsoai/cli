@@ -41,8 +41,8 @@ import {
   mcpToolNames,
   nestedScopes,
   relationScopes,
+  idScopeErrors,
   removedScopeOptionErrors,
-  tenantTableErrors,
   scopedReferences,
   toRouteName,
 } from "../guards";
@@ -327,7 +327,7 @@ export class PythonGenerator extends BaseGenerator {
       errors.push("No entities defined in configuration");
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
-    errors.push(...tenantTableErrors(config.entities ?? [], config.relationshipMap));
+    errors.push(...idScopeErrors(config.entities ?? [], Boolean(config.auth)));
     errors.push(...joinColumnErrors(config.relationshipMap, "Python"));
     for (const e of config.entities ?? [])
       if (e.sqlIndexes?.length)

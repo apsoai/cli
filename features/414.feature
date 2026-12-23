@@ -15,25 +15,9 @@ Feature: A tenant table can use the organization ID of the sign-in as its key (a
     When a caller creates a row with the id "org_abc"
     Then the create check accepts the id
 
-  Scenario: [414.4] A tenant table and a user table, both scoped by their own id
+  Scenario: [414.4] A tenant table and a user table, both with a text key
     Given a TypeScript service with "scopeBy": "id" on Organization and on User
-    And "tenantTable": true on Organization only
+    And "idIs": "tenant" on Organization and "idIs": "user" on User
     When a caller with the tenant "org_a" and the user id "user_1" sends requests
     Then the caller reads and writes only the Organization "org_a"
     And the caller reads and writes only the User "user_1"
-
-  Scenario: [414.5] A user table keeps its meaning
-    Given a TypeScript service with "scopeBy": "id" on User and no other setting
-    When I generate the service
-    Then the output is identical to the output of CLI 1.7.0
-
-  Scenario: [414.6] A case that is not clear
-    Given a TypeScript service with "scopeBy": "id" on Organization and no other setting
-    And an entity that is scoped by its link to Organization
-    When I run "apso generate"
-    Then it stops and tells me to set "tenantTable" on Organization
-
-  Scenario: [414.7] The setting on a wrong entity
-    Given an entity with "tenantTable": true that is not scoped by its id
-    When I run "apso generate"
-    Then it stops with an error

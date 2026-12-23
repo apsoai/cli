@@ -28,8 +28,8 @@ import {
   nestedScopes,
   NestedScopeData,
   relationScopes,
+  idScopeErrors,
   removedScopeOptionErrors,
-  tenantTableErrors,
   scopedReferences,
 } from "../guards";
 import {
@@ -287,7 +287,7 @@ export class GoGenerator extends BaseGenerator {
       errors.push("No entities defined in configuration");
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
-    errors.push(...tenantTableErrors(config.entities ?? [], config.relationshipMap));
+    errors.push(...idScopeErrors(config.entities ?? [], Boolean(config.auth)));
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
     for (const e of config.entities ?? [])
       for (const f of e.fields ?? [])
@@ -1130,13 +1130,12 @@ ${modelRefs}
     const scope = entityScope(entity, hasAuth, this.config.relationshipMap ?? {});
     if (!scope) return;
     const declared = new Set((entity.fields ?? []).map((f) => f.name));
-    const goField = (field: string) =>
-      // The generated id is the ID field of the model.
-      field === "id" && !declared.has("id")
-        ? "ID"
-        : declared.has(field) || !field.endsWith("Id")
+    const goField = (field: string) => {
+      if (field === "id" && !declared.has(field)) return "ID"; // the generated id
+      return declared.has(field) || !field.endsWith("Id")
         ? pascalCase(field)
         : `${pascalCase(field.slice(0, -2))}ID`;
+    };
     return {
       ...scope,
       fields: scope.fields.map((f) => ({ ...f, goField: goField(f.field), column: f.field })),

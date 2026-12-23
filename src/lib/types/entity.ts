@@ -18,11 +18,10 @@ export interface ScopeOptions {
   bypassRoles?: string[];
 
   /**
-   * With scopeBy "id": true when the id is the caller's tenant, as for an
-   * Organization keyed by the organization ID of the sign-in. Without it, a
-   * TypeScript service compares the id with the caller's user id.
+   * Which ID a scopeBy "id", or a path that ends in ".id", means: the caller's
+   * user ID or the caller's tenant ID. Required with sign-in, in every language.
    */
-  tenantTable?: boolean;
+  idIs?: "user" | "tenant";
 }
 
 /** Operations a role list can guard (read covers list and get by id). */

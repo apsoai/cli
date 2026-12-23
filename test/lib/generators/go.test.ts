@@ -1840,6 +1840,8 @@ describe("GraphQL for Go (cli#318)", () => {
       process.chdir(dir);
       jest.spyOn(console, "log").mockReturnValue();
       jest.spyOn(console, "error").mockReturnValue();
+      // PGlite, used by other tests in this worker, sets 0, and oclif keeps a code that is set.
+      process.exitCode = undefined;
       await expect(Generate.run(["--language", "go"])).rejects.toThrow(/Query/);
       expect(process.exitCode).toBe(1);
       expect(fs.readdirSync(dir)).toEqual([".apsorc"]);

@@ -978,8 +978,8 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
   test("[414.4] a tenant table is scoped by the caller's tenant, and a user table by the caller's own id", async () => {
     const name = [{ name: "name", type: "text" as const }];
     const exported = await compiledGuard([
-      { name: "Clinic", primaryKeyType: "text", scopeBy: "id", scopeOptions: { tenantTable: true }, fields: name },
-      { name: "User", primaryKeyType: "text", scopeBy: "id", fields: name },
+      { name: "Clinic", primaryKeyType: "text", scopeBy: "id", scopeOptions: { idIs: "tenant" }, fields: name },
+      { name: "User", primaryKeyType: "text", scopeBy: "id", scopeOptions: { idIs: "user" }, fields: name },
     ]);
     // As AuthGuard leaves the request.
     const auth = { userId: "user_1", workspaceId: "org_a", organizationId: "org_a" };

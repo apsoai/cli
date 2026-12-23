@@ -1,6 +1,4 @@
-import { createHash } from "node:crypto";
 import { describe, expect, test } from "@jest/globals";
-import * as Eta from "eta";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { PythonGenerator } from "../../../src/lib/generators/python";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
@@ -14,7 +12,7 @@ const { entities, relationshipMap } = parseApsorcV2({
   version: 2,
   rootFolder: "src",
   entities: [
-    { name: "Clinic", primaryKeyType: "text", scopeBy: "id", scopeOptions: { tenantTable: true }, fields: [{ name: "name", type: "text" }] },
+    { name: "Clinic", primaryKeyType: "text", scopeBy: "id", scopeOptions: { idIs: "tenant" }, fields: [{ name: "name", type: "text" }] },
     { name: "Region", primaryKeyType: "text", fields: [{ name: "name", type: "text" }] },
     { name: "Patient", scopeBy: "clinicId", fields: [{ name: "name", type: "text" }] },
   ],
@@ -71,77 +69,5 @@ describe("primaryKeyType text (apsoai/cli#414)", () => {
     const clinic = await generate("typescript", "Clinic");
     const dto = clinic.at("dtos/");
     expect(dto).toMatch(/@IsOptional\(\)\s+@IsString\(\)\s+id\?: string;/);
-  });
-});
-
-const link = (from: string, to: string) => ({ from, to, type: "OneToMany" });
-const errorsOf = (language: keyof typeof classes, entityList: any[], relationships: any[], signIn: any = auth) => {
-  const parsed = parseApsorcV2({ version: 2, rootFolder: "src", entities: entityList, relationships } as any);
-  const config = { rootFolder: "src", language, apiType: "rest", entities: parsed.entities, relationshipMap: parsed.relationshipMap, auth: signIn } as any;
-  return new classes[language](config).validateConfig(config).errors;
-};
-
-// scopeBy "id" is the caller's own row on a user table and the tenant's row on
-// a tenant table (apsoai/cli#414).
-describe("what scopeBy id means", () => {
-  const field = [{ name: "name", type: "text" }];
-  const table = (name: string, more: any = {}) => ({ name, primaryKeyType: "uuid", scopeBy: "id", fields: field, ...more });
-  const note = { name: "Note", scopeBy: "userId", fields: field };
-  const ticket = { name: "Ticket", scopeBy: "organizationId", fields: field };
-
-  test("[414.5] TypeScript: a User scoped by its id generates what CLI 1.7.0 generated", async () => {
-    const parsed = parseApsorcV2({
-      version: 2,
-      rootFolder: "src",
-      entities: [table("User"), { name: "Note", scopeBy: "userId", fields: [{ name: "body", type: "text" }] }],
-      relationships: [link("User", "Note")],
-    } as any);
-    // The Python and Go generators of the tests above turn trimming off for the
-    // whole process; one CLI run makes one generator, with Eta's default.
-    Eta.configure({ autoTrim: [false, "nl"] });
-    const generator = new TypeScriptGenerator({ rootFolder: "src", language: "typescript", apiType: "rest", entities: parsed.entities, relationshipMap: parsed.relationshipMap, auth } as any);
-    const files: GeneratedFile[] = [
-      ...(await generator.generateGuards(parsed.entities, auth, parsed.relationshipMap)),
-      ...(await generator.generateIndexModule(parsed.entities, "rest", { auth } as any)),
-    ];
-    for (const entity of parsed.entities) {
-      const options = { entity, relationships: parsed.relationshipMap[entity.name] ?? [], relationshipMap: parsed.relationshipMap, allEntities: parsed.entities, apiType: "rest", auth } as any;
-      for (const part of ["Entity", "Dto", "Service", "Controller", "Module"])
-        // eslint-disable-next-line no-await-in-loop
-        files.push(...(await (generator as any)[`generate${part}`](options)));
-    }
-    const text = files.map((f) => `${f.path}\n${f.content}`).sort().join("\n");
-    expect(files).toHaveLength(21);
-    // The hash of the same call on the published @apso/cli 1.7.0. A later change
-    // to these templates changes it: check that the User scope is still "id".
-    expect(createHash("sha256").update(text).digest("hex")).toBe("5888019952a486da86884a79b3e7bf6386451e2c9abd9b4a81da5937c7f8daeb");
-  });
-
-  test("[414.6] TypeScript: generate stops when a tenant link points to an entity scoped by its id with no setting", () => {
-    const both = (scopeOptions?: any) => [table("User"), note, table("Organization", { scopeOptions }), ticket];
-    const links = [link("User", "Note"), link("Organization", "Ticket")];
-    const errors = errorsOf("typescript", both(), links);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toContain('Organization.scopeBy "id" is not clear: Ticket.scopeBy "organizationId" links to Organization');
-    expect(errors[0]).toContain("Organization.scopeOptions.tenantTable");
-    for (const tenantTable of [true, false]) expect(errorsOf("typescript", both({ tenantTable }), links)).toEqual([]);
-    // A link with another name to a User is as unclear, so it is not guessed either.
-    expect(errorsOf("typescript", [table("User"), { ...note, scopeBy: "ownerId" }], [{ ...link("User", "Note"), to_name: "owner" }, { from: "Note", to: "User", type: "ManyToOne", to_name: "owner" }])).toEqual([
-      expect.stringContaining('User.scopeBy "id" is not clear: Note.scopeBy "ownerId" links to User'),
-    ]);
-    // A path that ends on the tenant link.
-    const task = { name: "Task", scopeBy: "project.organizationId", fields: field };
-    expect(errorsOf("typescript", [table("Organization"), { name: "Project", fields: field }, task], [link("Organization", "Project"), link("Project", "Task")])).toHaveLength(1);
-    // Without sign-in nothing falls back to a user or a tenant.
-    expect(errorsOf("typescript", both(), links, null)).toEqual([]);
-    // Python and Go always compare the id with the tenant.
-    for (const language of ["python", "go"] as const) expect(errorsOf(language, both(), links)).toEqual([]);
-  });
-
-  test("[414.7] tenantTable needs scopeBy id, in every language", () => {
-    for (const language of ["typescript", "python", "go"] as const)
-      expect(errorsOf(language, [{ ...ticket, scopeOptions: { tenantTable: true } }, table("Organization", { scopeBy: undefined })], [link("Organization", "Ticket")])).toEqual([
-        'Ticket.scopeOptions.tenantTable needs "scopeBy": "id" on Ticket.',
-      ]);
   });
 });
