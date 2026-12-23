@@ -641,6 +641,10 @@ function callerRoles(model: AccessModel): string[] {
 const notEmbeddable = (res: Res, name: string) =>
   res.status === 400 && typeof res.json?.message === "string" && res.json.message.includes(`'${name}' cannot be embedded`) && res.json.message.includes("Embeddable relations:");
 
+/** True for the 400 an unknown inner embed with no filter gets before its name is checked (@apso/postgrest-request 1.2). The text must match in full. */
+export const innerEmbedRefused = (res: Res, name: string): boolean =>
+  res.status === 400 && res.json?.message === `Inner embed '${name}' requires a filter on that embed.`;
+
 /** The message of a JSON error body (message in TypeScript, detail in Python, error in Go), or the text itself. */
 const messageOf = (text: string | undefined): string => {
   try {
@@ -866,12 +870,12 @@ async function joinsFromShared(ctx: AccessContext, entity: AccessEntity, b: Tena
     // Refused, not answered with the relation left out: the caller is told the load is not allowed.
     if (scoped(relation.entity))
       t.expect(`[R7] ${entity.name} (not scoped): a select embed of ${relation.property}, whose rows are tenant-scoped, is refused`, await call("GET", `${base}${entity.route}?select=${enc(`*,${relation.property}(*)`)}`, { headers: asA }), 403);
-    // A relation the caller may not load is a 403 (above); a name that is no embeddable relation is a 400 that lists them.
+    // A relation the caller may not load is a 403 (above); a name that is no embeddable relation is a 400 that lists them, or asks an inner embed for its filter.
     if (postgrestOnly(model)) {
       const missing = `${relation.property}_apso_access_absent`;
       for (const select of [`*,${missing}(*)`, `*,${missing}!inner(*)`]) {
         const res = await call("GET", `${base}${entity.route}?select=${enc(select)}`, { headers: asA });
-        t.assert(`[R7] ${entity.name} (not scoped): a select embed of ${select.slice(2)}, which is no relation, is a 400 that lists the embeddable relations`, notEmbeddable(res, missing), `${res.status} ${res.text.slice(0, 300)}`);
+        t.assert(`[R7] ${entity.name} (not scoped): a select embed of ${select.slice(2)}, which is no relation, is a 400 that names it`, notEmbeddable(res, missing) || (select.includes("!inner") && innerEmbedRefused(res, missing)), `${res.status} ${res.text.slice(0, 300)}`);
       }
     }
     // A filter on a field of the other tenant's row must not say whether it matched.

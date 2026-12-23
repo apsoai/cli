@@ -146,6 +146,7 @@ describe.each(["python", "go"])("apso migrate for %s", (language) => {
     ["rename-field", []],
     ["split-field", ["contact.fullName"]],
     ["extract-entity", []],
+    ["rename-entity-and-fields", []],
   ])(
     "%s verifies with its seed and checks",
     async (c, acceptLoss) => {

@@ -9,6 +9,7 @@
  * .apsorc edit keeps every answer whose question still exists.
  */
 import { createHash } from "crypto";
+import { camelCase } from "../utils/casing";
 import { normalizeFieldType } from "../utils/field";
 
 interface PlanField {
@@ -25,6 +26,8 @@ interface PlanField {
 
 interface PlanEntity {
   name: string;
+  /** The deployed name of a renamed entity. */
+  renamedFrom?: string;
   fields?: PlanField[];
 }
 
@@ -32,6 +35,8 @@ interface PlanRelationship {
   from: string;
   to: string;
   type: string;
+  to_name?: string;
+  joinColumnName?: string;
 }
 
 export interface PlanSchema {
@@ -59,6 +64,8 @@ export interface Question {
   answer?: string;
   /** A SQL expression, or one per target field for a split. */
   sql?: string | Record<string, string>;
+  /** The deployed name of the entity in the id, when the plan renames it. */
+  deployedEntity?: string;
 }
 
 export interface Plan {
@@ -153,33 +160,176 @@ function pendingTargets(questions: Question[]): Set<string> {
   return pending;
 }
 
-export function planMigration(
+const alike = (list: PlanEntity[], e: PlanEntity) =>
+  list.filter((x) => fieldSignature(x) === fieldSignature(e));
+
+/**
+ * One question for each removed entity: which added entity it became, or drop.
+ * Every added entity is an option, because a rename can come with field
+ * changes. Only `renamedFrom`, or a match in fields that fits no other pair,
+ * is suggested. Two entities can't become the same one: the first answer wins.
+ */
+function entityQuestions(
   before: PlanSchema,
   after: PlanSchema,
   previous?: Plan
-): Plan {
-  const questions: Question[] = [];
-  const beforeRels = before.relationships ?? [];
-  const afterRels = after.relationships ?? [];
+): Question[] {
+  const removed = before.entities.filter((e) => !byName(after.entities, e.name));
   const added = after.entities.filter((e) => !byName(before.entities, e.name));
-
-  // Removed entities: rename to an added entity with the same fields, or drop.
-  for (const old of before.entities.filter(
-    (e) => !byName(after.entities, e.name)
-  )) {
-    const matches = added.filter(
-      (e) => fieldSignature(e) === fieldSignature(old)
+  // Old name -> new name, for the entities that say what they were. The mark
+  // keeps the first name of a chain, so a deployed entity with the same mark
+  // is the same entity too (Channel, deployed as Room, now Hall). If two
+  // removed entities fit the mark, it does not say which one: no guess.
+  const marked = new Map<string, string>();
+  for (const e of added) {
+    if (!e.renamedFrom) continue;
+    const fits = removed.filter(
+      (o) => o.name === e.renamedFrom || o.renamedFrom === e.renamedFrom
     );
-    questions.push({
+    if (fits.length === 1 && !marked.has(fits[0].name))
+      marked.set(fits[0].name, e.name);
+  }
+  const markedNew = new Set(marked.values());
+  const unmarked = {
+    removed: removed.filter((e) => !marked.has(e.name)),
+    added: added.filter((e) => !markedNew.has(e.name)),
+  };
+
+  const questions = removed.map((old): Question => {
+    const mark = marked.get(old.name);
+    const exact = mark ? [] : alike(unmarked.added, old);
+    const suggested =
+      mark ??
+      (exact.length === 1 && alike(unmarked.removed, old).length === 1
+        ? exact[0].name
+        : undefined);
+    const names = new Set([
+      ...(mark ? [mark] : []),
+      ...[...exact, ...unmarked.added].map((e) => e.name),
+    ]);
+    return {
       id: `entity:${old.name}`,
       kind: "removedEntity",
       subject: `Entity ${old.name} is gone`,
-      options: [...matches.map((e) => `rename:${e.name}`), "drop"],
-      ...(matches.length === 1
-        ? { suggested: `rename:${matches[0].name}` }
-        : {}),
-    });
+      options: [...[...names].map((n) => `rename:${n}`), "drop"],
+      ...(suggested ? { suggested: `rename:${suggested}` } : {}),
+    };
+  });
+
+  const taken = new Set<string>();
+  for (const q of questions) {
+    const answer = previous?.questions.find((p) => p.id === q.id)?.answer;
+    if (!answer || !q.options.includes(answer) || taken.has(answer)) continue;
+    q.answer = answer;
+    if (answer !== "drop") taken.add(answer);
   }
+  return questions.map((q) => {
+    if (q.answer) return q;
+    const { suggested, ...rest } = q;
+    return {
+      ...rest,
+      options: q.options.filter((o) => !taken.has(o)),
+      ...(suggested && !taken.has(suggested) ? { suggested } : {}),
+    };
+  });
+}
+
+/** Old name -> new name, for every entity the plan answers as renamed. */
+export const entityRenames = (questions: Question[]): Map<string, string> =>
+  new Map(
+    questions
+      .filter((q) => q.kind === "removedEntity" && q.answer?.startsWith("rename:"))
+      .map((q) => [q.id.slice("entity:".length), q.answer!.slice("rename:".length)])
+  );
+
+/** The property a link gives its entity; "to_name" replaces the other entity's name. */
+export const linkName = (r: PlanRelationship) => camelCase(r.to_name || r.to);
+
+const named = (list: PlanRelationship[], x: PlanRelationship) =>
+  list.find((y) => linkName(y) === linkName(x));
+
+/**
+ * The links of renamed entities, matched to the new schema. A link keeps its
+ * rows under a new name when it is the only one of its type between the two
+ * entities, or when its name did not change. For the others there is one
+ * question each: which new link it became, or drop.
+ */
+export function linkRenames(
+  before: PlanSchema,
+  after: PlanSchema,
+  moved: Set<string>,
+  previous?: Question[]
+): { links: Map<number, PlanRelationship>; questions: Question[] } {
+  const links = new Map<number, PlanRelationship>();
+  const questions: Question[] = [];
+  const all = before.relationships ?? [];
+  const alikeTo = (r: PlanRelationship, list: PlanRelationship[]) =>
+    list.filter((x) => x.type === r.type && x.from === r.from && x.to === r.to);
+  for (const r of all) {
+    if (!moved.has(r.from) && !moved.has(r.to)) continue;
+    const was = alikeTo(r, all);
+    if (was[0] !== r) continue; // Each group once.
+    const now = alikeTo(r, after.relationships ?? []);
+    if (now.length === 0) continue; // A removed or changed kind has its own question.
+    if (was.length === 1 && now.length === 1) {
+      links.set(all.indexOf(r), now[0]);
+      continue;
+    }
+    const gone = was.filter((x) => !named(now, x));
+    for (const x of was.filter((y) => named(now, y)))
+      links.set(all.indexOf(x), named(now, x)!);
+    const free = now.filter((x) => !named(was, x));
+    // The ManyToOne on the other side asks. A new to_name here moves no column.
+    if (r.type === "OneToMany" && all.some((x) => x.type === "ManyToOne" && x.from === r.to && x.to === r.from))
+      continue;
+    const taken = new Set<string>();
+    for (const x of gone) {
+      const id = `relation:${r.from}.${r.to}:${linkName(x)}`;
+      const answer = previous?.find((p) => p.id === id)?.answer;
+      const open = free.filter((y) => !taken.has(linkName(y)));
+      const options = [...open.map((y) => `rename:${linkName(y)}`), "drop-links"];
+      const valid = answer !== undefined && options.includes(answer);
+      const next = open.find((y) => answer === `rename:${linkName(y)}`);
+      if (next) {
+        taken.add(linkName(next));
+        links.set(all.indexOf(x), next);
+      }
+      questions.push({
+        id,
+        kind: "relation",
+        subject: `Link ${linkName(x)} (${r.from} ${r.type} ${r.to}) is gone`,
+        options,
+        ...(gone.length === 1 && free.length === 1 ? { suggested: options[0] } : {}),
+        ...(valid ? { answer } : {}),
+      });
+    }
+  }
+  return { links, questions };
+}
+
+/**
+ * Compare two schemas. Once a rename is answered, its two entities are
+ * compared as one under the new name, so their field questions use that name.
+ */
+export function planMigration(
+  deployed: PlanSchema,
+  after: PlanSchema,
+  previous?: Plan
+): Plan {
+  const questions = entityQuestions(deployed, after, previous);
+  const renamed = entityRenames(questions);
+  const nameNow = (name: string) => renamed.get(name) ?? name;
+  const before: PlanSchema = {
+    entities: deployed.entities.map((e) => ({ ...e, name: nameNow(e.name) })),
+    relationships: (deployed.relationships ?? []).map((r) => ({
+      ...r,
+      from: nameNow(r.from),
+      to: nameNow(r.to),
+    })),
+  };
+  const beforeRels = before.relationships ?? [];
+  const afterRels = after.relationships ?? [];
+  const added = after.entities.filter((e) => !byName(before.entities, e.name));
 
   for (const now of after.entities) {
     const was = byName(before.entities, now.name);
@@ -282,6 +432,10 @@ export function planMigration(
     });
   }
 
+  questions.push(
+    ...linkRenames(before, after, new Set(renamed.values()), previous?.questions).questions
+  );
+
   // Carry answers over from the previous plan before deciding on backfills,
   // which depend on what the removed-field answers claimed.
   const prev = new Map((previous?.questions ?? []).map((q) => [q.id, q]));
@@ -327,9 +481,13 @@ export function planMigration(
 
   return {
     version: 1,
-    from: hashSchema(before),
+    from: hashSchema(deployed),
     to: hashSchema(after),
-    questions: answeredSoFar,
+    questions: answeredSoFar.map((q) => {
+      const entity = q.id.slice(q.id.indexOf(":") + 1).split(/[.:]/)[0];
+      const old = [...renamed].find(([, now]) => now === entity)?.[0];
+      return old && q.kind !== "removedEntity" ? { ...q, deployedEntity: old } : q;
+    }),
   };
 }
 

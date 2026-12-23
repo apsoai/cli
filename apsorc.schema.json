@@ -230,6 +230,11 @@
           "type": "string",
           "minLength": 1
         },
+        "renamedFrom": {
+          "description": "(Optional) The deployed name of this entity, when it was renamed. 'apso migrate' then suggests the rename, so the rows stay, also when its fields changed. Code generation ignores it.",
+          "type": "string",
+          "minLength": 1
+        },
         "created_at": {
           "description": "Indicates if the entity should have a 'created_at' timestamp field.",
           "type": "boolean"
