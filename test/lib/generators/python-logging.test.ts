@@ -8,7 +8,13 @@ import { ensurePythonLogging, PythonGenerator } from "../../../src/lib/generator
 import { ensureAppMcpWiring } from "../../../src/lib/utils/crud-deps";
 import { Entity } from "../../../src/lib/types";
 
-const runtime = spawnSync("python3", ["-c", "import fastapi, httpx, sqlalchemy, jwt, mcp"]);
+const python = process.env.PYTHON || "python3";
+const runtime = spawnSync(python, ["-c", [
+  "import fastapi, httpx, sqlalchemy, jwt",
+  "from importlib.metadata import version",
+  "major, minor = map(int, version('mcp').split('.')[:2])",
+  "assert major == 2 and minor >= 3",
+].join("\n")]);
 const pythonTest = runtime.status === 0 ? test : test.skip;
 
 test.each(["rest", "graphql"])("Python %s logging wiring survives regeneration without MCP", async (apiType) => {
@@ -101,7 +107,7 @@ app.include_router(autogen_router)
 `);
     ensureAppMcpWiring(root, "python");
     ensurePythonLogging(root);
-    const result = spawnSync("python3", ["-c", String.raw`
+    const result = spawnSync(python, ["-c", String.raw`
 import asyncio, contextlib, hashlib, httpx, io, json, logging, os, re, uuid
 os.environ["APSO_API_KEY"] = "private-key"
 from app.main import app, seen
