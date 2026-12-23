@@ -19,16 +19,16 @@ const entityFile = "src/autogen/Widget/Widget.entity.ts";
 let dir: string;
 let exitCode: typeof process.exitCode;
 
-function writeSchema(field = "title"): void {
+function writeSchema(field: string | null = "title", language: "typescript" | "go" = "typescript"): void {
   fs.writeFileSync(
     ".apsorc",
     JSON.stringify({
       version: 2,
-      rootFolder: "src",
-      language: "typescript",
+      rootFolder: language === "go" ? "." : "src",
+      language,
       apiType: "Rest",
       coAuthor: false,
-      entities: [{ name: "Widget", fields: [{ name: field, type: "text" }] }],
+      entities: field === null ? [] : [{ name: "Widget", fields: [{ name: field, type: "text" }] }],
       relationships: [],
     })
   );
@@ -83,6 +83,61 @@ afterEach(() => {
 });
 
 describe("apso generate --verify (#396)", () => {
+  test("verifies an explicitly adopted empty template and detects a hand edit", async () => {
+    writeSchema(null);
+    const unadopted = snapshot();
+    await expect(Generate.run(["--skip-format"])).rejects.toThrow("No entities defined in configuration");
+    await expect(Generate.run(["--verify"])).rejects.toThrow("apso generate --adopt");
+    expect(snapshot()).toEqual(unadopted);
+    expect(fs.existsSync(lock)).toBe(false);
+
+    await Generate.run(["--adopt", "--skip-format"]);
+    const clean = snapshot();
+    await Generate.run(["--verify"]);
+    expect(snapshot()).toEqual(clean);
+
+    fs.appendFileSync("src/autogen/index.ts", "// manual edit\n");
+    const edited = snapshot();
+    await expect(Generate.run(["--verify"])).rejects.toThrow("changed by hand");
+    await expect(Generate.run(["--adopt", "--skip-format"])).rejects.toThrow("already present");
+    expect(snapshot()).toEqual(edited);
+  });
+
+  test("requires a local .apsorc to adopt an empty template", async () => {
+    fs.unlinkSync(".apsorc");
+    const before = snapshot();
+    await expect(Generate.run(["--adopt", "--skip-format", "--language", "typescript"])).rejects.toThrow(/No .apsorc/);
+    expect(snapshot()).toEqual(before);
+  });
+
+  test("adopts a Go starter without importing a nonexistent services package", async () => {
+    writeSchema(null, "go");
+    await Generate.run(["--adopt"]);
+    const routes = fs.readFileSync("autogen/routes/routes.go", "utf8");
+    expect(routes).not.toContain('"app/autogen/services"');
+    await Generate.run(["--verify"]);
+  });
+
+  test("refuses to adopt an empty template with obsolete generated files", async () => {
+    await Generate.run(["--skip-format"]);
+    fs.unlinkSync(lock);
+    writeSchema(null);
+    const before = snapshot();
+
+    await expect(Generate.run(["--adopt", "--skip-format"])).rejects.toThrow("obsolete generated files");
+    expect(Generate.prototype.logToStderr).toHaveBeenCalledWith(expect.stringContaining(entityFile));
+    expect(snapshot()).toEqual(before);
+  });
+
+  test("preserves the existing lock and generated files when the schema becomes empty", async () => {
+    await Generate.run(["--skip-format"]);
+    writeSchema(null);
+    const before = snapshot();
+
+    await expect(Generate.run(["--adopt", "--skip-format"])).rejects.toThrow("already present");
+    expect(snapshot()).toEqual(before);
+  });
+
   test.each([{ flags: [] }, { flags: ["--skip-format"] }])(
     "accepts a clean generation with $flags without project writes",
     async ({ flags }) => {

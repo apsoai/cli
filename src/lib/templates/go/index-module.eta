@@ -7,8 +7,8 @@ import (
 <% } %><% if (httpEntities.length > 0) { %>	"app/autogen/handlers"
 <% } %>	"app/autogen/middleware"
 	"app/autogen/models"
-	"app/autogen/services"
-	"github.com/gin-gonic/gin"
+<% if (it.entities.length > 0) { %>	"app/autogen/services"
+<% } %>	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 

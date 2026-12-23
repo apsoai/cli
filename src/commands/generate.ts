@@ -103,12 +103,19 @@ export default class Generate extends BaseCommand {
     const skipFormat = flags["skip-format"];
     const { force, adopt, verify } = flags;
 
-    if (verify && !fs.existsSync(".apsorc")) {
+    const hasProjectSchema = (adopt || verify) &&
+      fs.statSync(".apsorc", { throwIfNoEntry: false })?.isFile();
+    if (verify && !hasProjectSchema) {
       this.error("No .apsorc found in this directory. Run verification from the project directory.", { exit: 1 });
     }
 
     const totalBuildStart = performance.now();
     const { rootFolder, entities, relationshipMap, apiType, auth, emitEvents, http, coAuthor, query, guards, language: configLanguage } = parseApsorc();
+    const lowerCaseApiType = apiType.toLowerCase();
+    const emptyRestTemplate = entities.length === 0 && lowerCaseApiType === "rest" && (adopt || verify);
+    if (emptyRestTemplate && !hasProjectSchema) {
+      this.error("No .apsorc found in this directory. Run adoption from the project directory.", { exit: 1 });
+    }
 
     // Resolve language: flag > .apsorc > prompt
     let language: TargetLanguage;
@@ -158,11 +165,10 @@ export default class Generate extends BaseCommand {
 
     const rootPath = path.join(process.cwd(), rootFolder);
     const autogenPath = path.join(rootPath, "autogen");
-    const lowerCaseApiType = apiType.toLowerCase();
 
     console.log(`[apso] Generating ${language} code for ${entities.length} entities...`);
 
-    if (entities.length === 0) {
+    if (entities.length === 0 && !emptyRestTemplate) {
       console.log(
         "[apso] No entities found in .apsorc — nothing to generate. Check that the file exists and defines an `entities` array."
       );
@@ -191,8 +197,12 @@ export default class Generate extends BaseCommand {
     const generator = createGenerator(generatorConfig);
 
     const validationResult = generator.validateConfig(generatorConfig);
-    if (!validationResult.valid) {
-      this.error(`Configuration validation failed:\n${validationResult.errors.join("\n")}`, { exit: 1 });
+    // Empty REST templates still generate common files that need drift checks.
+    const errors = emptyRestTemplate
+      ? validationResult.errors.filter((error) => error !== "No entities defined in configuration")
+      : validationResult.errors;
+    if (errors.length > 0) {
+      this.error(`Configuration validation failed:\n${errors.join("\n")}`, { exit: 1 });
     }
     if (validationResult.warnings.length > 0) {
       console.log(`[apso] Warnings:\n${validationResult.warnings.join("\n")}`);
@@ -367,7 +377,11 @@ export default class Generate extends BaseCommand {
     const lockRead = readLock(projectDir, autogenRel);
     if (verify) {
       if (lockRead.status !== "ok") {
-        this.error(`${LOCK_PATH} is ${lockRead.status}. Restore it or run apso generate.`, { exit: 1 });
+        let action = "Restore it or run apso generate.";
+        if (emptyRestTemplate) {
+          action = lockRead.status === "missing" ? "Run apso generate --adopt." : "Restore it.";
+        }
+        this.error(`${LOCK_PATH} is ${lockRead.status}. ${action}`, { exit: 1 });
       }
       const { lock } = lockRead;
       const { drift } = checkAgainstLock(projectDir, lock, generatedRel, onDisk);
@@ -385,6 +399,9 @@ export default class Generate extends BaseCommand {
       }
       this.log("[apso] Generated files match .apsorc and the lock.");
       return;
+    }
+    if (emptyRestTemplate && lockRead.status !== "missing") {
+      this.error(`${LOCK_PATH} is already present. Empty template adoption requires a new lock.`, { exit: 1 });
     }
     if (lockRead.status === "invalid" && !force) {
       this.logToStderr(
@@ -415,14 +432,13 @@ export default class Generate extends BaseCommand {
           .map((item) => item.path),
       ];
     } else {
-      // Skip cleanup when nothing was generated: an empty or missing .apsorc
-      // would otherwise wipe every generated file.
-      staleFiles =
-        entities.length > 0
-          ? findStaleGeneratedFiles(autogenPath, new Set(finalContent.keys())).map((file) =>
-              toRel(file)
-            )
-          : [];
+      staleFiles = findStaleGeneratedFiles(autogenPath, new Set(finalContent.keys())).map((file) => toRel(file));
+      if (emptyRestTemplate && staleFiles.length > 0) {
+        this.logToStderr(staleFiles.join("\n"));
+        this.error(
+          "Cannot adopt an empty template with obsolete generated files. Restore their entities or move the files before you retry."
+        );
+      }
       const drift = checkWithoutLock(projectDir, generatedRel, staleFiles);
       if (drift.length > 0 && !force && !adopt) {
         this.stopOnDrift(drift, { hasLock: false, extensionsDir });
@@ -455,17 +471,14 @@ export default class Generate extends BaseCommand {
       console.log(`[apso] Removed ${lock && !lock.files[file] ? "added file" : "stale"} ${file}`);
     }
 
-    // An empty schema writes no lock, as it removes no file.
-    if (entities.length > 0) {
+    if (entities.length > 0 || emptyRestTemplate) {
       const files: Record<string, string> = {};
       for (const [file, content] of generatedRel) files[file] = hashContent(content);
       const afterWrite = listGeneratedDirFiles(autogenPath).map((file) => toRel(file));
       const present = new Set(afterWrite);
-      // The first lock records the other files under autogen/ (template
-      // seeds such as .gitkeep); a later lock adds no new seed.
-      const seeds = lock
-        ? lock.seeds.filter((file) => present.has(file) && !files[file])
-        : afterWrite.filter((file) => !files[file]);
+      // A later lock adds no seeds. Empty adoption keeps only preexisting seeds.
+      const seeds = (lock?.seeds ?? (emptyRestTemplate ? onDisk : afterWrite))
+        .filter((file) => present.has(file) && !files[file]);
       writeLock(projectDir, { cliVersion: this.config.version, files, seeds });
     }
 
