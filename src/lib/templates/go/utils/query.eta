@@ -930,15 +930,19 @@ func buildGroupExpr(db *gorm.DB, g FilterGroup, allowedFields map[string]bool) (
 // Operator application
 // ---------------------------------------------------------------------------
 
-func applyOperator(query *gorm.DB, column, op, value string) *gorm.DB {
-	field := quoteColumn(column)
+func applyOperator(query *gorm.DB, field, op, value string) *gorm.DB {
+	column := field
+	field = quoteColumn(field)
 	where := query.Where
 
-	compare := func(operator string) *gorm.DB {
-		if isDecimalColumn(query, column) {
-			return where(field+" "+operator+" CAST(? AS numeric)", value)
+	bind := coerceValue
+	if isDecimalColumn(query, column) {
+		bind = func(value string) interface{} {
+			return gorm.Expr("CAST(? AS numeric)", value)
 		}
-		return where(field+" "+operator+" ?", coerceValue(value))
+	}
+	compare := func(operator string) *gorm.DB {
+		return where(field+" "+operator+" ?", bind(value))
 	}
 
 	switch op {
@@ -965,15 +969,16 @@ func applyOperator(query *gorm.DB, column, op, value string) *gorm.DB {
 	case "$nilike":
 		return where(fmt.Sprintf("%s NOT ILIKE ?", field), value)
 	case "$pgin", "$pgnotin":
-		values := splitTopLevel(value)
-		for i := range values {
-			values[i] = unquoteValue(values[i])
+		items := splitTopLevel(value)
+		values := make([]interface{}, len(items))
+		for i, item := range items {
+			values[i] = bind(unquoteValue(item))
 		}
 		sqlOp := "IN"
 		if op == "$pgnotin" {
 			sqlOp = "NOT IN"
 		}
-		return where(fmt.Sprintf("%s %s ?", field, sqlOp), coerceValues(values))
+		return where(fmt.Sprintf("%s %s ?", field, sqlOp), values)
 	case "$isnull":
 		return where(fmt.Sprintf("%s IS NULL", field))
 	case "$notnull":
@@ -1017,13 +1022,4 @@ func coerceValue(value string) interface{} {
 		return v
 	}
 	return value
-}
-
-// coerceValues applies coerceValue to each element in a slice.
-func coerceValues(values []string) []interface{} {
-	result := make([]interface{}, len(values))
-	for i, v := range values {
-		result[i] = coerceValue(v)
-	}
-	return result
 }

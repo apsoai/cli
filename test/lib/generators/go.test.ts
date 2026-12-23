@@ -1505,7 +1505,7 @@ const restBaseline: Record<string, string> = {
   "services/organization.go": "be9d70904feccd77b6ce7542834ae88565807a5c06c53eea781671e769cdc43f",
   "services/project.go": "742b3ccac0100a623a07cc948ba5267811903a24513c61b51c3376061ff5e4de",
   "services/scope.go": "e06d81da7440a2441c545fb9a79e3a0842a88e4a15ed969dadbd110be82afb87",
-  "utils/query.go": "a5834342dd7c1c83b3070e2016da6215a531542cf9401b882d3b561aabc70c5d",
+  "utils/query.go": "550043bd4d34862e19f538276dea1d1ab1d30bd9e2e89acab4a27d636b3f58c5",
   "utils/types.go": "198e3c0a4f9417f1228c3abe9fa361bdb71ff908fda55e0a1e88f517a1880cc8"
 };
 

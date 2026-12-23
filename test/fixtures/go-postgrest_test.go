@@ -118,6 +118,8 @@ func Test226_1(t *testing.T) {
 	check(t, "select=name&price=eq."+rounded, "", []string{roundedName}, "", 200, "")
 	check(t, "select=name&and=(price.gt."+exact+",price.lte."+rounded+")", "", []string{roundedName}, "", 200, "")
 	check(t, "select=name&and=(price.gte."+exact+",price.lt."+rounded+")", "", []string{exactName}, "", 200, "")
+	check(t, "select=name&price=in.("+exact+",-1)", "", []string{exactName}, "", 200, "")
+	check(t, "select=name&name=in.("+exactName+","+roundedName+")&price=not.in.("+exact+",-1)", "", []string{roundedName}, "", 200, "")
 }
 
 func Test303_1(t *testing.T) {
