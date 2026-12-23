@@ -1,10 +1,6 @@
 {
   "typescript": [
     {
-      "id": "filter-not-ilike",
-      "reason": "body: expected 6 rows, observed 4"
-    },
-    {
       "id": "select-star",
       "reason": "body[0].price: expected int, observed str"
     }
