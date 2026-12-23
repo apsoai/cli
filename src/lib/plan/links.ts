@@ -78,10 +78,12 @@ const isTable = (x: DbLink) => x.type === "ManyToMany";
 /** The two entities of a link. A join table has no direction in its rows. */
 const pair = (x: DbLink) =>
   isTable(x) ? `table:${[x.entity, x.target].sort().join(":")}` : `${x.entity}:${x.target}`;
-/** The same column, or the same join table. */
+/** One name in the database: a column of one table, or a join table. */
+const sameName = (a: DbLink, b: DbLink) =>
+  isTable(a) === isTable(b) && a.at[0] === b.at[0] && (isTable(a) || a.entity === b.entity);
+/** The same column or join table, with rows of the same entities in it. */
 const samePlace = (a: DbLink, b: DbLink) =>
-  isTable(a) === isTable(b) &&
-  (isTable(a) ? [...a.at].sort().join(":") === [...b.at].sort().join(":") : a.entity === b.entity && a.at[0] === b.at[0]);
+  sameName(a, b) && pair(a) === pair(b) && [...a.at].sort().join(":") === [...b.at].sort().join(":");
 /** The same kind of link in the same direction, so only its name can differ. */
 const sameKind = (a: DbLink, b: DbLink) => a.type === b.type && a.entity === b.entity;
 const hasField = (schema: PlanSchema, x: DbLink) =>
@@ -91,19 +93,22 @@ const hasField = (schema: PlanSchema, x: DbLink) =>
  * What each link of the deployed schema becomes, with its entities under their
  * new names. A link moves to its new column or join table when its name did
  * not change, or when it is the only one of its kind between the two entities
- * before and after. Every other link that goes away is a question.
+ * before and after. Every other link that goes away is a question. If a new
+ * link takes the name of one that goes, the old one is in `cleared`: its ids
+ * are of other rows, so they must not stay under the new link.
  *
  * @param {PlanSchema} before - The deployed schema, with renamed entities under the new name.
  * @param {PlanSchema} after - The new schema.
  * @param {Question[]} [previous] - Questions that may have an answer.
- * @returns {object} The links that move, and the questions.
+ * @returns {object} The links that move, the links to clear, and the questions.
  */
 export function linkRenames(
   before: PlanSchema,
   after: PlanSchema,
   previous?: Question[]
-): { links: Map<DbLink, DbLink>; questions: Question[] } {
+): { links: Map<DbLink, DbLink>; cleared: DbLink[]; questions: Question[] } {
   const links = new Map<DbLink, DbLink>();
+  const cleared: DbLink[] = [];
   const questions: Question[] = [];
   const stays = new Set(after.entities.map((e) => e.name));
   // A link of a removed entity goes with it, and that entity has its own question.
@@ -142,7 +147,7 @@ export function linkRenames(
       if (chosen) {
         links.set(x, chosen);
         free = free.filter((y) => y !== chosen);
-      }
+      } else if (next.some((y) => sameName(x, y))) cleared.push(x);
       const label = `${x.entity} ${x.type} ${x.target}`;
       questions.push({
         id,
@@ -154,7 +159,7 @@ export function linkRenames(
       });
     }
   }
-  return { links, questions };
+  return { links, cleared, questions };
 }
 
 /**

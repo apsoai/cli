@@ -89,14 +89,22 @@ function applyRenames(
       if (k.to === from) k.to = to;
   }
   // Then the links that move: each one gets its new column or join table name.
-  const { links } = linkRenames(copy, after, plan.questions);
+  const { links, cleared } = linkRenames(copy, after, plan.questions);
+  // A cleared link steps aside, so its column or table is dropped and made again.
+  for (const [i, x] of cleared.entries())
+    links.set(x, { ...x, at: [`apso_old_${i}`, ...x.at.slice(1)] });
+  const columns = new Map<Entity, Map<string, string>>();
   for (const [was, now] of links) {
     const holder = copy.entities.find((y) => y.name === was.entity);
     if (!holder || was.type === "ManyToMany") continue;
     const own = new Set(holder.fields?.map((f) => f.name));
     const names = [was.name, `${was.name}Id`, was.at[0]].filter((x) => !own.has(x));
-    renameColumns(holder, new Map(names.map((x) => [x, now.at[0]])));
+    const all = columns.get(holder) ?? new Map<string, string>();
+    for (const x of names) all.set(x, now.at[0]);
+    columns.set(holder, all);
   }
+  // Together, because two links can change names with each other.
+  for (const [holder, names] of columns) renameColumns(holder, names);
   nameMovedLinks(copy, links);
   for (const x of answered(plan, "removedField")) {
     if (!x.answer!.startsWith("rename:")) continue;
@@ -108,6 +116,18 @@ function applyRenames(
     renameColumns(e, new Map([[field, f.name]]));
   }
   return copy;
+}
+
+/** Renames in an order that works when a name is still in use by another one. */
+function inOrder(pairs: [string, string][], sql: (from: string, to: string) => string): string[] {
+  const moves = pairs.filter(([from, to]) => from !== to);
+  const taken = new Set(moves.map(([from]) => from));
+  const wait = moves.filter(([, to]) => taken.has(to));
+  return [
+    ...wait.map(([from], i) => sql(from, `apso_tmp_${i}`)),
+    ...moves.filter((x) => !wait.includes(x)).map(([from, to]) => sql(from, to)),
+    ...wait.map(([, to], i) => sql(`apso_tmp_${i}`, to)),
+  ];
 }
 
 function renames(was: Model, now: Model): string[] {
@@ -128,10 +148,6 @@ function renames(was: Model, now: Model): string[] {
       out.push(`ALTER TABLE ${q(t.name)} RENAME TO ${q(n.name)}`);
     t.columns.forEach((c, j) => {
       const nc = n.columns[j];
-      if (c.name !== nc.name)
-        out.push(
-          `ALTER TABLE ${q(n.name)} RENAME COLUMN ${q(c.name)} TO ${q(nc.name)}`
-        );
       if (c.serial && t.name !== n.name)
         out.push(
           `ALTER SEQUENCE ${q(`${t.name}_${c.name}_seq`)} RENAME TO ${q(
@@ -139,22 +155,28 @@ function renames(was: Model, now: Model): string[] {
           )}`
         );
     });
+    out.push(
+      ...inOrder(
+        t.columns.map((c, j) => [c.name, n.columns[j].name]),
+        (from, to) => `ALTER TABLE ${q(n.name)} RENAME COLUMN ${q(from)} TO ${q(to)}`
+      )
+    );
   });
-  was.constraints.forEach((c, i) => {
-    const n = now.constraints[i];
-    if (c.name !== n.name)
-      out.push(
-        `ALTER TABLE ${q(n.table)} RENAME CONSTRAINT ${q(c.name)} TO ${q(
-          n.name
-        )}`
-      );
-  });
-  was.indexes.forEach((x, i) => {
-    if (x.name !== now.indexes[i].name)
-      out.push(
-        `ALTER INDEX "public".${q(x.name)} RENAME TO ${q(now.indexes[i].name)}`
-      );
-  });
+  for (const table of new Set(now.constraints.map((c) => c.table)))
+    out.push(
+      ...inOrder(
+        was.constraints.flatMap((c, i): [string, string][] =>
+          now.constraints[i].table === table ? [[c.name, now.constraints[i].name]] : []
+        ),
+        (from, to) => `ALTER TABLE ${q(table)} RENAME CONSTRAINT ${q(from)} TO ${q(to)}`
+      )
+    );
+  out.push(
+    ...inOrder(
+      was.indexes.map((x, i) => [x.name, now.indexes[i].name]),
+      (from, to) => `ALTER INDEX "public".${q(from)} RENAME TO ${q(to)}`
+    )
+  );
   was.enums.forEach((e, i) => {
     if (e.name !== now.enums[i].name)
       out.push(

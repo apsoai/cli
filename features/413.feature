@@ -32,6 +32,13 @@ Feature: A changed or removed link is never dropped without a question
     And that answer keeps every row of the join table through up and down
 
   @negative
+  Scenario: [413.6] A link gets another target
+    Given the link keeps its name, or its name goes to another link
+    When the migration runs up
+    Then no id of the old target stays in a link to the new target
+    And the plan asks before the old ids are dropped
+
+  @negative
   Scenario: [413.5] Any other change of links
     When a migration drops a link column or a join table
     Then the plan has a "drop-links" or "copy-links" answer for it

@@ -16,6 +16,7 @@ const schema = (relationships: object[], more: object = {}) =>
     entities: [
       { name: "Channel", fields: [text("name")] },
       { name: "Message", fields: [text("body")], ...more },
+      { name: "Room", fields: [text("name")] },
     ],
     relationships,
   } as unknown as ApsorcType);
@@ -45,7 +46,7 @@ const rowsOf = async (db: Db, sql: string) => {
 const asked = (b: ApsorcType, a: ApsorcType) => planMigration(b, a).questions.map((x) => [x.id, x.options, x.suggested]);
 
 /** Runs up and down out of each language's file, and reads `was` and `now` around them. */
-const roundTrip = async (before: ApsorcType, after: ApsorcType, answers: string[], seed: string, was: string, now: string, back?: object[]) => {
+const roundTrip = async (before: ApsorcType, after: ApsorcType, answers: string[], seed: string, was: string, now: string, back?: object[], then?: object[]) => {
   const plan = planWithAnswers(before, after, undefined, answers);
   expect(openQuestions(plan)).toEqual([]);
   const { up } = changeDdl(before, after, plan);
@@ -59,12 +60,12 @@ const roundTrip = async (before: ApsorcType, after: ApsorcType, answers: string[
   for (const sql of Object.values(files)) {
     /* eslint-disable no-await-in-loop */
     const db = await built(before);
-    await db.exec(`INSERT INTO "channel" ("name") VALUES ('a'), ('b'); ${seed}`);
+    await db.exec(`INSERT INTO "channel" ("name") VALUES ('a'), ('b'); INSERT INTO "room" ("name") VALUES ('c'), ('d'); ${seed}`);
     const rows = await rowsOf(db, was);
     expect(rows).toHaveLength(2);
     await db.exec(sql.up);
     await noDrift(db, after);
-    if (now) expect(await rowsOf(db, now)).toEqual(rows);
+    if (now) expect(await rowsOf(db, now)).toEqual(then ?? rows);
     await db.exec(sql.down!);
     await noDrift(db, before);
     expect(await rowsOf(db, was)).toEqual(back ?? rows);
@@ -124,8 +125,8 @@ describe("a foreign key column that changes its name (#413)", () => {
 
   test("one unnamed link of a renamed entity becomes two: down brings the values back", async () => {
     const before = schema([m2o()]);
-    const after: ApsorcType = JSON.parse(JSON.stringify(schema([m2o({ to_name: "origin" }), m2o({ to_name: "goal" })])).replace(/"Channel"/g, '"Room"'));
-    await roundTrip(before, after, ["entity:Channel=rename:Room", "relation:Message.Room:room=rename:goal"], messages("channelId"), byColumn("channelId"), byColumn("goalId"));
+    const after: ApsorcType = JSON.parse(JSON.stringify(schema([m2o({ to_name: "origin" }), m2o({ to_name: "goal" })])).replace(/"Channel"/g, '"Space"'));
+    await roundTrip(before, after, ["entity:Channel=rename:Space", "relation:Message.Space:space=rename:goal"], messages("channelId"), byColumn("channelId"), byColumn("goalId"));
   });
 
   test("a second link next to the first one asks nothing", () => {
@@ -140,6 +141,41 @@ describe("a foreign key column that changes its name (#413)", () => {
 
 const joinRows = (table: string) => `SELECT "messageId", "channelId" FROM "${table}" ORDER BY "messageId"`;
 const joinSeed = (table: string) => `INSERT INTO "message" ("body") VALUES ('x'), ('y'); INSERT INTO "${table}" ("messageId", "channelId") VALUES (1, 2), (2, 1)`;
+
+const room = (more: object = {}) => m2o({ to: "Room", ...more });
+const keysOn = (a: string, b: string) => ({ indexes: [{ fields: ["body", a] }, { fields: [b] }], uniques: [{ fields: [a, b] }] });
+const bothLinks = (channel: string, other: string) => `SELECT "id", "${channel}" AS "channel", "${other}" AS "room" FROM "message" ORDER BY "id"`;
+
+describe("a link that points to another entity (#413)", () => {
+  test("[413.6] a link that keeps its name is a question, and no id of the old entity stays in it", async () => {
+    const index = { indexes: [{ fields: ["body", "ownerId"] }] };
+    const [before, after] = [schema([m2o({ to_name: "owner" })], index), schema([room({ to_name: "owner" })], index)];
+    expect(asked(before, after)).toEqual([["relation:Message.Channel", ["drop-links"], undefined]]);
+    const none = [{ id: 1, link: null }, { id: 2, link: null }];
+    await roundTrip(before, after, ["relation:Message.Channel=drop-links"], messages("ownerId"), byColumn("ownerId"), byColumn("ownerId"), none, none);
+  });
+
+  test("[413.6] a link gets a new name, and a link to another entity takes the old name", async () => {
+    const [before, after] = [schema([m2o({ to_name: "source" })]), schema([m2o({ to_name: "origin" }), room({ to_name: "source" })])];
+    expect(asked(before, after)).toEqual([]);
+    const both = 'SELECT "id", "originId" AS "link" FROM "message" WHERE "sourceId" IS NULL ORDER BY "id"';
+    await roundTrip(before, after, [], messages("sourceId"), byColumn("sourceId"), both);
+  });
+
+  test("[413.6] two links to different entities change names with each other", async () => {
+    const before = schema([m2o({ to_name: "a" }), room({ to_name: "b" })], keysOn("aId", "bId"));
+    const after = schema([m2o({ to_name: "b" }), room({ to_name: "a" })], keysOn("bId", "aId"));
+    expect(asked(before, after)).toEqual([]);
+    await roundTrip(before, after, [], `INSERT INTO "message" ("body", "aId", "bId") VALUES ('x', 2, 1), ('y', 1, NULL)`, bothLinks("aId", "bId"), bothLinks("bId", "aId"));
+  });
+
+  test("[413.6] a join table with fixed names gets another target", async () => {
+    const fixed = { joinTableName: "feeds", joinColumnName: "messageId", inverseJoinColumnName: "channelId" };
+    const [before, after] = [schema([m2m(fixed)]), schema([m2m({ ...fixed, to: "Room" })])];
+    expect(asked(before, after)).toEqual([["relation:Message.Channel:channels", ["drop-links"], undefined]]);
+    await roundTrip(before, after, ["relation:Message.Channel:channels=drop-links"], joinSeed("feeds"), joinRows("feeds"), joinRows("feeds"), [], []);
+  });
+});
 
 describe("a join table that changes (#413)", () => {
   test("[413.3] a removed many-to-many is a question, and drops the table only on that answer", async () => {
@@ -181,7 +217,37 @@ describe("a join table that changes (#413)", () => {
   });
 });
 
+const links = (ddl: string[]) =>
+  new Map(
+    ddl.flatMap((x) => {
+      const m = x.match(/^ALTER TABLE "(\w+)" ADD CONSTRAINT .* FOREIGN KEY \("(\w+)"\) REFERENCES "(\w+)"/);
+      return m ? [[`${m[1]}.${m[2]}`, m[3]] as [string, string]] : [];
+    })
+  );
+/** Which entity's ids each old link column holds after `up`, read from the statements only. */
+const trace = (from: string[], up: string[]) => {
+  let at = links(from);
+  const move = (to: (table: string, column: string) => string | undefined) => {
+    at = new Map([...at].flatMap(([k, v]) => {
+      const now = to(...(k.split(".") as [string, string]));
+      return now ? [[now, v] as [string, string]] : [];
+    }));
+  };
+  for (const x of up) {
+    let m = x.match(/^ALTER TABLE "(\w+)" RENAME COLUMN "(\w+)" TO "(\w+)"/);
+    if (m) move((t, c) => `${t}.${t === m![1] && c === m![2] ? m![3] : c}`);
+    m = x.match(/^ALTER TABLE "(\w+)" RENAME TO "(\w+)"/);
+    if (m) move((t, c) => `${t === m![1] ? m![2] : t}.${c}`);
+    m = x.match(/^ALTER TABLE "(\w+)" DROP COLUMN "(\w+)"/);
+    if (m) move((t, c) => (t === m![1] && c === m![2] ? undefined : `${t}.${c}`));
+    m = x.match(/^DROP TABLE "(\w+)"/);
+    if (m) move((t, c) => (t === m![1] ? undefined : `${t}.${c}`));
+  }
+  return at;
+};
+
 test("[413.5] no change of links drops a column or a table without a drop-links or copy-links answer", async () => {
+  const fixed = { joinTableName: "feeds", joinColumnName: "messageId", inverseJoinColumnName: "otherId" };
   const shapes: object[][] = [
     [], [m2o()], [m2o({ to_name: "source" })], [m2o({ to_name: "origin" })], [m2o({ joinColumnName: "channel_fk" })], [o2m()], [o2m(), m2o()],
     [o2m(), m2o({ to_name: "origin" })], [m2o({ to_name: "source" }), m2o({ to_name: "origin" })], [o2o()], [o2o({ to_name: "origin" })],
@@ -190,6 +256,9 @@ test("[413.5] no change of links drops a column or a table without a drop-links 
     [{ from: "Channel", to: "Message", type: "ManyToOne", nullable: true }],
     [{ from: "Message", to: "Message", type: "ManyToOne", nullable: true, to_name: "parent" }],
     [{ from: "Message", to: "Message", type: "ManyToMany", to_name: "related", joinColumnName: "messageId", inverseJoinColumnName: "relatedId" }],
+    [m2o({ to: "Room" })], [m2o({ to: "Room", to_name: "source" })], [m2o({ to: "Room", to_name: "source" }), m2o({ to_name: "origin" })],
+    [m2o({ to: "Room", to_name: "origin" }), m2o({ to_name: "source" })],
+    [m2m(fixed)], [m2m({ ...fixed, to: "Room" })], [m2m({ to: "Room" })],
   ];
   for (const was of shapes)
     for (const now of shapes)
@@ -206,6 +275,12 @@ test("[413.5] no change of links drops a column or a table without a drop-links 
         const { up } = changeDdl(before, after, plan);
         const drops = up.filter((x) => /DROP COLUMN|DROP TABLE/.test(x));
         if (drops.length !== lost) throw new Error(JSON.stringify({ was, now, drops, questions: plan.questions }));
-        expect(downDdl(before, after, plan)).not.toHaveProperty("irreversible");
+        const back = downDdl(before, after, plan) as { down: string[] };
+        expect(back).not.toHaveProperty("irreversible");
+        const ddl = [before, after].map((s) => schemaDdl(parseApsorcV2(s)));
+        // Ids of one entity never end up in a link to another one.
+        for (const [from, to, sql] of [[ddl[0], ddl[1], up], [ddl[1], ddl[0], back.down]])
+          for (const [column, target] of trace(from, sql))
+            expect({ was, now, column, target: links(to).get(column) }).toEqual({ was, now, column, target });
       }
 });
