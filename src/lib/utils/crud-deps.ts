@@ -26,10 +26,13 @@ export const APSO_CRUD_DEPS: Record<string, string> = {
  * hand-written code may still import them.
  *
  * @param {string} projectDir - Directory holding the project's package.json.
+ * @param {boolean} [postgrestOnly] - Apply the legacy version floor only to an existing entry.
  * @returns {string[]} Names added or raised (empty when nothing changed or no package.json).
  */
-export function ensureCrudDeps(projectDir: string): string[] {
-  return addMissingDeps(projectDir, APSO_CRUD_DEPS, true);
+export function ensureCrudDeps(projectDir: string, postgrestOnly = false): string[] {
+  // CRUD declares its own legacy parser dependency.
+  const declaredOnly = postgrestOnly ? "@apso/crud-request" : undefined;
+  return addMissingDeps(projectDir, APSO_CRUD_DEPS, true, declaredOnly);
 }
 
 /** The first x.y.z in a version range, as numbers; undefined for a range with none (file:, a tag). */
@@ -50,12 +53,14 @@ export function startsBelow(declared: string, wanted: string): boolean {
  * @param {string} projectDir - Directory holding the project's package.json.
  * @param {Record<string, string>} deps - Package names and version ranges.
  * @param {boolean} [raise] - Also replace a declared range that starts below the given one.
+ * @param {string} [declaredOnly] - Apply changes to this package only if the manifest declares it.
  * @returns {string[]} Names added or raised (empty when nothing changed or no package.json).
  */
 export function addMissingDeps(
   projectDir: string,
   deps: Record<string, string>,
-  raise = false
+  raise?: boolean,
+  declaredOnly?: string
 ): string[] {
   const pkgPath = path.join(projectDir, "package.json");
   if (!fs.existsSync(pkgPath)) return [];
@@ -64,7 +69,9 @@ export function addMissingDeps(
   const pkg = JSON.parse(raw);
   const declared = { ...pkg.devDependencies, ...pkg.dependencies };
   const missing = Object.keys(deps).filter(
-    (name) => !declared[name] || (raise && startsBelow(declared[name], deps[name]))
+    (name) =>
+      (name !== declaredOnly || Object.prototype.hasOwnProperty.call(declared, name)) &&
+      (!declared[name] || (raise && startsBelow(declared[name], deps[name])))
   );
   if (missing.length === 0) return [];
 

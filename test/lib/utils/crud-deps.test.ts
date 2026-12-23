@@ -88,15 +88,25 @@ describe("ensureCrudDeps", () => {
     expect(fs.readFileSync(path.join(dir, "package.json"), "utf8").endsWith("\n")).toBe(true);
   });
 
-  test("leaves a v2 project untouched", () => {
+  test("keeps an absent legacy parser out of a PostgREST-only manifest", () => {
+    const dir = projectWith({ dependencies: {} });
+
+    expect(ensureCrudDeps(dir, true)).toEqual(
+      Object.keys(APSO_CRUD_DEPS).filter((name) => name !== "@apso/crud-request")
+    );
+    expect(readPkg(dir).dependencies["@apso/crud-request"]).toBeUndefined();
+    expect(ensureCrudDeps(dir, true)).toEqual([]);
+  });
+
+  test.each([false, true])("leaves a current manifest untouched (PostgREST-only=%s)", (postgrestOnly) => {
     const dir = projectWith({ dependencies: { ...APSO_CRUD_DEPS } });
     const before = fs.readFileSync(path.join(dir, "package.json"), "utf8");
 
-    expect(ensureCrudDeps(dir)).toEqual([]);
+    expect(ensureCrudDeps(dir, postgrestOnly)).toEqual([]);
     expect(fs.readFileSync(path.join(dir, "package.json"), "utf8")).toBe(before);
   });
 
-  test("raises a range that starts below the release the generated code needs", () => {
+  test.each([false, true])("raises declared ranges below the minimum (PostgREST-only=%s)", (postgrestOnly) => {
     const dir = projectWith({
       dependencies: {
         "@apso/crud": "^1.0.1",
@@ -107,9 +117,9 @@ describe("ensureCrudDeps", () => {
       },
     });
 
-    expect(ensureCrudDeps(dir)).toEqual(Object.keys(APSO_CRUD_DEPS));
+    expect(ensureCrudDeps(dir, postgrestOnly)).toEqual(Object.keys(APSO_CRUD_DEPS));
     expect(readPkg(dir).dependencies).toEqual(APSO_CRUD_DEPS);
-    expect(ensureCrudDeps(dir)).toEqual([]);
+    expect(ensureCrudDeps(dir, postgrestOnly)).toEqual([]);
   });
 
   test("leaves a local build or a tag alone", () => {
@@ -170,6 +180,7 @@ describe("generated TypeScript imports", () => {
       for (const m of f.content.matchAll(/from ["'](@apso\/[\w-]+)/g)) imported.add(m[1]);
     }
     expect(imported.size).toBeGreaterThan(0);
+    expect(imported.has("@apso/crud-request")).toBe(false);
     for (const name of imported) expect(Object.keys(APSO_CRUD_DEPS)).toContain(name);
   });
 });

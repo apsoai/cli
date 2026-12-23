@@ -490,7 +490,8 @@ export default class Generate extends BaseCommand {
     // PostgREST-only option the controllers set. Declare the packages, or
     // raise their range, so the next install picks them up.
     if (language === "typescript" && generatedFileCount > 0) {
-      const added = ensureCrudDeps(process.cwd());
+      const postgrestOnly = query?.dialects?.every((dialect) => dialect === "postgrest") === true;
+      const added = ensureCrudDeps(process.cwd(), postgrestOnly);
       if (added.length > 0) {
         console.log(
           `[apso] Set ${added.join(", ")} in package.json to the version the generated code needs. Run npm install before building.`
