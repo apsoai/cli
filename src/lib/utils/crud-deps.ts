@@ -207,6 +207,29 @@ export function ensureAppMcpWiring(
   return [...changed, relative];
 }
 
+/**
+ * Install request logging at the stock Go entry point.
+ * @param {string} projectDir - The root of the Go service.
+ */
+export function ensureGoLogging(projectDir: string): void {
+  const file = path.join(projectDir, "cmd", "main.go");
+  const source = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  const handler = /^(\t\tHandler:[\t ]+)r,(?=\r?$)/m;
+  const loggedHandler = /^\t\tHandler:[\t ]+routes\.RequestHandler\(r\),\r?$/m;
+  if (/^\tr := routes\.NewRouter\(\)\r?$/m.test(source) && loggedHandler.test(source)) return;
+
+  const stockRouter = /^(\t\/\/ Create Gin router\r?\n\t)r := gin\.Default\(\)(?=\r?$)/m;
+  const routesImport = /^\t"app\/autogen\/routes"\r?$/m;
+  const registerRoutes = /^\troutes\.RegisterAllRoutes\(api, db\)\r?$/m;
+  if (stockRouter.test(source) && routesImport.test(source) && registerRoutes.test(source) && handler.test(source)) {
+    fs.writeFileSync(file, source
+      .replace(stockRouter, "$1r := routes.NewRouter()")
+      .replace(handler, "$1routes.RequestHandler(r),"));
+    return;
+  }
+  console.warn("[apso] Could not wire request logging in cmd/main.go. Create the Gin engine with routes.NewRouter(). Set the server handler to routes.RequestHandler(r).");
+}
+
 /** Request logging library every generated TypeScript service uses. */
 export const LOGGING_DEP: Record<string, string> = { "@apso/logging": "^0.1.0" };
 

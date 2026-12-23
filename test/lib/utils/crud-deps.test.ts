@@ -1,10 +1,11 @@
-import { expect, describe, test } from "@jest/globals";
+import { expect, describe, jest, test } from "@jest/globals";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import {
   APSO_CRUD_DEPS,
   ensureCrudDeps,
+  ensureGoLogging,
   ensureLoggingWiring,
   writeAccessManifest,
 } from "../../../src/lib/utils/crud-deps";
@@ -21,6 +22,55 @@ function projectWith(pkg: object): string {
 const readPkg = (dir: string) =>
   // eslint-disable-next-line unicorn/prefer-json-parse-buffer -- JSON.parse's TS type requires a string
   JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+
+describe("Go request logging wiring", () => {
+  const stock = [
+    "package main",
+    "import (",
+    '\t"app/autogen/routes"',
+    '\t"github.com/gin-gonic/gin"',
+    ")",
+    "func main() {",
+    "\t// Create Gin router",
+    "\tr := gin.Default()",
+    '\tr.GET("/health", health)',
+    '\tapi := r.Group("/api")',
+    "\troutes.RegisterAllRoutes(api, db)",
+    "\tsrv := &http.Server{",
+    "\t\tHandler: r,",
+    "\t}",
+    "}",
+    "",
+  ].join("\n");
+
+  test.each([
+    { name: "stock", before: stock, wired: true },
+    { name: "custom router", before: stock.replace("Create Gin router", "Configure our engine"), wired: false },
+    { name: "custom handler", before: stock.replace("Handler: r,", "Handler: myHandler(r),"), wired: false },
+  ])("handles the $name entry point", ({ before, wired }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-logging-"));
+    const warn = jest.spyOn(console, "warn").mockReturnValue();
+    try {
+      fs.mkdirSync(path.join(dir, "cmd"));
+      const file = path.join(dir, "cmd", "main.go");
+      fs.writeFileSync(file, before);
+      ensureGoLogging(dir);
+      ensureGoLogging(dir);
+      if (wired) {
+        expect(fs.readFileSync(file, "utf8")).toBe(stock
+          .replace("gin.Default()", "routes.NewRouter()")
+          .replace("Handler: r,", "Handler: routes.RequestHandler(r),"));
+        expect(warn).not.toHaveBeenCalled();
+      } else {
+        expect(fs.readFileSync(file, "utf8")).toBe(before);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("cmd/main.go"));
+      }
+    } finally {
+      warn.mockRestore();
+      fs.rmSync(dir, { recursive: true });
+    }
+  });
+});
 
 describe("ensureCrudDeps", () => {
   test("adds @apso/crud* to a v1 (@nestjsx/crud) project and keeps @nestjsx", () => {

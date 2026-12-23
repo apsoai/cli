@@ -42,6 +42,7 @@ import {
   addMissingPythonDep,
   ensureCrudDeps,
   ensureAppMcpWiring,
+  ensureGoLogging,
   ensureLoggingWiring,
   ensureMcpWiring,
   removeAppMcpWiring,
@@ -540,6 +541,10 @@ export default class Generate extends BaseCommand {
 
     if (language === "python" && generatedFileCount > 0) {
       ensurePythonLogging(process.cwd());
+    }
+
+    if (language === "go" && generatedFileCount > 0) {
+      ensureGoLogging(process.cwd());
     }
 
     // Request logging: who called, the request id, and why a guard refused.

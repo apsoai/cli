@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"regexp"
 	"strings"
@@ -23,8 +24,8 @@ const (
 
 var validRequestID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
-func ensureRequestID(c *gin.Context) string {
-	values := c.Request.Header.Values(requestIDHeader)
+func requestIDFor(header http.Header) string {
+	values := header.Values(requestIDHeader)
 	if len(values) != 1 || !validRequestID.MatchString(values[0]) {
 		var b [16]byte
 		if _, err := rand.Read(b[:]); err != nil {
@@ -33,14 +34,19 @@ func ensureRequestID(c *gin.Context) string {
 		b[6] = b[6]&0x0f | 0x40
 		b[8] = b[8]&0x3f | 0x80
 		id := fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
-		c.Request.Header.Set(requestIDHeader, id)
+		header.Set(requestIDHeader, id)
 	}
-	id := c.GetHeader(requestIDHeader)
+	return header.Get(requestIDHeader)
+}
+
+func ensureRequestID(c *gin.Context) string {
+	id := requestIDFor(c.Request.Header)
 	c.Header(requestIDHeader, id)
 	return id
 }
 
 type requestLogKey struct{}
+type routerLogSeenKey struct{}
 
 type requestState struct {
 	id   string
@@ -77,6 +83,42 @@ type requestLine struct {
 	MCPTool    *string   `json:"mcpTool,omitempty"`
 	Denied     string    `json:"denied,omitempty"`
 	Aborted    bool      `json:"aborted,omitempty"`
+}
+
+func (line requestLine) write(start time.Time) {
+	line.Type = "request"
+	line.Level = "info"
+	if line.Status >= http.StatusInternalServerError {
+		line.Level = "error"
+	}
+	line.Time = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	line.DurationMs = time.Since(start).Milliseconds()
+	_ = json.NewEncoder(os.Stdout).Encode(line)
+}
+
+// LogRedirects covers the automatic redirects that skip router middleware.
+func LogRedirects(engine *gin.Engine) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		id := requestIDFor(r.Header)
+		w.Header().Set(requestIDHeader, id)
+		method, path := r.Method, r.URL.Path
+		var seen atomic.Bool
+		engine.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), routerLogSeenKey{}, &seen)))
+		if seen.Load() || w.Header().Get("Location") == "" {
+			return
+		}
+		// Gin sends 301 for GET redirects and 307 for all other methods.
+		status := http.StatusTemporaryRedirect
+		if method == http.MethodGet {
+			status = http.StatusMovedPermanently
+		}
+		line := requestLine{
+			RequestID: id, Method: method, Path: path, Status: status,
+			Caller: logCaller{Type: "anonymous"}, Aborted: r.Context().Err() == context.Canceled,
+		}
+		line.write(start)
+	})
 }
 
 func (line *requestLine) setCaller(c *gin.Context) {
@@ -117,31 +159,29 @@ func RequestLog(c *gin.Context) {
 		c.Next()
 		return
 	}
+	if seen, ok := ctx.Value(routerLogSeenKey{}).(*atomic.Bool); ok {
+		seen.Store(true)
+	}
 	start := time.Now()
 	state := &requestState{id: ensureRequestID(c)}
 	c.Request = c.Request.WithContext(context.WithValue(ctx, requestLogKey{}, state))
 	line := requestLine{
-		Type: "request", Level: "info", RequestID: state.id,
+		RequestID: state.id,
 		Method: c.Request.Method, Path: c.Request.URL.Path, Route: c.FullPath(),
 		Caller: logCaller{Type: "anonymous"},
 	}
 	completed := false
 	defer func() {
-		line.DurationMs = time.Since(start).Milliseconds()
-		line.Time = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 		line.Status = c.Writer.Status()
 		if !completed && !c.Writer.Written() {
 			// Gin's outer recovery middleware will send the 500.
 			line.Status = 500
 		}
-		if line.Status >= 500 {
-			line.Level = "error"
-		}
 		line.Aborted = ctx.Err() == context.Canceled
 		line.MCPTool = state.tool.Load()
 		line.Denied = c.GetString(deniedKey)
 		line.setCaller(c)
-		_ = json.NewEncoder(os.Stdout).Encode(line)
+		line.write(start)
 	}()
 	c.Next()
 	completed = true
