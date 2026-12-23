@@ -958,6 +958,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       // Routes only a service caller reaches (sessions, accounts, ...).
       authRoutes: authEntityRoutes(entities, auth),
       jwt,
+      clerk: jwtProviders[0]?.provider === "clerk",
       permissions,
       // MCP tools are served at /mcp/internal for service callers, and at /mcp
       // for signed-in users when there is sign-in: tokens come from the listed issuers.

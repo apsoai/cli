@@ -1363,6 +1363,7 @@ ${modelRefs}
     const jwt = resolveJwtProviders(auth, "go");
     const data = {
       jwt: jwt.length > 0 ? jwt : undefined,
+      clerk: jwt[0]?.provider === "clerk",
       mcp: tools.length > 0,
       // Routes only a service caller reaches (sessions, accounts, ...).
       authRoutes: authEntityNames(entities, auth).map((name) =>
@@ -1397,6 +1398,7 @@ ${modelRefs}
       files.push({
         path: "middleware/permission.go",
         content: await this.renderTemplate("./middleware/permission", {
+          clerk: data.clerk,
           routes: entities
             .filter((e) => e.permissions)
             .map((e) => ({

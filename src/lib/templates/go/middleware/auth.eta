@@ -47,7 +47,7 @@ import (
 	"net/http"
 <% if (it.jwt && it.jwt.some((p) => p.provider === 'better-auth')) { %>
 	"net/url"
-<% } else if (it.jwt?.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% } else if (it.clerk) { %>
 	"net/url"
 	"time"
 <% } %>
@@ -73,8 +73,10 @@ type AuthContext struct {
 	WorkspaceID    string                 `json:"workspaceId,omitempty"`
 	OrganizationID string                 `json:"organizationId,omitempty"`
 	Roles          []string               `json:"roles"`
+<% if (it.clerk) { %>
 	// Only permission checks consume this role. Scope checks use token roles.
 	membershipRole string
+<% } -%>
 	// The issuer that signed the caller in, and its provider type in .apsorc.
 	Issuer         string                 `json:"issuer,omitempty"`
 	Provider       string                 `json:"provider,omitempty"`
@@ -513,7 +515,7 @@ func roles(v interface{}) []string {
 var authEntityRoutes = map[string]bool{<%~ it.authRoutes.map((r) => JSON.stringify(r) + ': true').join(', ') %>}
 
 <% } %>
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
 func clerkGrantedOrg(claims map[string]interface{}, org string) bool {
 	raw, present := claims["granted_orgs"]
 	if !present {
@@ -566,7 +568,7 @@ func clerkMembershipRole(ctx context.Context, userID, organizationID string) str
 	return strings.TrimPrefix(m.Role, "org:")
 }
 
-<% } %>
+<% } -%>
 // userAuth verifies the caller's JWT and attaches the signed-in user. With
 // serviceOnly, a caller who signs in is refused with a 403.
 func userAuth(c *gin.Context, serviceOnly bool) {
@@ -659,7 +661,7 @@ func userAuth(c *gin.Context, serviceOnly bool) {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "This route is for service callers only"})
 		return
 	}
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
 	accessToken := token.Header["typ"] == "at+jwt"
 	_, hasOrg := claims["org_id"]
 	_, hasGrants := claims["granted_orgs"]
@@ -674,8 +676,10 @@ func userAuth(c *gin.Context, serviceOnly bool) {
 		}
 		canLookup = tenant == org
 	}
-<% } %>
 	auth := &AuthContext{
+<% } else { -%>
+	setAuth(c, &AuthContext{
+<% } -%>
 		UserID:         userID,
 		Email:          str(claim(claims, p.email)),
 		WorkspaceID:    tenant,
@@ -685,13 +689,15 @@ func userAuth(c *gin.Context, serviceOnly bool) {
 		Provider:       p.name,
 		Permissions:    roles(claim(claims, p.permissions)),
 		Claims:         claims,
+<% if (it.clerk) { %>
 	}
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
 	if canLookup && tenant != "" && len(auth.Roles) == 0 && userID == claims["sub"] {
 		auth.membershipRole = clerkMembershipRole(c.Request.Context(), userID, tenant)
 	}
-<% } %>
 	setAuth(c, auth)
+<% } else { -%>
+	})
+<% } -%>
 	c.Next()
 }
 <% if (it.jwt.some((p) => p.provider === 'cognito')) { %>

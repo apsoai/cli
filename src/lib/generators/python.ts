@@ -1207,6 +1207,7 @@ ${downStatements || "    pass"}
     const relations = relationScopes(entities, relationshipMap, Boolean(auth)) ?? {};
     const data = {
       jwt: jwt.length > 0 ? jwt : undefined,
+      clerk: jwt[0]?.provider === "clerk",
       mcp,
       // Routes only a service caller reaches (sessions, accounts, ...).
       authRoutes: authEntityRoutes(entities, auth),
@@ -1247,7 +1248,7 @@ ${downStatements || "    pass"}
     if (permissions)
       files.push({
         path: "permissions.py",
-        content: await this.renderTemplate("./permissions", { permissions }),
+        content: await this.renderTemplate("./permissions", { permissions, clerk: data.clerk }),
       });
     // The MCP addresses; app/main.py mounts them (see ensurePythonMcpWiring).
     // The external one, /mcp, needs sign-in; /mcp/internal takes the API key.

@@ -63,7 +63,7 @@ export interface AuthContext {
   workspaceId?: string;
   organizationId?: string;
   roles: string[];
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
   membershipRole?: string;
 <% } %>
   /** Permission strings from the token ("invoice:delete"), read by PermissionGuard. */
@@ -151,7 +151,7 @@ function roles(v: unknown): string[] {
   return typeof v === 'string' && v ? [v] : [];
 }
 
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
 // Membership can grant operations, never a scopeBy bypass. Keep token roles intact.
 async function clerkMembershipRole(userId: string, organizationId: string): Promise<string | undefined> {
   const key = process.env.CLERK_SECRET_KEY;
@@ -230,18 +230,20 @@ export class AuthGuard implements CanActivate {
       const accessToken = provider.provider === 'better-auth' && decodeProtectedHeader(token).typ === 'at+jwt';
       if (provider.provider === 'better-auth' && !accessToken) audiences = [provider.audience];
 <% } %>
-      const verified = await jwtVerify(token, provider.jwks, {
+      <% if (it.clerk) { %>const verified =<% } else { %>({ payload } =<% } %> await jwtVerify(token, provider.jwks, {
         issuer: iss,
         algorithms: provider.algorithms,
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
         requiredClaims: ['exp'],
 <% } %>
         // Cognito's audience is checked below.
         audience: provider.provider !== 'cognito' && audiences.length > 0 ? audiences : undefined,
+<% if (it.clerk) { %>
       });
       payload = verified.payload;
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
       accessToken = verified.protectedHeader?.typ === 'at+jwt';
+<% } else { %>
+      }));
 <% } %>
 <% if (it.jwt.some((p) => p.provider === 'better-auth')) { %>
       if (accessToken && typeof (payload as any).azp !== 'string') throw new Error('access token without azp');
@@ -270,10 +272,10 @@ export class AuthGuard implements CanActivate {
     if (!userId) {
       throw new UnauthorizedException('Token has no user id');
     }
-    const mappedTenant =
+    const <% if (it.clerk) { %>mappedTenant<% } else { %>tenant<% } %> =
       str(claim(payload, CLAIMS.workspaceId)) ??
       str(claim(payload, CLAIMS.organizationId));
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
     // Use the organization in the verified access token.
     const org = payload.org_id;
     const grants = payload.granted_orgs;
@@ -287,8 +289,6 @@ export class AuthGuard implements CanActivate {
     const tenant = mappedTenant ?? (defaults ? oauthOrg : undefined);
     const canLookup = (org === undefined && grants === undefined && !accessToken) ||
       (oauthOrg !== undefined && tenant === oauthOrg);
-<% } else { %>
-    const tenant = mappedTenant;
 <% } %>
     const auth: AuthContext = {
       userId,
@@ -304,7 +304,7 @@ export class AuthGuard implements CanActivate {
       mcp: (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).some((aud) => isMcpAudience(aud, provider.audience)),
     };
 
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
     if (canLookup && tenant && !auth.roles.length && userId === payload.sub) {
       const role = await clerkMembershipRole(userId, tenant);
       if (role) auth.membershipRole = role;

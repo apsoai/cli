@@ -71,8 +71,10 @@ class AuthContext:
     # Permission strings from the token ("invoice:delete"), read by permissions.py.
     permissions: List[str] = field(default_factory=list)
     claims: dict = field(default_factory=dict)
+<% if (it.clerk) { %>
     # Only permission checks consume this role. Scope checks use token roles.
     membership_role: Optional[str] = None
+<% } -%>
 
 
 def get_auth_context(request: Request) -> Optional[AuthContext]:
@@ -157,7 +159,7 @@ def _roles(value: Any) -> List[str]:
     return [value] if isinstance(value, str) and value else []
 
 
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
 def _clerk_membership_role(user_id: str, organization_id: str, key: str) -> Optional[str]:
     from http.client import HTTPSConnection, HTTPException as HTTPError
     from urllib.parse import quote, urlencode
@@ -186,7 +188,7 @@ def _clerk_membership_role(user_id: str, organization_id: str, key: str) -> Opti
     return None
 
 
-<% } %>
+<% } -%>
 async def _require_user(request: Request) -> AuthContext:
     """Verify the bearer token and return the signed-in user's AuthContext."""
     header = request.headers.get("authorization", "")
@@ -254,7 +256,7 @@ async def _require_user(request: Request) -> AuthContext:
     tenant = _str(_claim(payload, CLAIMS.get("workspaceId"))) or _str(
         _claim(payload, CLAIMS.get("organizationId"))
     )
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
     access_token = jwt.get_unverified_header(token).get("typ") == "at+jwt"
     can_lookup = not access_token and "org_id" not in payload and "granted_orgs" not in payload
     org = payload.get("org_id")
@@ -268,7 +270,7 @@ async def _require_user(request: Request) -> AuthContext:
         if not tenant and CLAIMS.get("workspaceId") == "o.id" and not CLAIMS.get("organizationId"):
             tenant = org
         can_lookup = tenant == org
-<% } %>
+<% } -%>
     ctx = AuthContext(
         user_id=user_id,
         email=_str(_claim(payload, CLAIMS.get("email"))),
@@ -280,11 +282,11 @@ async def _require_user(request: Request) -> AuthContext:
         permissions=_roles(_claim(payload, CLAIMS.get("permissions"))),
         claims=payload,
     )
-<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+<% if (it.clerk) { %>
     key = os.getenv("CLERK_SECRET_KEY")
     if key and can_lookup and tenant and not ctx.roles and user_id == payload.get("sub"):
         ctx.membership_role = await run_in_threadpool(_clerk_membership_role, user_id, tenant, key)
-<% } %>
+<% } -%>
     return ctx
 <% } %>
 
