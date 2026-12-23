@@ -244,7 +244,7 @@ export const getFieldForTemplate = (
   fields.map((field: Field) => {
     // Validate decimal/numeric fields
     validateDecimalField(field);
-    if (field.generated !== undefined && field.default != null)
+    if (field.generated !== undefined && field.default !== null && field.default !== undefined)
       throw new Error(
         `${entityName}.${field.name} sets "generated" and "default". Postgres computes a generated column, so it cannot have a default.`
       );

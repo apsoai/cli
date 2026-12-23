@@ -60,8 +60,8 @@ describe("import round trip", () => {
       const after = pgToApsorc(await introspectClient(rebuilt, "public")).apsorc as unknown as ApsorcType;
       expect(changeDdl(before, after, planMigration(before, after)).up).toEqual([]);
       await rebuilt.exec("INSERT INTO parents(seed) VALUES (3)");
-      expect((await rebuilt.query("INSERT INTO children(seed) VALUES (3) RETURNING parent_id")).rows)
-        .toEqual([{ parent_id: 6 }]);
+      const inserted = await rebuilt.query('INSERT INTO children(seed) VALUES (3) RETURNING parent_id AS "parentId"');
+      expect(inserted.rows).toEqual([{ parentId: 6 }]);
 
       // Recomputing a referenced key must also restore its dependencies.
       const next = structuredClone(before);
@@ -69,10 +69,10 @@ describe("import round trip", () => {
         for (const field of entity.fields ?? [])
           if (field.generated) field.generated = "(seed * 3)";
       const migration = changeDdl(before, next, planMigration(before, next));
-      expect(migration.up.join("\n")).not.toMatch(/VALIDATE CONSTRAINT/i);
+      expect(migration.up.join("\n")).not.toMatch(/validate constraint/i);
       await rebuilt.exec(migration.up.join(";\n"));
-      expect((await rebuilt.query("SELECT parent_id FROM children ORDER BY id")).rows)
-        .toEqual([{ parent_id: -3 }, { parent_id: 9 }]);
+      const updated = await rebuilt.query('SELECT parent_id AS "parentId" FROM children ORDER BY id');
+      expect(updated.rows).toEqual([{ parentId: -3 }, { parentId: 9 }]);
       const imported = pgToApsorc(await introspectClient(rebuilt, "public")).apsorc;
       expect(imported).toEqual(next);
     } finally {

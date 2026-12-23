@@ -200,14 +200,14 @@ export function changeDdl(
       if (o && (o.generated !== c.generated || o.type !== c.type))
         columns.add(c.name);
     }
-    if (columns.size) rebuilt.set(t.name, columns);
+    if (columns.size > 0) rebuilt.set(t.name, columns);
   }
   const dependsOnRebuild = (table: string, columns: string[], sql = "") => {
     const names = rebuilt.get(table);
     if (!names) return false;
     if (columns.some((name) => names.has(name))) return true;
     // Checks, expression indexes and partial index predicates carry raw SQL.
-    const tokens = sql.match(/'(?:''|[^'])*'|"(?:""|[^"])*"|[a-zA-Z_][a-zA-Z_0-9$]*/g);
+    const tokens = sql.match(/'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Z_a-z][\w$]*/g);
     return (tokens ?? []).some((token) => {
       if (token.startsWith("'")) return false;
       const name = token.startsWith('"')
@@ -220,7 +220,7 @@ export function changeDdl(
   const aCons = new Map(A.constraints.map((c) => [c.key, c]));
   const rIdx = new Map(R.indexes.map((i) => [i.key, i]));
   const aIdx = new Map(A.indexes.map((i) => [i.key, i]));
-  if (rebuilt.size) {
+  if (rebuilt.size > 0) {
     const rebuiltKeys = new Set(R.constraints
       .filter((c) => c.kind === "pk" && dependsOnRebuild(c.table, c.columns))
       .map((c) => c.table));
