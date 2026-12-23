@@ -323,7 +323,7 @@
           "type": "string"
         },
         "primaryKeyType": {
-          "description": "The type of the generated 'id' primary key: 'serial' (auto-increment integer, the default), 'bigserial' (auto-increment bigint, read and written as a string; TypeScript only), 'uuid' or 'text'. A 'text' id has no default: a create sends it, or takes it from the caller when the entity has scopeBy 'id', as for a tenant table keyed by the organization ID of the sign-in. Ignored when a field or a relationship is the primary key. 'apso import' writes 'bigserial' for a bigint id.",
+          "description": "The type of the generated 'id' primary key: 'serial' (auto-increment integer, the default), 'bigserial' (auto-increment bigint, read and written as a string; TypeScript only), 'uuid' or 'text'. A 'text' id has no default: a create sends it, or takes it from the caller when the entity has scopeBy 'id' and scopeOptions.tenantTable, as for a tenant table keyed by the organization ID of the sign-in. Ignored when a field or a relationship is the primary key. 'apso import' writes 'bigserial' for a bigint id.",
           "type": "string",
           "enum": [
             "serial",
@@ -393,6 +393,10 @@
                 "type": "string",
                 "minLength": 1
               }
+            },
+            "tenantTable": {
+              "description": "With scopeBy 'id': true when the id of this entity is the caller's tenant, for example an Organization keyed by the organization ID of the sign-in. Without it, a TypeScript service compares the id with the caller's user id, as for a User; Python and Go services always compare it with the tenant.",
+              "type": "boolean"
             }
           },
           "additionalProperties": false

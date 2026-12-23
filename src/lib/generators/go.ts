@@ -29,6 +29,7 @@ import {
   NestedScopeData,
   relationScopes,
   removedScopeOptionErrors,
+  tenantTableErrors,
   scopedReferences,
 } from "../guards";
 import {
@@ -286,6 +287,7 @@ export class GoGenerator extends BaseGenerator {
       errors.push("No entities defined in configuration");
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
+    errors.push(...tenantTableErrors(config.entities ?? [], config.relationshipMap));
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
     for (const e of config.entities ?? [])
       for (const f of e.fields ?? [])

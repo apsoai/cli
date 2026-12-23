@@ -64,6 +64,7 @@ import {
   hasScopedEntities,
   relationScopes,
   removedScopeOptionErrors,
+  tenantTableErrors,
   scopeColumnOf,
   toRouteName,
   mcpOperations,
@@ -112,6 +113,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       errors.push("No entities defined in configuration");
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
+    errors.push(...tenantTableErrors(config.entities ?? [], config.relationshipMap, Boolean(config.auth)));
 
     // Validate each entity
     for (const entity of config.entities) {

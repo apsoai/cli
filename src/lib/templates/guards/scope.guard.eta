@@ -1,5 +1,4 @@
 <%~ includeFile('../header.eta') %>
-<% const idScoped = it.hasAuth && it.scopedEntities.some((e) => e.scopes.some((s) => s.contextKey === 'id')); %>
 
 import {
   BadRequestException,
@@ -156,20 +155,9 @@ const ENTITY_ROUTES: Record<string, string> = Object.fromEntries(
  * comparisons could disagree. A single value is returned as it is.
  */
 export function scopeValue(request: any, contextKey: string, kind?: ScopeKind): string | string[] | undefined {
-<% if (idScoped) { %>
-  // The key "id" (an entity scoped by its own id) is the caller's tenant.
-  // request.id can be a request id and request.user.id is the user, so a
-  // single value there is not a tenant; only a list set for the id counts.
-  const own = (value: unknown) => (contextKey !== 'id' || Array.isArray(value) ? value : undefined);
-<% } %>
   const candidates = [
-<% if (idScoped) { %>
-    own(request?.[contextKey]),
-    own(request?.user?.[contextKey]),
-<% } else { %>
     request?.[contextKey],
     request?.user?.[contextKey],
-<% } %>
     request?.scope?.[contextKey],
     request?.context?.[contextKey],
 <% if (it.hasAuth) { %>

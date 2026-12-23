@@ -16,6 +16,13 @@ export interface ScopeOptions {
    * Roles allowed to bypass scope enforcement (e.g., 'system_admin').
    */
   bypassRoles?: string[];
+
+  /**
+   * With scopeBy "id": true when the id is the caller's tenant, as for an
+   * Organization keyed by the organization ID of the sign-in. Without it, a
+   * TypeScript service compares the id with the caller's user id.
+   */
+  tenantTable?: boolean;
 }
 
 /** Operations a role list can guard (read covers list and get by id). */

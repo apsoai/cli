@@ -356,10 +356,12 @@ const LIST_SCOPED_RELATIONSHIPS = [
  * checks it with text IDs, so the schema-driven cases (integer tenants) skip it.
  */
 const TEXT_TENANT = [
-  { name: "Clinic", created_at: true, updated_at: true, primaryKeyType: "text", scopeBy: "id", fields: [{ name: "name", type: "text" }] },
+  { name: "Clinic", created_at: true, updated_at: true, primaryKeyType: "text", scopeBy: "id", scopeOptions: { tenantTable: true }, fields: [{ name: "name", type: "text" }] },
   { name: "Patient", created_at: true, updated_at: true, scopeBy: "clinicId", fields: [{ name: "name", type: "text" }] },
 ];
-const OWN_CASES = new Set([...LIST_SCOPED, ...TEXT_TENANT].map((e) => e.name));
+/** A user table: with no tenantTable setting, a TypeScript service scopes the id by the caller's user id. */
+const USER_TABLE = { name: "Person", created_at: true, updated_at: true, primaryKeyType: "text", scopeBy: "id", fields: [{ name: "name", type: "text" }] };
+const OWN_CASES = new Set([...LIST_SCOPED, ...TEXT_TENANT, USER_TABLE].map((e) => e.name));
 
 // Permissions need sign-in. MCP tools do not where the service has an internal address.
 const entities = (auth) => {
@@ -391,6 +393,7 @@ const entities = (auth) => {
     // A direct scopeBy field whose caller value is a list (R30): TypeScript only.
     ...(language === "typescript" ? LIST_SCOPED : []),
     ...TEXT_TENANT,
+    ...(language === "typescript" ? [USER_TABLE] : []),
     // Runtime grants: an owner gives a role a permission in its own tenant.
     ...(full
       ? [{
@@ -690,6 +693,24 @@ async function textTenant(base, t, as1, as2, noTenant) {
   t.expect("[R6] the caller deletes its tenant row", await call("DELETE", `${CLINICS}/${id1}`, { headers: as1 }), 200, 204);
 }
 
+/** A table scoped by its id with no tenantTable: each user of one tenant has its own row (apsoai/cli#414). */
+async function userTable(base, t, as1, as2, userId) {
+  const PEOPLE = base + route("People");
+  const shown = (res) => `${res.status} ${res.text.slice(0, 200)}`;
+  const mine = await call("POST", PEOPLE, { headers: as1, body: { name: "Ana", id: "usr_other" } });
+  t.assert("[R8] a create of a user table takes its id from the caller's user id", mine.status === 201 && mine.json?.id === userId, shown(mine));
+  const theirs = await call("POST", PEOPLE, { headers: as2, body: { name: "Ben" } });
+  t.assert("[R8] another user of the tenant gets its own row", theirs.status === 201 && theirs.json?.id === "usr_other", shown(theirs));
+  const list = await call("GET", PEOPLE, { headers: as1 });
+  t.assert("[R6] a user table lists only the caller's own row", list.status === 200 && JSON.stringify(rows(list.json).map((r) => r.id)) === JSON.stringify([userId]), shown(list));
+  const own = `${PEOPLE}/${encodeURIComponent(userId)}`;
+  t.expect("[R6] the caller reads its own row of a user table", await call("GET", own, { headers: as1 }), 200);
+  t.expect("[R6] another user's row cannot be read", await call("GET", `${PEOPLE}/usr_other`, { headers: as1 }), 403, 404);
+  t.expect("[R6] another user's row cannot be deleted", await call("DELETE", `${PEOPLE}/usr_other`, { headers: as1 }), 403, 404);
+  t.expect("[R6] the caller deletes its own row", await call("DELETE", own, { headers: as1 }), 200, 204);
+  t.expect("[R6] the other user deletes its own row", await call("DELETE", `${PEOPLE}/usr_other`, { headers: as2 }), 200, 204);
+}
+
 /** scopeOptions.bypassRoles: a support caller sees other tenants' tickets; a member does not. */
 async function bypassScope(base, t, as1, as2, asSupport) {
   const TICKETS = route("Tickets");
@@ -918,6 +939,7 @@ async function jwtCase(name, p, boot) {
   const support = name === "jwt" ? (org) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles: ["support"] } })) : undefined;
   await crudAndScope(base, t, valid, valid, bearer(sign(p.claims(undefined))), support);
   await textTenant(base, t, valid("org_2NNEqL2nrIRd"), valid("org_9ybsU1dN2dKf"), bearer(sign(p.claims(undefined))));
+  if (language === "typescript") await userTable(base, t, valid("org_2NNEqL2nrIRd"), bearer(sign({ ...p.claims("org_2NNEqL2nrIRd"), sub: "usr_other" })), p.claims("1").sub);
   if (name === "jwt" && language === "typescript") await listScope(base, t, valid, support, key(KEY));
   if (name === "jwt") {
     const as = (roles, org = "1", extra = {}) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }));

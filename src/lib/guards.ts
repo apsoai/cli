@@ -112,6 +112,7 @@ export interface ScopedEntityConfig {
  */
 const DEFAULT_SCOPE_OPTIONS: Required<ScopeOptions> = {
   bypassRoles: [],
+  tenantTable: false,
 };
 
 /** scopeOptions keys that no longer exist, and what `apso generate` says about each. */
@@ -132,6 +133,48 @@ export function removedScopeOptionErrors(entities: Entity[]): string[] {
       .filter(([key]) => (entity.scopeOptions as Record<string, unknown> | undefined)?.[key] !== undefined)
       .map(([key, why]) => `${entity.name}.scopeOptions.${key} is no longer an option; remove it. ${why}`)
   );
+}
+
+/**
+ * What "scopeBy": "id" means must be clear (apsoai/cli#414): the id of the
+ * tenant (scopeOptions.tenantTable) or, in TypeScript, the caller's user id.
+ * An entity that a tenant link points to, in TypeScript with sign-in, must say
+ * which one. Python and Go always compare it with the tenant.
+ */
+export function tenantTableErrors(
+  entities: Entity[],
+  relationshipMap: RelationshipMap = {},
+  mustChoose = false
+): string[] {
+  // Entity -> the first tenant scope that ends on its id, as Entity.scopeBy "path".
+  const tenantLinks = new Map<string, string>();
+  const link = (from: string, field: string, scope: string) => {
+    if (scopeSource(field) !== "tenant") return;
+    const target = (relationshipMap[from] ?? []).find(
+      (r) => (r.type === "ManyToOne" || r.type === "OneToOne") && getRelationshipIdField(r) === field
+    )?.name;
+    if (target && target !== from && !tenantLinks.has(target)) tenantLinks.set(target, scope);
+  };
+  if (mustChoose)
+    for (const entity of entities) {
+      if (!entity.scopeBy) continue;
+      for (const s of parseScopeBy(entity.scopeBy))
+        if (s.direct) link(entity.name, s.field, `${entity.name}.scopeBy "${s.field}"`);
+      for (const n of nestedScopes(entity, relationshipMap))
+        link(n.parents[n.parents.length - 1].entity, n.tenantField, `${entity.name}.scopeBy, which ends on "${n.tenantField}",`);
+    }
+  return entities.flatMap((entity) => {
+    const byId = [entity.scopeBy ?? []].flat().includes("id");
+    const setting = entity.scopeOptions?.tenantTable;
+    if (setting && !byId)
+      return [`${entity.name}.scopeOptions.tenantTable needs "scopeBy": "id" on ${entity.name}.`];
+    const from = tenantLinks.get(entity.name);
+    if (!byId || setting !== undefined || !from) return [];
+    return [
+      `${entity.name}.scopeBy "id" is not clear: ${from} links to ${entity.name}. ` +
+        `Set ${entity.name}.scopeOptions.tenantTable to true if the id is the caller's tenant, or to false if it is the caller's user id.`,
+    ];
+  });
 }
 
 /**
@@ -200,7 +243,10 @@ export function getScopedEntities(
     .filter((entity) => entity.scopeBy)
     .map((entity) => {
       const options = { ...DEFAULT_SCOPE_OPTIONS, ...entity.scopeOptions };
-      const scopes = parseScopeBy(entity.scopeBy!);
+      // The id of a tenant table is compared with the tenant, not with request.user.id.
+      const scopes = parseScopeBy(entity.scopeBy!).map((s) =>
+        options.tenantTable && s.field === "id" ? { ...s, contextKey: "workspaceId" } : s
+      );
 
       return {
         name: entity.name,
