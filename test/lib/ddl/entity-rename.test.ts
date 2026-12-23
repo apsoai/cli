@@ -248,6 +248,14 @@ describe("the question for a removed entity (#411)", () => {
     expect(entityQuestions(before, after).map((x) => x.suggested)).toEqual([undefined, undefined]);
   });
 
+  test("a second rename after a deploy, and a rename back, are suggested by the same mark", () => {
+    const only = (n: string, more = {}) => schema([entity(n, [text("name")], more)], []);
+    for (const now of ["Hall", "Channel"])
+      expect(entityQuestions(only("Room", mark), only(now, { ...mark, fields: [text("title")] })).map((x) => [x.id, x.suggested])).toEqual([["entity:Room", `rename:${now}`]]);
+    // A new Channel with no mark can be another entity.
+    expect(entityQuestions(only("Room", mark), only("Channel", { fields: [text("title")] }))[0]).not.toHaveProperty("suggested");
+  });
+
   test("a renamedFrom that is already deployed, or still exists, asks nothing", () => {
     const now = room(plain, { ...index, ...mark });
     expect(planMigration(now, now).questions).toEqual([]);
