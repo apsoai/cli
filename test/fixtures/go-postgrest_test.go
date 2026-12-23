@@ -84,6 +84,42 @@ func requestAs(t *testing.T, suffix, query, prefer string, roles []string) *http
 	r.ServeHTTP(rec, req)
 	return rec
 }
+func Test226_1(t *testing.T) {
+	const exact = "9007199254740993.123456789012345678"
+	const rounded = "9007199254740994"
+	const exactName = "decimal-exact"
+	const roundedName = "decimal-rounded"
+
+	db, err := gorm.Open(postgres.Open(os.Getenv("TEST_DATABASE_URL")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := sqlDB.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := db.Exec(`INSERT INTO gadget (name, price) VALUES (?, CAST(? AS numeric)), (?, CAST(? AS numeric))`,
+		exactName, exact, roundedName, rounded).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DELETE FROM gadget WHERE name IN (?, ?)", exactName, roundedName).Error; err != nil {
+			t.Error(err)
+		}
+	})
+
+	check(t, "select=name&price=eq."+exact, "", []string{exactName}, "", 200, "")
+	check(t, "select=name&price=eq.9.007199254740993123456789012345678e15", "", []string{exactName}, "", 200, "")
+	check(t, "select=name&price=eq."+rounded, "", []string{roundedName}, "", 200, "")
+	check(t, "select=name&and=(price.gt."+exact+",price.lte."+rounded+")", "", []string{roundedName}, "", 200, "")
+	check(t, "select=name&and=(price.gte."+exact+",price.lt."+rounded+")", "", []string{exactName}, "", 200, "")
+}
+
 func Test303_1(t *testing.T) {
 	check(t, "order=id.asc&limit=2&offset=2", "count=exact", []string{"Charlie", "Delta, comma"}, "2-3/7", 206, "")
 }

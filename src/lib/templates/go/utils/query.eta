@@ -930,25 +930,30 @@ func buildGroupExpr(db *gorm.DB, g FilterGroup, allowedFields map[string]bool) (
 // Operator application
 // ---------------------------------------------------------------------------
 
-func applyOperator(query *gorm.DB, field, op, value string) *gorm.DB {
-	field = quoteColumn(field)
+func applyOperator(query *gorm.DB, column, op, value string) *gorm.DB {
+	field := quoteColumn(column)
 	where := query.Where
 
-	cv := coerceValue(value)
+	compare := func(operator string) *gorm.DB {
+		if isDecimalColumn(query, column) {
+			return where(field+" "+operator+" CAST(? AS numeric)", value)
+		}
+		return where(field+" "+operator+" ?", coerceValue(value))
+	}
 
 	switch op {
 	case "$eq":
-		return where(fmt.Sprintf("%s = ?", field), cv)
+		return compare("=")
 	case "$ne":
-		return where(fmt.Sprintf("%s != ?", field), cv)
+		return compare("!=")
 	case "$gt":
-		return where(fmt.Sprintf("%s > ?", field), cv)
+		return compare(">")
 	case "$gte":
-		return where(fmt.Sprintf("%s >= ?", field), cv)
+		return compare(">=")
 	case "$lt":
-		return where(fmt.Sprintf("%s < ?", field), cv)
+		return compare("<")
 	case "$lte":
-		return where(fmt.Sprintf("%s <= ?", field), cv)
+		return compare("<=")
 	case "$like":
 		// PostgREST like: the pattern is applied verbatim (wildcards already
 		// translated from * to %).
@@ -976,6 +981,24 @@ func applyOperator(query *gorm.DB, field, op, value string) *gorm.DB {
 	default:
 		return query
 	}
+}
+
+func isDecimalColumn(query *gorm.DB, column string) bool {
+	if query.Dialector.Name() != "postgres" {
+		return false
+	}
+	stmt := &gorm.Statement{DB: query}
+	if stmt.Parse(query.Statement.Model) != nil {
+		return false
+	}
+	field := stmt.Schema.FieldsByDBName[column]
+	if field == nil {
+		return false
+	}
+	// The generator declares decimal and numeric columns as numeric(p,s).
+	// Float columns use numeric without a precision or scale.
+	sqlType := field.TagSettings["TYPE"]
+	return strings.HasPrefix(sqlType, "numeric(") && strings.HasSuffix(sqlType, ")")
 }
 
 // coerceValue converts a string query parameter to a typed value.

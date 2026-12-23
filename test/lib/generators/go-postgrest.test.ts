@@ -194,6 +194,9 @@ const scenario = (id: number, issue = 303): void => {
     throw new Error(String(error.stdout) + String(error.stderr));
   }
 };
+test("[226] compares decimal filter values exactly", () => {
+  scenario(1, 226);
+}, 30_000);
 test("[303.1] exercises the generated HTTP handler", () => {
   scenario(1);
 }, 30_000);
