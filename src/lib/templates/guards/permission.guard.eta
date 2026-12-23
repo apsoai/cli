@@ -18,6 +18,11 @@ import { MCP_EXTENSION } from '@apso/mcp';
 import { IS_PUBLIC_KEY } from './auth.guard';
 import { requestOf<% if (it.graphql) { %>, graphqlCallOf<% } %> } from './request';
 
+// Only operation checks consume a membership role. Scope checks use token roles.
+function permissionRoles(auth: any): string[] {
+  return auth?.membershipRole ? [auth.membershipRole] : auth?.roles ?? [];
+}
+
 type Operation = 'read' | 'create' | 'update' | 'delete';
 
 /** A guarded operation: its permission name and the roles that have it by default. */
@@ -186,7 +191,7 @@ export class PermissionGuard implements CanActivate {
 
 <% if (agentRoutes) { %>
   private async agentAllowed(request: any, rule: Rule): Promise<boolean> {
-    const roles: string[] = request.auth?.roles ?? [];
+    const roles = permissionRoles(request.auth);
     if (rule.roles.some((role) => roles.includes(role))) return true;
 <% if (grants?.agentScope) { %>
     // Ordinary permissions also include token claims and global grants.
@@ -232,7 +237,7 @@ export class PermissionGuard implements CanActivate {
   }
 
   private async allowed(request: any, rule: Rule): Promise<boolean> {
-    const roles: string[] = request.auth?.roles ?? [];
+    const roles = permissionRoles(request.auth);
     if (rule.roles.some((role) => roles.includes(role))) {
       return true;
     }
@@ -246,7 +251,7 @@ export class PermissionGuard implements CanActivate {
     }
     const granted = new Set<string>(request.auth?.permissions ?? []);
 <% if (grants) { %>
-    const roles: string[] = request.auth?.roles ?? [];
+    const roles = permissionRoles(request.auth);
     if (roles.length > 0) {
 <% if (grants.tenantField) { %>
       const tenant = request.auth?.workspaceId;

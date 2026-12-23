@@ -419,6 +419,14 @@ export interface PromotePreview {
 }
 
 export const envApi = {
+  async setProtectedSecret(serviceId: string, environment: ServiceEnv, key: string, value: string): Promise<void> {
+    await api.post<unknown>(
+      `/api/services/${serviceId}/environment-variables`,
+      { key, value, isSecret: true },
+      environment === "staging" ? { params: { environment } } : undefined
+    );
+  },
+
   async list(serviceId: string): Promise<Environment[]> {
     const raw = await api.get<Raw>(`/api/services/${serviceId}/deployments`);
     const rows: Raw[] = Array.isArray(raw) ? raw : raw?.data ?? [];

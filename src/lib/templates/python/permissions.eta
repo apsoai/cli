@@ -78,21 +78,22 @@ def _checker(auth: AuthContext, db: Any) -> Callable[[dict], Awaitable[bool]]:
     allowed(rule): whether the caller holds the rule's permission, by role,
     token or grant. The token's permissions and the grants are loaded once.
     """
+    roles = [auth.membership_role] if auth.membership_role else auth.roles
     granted: Set[str] = set()
     loaded = False
 
     async def allowed(rule: dict) -> bool:
         nonlocal granted, loaded
-        if set(rule["roles"]) & set(auth.roles):
+        if set(rule["roles"]) & set(roles):
             return True
         if not loaded:
             # The caller's permissions from its token and grants, loaded once per request.
             granted = set(auth.permissions)
 <% if (it.permissions.grants) { %>
-            if auth.roles:
+            if roles:
                 # ponytail: one query per guarded request; cache per role and
                 # tenant with a short TTL if this shows up in latency.
-                query = select(<%= it.permissions.grants.entity %>.permission).where(<%= it.permissions.grants.entity %>.role.in_(auth.roles))
+                query = select(<%= it.permissions.grants.entity %>.permission).where(<%= it.permissions.grants.entity %>.role.in_(roles))
 <% if (it.permissions.grants.tenantField) { %>
                 tenant = <%= it.permissions.grants.entity %>.<%= it.permissions.grants.tenantField %>
 

@@ -71,6 +71,8 @@ class AuthContext:
     # Permission strings from the token ("invoice:delete"), read by permissions.py.
     permissions: List[str] = field(default_factory=list)
     claims: dict = field(default_factory=dict)
+    # Only permission checks consume this role. Scope checks use token roles.
+    membership_role: Optional[str] = None
 
 
 def get_auth_context(request: Request) -> Optional[AuthContext]:
@@ -155,6 +157,36 @@ def _roles(value: Any) -> List[str]:
     return [value] if isinstance(value, str) and value else []
 
 
+<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+def _clerk_membership_role(user_id: str, organization_id: str, key: str) -> Optional[str]:
+    from http.client import HTTPSConnection, HTTPException as HTTPError
+    from urllib.parse import quote, urlencode
+
+    conn = HTTPSConnection("api.clerk.com", timeout=3)
+    try:
+        path = "/v1/organizations/" + quote(organization_id, safe="") + "/memberships"
+        conn.request("GET", path + "?" + urlencode({"user_id": user_id}),
+                     headers={"Authorization": "Bearer " + key})
+        response = conn.getresponse()
+        if response.status != 200:
+            return None
+        data = json.load(response).get("data")
+        if not isinstance(data, list) or len(data) != 1:
+            return None
+        membership = data[0]
+        role = membership.get("role")
+        if (membership.get("organization", {}).get("id") == organization_id
+                and membership.get("public_user_data", {}).get("user_id") == user_id
+                and isinstance(role, str) and role.strip()):
+            return role.removeprefix("org:") or None
+    except (HTTPError, OSError, ValueError, AttributeError, RecursionError):
+        return None
+    finally:
+        conn.close()
+    return None
+
+
+<% } %>
 async def _require_user(request: Request) -> AuthContext:
     """Verify the bearer token and return the signed-in user's AuthContext."""
     header = request.headers.get("authorization", "")
@@ -222,6 +254,21 @@ async def _require_user(request: Request) -> AuthContext:
     tenant = _str(_claim(payload, CLAIMS.get("workspaceId"))) or _str(
         _claim(payload, CLAIMS.get("organizationId"))
     )
+<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+    access_token = jwt.get_unverified_header(token).get("typ") == "at+jwt"
+    can_lookup = not access_token and "org_id" not in payload and "granted_orgs" not in payload
+    org = payload.get("org_id")
+    grants = payload.get("granted_orgs")
+    aud = payload.get("aud")
+    audiences = aud if isinstance(aud, list) else [aud]
+    if (access_token and any(expected and expected in audiences for expected in (AUDIENCE, MCP_RESOURCE))
+            and isinstance(org, str) and org.strip()
+            and ("granted_orgs" not in payload or isinstance(grants, list) and any(
+                isinstance(g, dict) and g.get("id") == org for g in grants))):
+        if not tenant and CLAIMS.get("workspaceId") == "o.id" and not CLAIMS.get("organizationId"):
+            tenant = org
+        can_lookup = tenant == org
+<% } %>
     ctx = AuthContext(
         user_id=user_id,
         email=_str(_claim(payload, CLAIMS.get("email"))),
@@ -233,6 +280,11 @@ async def _require_user(request: Request) -> AuthContext:
         permissions=_roles(_claim(payload, CLAIMS.get("permissions"))),
         claims=payload,
     )
+<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+    key = os.getenv("CLERK_SECRET_KEY")
+    if key and can_lookup and tenant and not ctx.roles and user_id == payload.get("sub"):
+        ctx.membership_role = await run_in_threadpool(_clerk_membership_role, user_id, tenant, key)
+<% } %>
     return ctx
 <% } %>
 

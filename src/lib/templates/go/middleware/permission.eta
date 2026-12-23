@@ -90,6 +90,13 @@ func joinedRelations(c *gin.Context) []string {
 	return names
 }
 
+func (a *AuthContext) permissionRoles() []string {
+	if a.membershipRole != "" {
+		return []string{a.membershipRole}
+	}
+	return a.Roles
+}
+
 // grantedPermissions returns the caller's permissions from its token<% if (it.grants) { %> and
 // its roles' <%= it.grants.entity %> rows. A failed query grants nothing<% } %>.
 func grantedPermissions(db *gorm.DB, a *AuthContext) map[string]bool {
@@ -98,10 +105,10 @@ func grantedPermissions(db *gorm.DB, a *AuthContext) map[string]bool {
 		granted[p] = true
 	}
 <% if (it.grants) { %>
-	if len(a.Roles) > 0 {
+	if len(a.permissionRoles()) > 0 {
 		// ponytail: one query per guarded request; cache per role and tenant
 		// with a short TTL if this shows up in latency.
-		q := db.Table(<%~ JSON.stringify(it.grants.table) %>).Where(`"role" IN ?`, a.Roles)
+		q := db.Table(<%~ JSON.stringify(it.grants.table) %>).Where(`"role" IN ?`, a.permissionRoles())
 <% if (it.grants.tenantField) { %>
 		if a.WorkspaceID == "" {
 			q = q.Where(`"<%= it.grants.tenantField %>" IS NULL`)
@@ -128,7 +135,7 @@ func deniedRule(db *gorm.DB, a *AuthContext, route, op string, relations []strin
 	// Loaded once per request, and only when a default role does not decide.
 	var granted map[string]bool
 	allowed := func(r permissionRule) bool {
-		for _, have := range a.Roles {
+		for _, have := range a.permissionRoles() {
 			for _, want := range r.roles {
 				if have == want {
 					return true

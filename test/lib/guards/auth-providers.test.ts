@@ -105,6 +105,7 @@ describe("generated auth for JWT providers", () => {
         expect(code).toContain("https://issuer.example.com/.well-known/jwks.json");
         expect(code).toContain("AUTH_JWKS_URI");
         expect(code).toContain("RS256");
+        expect(code.includes("CLERK_SECRET_KEY")).toBe(provider === "clerk");
       });
     }
   }
@@ -619,7 +620,7 @@ const scenarioRelations: any = {
 };
 
 /** Runs generated TypeScript with its imports stubbed; any unknown import is a no-op decorator. */
-const runGenerated = (source: string, modules: Record<string, any>) => {
+const runGenerated = (source: string, modules: Record<string, any>, globals: Record<string, unknown> = {}) => {
   const ts = require("typescript");
   const js = ts.transpileModule(source, {
     compilerOptions: { target: "es2020", module: ts.ModuleKind.CommonJS, experimentalDecorators: true, emitDecoratorMetadata: false },
@@ -631,9 +632,96 @@ const runGenerated = (source: string, modules: Record<string, any>) => {
   });
   const mod = { exports: {} as any };
   // eslint-disable-next-line no-new-func
-  new Function("require", "module", "exports", js)((name: string) => modules[name] ?? anything, mod, mod.exports);
+  new Function("require", "module", "exports", ...Object.keys(globals), js)(
+    (name: string) => modules[name] ?? anything, mod, mod.exports, ...Object.values(globals)
+  );
   return mod.exports;
 };
+
+describe("Clerk membership permissions", () => {
+  const issuer = "https://issuer.example.com/";
+  const membership = {
+    organization: { id: "org_1" },
+    public_user_data: { user_id: "user_1" }, // eslint-disable-line camelcase
+    role: "org:admin",
+  };
+  const sessionClaims = { o: membership.organization };
+  const resource = "https://api.example.test/mcp";
+  const check = async (data?: unknown[], key = "mock", claims: Record<string, unknown> = sessionClaims, mcp = false) => {
+    const config = mcp ? { provider: "clerk" as const, jwt: { issuer } } : jwt("clerk");
+    const files = await generators.typescript.generateGuards(
+      [{ ...entities[2], mcp, permissions: { delete: ["admin"] } }], config
+    );
+    const source = (name: string) => files.find((f) => f.path === "guards/" + name + ".guard.ts")!.content;
+    const calls: string[] = [];
+    const modules = {
+      "@nestjs/common": { Injectable: decorator },
+      jose: {
+        createRemoteJWKSet: () => ({}),
+        decodeJwt: () => ({ iss: issuer }),
+        jwtVerify: async (_token: string, _keys: unknown, options: { audience: string[]; requiredClaims: string[] }) => {
+          if (!mcp) expect(options.audience).toContain("api");
+          expect(options.requiredClaims).toContain("exp");
+          return {
+            protectedHeader: { typ: claims.org_id ? "at+jwt" : "JWT" },
+            payload: { iss: issuer, sub: "user_1", aud: "api", ...claims },
+          };
+        },
+      },
+    };
+    const { AuthGuard } = runGenerated(source("auth"), modules, {
+      process: { env: { CLERK_SECRET_KEY: key, MCP_RESOURCE_URL: resource } },
+      fetch: async (url: URL, options: RequestInit) => {
+        calls.push(url.href);
+        if (new Headers(options.headers).get("Authorization") !== "Bearer mock") throw new Error("Unexpected membership authorization");
+        return { ok: data !== undefined, json: async () => ({ data }) };
+      },
+    });
+    const { PermissionGuard, ENTITY_PERMISSIONS } = runGenerated(source("permission"), modules);
+    const request = { headers: { authorization: "Bearer fixture" } };
+    const auth = await new AuthGuard().authenticate(request);
+    const allowed = await new PermissionGuard().allowed(request, ENTITY_PERMISSIONS.projects.delete);
+    return { auth, calls, allowed };
+  };
+
+  test.each([
+    { org_id: "org_1" }, // eslint-disable-line camelcase
+    { org_id: "org_1", granted_orgs: [{ id: "org_2" }, { id: "org_1" }], aud: ["api"] }, // eslint-disable-line camelcase
+  ])("verified Clerk OAuth membership satisfies admin without bypassing scope (%j)", async (claims) => {
+    const result = await check([membership], "mock", claims);
+    expect(result.calls).toEqual(["https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1"]);
+    expect(result.auth).toMatchObject({ organizationId: "org_1", workspaceId: "org_1", roles: [], membershipRole: "admin" });
+    expect(result.allowed).toBe(true);
+  });
+
+  test("uses the exact MCP audience when Clerk session tokens have no audience", async () => {
+    const result = await check([membership], "mock", { org_id: "org_1", aud: resource }, true); // eslint-disable-line camelcase
+    expect(result.auth).toMatchObject({ mcp: true, organizationId: "org_1", membershipRole: "admin" });
+    expect(result.calls).toHaveLength(1);
+  });
+
+  test("an exact membership grants the operation while leaving scope roles alone", async () => {
+    const result = await check([membership]);
+    expect(result.calls).toEqual(["https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1"]);
+    expect(result.auth).toMatchObject({ organizationId: "org_1", workspaceId: "org_1", roles: [] });
+    expect(result.allowed).toBe(true);
+  });
+
+  test("unavailable membership supplies no elevated permissions", async () => {
+    await expect(check()).resolves.toMatchObject({ allowed: false });
+    await expect(check([])).resolves.toMatchObject({ allowed: false });
+    await expect(check([{ ...membership, public_user_data: null }])).resolves.toMatchObject({ allowed: false }); // eslint-disable-line camelcase
+    await expect(check([{ ...membership, organization: { id: "org_2" } }])).resolves.toMatchObject({ allowed: false });
+  });
+
+  test("no lookup without a key, without an organization, or with an explicit role", async () => {
+    expect(await check([membership], "")).toMatchObject({ calls: [], allowed: false });
+    expect(await check([membership], "mock", {})).toMatchObject({ calls: [], allowed: false });
+    expect(await check([membership], "mock", { o: { id: "org_1", rol: "member" } })).toMatchObject({
+      calls: [], allowed: false, auth: { roles: ["member"] },
+    });
+  });
+});
 
 // A column as TypeORM describes it, for the in-memory metadata.
 const column = (propertyName: string, extra: any = {}) => ({ propertyName, type: "text", isGenerated: false, ...extra });
