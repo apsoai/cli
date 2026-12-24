@@ -667,7 +667,7 @@ async function crudAndScope(base, t, auth, auth2, noTenant, support) {
  * (apsoai/cli#414). Both callers are the same user (one sub), so a scope that
  * reads the user instead of the tenant fails here.
  */
-async function textTenant(base, t, as1, as2, noTenant) {
+async function textTenant(base, t, as1, as2, noTenant, service) {
   const CLINICS = base + route("Clinics");
   const PATIENTS = base + route("Patients");
   const [id1, id2] = ["org_2NNEqL2nrIRd", "org_9ybsU1dN2dKf"];
@@ -679,6 +679,17 @@ async function textTenant(base, t, as1, as2, noTenant) {
   const theirs = await call("POST", CLINICS, { headers: as2, body: { name: "South" } });
   t.assert("[R8] a create of the tenant table needs no id in the body", theirs.status === 201 && theirs.json?.id === id2, shown(theirs));
   t.expect("[R8] a second row for the same tenant is refused", await call("POST", CLINICS, { headers: as1, body: { name: "Again" } }), 409);
+  // A create never replaces a row, for a service caller too (apsoai/cli#417).
+  // TypeScript joins when the project gets the @apso/crud-typeorm release with
+  // apsoai/apso-packages#184; up to 1.5.3 it answers 201 and replaces the row.
+  if (service && language !== "typescript") {
+    const again = { id: id2, name: "Replaced" };
+    t.expect("[R8] a key caller cannot create a row whose id exists", await call("POST", CLINICS, { headers: service, body: again }), 409);
+    if (language === "python") t.expect("[R8] a key caller cannot do it in bulk", await call("POST", `${CLINICS}/bulk`, { headers: service, body: [{ id: "org_new", name: "New" }, again] }), 409);
+    const all = await call("GET", CLINICS, { headers: service });
+    const names = rows(all.json).map((r) => r.name).sort();
+    t.assert("[R8] a refused create changes and adds no row", all.status === 200 && JSON.stringify(names) === '["North","South"]', shown(all));
+  }
   const list = await call("GET", CLINICS, { headers: as1 });
   t.assert("[R6] the tenant table lists only the caller's row", list.status === 200 && ids(list) === JSON.stringify([id1]), shown(list));
   t.expect("[R6] the caller reads its tenant row by a text id", await call("GET", `${CLINICS}/${id1}`, { headers: as1 }), 200);
@@ -976,7 +987,7 @@ async function jwtCase(name, p, boot) {
   // Only the Supabase-shaped case maps a roles array we can set per token.
   const support = name === "jwt" ? (org) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles: ["support"] } })) : undefined;
   await crudAndScope(base, t, valid, valid, bearer(sign(p.claims(undefined))), support);
-  await textTenant(base, t, valid("org_2NNEqL2nrIRd"), valid("org_9ybsU1dN2dKf"), bearer(sign(p.claims(undefined))));
+  await textTenant(base, t, valid("org_2NNEqL2nrIRd"), valid("org_9ybsU1dN2dKf"), bearer(sign(p.claims(undefined))), name === "jwt" ? key(KEY) : undefined);
   const asUser = (sub, tenant) => bearer(sign({ ...p.claims(tenant), sub }));
   await idScope(base, t, asUser(ID_1, ID_2), asUser(ID_2, ID_1), bearer(sign({ ...p.claims(undefined), sub: ID_1 })));
   if (name === "jwt" && language === "typescript") await listScope(base, t, valid, support, key(KEY));
