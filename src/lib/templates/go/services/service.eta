@@ -51,6 +51,15 @@ var AllowedFields<%= it.entityName %> = map[string]bool{
 <% }) %>
 }
 
+<% if (it.parents.length) { -%>
+// parents<%= it.entityName %> has the entity each foreign key of <%= it.entityName %> points to, by constraint name.
+var parents<%= it.entityName %> = map[string]string{
+<% it.parents.forEach(([name, target]) => { -%>
+	<%~ JSON.stringify(name) %>: <%~ JSON.stringify(target) %>,
+<% }) -%>
+}
+
+<% } -%>
 type <%= it.entityName %>Service struct {
 	db *gorm.DB
 }
@@ -259,7 +268,7 @@ func (s *<%= it.entityName %>Service) Create(ctx context.Context, input *dto.<%=
 <% } %>
 
 	if err := s.db.WithContext(ctx).Create(&item).Error; err != nil {
-		return nil, err
+		return nil, <%~ it.parents.length ? `utils.WriteError(err, parents${it.entityName})` : 'err' %>
 	}
 
 	response := s.toResponse(&item)
@@ -340,7 +349,7 @@ func (s *<%= it.entityName %>Service) Update(ctx context.Context, <%= keyArg %>,
 <% } else { %>
 		if err := s.db.WithContext(ctx).Model(&item).Updates(updates).Error; err != nil {
 <% } %>
-			return nil, err
+			return nil, <%~ it.parents.length ? `utils.WriteError(err, parents${it.entityName})` : 'err' %>
 		}
 	}
 

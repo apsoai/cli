@@ -58,7 +58,7 @@ import {
   tableName,
 } from "../ddl";
 import { legacyGuardSql, legacyTable, legacyType, LegacyName } from "../ddl/sync";
-import { hasOwnKey, keyColumns, suppliesOwnId } from "./key";
+import { hasOwnKey, keyColumns, parentLinks, suppliesOwnId } from "./key";
 import pluralize from "pluralize";
 
 // Postgres array element type -> [SQLAlchemy column type, Python type]. The
@@ -644,6 +644,7 @@ export class PythonGenerator extends BaseGenerator {
       keyFields: this.keyData(entity, relationships, options.allEntities).keyFields,
       suppliesId: suppliesOwnId(entity),
       associations: [...new Set(relationshipsForTemplate)],
+      parents: parentLinks(entity, relationships, options.allEntities, options.relationshipMap ?? this.config.relationshipMap),
       scope: entityScope(
         entity,
         Boolean(options.auth),

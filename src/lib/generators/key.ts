@@ -1,5 +1,42 @@
 import { Entity, Relationship, RelationshipMap } from "../types";
-import { ModelColumn, schemaModel, tableName } from "../ddl";
+import { Model, ModelColumn, schemaModel, tableName } from "../ddl";
+
+/** The DDL writer's model of the schema, with this entity's own relationships. */
+const modelFor = (
+  entity: Entity,
+  relationships: Relationship[],
+  allEntities: Entity[],
+  relationshipMap: RelationshipMap
+): Model =>
+  schemaModel({
+    entities: allEntities.some((e) => e.name === entity.name)
+      ? allEntities
+      : [...allEntities, entity],
+    relationshipMap: { ...relationshipMap, [entity.name]: relationships },
+  });
+
+/**
+ * The entity each foreign key of this entity's table points to, by constraint
+ * name. The database names the constraint when a write links to a row that
+ * does not exist, so the answer can name the entity.
+ *
+ * @param {Entity} entity - The entity.
+ * @param {Relationship[]} relationships - The entity's own relationships.
+ * @param {Entity[]} allEntities - Every entity in the schema.
+ * @param {RelationshipMap} relationshipMap - Every entity's relationships.
+ * @returns {Array<[string, string]>} [constraint name, entity name] pairs.
+ */
+export function parentLinks(
+  entity: Entity,
+  relationships: Relationship[],
+  allEntities: Entity[] = [],
+  relationshipMap: RelationshipMap = {}
+): [string, string][] {
+  const table = tableName(entity);
+  return modelFor(entity, relationships, allEntities, relationshipMap)
+    .constraints.filter((c) => c.kind === "fk" && c.table === table)
+    .map((c) => [c.name, allEntities.find((e) => tableName(e) === c.references)?.name ?? entity.name]);
+}
 
 /**
  * An entity's primary key as the DDL writer builds it: its columns in key
@@ -20,12 +57,7 @@ export function keyColumns(
   allEntities: Entity[] = [],
   relationshipMap: RelationshipMap = {}
 ): ModelColumn[] {
-  const model = schemaModel({
-    entities: allEntities.some((e) => e.name === entity.name)
-      ? allEntities
-      : [...allEntities, entity],
-    relationshipMap: { ...relationshipMap, [entity.name]: relationships },
-  });
+  const model = modelFor(entity, relationships, allEntities, relationshipMap);
   const table = tableName(entity);
   const columns = model.tables.find((t) => t.name === table)!.columns;
   return model.constraints

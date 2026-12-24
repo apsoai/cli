@@ -103,9 +103,11 @@ def _error(message: str, code: str) -> GraphQLError:
 def _from_http(exc: HTTPException) -> GraphQLError:
     """The GraphQL error for a refusal the auth, permission or service code raised."""
     detail = exc.detail
+    code = _CODES.get(exc.status_code, "INTERNAL_SERVER_ERROR")
     if isinstance(detail, dict):
+        code = detail.get("code", code)
         detail = detail.get("message", detail)
-    return _error(str(detail), _CODES.get(exc.status_code, "INTERNAL_SERVER_ERROR"))
+    return _error(str(detail), code)
 
 
 def _not_found(entity: str) -> GraphQLError:
