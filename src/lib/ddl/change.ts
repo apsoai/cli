@@ -14,7 +14,9 @@ import { parseApsorcV2 } from "../apsorc-parser";
 import { ApsorcType } from "../apsorc-parser";
 import { Entity } from "../types";
 import { camelCase } from "../utils/casing";
-import { entityRenames, linkName, linkRenames, openQuestions, Plan, planMigration, Question } from "../plan";
+import pluralize from "pluralize";
+import { entityRenames, openQuestions, Plan, planMigration, Question } from "../plan";
+import { linkRenames, nameMovedLinks } from "../plan/links";
 import {
   Model,
   ModelColumn,
@@ -86,22 +88,32 @@ function applyRenames(
     for (const k of copy.entities.flatMap((y) => y.foreignKeys ?? []))
       if (k.to === from) k.to = to;
   }
-  // Then the links of those entities: a new "to_name" is a new column name.
-  const moved = new Set(entityRenames(plan.questions).values());
-  for (const [i, next] of linkRenames(copy, after, moved, plan.questions).links) {
-    const r = copy.relationships![i];
-    const holder = copy.entities.find((y) => y.name === r.from);
-    const own = new Set(holder?.fields?.map((f) => f.name));
-    const [was, now] = [linkName(r), linkName(next)];
-    if (holder && was !== now)
-      renameColumns(
-        holder,
-        new Map([[was, now], [`${was}Id`, `${now}Id`]].filter(([x]) => !own.has(x)) as [string, string][])
-      );
-    for (const k of ["to_name", "joinColumnName"] as const)
-      if (next[k]) r[k] = next[k];
-      else delete r[k];
+  // Then the links that move: each one gets its new column or join table name.
+  const { links, cleared } = linkRenames(copy, after, plan.questions);
+  // A cleared link steps aside, so its column or table is dropped and made again.
+  for (const [i, x] of cleared.entries())
+    links.set(x, { ...x, at: [`apso_old_${i}`, ...x.at.slice(1)] });
+  const columns = new Map<Entity, Map<string, string>>();
+  for (const [was, now] of links) {
+    const holder = copy.entities.find((y) => y.name === was.entity);
+    if (!holder || was.type === "ManyToMany") continue;
+    const own = new Set(holder.fields?.map((f) => f.name));
+    const names = [was.name, `${was.name}Id`, was.at[0]].filter((x) => !own.has(x));
+    const all = columns.get(holder) ?? new Map<string, string>();
+    for (const x of names) all.set(x, now.at[0]);
+    columns.set(holder, all);
   }
+  // Together, because two links can change names with each other.
+  for (const [holder, names] of columns) renameColumns(holder, names);
+  // Postgres drops a partial index with a column its condition names, so the
+  // condition must differ from the new one for the index to be made again.
+  for (const x of cleared) {
+    const holder = copy.entities.find((y) => y.name === x.entity);
+    if (!holder || x.type === "ManyToMany") continue;
+    const column = new RegExp(`(?<![\\w$])${x.at[0].replace(/\$/g, "\\$")}(?![\\w$])`, "g");
+    for (const i of holder.indexes ?? []) i.where = i.where?.replace(column, links.get(x)!.at[0]);
+  }
+  nameMovedLinks(copy, links);
   for (const x of answered(plan, "removedField")) {
     if (!x.answer!.startsWith("rename:")) continue;
     const { entity, field } = subject(x.id);
@@ -112,6 +124,18 @@ function applyRenames(
     renameColumns(e, new Map([[field, f.name]]));
   }
   return copy;
+}
+
+/** Renames in an order that works when a name is still in use by another one. */
+function inOrder(pairs: [string, string][], sql: (from: string, to: string) => string): string[] {
+  const moves = pairs.filter(([from, to]) => from !== to);
+  const taken = new Set(moves.map(([from]) => from));
+  const wait = moves.filter(([, to]) => taken.has(to));
+  return [
+    ...wait.map(([from], i) => sql(from, `apso_tmp_${i}`)),
+    ...moves.filter((x) => !wait.includes(x)).map(([from, to]) => sql(from, to)),
+    ...wait.map(([, to], i) => sql(`apso_tmp_${i}`, to)),
+  ];
 }
 
 function renames(was: Model, now: Model): string[] {
@@ -132,10 +156,6 @@ function renames(was: Model, now: Model): string[] {
       out.push(`ALTER TABLE ${q(t.name)} RENAME TO ${q(n.name)}`);
     t.columns.forEach((c, j) => {
       const nc = n.columns[j];
-      if (c.name !== nc.name)
-        out.push(
-          `ALTER TABLE ${q(n.name)} RENAME COLUMN ${q(c.name)} TO ${q(nc.name)}`
-        );
       if (c.serial && t.name !== n.name)
         out.push(
           `ALTER SEQUENCE ${q(`${t.name}_${c.name}_seq`)} RENAME TO ${q(
@@ -143,22 +163,28 @@ function renames(was: Model, now: Model): string[] {
           )}`
         );
     });
+    out.push(
+      ...inOrder(
+        t.columns.map((c, j) => [c.name, n.columns[j].name]),
+        (from, to) => `ALTER TABLE ${q(n.name)} RENAME COLUMN ${q(from)} TO ${q(to)}`
+      )
+    );
   });
-  was.constraints.forEach((c, i) => {
-    const n = now.constraints[i];
-    if (c.name !== n.name)
-      out.push(
-        `ALTER TABLE ${q(n.table)} RENAME CONSTRAINT ${q(c.name)} TO ${q(
-          n.name
-        )}`
-      );
-  });
-  was.indexes.forEach((x, i) => {
-    if (x.name !== now.indexes[i].name)
-      out.push(
-        `ALTER INDEX "public".${q(x.name)} RENAME TO ${q(now.indexes[i].name)}`
-      );
-  });
+  for (const table of new Set(now.constraints.map((c) => c.table)))
+    out.push(
+      ...inOrder(
+        was.constraints.flatMap((c, i): [string, string][] =>
+          now.constraints[i].table === table ? [[c.name, now.constraints[i].name]] : []
+        ),
+        (from, to) => `ALTER TABLE ${q(table)} RENAME CONSTRAINT ${q(from)} TO ${q(to)}`
+      )
+    );
+  out.push(
+    ...inOrder(
+      was.indexes.map((x, i) => [x.name, now.indexes[i].name]),
+      (from, to) => `ALTER INDEX "public".${q(from)} RENAME TO ${q(to)}`
+    )
+  );
   was.enums.forEach((e, i) => {
     if (e.name !== now.enums[i].name)
       out.push(
@@ -378,7 +404,7 @@ export function changeDdl(
     );
     const other =
       join &&
-      joinFks.find((d) => d.table === join.table && d.references === to);
+      joinFks.find((d) => d !== join && d.table === join.table && d.references === to);
     if (!fk || !join || !other)
       throw new Error(`Can't find where ${entity}'s links to ${target} go.`);
     up.push(
@@ -450,6 +476,14 @@ export function downDdl(
   const entityRenamedFrom = new Map([...renamedTo].map(([old, now]) => [now, old]));
   const forwardEntity = (name: string) => renamedTo.get(name) ?? name;
   const backEntity = (name: string) => entityRenamedFrom.get(name) ?? name;
+  /** A link with no name of its own is called after its entity, so it follows a rename. */
+  const linkAs = (name: string | undefined, renamed: Map<string, string>) => {
+    for (const [from, to] of renamed) {
+      if (name === camelCase(from)) return camelCase(to);
+      if (name === camelCase(pluralize(from))) return camelCase(pluralize(to));
+    }
+    return name;
+  };
   /** The entity's table once the down migration has renamed it back. */
   const backTable = (entity: string) =>
     tableName(
@@ -491,11 +525,14 @@ export function downDdl(
       const from = [...fwd.values()].find(
         (f) =>
           f.kind === "relation" &&
-          f.answer === `rename:${value}` &&
-          subject(f.id).entity === forwardEntity(entity) &&
-          subject(f.id).field === forwardEntity(field)
+          [value, linkAs(value, renamedTo)].some((n) => f.answer === `rename:${n}`) &&
+          // A join table can come back with its two entities in the other order.
+          [subject(f.id).entity, subject(f.id).field].sort().join(":") ===
+            [forwardEntity(entity), forwardEntity(field)].sort().join(":")
       );
-      return { answer: from ? `rename:${subject(from.id).value}` : "drop-links" };
+      const was = from && subject(from.id).value;
+      const names = [was, linkAs(was, entityRenamedFrom)].map((n) => `rename:${n}`);
+      return { answer: (from && names.find((n) => x.options.includes(n))) || "drop-links" };
     }
     if (x.kind === "backfill") {
       const split = fwd.get(`field:${forwardEntity(entity)}.${field}`);
@@ -576,7 +613,7 @@ export function downDdl(
         joinFks.some((d) => d.table === c.table && d.references === to)
     )!;
     const other = joinFks.find(
-      (d) => d.table === own.table && d.references === to
+      (d) => d !== own && d.table === own.table && d.references === to
     )!;
     extra.push({
       id: `backfill:${backEntity(entity)}.${fk.columns[0]}`,
