@@ -32,6 +32,49 @@ func IsDuplicateKey(err error) bool {
 	return strings.Contains(err.Error(), "SQLSTATE 23505")
 }
 
+// MissingParentError means a write links to a row that does not exist. A
+// handler answers 422 with this code.
+type MissingParentError struct {
+	// Entity is the entity of the missing row, or "" when it is not known.
+	Entity string
+}
+
+// MissingParentCode is the "code" of the answer.
+const MissingParentCode = "PARENT_NOT_FOUND"
+
+func (e *MissingParentError) Error() string {
+	if e.Entity == "" {
+		return "A row that this row links to does not exist. Create it first."
+	}
+	return "The " + e.Entity + " of this row does not exist. Create it first."
+}
+
+// WriteError is the error of a create or an update. A foreign key violation
+// (SQLSTATE 23503) becomes a MissingParentError. parents has the entity each
+// foreign key points to, by the constraint name in the database error.
+func WriteError(err error, parents map[string]string) error {
+	var coded interface{ SQLState() string }
+	if errors.As(err, &coded) {
+		if coded.SQLState() != "23503" {
+			return err
+		}
+	} else if !strings.Contains(err.Error(), "SQLSTATE 23503") {
+		return err
+	}
+	for name, entity := range parents {
+		if strings.Contains(err.Error(), "\""+name+"\"") {
+			return &MissingParentError{Entity: entity}
+		}
+	}
+	return &MissingParentError{}
+}
+
+// AsMissingParent reports whether err is a MissingParentError.
+func AsMissingParent(err error) bool {
+	var missing *MissingParentError
+	return errors.As(err, &missing)
+}
+
 // ParsedFilter represents a single filter condition.
 type ParsedFilter struct {
 	Field    string

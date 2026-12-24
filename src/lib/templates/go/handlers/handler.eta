@@ -220,6 +220,10 @@ func (h *<%= it.entityName %>Handler) Create(c *gin.Context) {
 			return
 		}
 <% } -%>
+		if utils.AsMissingParent(err) {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error(), "code": utils.MissingParentCode})
+			return
+		}
 		if utils.IsDuplicateKey(err) {
 			c.JSON(http.StatusConflict, gin.H{"error": "A <%= it.entityName %> with this key already exists"})
 			return
@@ -270,6 +274,10 @@ func (h *<%= it.entityName %>Handler) Update(c *gin.Context) {
 			return
 		}
 <% } %>
+		if utils.AsMissingParent(err) {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error(), "code": utils.MissingParentCode})
+			return
+		}
 		if utils.IsDuplicateKey(err) {
 			c.JSON(http.StatusConflict, gin.H{"error": "A <%= it.entityName %> with this key already exists"})
 			return

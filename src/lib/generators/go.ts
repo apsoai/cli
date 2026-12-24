@@ -55,7 +55,7 @@ import {
 } from "../ddl";
 import { legacyColumn, LegacyName, syncStatements } from "../ddl/sync";
 import { Relationship, RelationshipMap } from "../types";
-import { hasOwnKey, keyColumns, suppliesOwnId } from "./key";
+import { hasOwnKey, keyColumns, parentLinks, suppliesOwnId } from "./key";
 import pluralize from "pluralize";
 
 // Postgres array element type -> lib/pq array type and its Go element type.
@@ -704,6 +704,7 @@ export class GoGenerator extends BaseGenerator {
         ...r,
         hidden: hidesRelation(entityName, r.name, allEntities, options.auth),
       })),
+      parents: parentLinks(entity, relationships, allEntities, this.config.relationshipMap),
       scope: this.goScope(entity, Boolean(options.auth), allEntities),
       references: this.goReferences(entity, goRelationships, allEntities, options.auth),
     };
