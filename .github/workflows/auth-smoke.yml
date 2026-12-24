@@ -22,6 +22,7 @@ on:
       - "src/commands/generate.ts"
       - "src/lib/access/**"
       - "scripts/auth-smoke.mjs"
+      - "scripts/fixtures/go-scoped-extensions.go"
       - "scripts/postgrest-*.mjs"
       - "scripts/postgrest-gaps.json"
       - "scripts/access-mutations.mjs"

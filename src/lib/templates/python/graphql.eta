@@ -51,7 +51,7 @@ from .permissions import check_operation
 from .models import enums
 <% } -%>
 <% it.entities.forEach((e) => { -%>
-from .schemas.<%= e.module %> import <%= e.name %> as <%= e.name %>Schema, <%= e.name %>Create, <%= e.name %>Update
+from .schemas.<%= e.module %> import <%= e.name %> as <%= e.name %>Schema, <%= e.name %>Create<% if (!e.appendOnly) { %>, <%= e.name %>Update<% } %>
 from .services.<%= e.module %> import <%= e.name %>Service
 <% }) -%>
 from .utils.query import DEFAULT_LIMIT, MAX_LIMIT, QueryOptions, QueryParseError
@@ -202,7 +202,7 @@ class <%= e.name %>CreateInput:
 <%~ field(f, true) %>
 <% }) -%>
 <% } -%>
-<% if (e.update.length) { -%>
+<% if (!e.appendOnly && e.update.length) { -%>
 
 
 @strawberry.input(name="<%= e.name %>UpdateInput")
@@ -253,6 +253,7 @@ class Mutation:
             item = await service.create_one(<%= e.name %>Create.model_validate(payload))
             return _out(<%= e.name %>Type, <%= e.name %>Schema, item)
 
+<% if (!e.appendOnly) { -%>
     @strawberry.mutation(name="update<%= e.name %>")
     async def update_<%= e.module %>(self, info: Info, <%~ keyArgs(e) %><% if (e.update.length) { %>, input: <%= e.name %>UpdateInput<% } %>) -> Optional[<%= e.name %>Type]:
         async with _guarded(info) as (db, auth):
@@ -268,6 +269,7 @@ class Mutation:
 <%~ check(e, 'delete') %>            if not await <%= e.name %>Service(db, auth).delete_one(<%~ keyValue(e) %>):
                 raise _not_found("<%= e.name %>")
             return True
+<% } -%>
 <% }) -%>
 
 

@@ -14,7 +14,20 @@ import {
   isLanguageSupported,
   getImplementedLanguages,
 } from "../../lib";
-import { GeneratorConfig, TargetLanguage } from "../../lib/types";
+import {
+  ApsorcRelationship,
+  AuthConfig,
+  Entity,
+  GeneratorConfig,
+  TargetLanguage,
+} from "../../lib/types";
+import {
+  cascadeInsertErrors,
+  parseRelationships,
+} from "../../lib/utils/relationships";
+import { authEntityNames } from "../../lib/guards";
+import { goCascadeInsertErrors } from "../../lib/generators/go";
+import { pythonCascadeInsertErrors } from "../../lib/generators/python";
 import { DiagnosticContext } from "../../lib/doctor/types";
 import {
   runDiagnostics,
@@ -23,10 +36,11 @@ import {
   searchExistingIssues,
   fileIssue,
 } from "../../lib/doctor/runner";
-import { writeAccessManifest } from "../../lib/utils/crud-deps";
+import { isPostgrestOnly, writeAccessManifest } from "../../lib/utils/crud-deps";
 import { createFile } from "../../lib/utils/file-system";
 import { registerSchemaTools } from "../../lib/mcp-schema-tools";
-import { formatLintReport, lintSchema } from "@apso/schema-tools";
+import { formatLintReport } from "@apso/schema-tools";
+import { lintApsorcSchema } from "../../lib/field-shorthands";
 import { localSchemaCheck } from "../schema/validate";
 import { performance } from "perf_hooks";
 
@@ -243,7 +257,7 @@ export default class McpServe extends BaseCommand {
             const errors = validateSchemaObject(schema);
             let lintReport = "";
             if (errors.length === 0) {
-              const lint = lintSchema(schema);
+              const lint = lintApsorcSchema(schema);
               if (lint.issues.length > 0) lintReport = `${formatLintReport(lint)}\n\n`;
               if (lint.errorCount > 0) errors.push(`${lint.errorCount} lint error(s), listed above.`);
             }
@@ -361,6 +375,7 @@ export default class McpServe extends BaseCommand {
             auth,
             query,
             guards,
+            http,
             language: configLanguage,
           } = parseApsorc();
 
@@ -390,6 +405,7 @@ export default class McpServe extends BaseCommand {
           const rootPath = path.join(process.cwd(), rootFolder);
           const autogenPath = path.join(rootPath, "autogen");
           const lowerCaseApiType = apiType.toLowerCase();
+          const postgrestOnly = isPostgrestOnly(query);
 
           const generatorConfig: GeneratorConfig = {
             language: lang,
@@ -398,6 +414,8 @@ export default class McpServe extends BaseCommand {
             entities,
             relationshipMap,
             auth,
+            // The top-level "http" default, as apso generate reads it.
+            http,
           };
 
           const generator = createGenerator(generatorConfig);
@@ -455,6 +473,7 @@ export default class McpServe extends BaseCommand {
                 apiType: lowerCaseApiType,
                 relationshipMap,
                 auth,
+                postgrestOnly,
               }),
               generator.generateController({
                 entity,
@@ -1031,7 +1050,7 @@ export default class McpServe extends BaseCommand {
 }
 
 // ── Validation helper ──────────────────────────────────────────────
-function validateSchemaObject(schema: Record<string, unknown>): string[] {
+export function validateSchemaObject(schema: Record<string, unknown>): string[] {
   const errors: string[] = [];
 
   if (!schema.version) {
@@ -1100,6 +1119,24 @@ function validateSchemaObject(schema: Record<string, unknown>): string[] {
         errors.push(
           `Relationship ${rel.from} -> ${rel.to}: invalid type "${rel.type}". Valid: ${validRelTypes.join(", ")}.`
         );
+      }
+    }
+    // The "cascadeInsert" checks apso generate runs.
+    if (errors.length === 0) {
+      try {
+        const relationshipMap = parseRelationships(
+          schema.relationships as ApsorcRelationship[]
+        );
+        const language = String(schema.language ?? "typescript");
+        const entities = schema.entities as Entity[];
+        const apiType = schema.apiType as string | undefined;
+        const http = schema.http as boolean | undefined;
+        const auth = schema.auth as AuthConfig | undefined;
+        if (language === "go") errors.push(...goCascadeInsertErrors(entities, relationshipMap, apiType, http, auth));
+        else if (language === "python") errors.push(...pythonCascadeInsertErrors(entities, relationshipMap, apiType, http, auth));
+        else errors.push(...cascadeInsertErrors(entities, relationshipMap, apiType, http, authEntityNames(entities, auth)));
+      } catch (error) {
+        errors.push((error as Error).message);
       }
     }
   }
@@ -1171,6 +1208,14 @@ override by registering your router ahead of the generated \`autogen_router\`
 (FastAPI matches in registration order). Currently implemented for NestJS; Go
 is tracked separately.
 
+## Append-only entities (appendOnly)
+Set \`appendOnly: true\` on an entity whose rows are added and read, never changed
+or removed, such as an audit log. TypeScript, Python and Go APIs serve list, get
+and create only. There is no update DTO. \`mcp: true\` exposes read and create.
+A duplicate key on insert returns 409. \`apso generate\` refuses update or delete
+permissions and MCP tools for this entity. It also refuses CASCADE, SET NULL or
+SET DEFAULT for foreign key ON DELETE or ON UPDATE actions. Leave \`updated_at\` off.
+
 ## Relationship Types
 - OneToMany: parent has many children
 - ManyToOne: child belongs to parent
@@ -1189,6 +1234,11 @@ is tracked separately.
 }
 \`\`\`
 
+## Relationship keys
+| Key | Meaning |
+|-----|---------|
+| cascadeInsert | Opt-in, default false. A create of the ManyToOne entity may send a new parent as a nested object in place of its foreign key; both rows are inserted in one transaction. It never updates a stored parent. The parent route's guards do not run for the nested parent, so generation refuses a parent with \`scopeBy\`, \`permissions\` or \`http: false\`, a Better Auth entity, and a parent with a foreign key to a \`scopeBy\` entity. TypeScript, Python and Go REST |
+
 ## Mirroring an existing database
 \`apso import\` writes these so the generated service builds the database it was imported from. A new schema rarely needs them.
 
@@ -1205,6 +1255,12 @@ is tracked separately.
 | primaryKeyType | entity | \`bigserial\` keeps a bigint id 64 bits wide (read and written as a string) |
 | primaryKeyDefault | entity | The SQL expression that fills a uuid id, or \`null\` when the column has no default and every create sends the id |
 | enumName | field | The Postgres enum type's own name instead of \`<table>_<column>_enum\`. Fields may share one |
+| values | field | On a text, varchar or string field: the allowed strings. One CHECK constraint, and \`@IsIn\` on TypeScript requests |
+| min | field | The lowest value of an integer, float, decimal or numeric field. CHECK constraint, and \`@Min\` on TypeScript requests |
+| max | field | The highest value of an integer, float, decimal or numeric field. CHECK constraint, and \`@Max\` on TypeScript requests |
+| minLength | field | The fewest characters of a text, varchar or string field. CHECK constraint, and \`@MinLength\` or \`@Length\` on TypeScript requests |
+| maxLength | field | The most characters of a text, varchar or string field. CHECK constraint, and \`@MaxLength\` or \`@Length\` on TypeScript requests |
+| checkName | field | The name of the CHECK constraint the shorthands above make, up to 63 bytes. Defaults to TypeORM's \`CHK_\` name |
 | timestampType | entity | \`timestamp\` (default) or \`timestamptz\` for created_at and updated_at: one value, or \`{ "created_at": ..., "updated_at": ... }\` |
 | timestampNullable | entity | Whether created_at and updated_at accept NULL: one boolean, or one per column |
 | timestampDefault | entity | \`false\` when created_at or updated_at has no \`DEFAULT now()\`: one boolean, or one per column. Migrations honor it |

@@ -3,13 +3,16 @@
 package handlers
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"app/autogen/middleware"
 	"app/autogen/services"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // scopeError answers a scoped entity's service error: 403 when the caller has
@@ -25,4 +28,93 @@ func scopeError(c *gin.Context, err error) bool {
 		return true
 	}
 	return false
+}
+
+// Scoped checks the named entity before a custom route runs. Call it after
+// AuthMiddleware. key maps Gin path parameters to primary key columns.
+func Scoped(db *gorm.DB, entity string, key map[string]string) gin.HandlerFunc {
+	var check func(context.Context, string, map[string]string) error
+	var columns []string
+	switch entity {
+<% it.scopedEntities.forEach((e) => { -%>
+	case <%~ JSON.stringify(e.name) %>:
+		check = services.New<%= e.name %>ScopedRepository(db).CheckScope
+		columns = []string{<%~ e.keys.map(k => JSON.stringify(k)).join(", ") %>}
+<% }) -%>
+	default:
+		panic(fmt.Sprintf("Scoped(%q): entity has no tenant scope", entity))
+	}
+	params := make(map[string]string, len(columns))
+	if key == nil {
+		for _, column := range columns {
+			params[column] = column
+		}
+	} else {
+		for param, column := range key {
+			params[param] = column
+		}
+		validateScopeParams(entity, columns, params)
+	}
+	return func(c *gin.Context) {
+		op := scopeOperation(c.Request.Method)
+		if op == "" {
+			c.AbortWithStatus(http.StatusMethodNotAllowed)
+			return
+		}
+		rowKey := make(map[string]string, len(params))
+		for param, column := range params {
+			if value, ok := c.Params.Get(param); ok {
+				rowKey[column] = value
+			}
+		}
+		if len(c.Params) == 0 && key == nil {
+			rowKey = nil
+		}
+		if err := check(c.Request.Context(), op, rowKey); err != nil {
+			c.Abort()
+			switch {
+			case errors.Is(err, services.ErrInvalidScopeKey):
+				c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			case scopeError(c, err):
+			default:
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not check tenant scope"})
+			}
+			return
+		}
+		c.Next()
+	}
+}
+
+func validateScopeParams(entity string, columns []string, params map[string]string) {
+	targets := make(map[string]bool, len(params))
+	for param, column := range params {
+		if param == "" {
+			panic(fmt.Sprintf("Scoped(%q): empty key parameter", entity))
+		}
+		targets[column] = true
+	}
+	if len(params) == len(columns) && len(targets) == len(columns) {
+		for _, column := range columns {
+			if !targets[column] {
+				panic(fmt.Sprintf("Scoped(%q): missing key column %q", entity, column))
+			}
+		}
+		return
+	}
+	panic(fmt.Sprintf("Scoped(%q): expected a parameter for every key column", entity))
+}
+
+func scopeOperation(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return "read"
+	case http.MethodPost:
+		return "create"
+	case http.MethodPut, http.MethodPatch:
+		return "update"
+	case http.MethodDelete:
+		return "delete"
+	default:
+		return ""
+	}
 }

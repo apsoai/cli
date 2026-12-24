@@ -65,6 +65,9 @@ export default class MigrateGenerate extends BaseCommand {
     } catch (error) {
       this.error((error as Error).message, { exit: 1 });
     }
+    if (flags.typeorm && [...apsorc.entities, ...baseline.schema.entities].some((entity) => entity.partitionBy)) {
+      this.error("Use apso migrate generate for partitioned tables. The TypeORM generator cannot preserve their layout.", { exit: 1 });
+    }
     const result = flags.typeorm
       ? await generateMigration(
           process.cwd(),

@@ -29,6 +29,38 @@ Every case label starts with the rule it proves, for example `[R7] Project: or n
 
 `apso generate` and `apso schema validate` print a warning, and still succeed, for each sign-in provider that maps no tenant claim while an entity is tenant-scoped. What is guaranteed is at run time (R9, R27): a token with no tenant gets the "no tenant" 403 on tenant-scoped entities, in every language.
 
+### Narrow the scope from an extension
+
+A TypeScript service with sign-in can register a `ScopeContextResolver` in `src/extensions/`. Import the extension module from the app module. The CLI leaves the extension file in place on each generate.
+
+```ts
+import { Module } from '@nestjs/common';
+import { SCOPE_CONTEXT_RESOLVER, ScopeContextResolver } from '../autogen/guards';
+import { FacilityGrantService } from './facility-grant.service';
+
+@Module({
+  providers: [
+    FacilityGrantService,
+    {
+      provide: SCOPE_CONTEXT_RESOLVER,
+      inject: [FacilityGrantService],
+      useFactory: (grants: FacilityGrantService): ScopeContextResolver => ({
+        resolve: async (auth) => ({
+          facilityId: await grants.availableFacilities(auth.userId),
+        }),
+      }),
+    },
+  ],
+})
+export class ScopeContextModule {}
+```
+
+Register one singleton provider. It receives a copy of the authenticated caller. Return a string, a finite number, or a list for each key to narrow. The result intersects with the existing scope for that key. For example, if the caller can access facilities A and B, a resolver result of B permits only B.
+
+An omitted key preserves the existing scope. An empty list returns no rows and refuses writes for that scope. A caller without a tenant still receives 403. If the resolver throws or returns an invalid result, the service returns 403 before scope checks can read or write entity rows.
+
+The service calls the resolver once per signed-in request. Service callers skip it. Generated routes, relations and extension repositories use the same result.
+
 ## Relations
 
 The tenant filter limits the entity a request starts from. Which relations a request may load on top of that is one rule, built from one table (`relationScopes` in `src/lib/guards.ts`) and checked in one place per language:
@@ -39,9 +71,9 @@ The tenant filter limits the entity a request starts from. Which relations a req
 | Python | `relation_refused` in `auth.py`, called by the query builder for every relation a request names. Every relation is `lazy="raise"` in the model, so one loads only when a request names it, and a response carries only the relations its query loaded. |
 | Go | `RelationLoads` in `middleware/auth.go`, called where the query preloads relations |
 
-A TypeScript service accepts the PostgREST query syntax only, so a relation is loaded there by a `select` embed and by nothing else. Python and Go services accept `join` as well.
+A `select` embed is the only way to load a relation in every language.
 
-A user caller may load a relation onto a tenant-scoped entity when it holds a role that skips that entity's scope, or when it is limited to its tenant on the entity the relation starts from and the target is scoped by the same keys (`Project.tasks`). Any other load answers 403, for `join`, a `select` embed and every nesting depth. A filter or sort on a related entity's field needs the relation loaded, so it meets the same check. A service caller is not limited. In TypeScript the same place checks `permissions.read` of the related entity (R11).
+A user caller may load a relation onto a tenant-scoped entity when it holds a role that skips that entity's scope, or when it is limited to its tenant on the entity the relation starts from and the target is scoped by the same keys (`Project.tasks`). Any other load answers 403, for a `select` embed and every nesting depth. A filter or sort on a related entity's field needs the relation loaded, so it meets the same check. A service caller is not limited. In TypeScript the same place checks `permissions.read` of the related entity (R11).
 
 A same-key relation does not rely on the stored foreign key. The rows it loads are limited to the caller's tenant by the target's own `scopeBy` fields: as a condition on the join in TypeScript (so a filter or sort on the related entity's fields, an `!inner` embed and the count in `Content-Range` meet it too), on the relation's own query in Python (`relation_conditions`) and on the preload in Go. A row whose foreign key names another tenant's row, for example one a service caller wrote, loads that relation as empty. The exception is a target scoped through a parent (`project.organizationId`, TypeScript only), which has no tenant column of its own: it counts as same-key only when loaded from that parent through the one relation between the two, and is refused with 403 from anywhere else.
 
@@ -71,15 +103,179 @@ A direct `scopeBy` field can hold a list of the values a caller may use (R30, [a
 
 Every other `scopeBy` field keeps its single value and is still set from the caller (R8). Service callers and `scopeOptions.bypassRoles` are not limited. A nested path (`task.facilityId`) does not take a list: a list there is refused with 403. `scopeValue` in `guards/scope.guard.ts` reads the value for the guard, the controllers' filter and the relation check alike.
 
+## Custom routes
+
+The scope guard finds the entity of a generated route from the first segment of its path (`/Projects/:id` is `Project`). A hand-written controller in `src/extensions/` whose path names no generated route gets no tenant check. An undecorated custom route is checked only when its first path segment is a generated entity route, as `/Invoices/:id/approve` is.
+
+Mark such a route with `@Scoped('<Entity>')` from `autogen/guards`, and pass `@ScopeWhere()` into every query the handler runs, a read of one row by the route's key included:
+
+```ts
+import { Controller, Get, Param } from '@nestjs/common';
+import { DataSource, FindOptionsWhere } from 'typeorm';
+import { Scoped, ScopeWhere } from '../autogen/guards';
+
+@Controller('reports/projects')
+@Scoped('Project')
+export class ProjectReportsController {
+  constructor(private dataSource: DataSource) {}
+
+  @Get()
+  list(@ScopeWhere() where: FindOptionsWhere<any>) {
+    return this.dataSource.getRepository('Project').find({ where });
+  }
+
+  @Get(':projectId/summary')
+  @Scoped('Project', { key: { projectId: 'id' } })
+  summary(@ScopeWhere() where: FindOptionsWhere<any>, @Param('projectId') projectId: string) {
+    return this.dataSource.getRepository('Project').findOne({ where: { ...where, id: Number(projectId) } });
+  }
+}
+```
+
+The route then gets the checks of the entity's generated routes. A row it names by key must be in the caller's tenant (R6), a write takes the caller's tenant whatever the body says and may not point at another tenant's rows (R8), a caller with no tenant gets 403 (R9), and the entity's bypass roles and service callers pass (R10). On a class the decorator covers every handler, and a handler's own `@Scoped` wins over the class's.
+
+- The route params must name the whole key of the entity. By default that is the key its generated routes use (`:id`). Map other names with the `key` option, as above. The option must map a param onto every key column, each once; `{ key: {} }` or a map to a non-key column such as `title` throws when the class is defined. A decorated request with path params that do not name the whole key gets 403 `The route does not name the key of <Entity>` before the handler runs.
+- A decorated request that names the whole key is a request for that row, whatever the method. `POST /reports/projects/:id/archive` is checked as a change to that project.
+- `@ScopeWhere()` gives the caller's tenant as a TypeORM where clause: the scope fields for a direct scope, and the parent ids for a nested one (`project.organizationId`). It is empty for a service caller and a bypass role. On a route without `@Scoped` it answers 500, so a list query never runs unfiltered. A read by key takes it too (`{ ...where, id }`): the guard checks the row in its own query, and a service caller can move the row to another tenant before the handler reads it.
+- The guard writes the tenant fields into the request body. A DTO validated with `whitelist` or `forbidNonWhitelisted` must allow them.
+- `@Scoped` applies the tenant scope only. It does not apply entity permissions (`@Permission` and `permissions` in `.apsorc`, R11) or the relation load checks, and it does not filter a query the handler runs itself.
+- An entity name that is not tenant-scoped, such as a typo, throws when the controller class is defined: `@Scoped('Projct'): Projct is not a tenant-scoped entity`. The service stops before it listens.
+
+## Tenant-scoped access in an extension
+
+For extension code, a TypeScript service generates an `<Entity>ScopedRepository` for each entity with `scopeBy`. `GuardsModule` exports it:
+
+```ts
+// src/extensions/reports/reports.service.ts
+import { Injectable } from '@nestjs/common';
+import { ProjectScopedRepository } from '../../autogen/guards';
+import { ReportsPolicy } from './reports-policy';
+
+@Injectable()
+export class ReportsService {
+  constructor(
+    private readonly projects: ProjectScopedRepository,
+    private readonly policy: ReportsPolicy,
+  ) {}
+
+  openProjects() {
+    // Only the projects of the tenant that made the current request.
+    return this.projects.find({ where: { status: 'open' } });
+  }
+
+  renameProject(id: number, title: string) {
+    return this.projects.update({ id }, { title });
+  }
+
+  async projectsForAudit() {
+    await this.policy.requireGlobalReportAccess();
+    return this.projects.unscoped().find();
+  }
+}
+```
+
+- `find`, `findOne` and `count` take the TypeORM options and add the tenant scope. A `cache` with an `id` is refused with 400, because TypeORM would share the cached rows between tenants.
+- `save` fills direct tenant fields from the caller. It refuses rows outside the caller's scope. Use foreign keys to link related rows in a scoped write.
+- `update` and `delete` apply the caller's scope to the rows they can change. A scoped update cannot change keys or tenant fields. Append-only entities refuse both operations.
+- An operation outside a request or without a tenant gets 403. This also applies on a `@Public()` or `@SkipScopeCheck()` route. Service callers and `scopeOptions.bypassRoles` can access every tenant.
+- The filter applies to the root entity only. Rows loaded through `relations` get no tenant filter.
+- `unscoped()` returns the TypeORM repository, with every tenant's rows and writes. Check the caller's permission before you call it, as the audit example does.
+- A service with `"guards": false` must import `GuardsModule` itself.
+
+## Custom routes and extension queries in Python
+
+Use the helpers in `app/autogen/auth.py` to apply the generated service's `scopeBy` rules to a custom route or query. Both helpers use the same scope tables as the generated routes.
+
+- Use `scoped("<Entity>")` as a FastAPI dependency. It requires credentials on any router. It returns 403 if the caller has no tenant or the named row is outside its scope. The default path parameter is `id`. Set `id_param` to use another name.
+- Use `ScopedQuery(db, auth, "<Entity>")` for extension queries. Its read methods apply the tenant filter. `add(data)` sets direct tenant fields from the caller. `update(id, data)` and `delete(id)` apply the tenant filter to the write.
+- A write checks referenced rows and locks them until the transaction ends. Call `await q.db.commit()` before the route returns. A write accepts mapped columns only. An update cannot change the primary key. An append-only entity refuses updates and deletes.
+- Service callers and roles in `scopeOptions.bypassRoles` skip the tenant filter. Call `.unscoped()` for trusted reads across tenants. Check the caller's permission before use in a route.
+
+```python
+from fastapi import APIRouter, Depends
+
+from app.autogen.auth import ScopedQuery, scoped
+
+router = APIRouter(prefix="/api/custom")
+
+
+@router.get("/projects/{id}")
+async def read_project(id: int, q: ScopedQuery = Depends(scoped("Project"))):
+    # 403 before this runs when the row is not in the caller's tenant.
+    return await q.get(id)
+
+
+@router.post("/projects/{id}/archive")
+async def archive(id: int, q: ScopedQuery = Depends(scoped("Project"))):
+    item = await q.update(id, {"status": "archived"})
+    await q.db.commit()
+    return item
+
+
+@router.get("/projects")
+async def open_projects(q: ScopedQuery = Depends(scoped("Project"))):
+    from app.autogen.models import Project
+
+    return await q.all(Project.status == "open")
+```
+
+Include the router in `app/main.py` before `autogen_router`.
+
+For a row outside the caller's tenant, `scoped()` returns 403. `ScopedQuery.get` and `update` return `None`. `ScopedQuery.delete` returns `False`. A custom handler can return 404 for these results.
+
+Set permissions on the custom route separately. Use `require_permission` when the route path starts with the generated entity path, such as `/api/projects/{id}/archive`. Otherwise, apply the route's own permission check.
+
+An unknown or unscoped entity causes `scoped()` to fail during import. For a composite key, use `ScopedQuery` with a dictionary of the key fields.
+
+Run `node scripts/auth-smoke.mjs python custom-scope` to check the generated service and custom routes over HTTP.
+
 ## Query syntax
 
-A TypeScript service accepts the PostgREST query syntax only. Each nestjsx parameter (`fields`, `filter`, `or`, `join`, `sort`, `s`, `per_page`, `page`, `cache`) and the `X-Crud-Dialect: nestjsx` header get a 400. Python and Go services accept both syntaxes for now.
+The default test service uses PostgREST only in all three languages. PostgREST-only routes return 400 for nestjsx parameters and the `X-Crud-Dialect: nestjsx` header. Existing TypeScript projects can set `query.dialects` in `.apsorc` to accept nestjsx during migration.
 
-The suite follows that. Every way a query could reach another tenant's rows is written in PostgREST form, and where it has one in nestjsx form too. The nestjsx forms carry `nestjsx: true` in `cases.ts`. Python and Go run both forms. TypeScript runs the PostgREST forms, and one case per nestjsx parameter that asserts the 400. On TypeScript the suite also checks the count: the total in `Content-Range` under a tenant-scoped caller covers that caller's rows only, for a plain list, a count-only request and a filter that names another tenant.
+Every case that tests access sends PostgREST queries only. The suite checks that each nestjsx parameter returns 400 in every language. It also checks that the total in `Content-Range` under a tenant-scoped caller covers that caller's rows only, for a plain list, a count-only request and a filter that names another tenant.
 
-MCP list tools go through the same routes. The suite checks that a list tool refuses each embed REST refuses, with the same message: 403 for a relation the caller may not load, and on TypeScript 400 for a name that is no embeddable relation, with the list of embeddable relations.
+MCP list tools go through the same routes. The suite checks that a list tool refuses each embed REST refuses, with the same message: 403 for a relation the caller may not load, and 400 for a name that is no embeddable relation, with the list of embeddable relations.
 
-A new case that sends a query needs a PostgREST form. Add a nestjsx form beside it, marked with `nx(...)`, only while Python and Go still accept that syntax.
+Use PostgREST to add an access case.
+
+## Go custom routes and scoped repositories
+
+Register a custom Gin route on the API group after `routes.RegisterAllRoutes`.
+That group authenticates the caller. Pass `handlers.Scoped` the entity name.
+Use the generated repository for the queries in the handler.
+
+```go
+// In cmd/main.go or an extension package.
+projects := services.NewProjectScopedRepository(db)
+api.GET("/reports/projects/:projectId",
+    handlers.Scoped(db, "Project", map[string]string{"projectId": "id"}),
+    func(c *gin.Context) {
+        project, err := projects.FindOne(c.Request.Context(),
+            map[string]string{"id": c.Param("projectId")})
+        if errors.Is(err, services.ErrForbidden) {
+            c.Status(http.StatusForbidden)
+            return
+        }
+        if errors.Is(err, gorm.ErrRecordNotFound) {
+            c.Status(http.StatusNotFound)
+            return
+        }
+        if err != nil {
+            c.Status(http.StatusInternalServerError)
+            return
+        }
+        c.JSON(http.StatusOK, project)
+    },
+)
+```
+
+- Pass `nil` for the key map on a list route or when path parameter names match the entity key columns. For a composite key, use every key column.
+- `Scoped` checks the entity permission for the HTTP method and the tenant of the named row. It returns 403 when a keyed route omits a key column or the row falls outside the scope.
+- `Find` and `Count` take maps of column names to equality values. `FindOne`, `Update` and `Delete` take maps with the complete primary key.
+- `Create` assigns direct tenant fields. Writes use the generated service checks for tenant fields and references. Append-only repositories expose `Create` and reads.
+- A caller without the required tenant or permission receives `services.ErrForbidden`. Bypass roles skip the tenant filter. Service callers keep their current access.
+- `Unscoped(ctx)` returns a GORM query with tenant filters and permission checks disabled. Check the caller's permission separately before this call.
 
 ## MCP addresses
 
@@ -90,7 +286,7 @@ An entity with `mcp` in `.apsorc` is served as MCP tools. A TypeScript service h
 | For | The app's end users | The owner's team, agents and scripts |
 | Credential | `Authorization: Bearer <token>` from a sign-in provider in the `auth` block | The service's API key in `x-api-key`, or the platform gateway's `x-apso-service-token` |
 | Caller | The signed-in user, under scope and permission rules | A service caller: every tool, no tenant scope, no role check |
-| Exists when | `.apsorc` has an `auth` block | Always. `mcp` does not need an `auth` block |
+| Exists when | `.apsorc` has an `auth` block | Always for configured tools |
 
 - `/mcp` never makes a caller a service caller. A key or a service token sent there is not checked, and it is not passed on to the route a tool calls.
 - `/mcp/internal` uses the key source the REST routes use (R14). The `Authorization` header is not read there.
@@ -98,10 +294,37 @@ An entity with `mcp` in `.apsorc` is served as MCP tools. A TypeScript service h
 - A refused request gets 401. On `/mcp` the 401 carries `WWW-Authenticate: Bearer resource_metadata="B/.well-known/oauth-protected-resource/mcp"`, and that document (also served at `B/.well-known/oauth-protected-resource`) names the sign-in provider.
 - On `/mcp/internal` the 401 carries a challenge only when `APSO_INTERNAL_AUTH_ISSUER` is set, which the Apso platform does. Then `B/.well-known/oauth-protected-resource/mcp/internal` names that issuer. Without the variable the document is not served.
 - `MCP_RESOURCE_URL` is the public URL of `/mcp`. The internal address is that value plus `/internal`. With it unset both are built from the request's host.
+- A token issued for `/mcp` (its `aud` is `MCP_RESOURCE_URL`) is an agent's token (R31, R32, [apsoai/cli#285](https://github.com/apsoai/cli/issues/285)). In a TypeScript service it reaches only the routes marked `@McpTool`: the operations `mcp` opts in, and hand-written routes marked themselves. Any other route answers 403 `This route is not an MCP tool`, and the role and tenant checks still run on a tool route. A request `@apso/mcp` dispatches for a tool is held to the same rule. API keys, service tokens and tokens for the service's own audience are not limited. An existing service gets the limit after `apso generate` and a redeploy.
 
-The generated guard holds both checks (`authenticate` and `authenticateInternal` in `guards/key.guard.ts`) and hands them to `@apso/mcp` 0.3.0 or later, which serves the two addresses.
+The generated guard holds both checks (`authenticate` and `authenticateInternal` in `guards/key.guard.ts`) and hands them to `@apso/mcp`, which serves the two addresses.
 
-Python and Go services serve the same two addresses with the same rules, in their own MCP module. `apso generate` no longer refuses `mcp` without an `auth` block in any language.
+### OAuth scopes for TypeScript agents
+
+Select one sign-in provider for each service. Define the operation scopes at that provider. Set `"scopes": true` in the `auth` block. Run `apso generate`. The default is off.
+
+The guard checks the user's permission first. It then requires the operation name, such as `invoice:read`, in the token's space-separated `scope` claim. The scope can only limit the user's access. Each hand-written tool needs a permission from `@Permission` or a matching schema operation. A missing scope returns HTTP 403 with `insufficient_scope` and the scope name. A call through `/mcp` returns the same information as a tool error (R34).
+
+The external MCP metadata and its 401 challenge list the scope names of the operations that `mcp` opts in. They omit `offline_access` (R35). A provider that omits the MCP audience from its tokens applies this limit only to tool calls through `/mcp`.
+
+Python and Go services serve the same two addresses with the same rules, in their own MCP module.
+
+## Agent roles per operation
+
+In TypeScript, use an operation map on an entity to limit which roles can use each tool (R33).
+
+```json
+{
+  "name": "Invoice",
+  "permissions": { "delete": ["owner", "admin"] },
+  "mcp": { "read": true, "create": true, "delete": ["owner"] }
+}
+```
+
+Here any role can use the read and create tools, subject to ordinary permissions and tenant scope. Update is omitted, so it has no tool. Owners and admins can delete in the app. Only an owner's agent can delete by default. An agent outside the list gets a plain 403. R31 identifies agent requests, including direct API calls with an MCP audience. When a provider issues only the ordinary service audience, the agent limit applies through MCP dispatch.
+
+A row in the configured grants entity (default `RolePermission`) with `role: "admin"` and `permission: "agent:invoice:delete"` can permit admin agents to delete. The row must match the caller's tenant and all other direct scope fields on the grants entity. An empty list requires such a grant. Agent grants require direct scope fields. The user must still have ordinary delete access.
+
+Both `apso generate` and `apso schema validate` require a JWT sign-in provider for any role list (R27). Python and Go support is pending. Without sign-in, use `"mcp": true` for every available operation, `"mcp": ["read", "create"]` for selected operations, or a map with only `true` values. These tools remain available to service callers at `/mcp/internal`.
 
 ## Running it
 

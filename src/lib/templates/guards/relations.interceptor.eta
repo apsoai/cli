@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { PARSED_CRUD_REQUEST_KEY } from '@apso/crud';
+import { requestOf } from './request';
 <% if (it.scopeGuard) { %>
 import { scopeValue } from './scope.guard';
 <% } else { %>
@@ -30,7 +31,7 @@ interface RelationScope {
   /** Set with bypassRoles: the entity's scopeBy fields and the caller value each must equal. */
   scope?: Record<string, string>;
   /** Set with scope: how a list of allowed values compares with each field (apsoai/cli#293). */
-  kinds?: Record<string, 'integer' | 'decimal' | 'text'>;
+  kinds?: Record<string, 'integer' | 'decimal' | 'uuid' | 'text'>;
   /** The caller values a nested scopeBy path (visit.facilityId) reads. A list there is refused. */
   nestedKeys?: string[];
   /** Relation name -> [the entity it loads, whether a caller limited to its tenant here stays in it there]. */
@@ -58,11 +59,11 @@ export function relationOutsideTenant(
   path: string,
   roles: string[],
   listed: (contextKey: string) => boolean = () => false,
-): { refused?: string; tenant?: Record<string, string>; kinds?: Record<string, 'integer' | 'decimal' | 'text'> } {
+): { refused?: string; tenant?: Record<string, string>; kinds?: RelationScope['kinds'] } {
   const skips = (entity?: RelationScope) => Boolean(entity?.bypassRoles?.some((role) => roles.includes(role)));
   let from = RELATION_SCOPES[root];
   let tenant: Record<string, string> | undefined;
-  let kinds: Record<string, 'integer' | 'decimal' | 'text'> | undefined;
+  let kinds: RelationScope['kinds'];
   for (const name of path.split('.')) {
     const hop = from?.relations[name];
     if (!hop) return {};
@@ -104,7 +105,9 @@ export class RelationAccess implements NestInterceptor {
   ) {}
 
   async intercept(context: ExecutionContext, next: CallHandler) {
-    const request = context.switchToHttp().getRequest();
+    // Only on REST controllers: a GraphQL resolver has no parsed CRUD request
+    // and no relation fields, and is not given this interceptor.
+    const request = requestOf(context);
     const parsed = request[PARSED_CRUD_REQUEST_KEY]?.parsed;
     const root = this.reflector.get<string>(RELATION_ROOT, context.getClass());
     if (!parsed || !root) {

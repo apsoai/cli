@@ -9,6 +9,17 @@ import {
 } from "../../types";
 
 /**
+ * "cascadeInsert": true, set only on the ManyToOne side of a relationship: a
+ * create of that entity may insert a new parent sent as a nested object.
+ * Absent when the key is not true, so other output stays the same.
+ *
+ * @param {ApsorcRelationship} relationship - The .apsorc relationship definition.
+ * @returns {object} { cascadeInsert: true }, or an empty object.
+ */
+const cascadeInsertOf = (relationship: ApsorcRelationship) =>
+  relationship.cascadeInsert === true ? { cascadeInsert: true } : {};
+
+/**
  * Parses a OneToMany relationship definition.
  * These are treated as bidirectional from the .apsorc definition.
  * Only generates the configuration for the 'from' side.
@@ -38,6 +49,7 @@ export const parseOneToMany = (
         cascadeDelete: relationship.cascadeDelete || false,
         referenceName: relationship.from,
         inverseReferenceName: relationship.to_name || relationship.to,
+        ...cascadeInsertOf(relationship),
       },
     ],
   };
@@ -71,7 +83,8 @@ export const parseManytoOne = (
           referenceName: relationship.to_name || null,
           nullable: relationship.nullable || false,
           index: relationship.index || false,
-          },
+          ...cascadeInsertOf(relationship),
+        },
       ],
     };
   }
@@ -87,6 +100,7 @@ export const parseManytoOne = (
         cascadeDelete: relationship.cascadeDelete || false,
         referenceName: relationship.to_name || relationship.to,
         inverseReferenceName: relationship.from,
+        ...cascadeInsertOf(relationship),
       },
     ],
     [relationship.to]: [
@@ -338,6 +352,12 @@ export const parseRelationship = (
       throw new Error(
         `${relationship.from} ${relationship.type} ${relationship.to} sets "${set}", which only a ManyToOne or OneToMany takes.`
       );
+    // A nested parent is inserted only through a ManyToOne's foreign key.
+    // "cascadeInsert": false changes nothing, so every type accepts it.
+    if (relationship.cascadeInsert === true)
+      throw new Error(
+        `${relationship.from} ${relationship.type} ${relationship.to} sets "cascadeInsert", which only a ManyToOne or OneToMany takes.`
+      );
   }
   if (relationship.type === "ManyToMany") {
     return parseManyToMany(relationship, allRelationships);
@@ -375,6 +395,7 @@ export const parseRelationship = (
             onUpdate: relationship.onUpdate,
             deferrable: relationship.deferrable,
             joinColumnDefault: relationship.joinColumnDefault,
+            ...cascadeInsertOf(relationship),
           },
         ],
       };
@@ -408,6 +429,7 @@ export const parseRelationship = (
             onUpdate: relationship.onUpdate,
             deferrable: relationship.deferrable,
             joinColumnDefault: relationship.joinColumnDefault,
+            ...cascadeInsertOf(relationship),
             },
           ],
         };
@@ -431,6 +453,7 @@ export const parseRelationship = (
             onUpdate: relationship.onUpdate,
             deferrable: relationship.deferrable,
             joinColumnDefault: relationship.joinColumnDefault,
+            ...cascadeInsertOf(relationship),
           },
         ],
         [relationship.to]: [
@@ -692,15 +715,22 @@ export const getRelationshipForTemplate = (
       seen.type === "OneToMany" &&
       relationship.type === "ManyToOne" &&
       !relationship.implied;
+    // A relationship declared from both sides is one relationship: "primary"
+    // or "cascadeInsert" set on either declaration applies to it.
+    const merged = (kept: Relationship, other?: Relationship) => ({
+      ...kept,
+      primary: kept.primary || other?.primary,
+      ...(kept.cascadeInsert || other?.cascadeInsert
+        ? { cascadeInsert: true }
+        : {}),
+    });
     if (!seen || replacesImplied || (relationship.join && !seen.join)) {
-      // A relationship declared from both sides is one relationship: "primary"
-      // set on either declaration makes its foreign key part of the key.
-      processedRefs.set(key, {
-        ...relationship,
-        primary: relationship.primary || seen?.primary,
-      });
-    } else if (relationship.primary && !seen.primary) {
-      processedRefs.set(key, { ...seen, primary: true });
+      processedRefs.set(key, merged(relationship, seen));
+    } else if (
+      (relationship.primary && !seen.primary) ||
+      (relationship.cascadeInsert && !seen.cascadeInsert)
+    ) {
+      processedRefs.set(key, merged(seen, relationship));
     }
   });
 
@@ -920,8 +950,8 @@ export const getRelationshipsForImport = (
 export const joinColumnErrors = (
   relationshipMap: RelationshipMap | undefined,
   language: string
-): string[] =>
-  Object.entries(relationshipMap ?? {}).flatMap(([entity, relationships]) =>
+): string[] => [
+  ...Object.entries(relationshipMap ?? {}).flatMap(([entity, relationships]) =>
     relationships
       .filter((r) => r.type === "ManyToOne" || r.type === "OneToOne")
       .flatMap((r) => [
@@ -940,7 +970,8 @@ export const joinColumnErrors = (
             ]
           : []),
       ])
-  );
+  ),
+];
 
 const keyAndNameErrors = (
   entity: string,
@@ -957,3 +988,122 @@ const keyAndNameErrors = (
           key === "joinColumnName" ? "column" : "constraint"
         } name yet; remove it or generate a TypeScript service.`
     );
+
+/** The ManyToOne relationships of an entity that set "cascadeInsert". */
+const nestedParentsOf = (
+  relationshipMap: RelationshipMap | undefined,
+  entity: string
+): Relationship[] =>
+  getRelationshipForTemplate(entity, relationshipMap?.[entity] ?? []).filter(
+    (r) => r.type === "ManyToOne" && r.cascadeInsert === true
+  );
+
+/** Report each active-path cycle once, using the order in which the edges run. */
+function cascadeCycleErrors(relationshipMap: RelationshipMap | undefined): string[] {
+  const errors = new Set<string>();
+  const visited = new Set<string>();
+  const active = new Map<string, number>();
+  const path: string[] = [];
+  function visit(entity: string): void {
+    visited.add(entity);
+    active.set(entity, path.length);
+    path.push(entity);
+    const parents = new Set(nestedParentsOf(relationshipMap, entity).map((r) => r.name));
+    for (const parent of [...parents].sort()) {
+      if (parent === entity) continue;
+      const start = active.get(parent);
+      if (start !== undefined) {
+        const cycle = [...path.slice(start), parent].join(" -> ");
+        errors.add(`"cascadeInsert" cycle: ${cycle}. Remove "cascadeInsert" from one relationship in the cycle.`);
+      } else if (!visited.has(parent)) {
+        visit(parent);
+      }
+    }
+    path.pop();
+    active.delete(entity);
+  }
+  for (const entity of Object.keys(relationshipMap ?? {}).sort())
+    if (!visited.has(entity)) visit(entity);
+  return [...errors];
+}
+
+/**
+ * The errors of "cascadeInsert" on a generated service. A nested parent is
+ * inserted through the child's create route, so the parent's own route rules
+ * do not run for it. Generation refuses each case where a rule would apply,
+ * or where the generated code cannot carry the nested parent.
+ *
+ * @param {Entity[]} entities - The .apsorc entities.
+ * @param {RelationshipMap} relationshipMap - The parsed relationships.
+ * @param {string} apiType - The .apsorc "apiType".
+ * @param {boolean} http - The top-level "http" default.
+ * @param {string[]} authEntities - The Better Auth entities (authEntityNames),
+ *   whose routes only a service caller reaches.
+ * @returns {string[]} The errors, empty when every cascadeInsert can be generated.
+ */
+export const cascadeInsertErrors = (
+  entities: Entity[],
+  relationshipMap: RelationshipMap | undefined,
+  apiType?: string,
+  http?: boolean,
+  authEntities: string[] = []
+): string[] => {
+  const byName = new Map(entities.map((e) => [e.name, e]));
+  // The entities whose rows the scope guard limits to the caller's tenant.
+  const scoped = new Set(entities.filter((e) => e.scopeBy).map((e) => e.name));
+  const errors = Object.keys(relationshipMap ?? {}).flatMap((entity) =>
+    nestedParentsOf(relationshipMap, entity).flatMap((r) => {
+      const label = `${entity} ManyToOne ${r.name} sets "cascadeInsert"`;
+      if (r.name === entity)
+        return [
+          `${label}, which cannot point to the entity itself: the create DTO would need itself as its nested parent. Remove "cascadeInsert".`,
+        ];
+      const parent = byName.get(r.name);
+      const found: string[] = [];
+      if (r.primary && scoped.has(entity))
+        found.push(
+          `${label} on a primary relationship, but ${entity} sets "scopeBy". Remove "cascadeInsert".`
+        );
+      if (String(apiType ?? "").toLowerCase() === "graphql")
+        found.push(
+          `${label}, but the .apsorc sets "apiType": "graphql". The GraphQL templates do not take a nested ${r.name}; set "apiType": "Rest" or remove "cascadeInsert".`
+        );
+      if (parent?.scopeBy)
+        found.push(
+          `${label}, but ${r.name} sets "scopeBy". The scope guard does not check a nested ${r.name} or set its tenant field; remove "cascadeInsert".`
+        );
+      if (authEntities.includes(r.name))
+        found.push(
+          `${label}, but ${r.name} is an auth entity, which only a service caller (API key) may write. The key guard checks only the ${entity} route, so a signed-in user could insert a nested ${r.name}; remove "cascadeInsert".`
+        );
+      // The child's scope guard checks the child's own foreign keys, not the
+      // fields of a nested parent, so a parent's key to a tenant-scoped row
+      // would not be checked against the caller's tenant.
+      const scopedKeys = [
+        ...new Set(
+          (relationshipMap?.[r.name] ?? [])
+            .filter(
+              (p) =>
+                (p.type === "ManyToOne" || (p.type === "OneToOne" && p.join)) &&
+                scoped.has(p.name)
+            )
+            .map((p) => p.name)
+        ),
+      ];
+      if (scopedKeys.length > 0)
+        found.push(
+          `${label}, but ${r.name} has a foreign key to ${scopedKeys.join(", ")}, which sets "scopeBy". The scope guard of the ${entity} route does not check that key in a nested ${r.name}; remove "cascadeInsert".`
+        );
+      if (parent?.permissions)
+        found.push(
+          `${label}, but ${r.name} sets "permissions". The permission guard checks only the ${entity} route, so the create rule of ${r.name} does not run for a nested ${r.name}; remove "cascadeInsert".`
+        );
+      if ((parent?.http ?? http ?? true) === false)
+        found.push(
+          `${label}, but ${r.name} has "http": false, so it has no create route whose rules a nested ${r.name} follows; remove "cascadeInsert".`
+        );
+      return found;
+    })
+  );
+  return [...new Set([...errors, ...cascadeCycleErrors(relationshipMap)])];
+};

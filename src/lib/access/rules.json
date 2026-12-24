@@ -54,7 +54,7 @@
     {
       "id": "R7",
       "group": "Tenant scope",
-      "rule": "Nothing in the query can widen that: not a filter, an `or` group, an embed, a sort or a count, in either query syntax. A TypeScript service accepts the PostgREST syntax only and answers 400 to a nestjsx parameter.",
+      "rule": "PostgREST filters, groups, embeds, sorts and counts stay within the caller's tenant scope. Every language returns 400 for a nestjsx parameter.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
       "note": "A relation between two entities scoped by the same keys loads only rows of the caller's tenant, whatever the stored foreign key names."
     },
@@ -68,7 +68,7 @@
     {
       "id": "R9",
       "group": "Tenant scope",
-      "rule": "A user token with no tenant is refused on tenant-scoped entities. The service never looks the tenant up.",
+      "rule": "Tenant-scoped entities refuse a caller without a tenant. A TypeScript ScopeContextResolver can narrow the caller's existing scope. If the resolver fails, the request returns 403.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" }
     },
     {
@@ -194,7 +194,7 @@
     {
       "id": "R27",
       "group": "Build time",
-      "rule": "A schema that cannot be enforced fails at generate: permissions without sign-in, an unprotected grants entity. A tenant scope whose provider maps no tenant claim does not fail: generate warns, and at run time a token with no tenant gets the \"no tenant\" 403 on tenant-scoped entities, in every language.",
+      "rule": "A schema that cannot be enforced fails at generate: permissions without sign-in, MCP role lists or OAuth scope requirements without a JWT sign-in provider, an unprotected grants entity. A tenant scope whose provider maps no tenant claim does not fail: generate warns, and at run time a token with no tenant gets the \"no tenant\" 403 on tenant-scoped entities, in every language.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" }
     },
     {
@@ -217,6 +217,41 @@
       "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
       "issue": "apsoai/cli#293",
       "note": "Part 1 of apsoai/cli#272. Wildcard grants and the scope resolver hook are part 2."
+    },
+    {
+      "id": "R31",
+      "group": "MCP",
+      "rule": "Except on routes marked `@Public()`, a request from an agent reaches only the operations the schema opts in under `mcp` and hand-written routes marked as tools. A token issued for the external MCP address (its `aud` is `MCP_RESOURCE_URL`), or any request `@apso/mcp` dispatches for a tool on `/mcp`, is an agent request; on any other route it is refused with a 403. The user's own permission and tenant checks then run as for any user.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#285"
+    },
+    {
+      "id": "R32",
+      "group": "MCP",
+      "rule": "A service caller (an API key, or the gateway's service token on any route including `/mcp/internal`) and a user token issued for the service's own audience are never agent requests: they reach the same routes they did before R31.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#285"
+    },
+    {
+      "id": "R33",
+      "group": "MCP",
+      "rule": "For an agent request under R31, an operation with an mcp role list additionally requires a listed role or an agent:<entity>:<operation> grant for a caller role in the caller's tenant. Otherwise it returns 403. Ordinary user permissions and tenant checks still apply.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#287"
+    },
+    {
+      "id": "R34",
+      "group": "MCP",
+      "rule": "When auth.scopes is true, an agent request must pass the user's permission check and have the operation's exact OAuth scope. A missing scope returns 403 with insufficient_scope and the required name. Ordinary user requests and service callers do not need OAuth scopes. The check is off by default.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#286"
+    },
+    {
+      "id": "R35",
+      "group": "MCP",
+      "rule": "When auth.scopes is true, the external MCP metadata and its 401 challenge list only the permission names of operations opted in under mcp. Neither lists offline_access.",
+      "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
+      "issue": "apsoai/cli#286"
     }
   ]
 }

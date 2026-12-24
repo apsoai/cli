@@ -1,4 +1,6 @@
 <%~ includeFile('./header.eta') %>
+<% const decimalInput = (f) => f.type === 'decimal' || f.type === 'numeric'; -%>
+<% const decimalBound = (n) => typeof n === 'number' && Number.isFinite(n) ? String(n) : 'undefined'; -%>
 
 import { ApiHideProperty, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
@@ -13,15 +15,66 @@ import {
     IsEnum,
     IsObject,
     ValidateNested,
+<% for (const name of (it.shorthandImports || [])) { -%>
+    <%= name %>,
+<% } -%>
 } from 'class-validator';
 import { Type } from 'class-transformer';
+<% if (it.columns.some((f) => !f.generated && decimalInput(f))) { -%>
+import { ValidateBy as $apsoValidateBy } from 'class-validator';
+
+const $apsoDecimalInput = (min = -Infinity, max = Infinity) => $apsoValidateBy({
+    name: 'decimalInput',
+    validator: {
+        validate: (value: unknown) => {
+            if (typeof value === 'number' && !Number.isFinite(value)) return false;
+            if (typeof value !== 'number' && !(typeof value === 'string' &&
+                /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()))) return false;
+            const number = Number(value);
+            return number >= min && number <= max;
+        },
+        defaultMessage: ({ property }) => `${property} must be a number or numeric string within its bounds`,
+    },
+});
+<% } -%>
+<% if ((it.nestedParents || []).length) { -%>
+import { ValidateIf, registerDecorator, ValidationArguments, ValidationOptions } from 'class-validator';
+<% it.nestedImports.forEach((name) => { -%>
+import { <%= name %>Create } from '../../<%= name %>/dtos/<%= name %>.dto';
+<% }) -%>
+
+/** Rejects a nested parent sent together with its foreign key: a body names one parent. */
+function NotWithForeignKey(foreignKey: string, options?: ValidationOptions) {
+    return (object: object, propertyName: string) =>
+        registerDecorator({
+            name: 'notWithForeignKey',
+            target: object.constructor,
+            propertyName,
+            constraints: [foreignKey],
+            options,
+            validator: {
+                validate: (value: unknown, args: ValidationArguments) =>
+                    value === undefined ||
+                    value === null ||
+                    (args.object as Record<string, unknown>)[foreignKey] === undefined ||
+                    (args.object as Record<string, unknown>)[foreignKey] === null,
+                defaultMessage: (args: ValidationArguments) =>
+                    `send ${args.property} to create a new parent or ${foreignKey} to use a stored one, not both`,
+            },
+        });
+}
+<% } -%>
 
 <% if (it.importEnums) { %>
 import * as enums from '../../enums';
 <% } %>
 <% /* Enum values go in the OpenAPI document, as one named schema per enum. */ %>
+<% /* A foreign key the body can replace with a nested parent is optional in the create schema. */ %>
+<% const optional = (f) => (f.required && !f.nestedBy) ? '' : '?'; %>
 <% const apiOpts = (f) => f.dataType.includes("Enum") ? `{ enum: enums.${f.dataType}, enumName: '${f.dataType}' }` : ''; %>
 <% /* Postgres numeric reads back as a string ("12.50"), so the row schema says so. */ %>
+<% /* The field shorthands' validators (values, min, max, minLength, maxLength), after the type decorator. */ %>
+<% const shorthand = (f) => (f.shorthandValidators || []).map((v) => '    ' + v + '\n').join(''); %>
 <% const rowOpts = (f) => (f.type === 'numeric' || f.type === 'decimal') ? `{ type: String, format: 'decimal', description: 'A decimal, sent as a string ("12.50") to keep its precision.' }` : apiOpts(f); %>
 
 export class <%= it.entityName %>Create {
@@ -29,7 +82,6 @@ export class <%= it.entityName %>Create {
     @ApiPropertyOptional()
     @IsOptional()
     <%= it.primaryKeyType === 'text' ? '@IsString()' : '@IsUUID()' %>
-
     id?: string;
 
 <% } -%>
@@ -38,6 +90,24 @@ export class <%= it.entityName %>Create {
     // Set by the server from the caller's tenant (scopeBy).
     @ApiHideProperty()
     @IsOptional()
+<% if ((it.nestedParents || []).length) { -%>
+    // The create route validates its body, and the scope guard sets this
+    // field from the caller's tenant before that. A tenant claim is a string,
+    // so the field is not checked here.
+    @ValidateIf(() => false)
+<% } -%>
+<% } else if (field.nestedBy) { -%>
+<% const needsKey = field.required || (field.primary && !field.nullable); -%>
+<% if (needsKey) { -%>
+    // Required unless the body sends a new parent in "<%= field.nestedBy %>".
+<% } -%>
+    @ApiPropertyOptional(<%~ apiOpts(field) %>)
+<% if (needsKey) { -%>
+    @ValidateIf((o) => o.<%= field.nestedBy %> == null)
+    @IsNotEmpty()
+<% } else { -%>
+    @IsOptional()
+<% } -%>
 <% } else if (!field.required) { -%>
     @ApiPropertyOptional(<%~ apiOpts(field) %>)
     @IsOptional()
@@ -47,65 +117,84 @@ export class <%= it.entityName %>Create {
 <% } -%>
 <% if (field.dataType.includes("Enum")) { -%>
     @IsEnum(enums.<%= field.dataType %>)
-    <%= field.name %><%= field.required ? '' : '?' %>: enums.<%= field.dataType %>;
+    <%= field.name %><%= optional(field) %>: enums.<%= field.dataType %>;
 
-<% } else if (field.type === 'json' || field.type === 'json-plain') { -%>
+<% } else if (field.type === 'json' || field.type === 'jsonb' || field.type === 'json-plain') { -%>
     @IsObject()
-    <%= field.name %><%= field.required ? '' : '?' %>: Record<string, any>;
+    <%= field.name %><%= optional(field) %>: Record<string, any>;
 
 <% } else if (field.type === 'timestamp' || field.type === 'timestamptz') { -%>
     @IsDate()
     @Type(() => Date)
-    <%= field.name %><%= field.required ? '' : '?' %>: Date;
+    <%= field.name %><%= optional(field) %>: Date;
 
 <% } else if (field.type === 'uuid') { -%>
     @IsUUID()
-    <%= field.name %><%= field.required ? '' : '?' %>: string;
+    <%= field.name %><%= optional(field) %>: string;
 
 <% } else if (field.type === 'geometry' || field.type === 'geography') { -%>
     @IsObject()
-    <%= field.name %><%= field.required ? '' : '?' %>: any;
+    <%= field.name %><%= optional(field) %>: any;
 
 <% } else if (field.type === 'point') { -%>
     @IsObject()
-    <%= field.name %><%= field.required ? '' : '?' %>: { x: number; y: number };
+    <%= field.name %><%= optional(field) %>: { x: number; y: number };
 
 <% } else if (field.type === 'linestring' || field.type === 'multipoint') { -%>
     @IsObject()
-    <%= field.name %><%= field.required ? '' : '?' %>: { coordinates: Array<{ x: number; y: number }> };
+    <%= field.name %><%= optional(field) %>: { coordinates: Array<{ x: number; y: number }> };
 
 <% } else if (field.type === 'polygon' || field.type === 'multilinestring') { -%>
     @IsObject()
-    <%= field.name %><%= field.required ? '' : '?' %>: { coordinates: Array<Array<{ x: number; y: number }>> };
+    <%= field.name %><%= optional(field) %>: { coordinates: Array<Array<{ x: number; y: number }>> };
 
 <% } else if (field.type === 'multipolygon') { -%>
     @IsObject()
-    <%= field.name %><%= field.required ? '' : '?' %>: { coordinates: Array<Array<Array<{ x: number; y: number }>>> };
+    <%= field.name %><%= optional(field) %>: { coordinates: Array<Array<Array<{ x: number; y: number }>>> };
 
 <% } else if (field.type === 'geometrycollection') { -%>
     @IsObject()
-    <%= field.name %><%= field.required ? '' : '?' %>: { geometries: Array<any> };
+    <%= field.name %><%= optional(field) %>: { geometries: Array<any> };
 
 <% } else if (field.type === 'array') { -%>
     @IsArray()
-    <%= field.name %><%= field.required ? '' : '?' %>: <%= field.dataType %>;
+    <%= field.name %><%= optional(field) %>: <%= field.dataType %>;
 
 <% } else if (field.type === 'boolean') { -%>
     @IsBoolean()
-    <%= field.name %><%= field.required ? '' : '?' %>: boolean;
+    <%= field.name %><%= optional(field) %>: boolean;
 
-<% } else if (field.type === 'integer' || field.type === 'float' || field.type === 'decimal' || field.type === 'numeric') { -%>
+<% } else if (decimalInput(field)) { -%>
+    @$apsoDecimalInput(<%= decimalBound(field.min) %>, <%= decimalBound(field.max) %>)
+    <%= field.name %><%= optional(field) %>: number | string;
+
+<% } else if (['integer', 'smallint', 'float', 'double', 'real'].includes(field.type)) { -%>
     @IsNumber()
-    <%= field.name %><%= field.required ? '' : '?' %>: number;
+<%~ shorthand(field) -%>
+    <%= field.name %><%= optional(field) %>: number;
 
 <% } else { -%>
     @IsString()
-    <%= field.name %><%= field.required ? '' : '?' %>: <%= field.dataType %>;
+<%~ shorthand(field) -%>
+    <%= field.name %><%= optional(field) %>: <%= field.dataType %>;
 
 <% } -%>
 <% }) -%>
+<% ;(it.nestedParents || []).forEach((p) => { -%>
+    // A new <%= p.parent %> to insert with this row ("cascadeInsert"). Send it or <%= p.foreignKey %>, not both.
+    // Checked when sent, null too: a null relation would save over <%= p.foreignKey %>.
+    @ApiPropertyOptional({ type: () => <%= p.parentCreate %> })
+    @ValidateIf((o) => o.<%= p.property %> !== undefined)
+    @IsObject()
+    @ValidateNested()
+    @Type(() => <%= p.parentCreate %>)
+    @NotWithForeignKey('<%= p.foreignKey %>')
+    <%= p.property %>?: <%= p.parentCreate %>;
+
+<% }) -%>
 }
 
+<% if (!it.appendOnly) { -%>
 export class <%= it.entityName %>Update {
 <% it.columns.filter((field) => !field.generated).forEach((field) => { -%>
 <% if (field.serverSet) { -%>
@@ -118,7 +207,7 @@ export class <%= it.entityName %>Update {
     @IsEnum(enums.<%= field.dataType %>)
     <%= field.name %>?: enums.<%= field.dataType %>;
 
-<% } else if (field.type === 'json' || field.type === 'json-plain') { -%>
+<% } else if (field.type === 'json' || field.type === 'jsonb' || field.type === 'json-plain') { -%>
     @IsObject()
     <%= field.name %>?: Record<string, any>;
 
@@ -163,18 +252,21 @@ export class <%= it.entityName %>Update {
     @IsBoolean()
     <%= field.name %>?: boolean;
 
-<% } else if (field.type === 'integer' || field.type === 'float' || field.type === 'decimal' || field.type === 'numeric') { -%>
+<% } else if (['integer', 'smallint', 'float', 'double', 'real', 'decimal', 'numeric'].includes(field.type)) { -%>
     @IsNumber()
+<%~ shorthand(field) -%>
     <%= field.name %>?: number;
 
 <% } else { -%>
     @IsString()
+<%~ shorthand(field) -%>
     <%= field.name %>?: <%= field.dataType %>;
 
 <% } -%>
 <% }) -%>
 }
 
+<% } -%>
 export class <%= it.entityName %> {
 <% if (it.addDefaultPKProperty) { %>
     @ApiProperty()
@@ -184,11 +276,11 @@ export class <%= it.entityName %> {
 <% it.columns.forEach((field) => { -%>
 <% if (field.nullable) { -%>
     @ApiPropertyOptional(<%~ rowOpts(field) %>)
-    <%= field.name %>?: <% if (field.dataType.includes("Enum")) { %>enums.<%= field.dataType %><% } else if (field.type === 'json' || field.type === 'json-plain') { %>Record<string, any><% } else if (field.type === 'timestamp' || field.type === 'timestamptz') { %>Date<% } else { %><%= field.dataType %><% } %>;
+    <%= field.name %>?: <% if (field.dataType.includes("Enum")) { %>enums.<%= field.dataType %><% } else if (field.type === 'json' || field.type === 'jsonb' || field.type === 'json-plain') { %>Record<string, any><% } else if (field.type === 'timestamp' || field.type === 'timestamptz') { %>Date<% } else { %><%= field.dataType %><% } %>;
 
 <% } else { -%>
     @ApiProperty(<%~ rowOpts(field) %>)
-    <%= field.name %>: <% if (field.dataType.includes("Enum")) { %>enums.<%= field.dataType %><% } else if (field.type === 'json' || field.type === 'json-plain') { %>Record<string, any><% } else if (field.type === 'timestamp' || field.type === 'timestamptz') { %>Date<% } else { %><%= field.dataType %><% } %>;
+    <%= field.name %>: <% if (field.dataType.includes("Enum")) { %>enums.<%= field.dataType %><% } else if (field.type === 'json' || field.type === 'jsonb' || field.type === 'json-plain') { %>Record<string, any><% } else if (field.type === 'timestamp' || field.type === 'timestamptz') { %>Date<% } else { %><%= field.dataType %><% } %>;
 
 <% } -%>
 <% }) -%>

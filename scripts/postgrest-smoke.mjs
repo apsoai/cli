@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 import {
   fixture,
   makeCases,
+  orderCategory,
+  seed,
   executeCases,
   classify,
 } from "./postgrest-cases.mjs";
@@ -106,7 +108,7 @@ function generate(project, schema) {
   });
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
   sh(CLI, ["schema", "validate"], { cwd: project });
-  sh(CLI, ["generate", "--language", language], { cwd: project });
+  sh(CLI, ["generate", "--language", language, "--adopt"], { cwd: project });
   if (language === "typescript") {
     // APSO_*_TARBALL test unreleased builds of the libraries (npm pack output).
     // Each is also an override, so a copy another package depends on is the same build.
@@ -264,16 +266,16 @@ try {
     return result.body;
   };
   const category = await create("Categories", { name: "Tools" });
+  const earlierCategory = await create("Categories", { name: orderCategory.name });
   const red = await create("Tags", { name: "red" }),
     blue = await create("Tags", { name: "blue" });
-  const { seed } = await import("./postgrest-cases.mjs");
   const gadgets = [];
-  for (const row of seed)
+  for (const [index, row] of seed.entries())
     gadgets.push(
       await create("Gadgets", {
         ...row,
         ...(language === "go" ? { released: row.released + "T00:00:00Z" } : {}),
-        categoryId: category.id,
+        categoryId: index === orderCategory.gadgetIndex ? earlierCategory.id : category.id,
       })
     );
   const first = await create("Notes", {
@@ -309,7 +311,8 @@ try {
   );
   const registry = makeCases(
     gadgets.map((g) => g.id),
-    category.id
+    category.id,
+    earlierCategory.id
   );
   const results = await executeCases(registry, (c) =>
     call(

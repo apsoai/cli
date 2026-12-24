@@ -51,7 +51,10 @@ const compile = (source: string) => {
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true } }).outputText;
   const exported: any = {};
   class Refused extends Error {}
-  const stubs = new Proxy({}, { get: (_t, key) => (String(key).endsWith("Exception") ? Refused : key === "SetMetadata" || /^(Injectable|InjectRepository)$/.test(String(key)) ? () => noDecoration : class {}) });
+  const stubs = new Proxy(
+    { requestOf: (ctx: any) => ctx.switchToHttp().getRequest() },
+    { get: (t: any, key) => (key in t ? t[key] : String(key).endsWith("Exception") ? Refused : key === "SetMetadata" || /^(Injectable|InjectRepository|createParamDecorator)$/.test(String(key)) ? () => noDecoration : class {}) }
+  );
   // eslint-disable-next-line no-new-func
   new Function("exports", "require", js)(exported, () => stubs);
   return exported;

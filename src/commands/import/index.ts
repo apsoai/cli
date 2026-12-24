@@ -4,7 +4,7 @@ import * as path from "path";
 import inquirer from "inquirer";
 import BaseCommand from "../../lib/base-command";
 import { createBackup } from "../../lib/config";
-import { findConfigPath } from "../../lib/apsorc-parser";
+import { ApsorcType, findConfigPath } from "../../lib/apsorc-parser";
 import { parseRelationships } from "../../lib/utils/relationships";
 import { ApsorcRelationship } from "../../lib/types/relationship";
 import {
@@ -130,12 +130,21 @@ export function writeApsorcFile(
   // TypeScript, so that is the default.
   let language = "typescript";
   if (fs.existsSync(outPath)) {
-    backupPath = createBackup(outPath);
+    let previous: ApsorcType | undefined;
     try {
-      language = JSON.parse(fs.readFileSync(outPath).toString()).language || language;
+      previous = JSON.parse(fs.readFileSync(outPath).toString());
+      language = previous?.language || language;
     } catch {
       // An unreadable file is replaced; the backup keeps it.
     }
+    // Postgres cannot identify protected fields or the caller's tenant scope.
+    if (previous && Array.isArray(previous.entities) && previous.entities.some((e) =>
+      Array.isArray(e?.fields) && e.fields.some((f) => f?.encrypted)
+    ))
+      throw new Error(
+        `Import would remove encryption settings from ${outPath}. Use --out with a different file and merge the schema, keeping encrypted, blindIndex and scopeBy.`
+      );
+    backupPath = createBackup(outPath);
   }
   fs.writeFileSync(
     outPath,
@@ -221,6 +230,11 @@ export default class Import extends BaseCommand {
 
       this.log("");
       this.log(formatReport(report));
+
+      if (apsorc.entities.some((e) => e.fields?.some((f) => f.name.endsWith("_bidx"))))
+        this.warn(
+          "Import treats *_bidx columns as ordinary fields. For blind indexes, remove those fields and restore encrypted, blindIndex and the tenant scopeBy before generating."
+        );
 
       if (unknownTypes.length > 0) {
         this.warn(

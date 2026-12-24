@@ -10,6 +10,7 @@ export interface Catalog {
   constraints: string[];
   indexes: string[];
   enums: string[];
+  partitions: string[];
 }
 
 interface Queryable {
@@ -43,6 +44,22 @@ FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
 WHERE t.typnamespace = 'public'::regnamespace
 GROUP BY t.typname`;
 
+const PARTITIONS = `
+SELECT format('%I.%I PARTITION BY %s', ns.nspname, c.relname, pg_get_partkeydef(c.oid)) AS line
+FROM pg_class c
+JOIN pg_namespace ns ON ns.oid = c.relnamespace
+WHERE ns.nspname = 'public' AND c.relkind = 'p'
+UNION ALL
+SELECT format('%I.%I PARTITION OF %I.%I %s',
+              ns.nspname, c.relname, parent_ns.nspname, parent.relname,
+              pg_get_expr(c.relpartbound, c.oid)) AS line
+FROM pg_class c
+JOIN pg_namespace ns ON ns.oid = c.relnamespace
+JOIN pg_inherits i ON i.inhrelid = c.oid
+JOIN pg_class parent ON parent.oid = i.inhparent
+JOIN pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace
+WHERE ns.nspname = 'public' AND c.relispartition AND c.relpartbound IS NOT NULL`;
+
 const lines = async (db: Queryable, sql: string) => {
   const result = await db.query<{ line: string }>(sql);
   return result.rows.map((r) => r.line).sort();
@@ -54,6 +71,7 @@ export async function readCatalog(db: Queryable): Promise<Catalog> {
     constraints: await lines(db, CONSTRAINTS),
     indexes: await lines(db, INDEXES),
     enums: await lines(db, ENUMS),
+    partitions: await lines(db, PARTITIONS),
   };
 }
 

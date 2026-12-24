@@ -1,0 +1,19 @@
+<%~ includeFile('../header.eta') %>
+
+/** What the guards check a GraphQL root field as. */
+export interface GraphqlOperation {
+  /** The entity's route name, the key of ENTITY_SCOPES and ENTITY_PERMISSIONS. */
+  route: string;
+  operation: 'read' | 'create' | 'update' | 'delete';
+  /** True for the list query. */
+  many: boolean;
+  /** create only: the field of the input that holds the row. */
+  input?: string;
+}
+
+/**
+ * Every root field the generated resolvers serve, by field name. The API key,
+ * permission and scope guards read only this map to know which entity and
+ * which operation a resolver call is.
+ */
+export const GRAPHQL_OPERATIONS: Record<string, GraphqlOperation> = <%~ JSON.stringify(it.operations, null, 2) %>;

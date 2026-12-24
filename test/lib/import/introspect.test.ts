@@ -452,6 +452,12 @@ describe("checkExpression", () => {
     );
   });
 
+  test("keeps quoted column names and cast-like text inside varchar values", () => {
+    expect(checkExpression(
+      `CHECK ((("State")::text = ANY ((ARRAY['x::character varying'::character varying, 'y'::character varying])::text[])))`
+    )).toBe(`("State" IN ('x::character varying', 'y'))`);
+  });
+
   test("writes a varchar value list as IN, the form Postgres prints back unchanged", () => {
     expect(
       checkExpression(

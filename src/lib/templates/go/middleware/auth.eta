@@ -34,7 +34,6 @@ package middleware
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -47,6 +46,9 @@ import (
 	"net/http"
 <% if (it.jwt && it.jwt.some((p) => p.provider === 'better-auth')) { %>
 	"net/url"
+<% } else if (it.clerk) { %>
+	"net/url"
+	"time"
 <% } %>
 	"os"
 	"reflect"
@@ -70,6 +72,10 @@ type AuthContext struct {
 	WorkspaceID    string                 `json:"workspaceId,omitempty"`
 	OrganizationID string                 `json:"organizationId,omitempty"`
 	Roles          []string               `json:"roles"`
+<% if (it.clerk) { %>
+	// Only permission checks consume this role. Scope checks use token roles.
+	membershipRole string
+<% } -%>
 	// The issuer that signed the caller in, and its provider type in .apsorc.
 	Issuer         string                 `json:"issuer,omitempty"`
 	Provider       string                 `json:"provider,omitempty"`
@@ -125,7 +131,7 @@ var local = os.Getenv("APSO_LOCAL") == "1" && os.Getenv("AWS_LAMBDA_FUNCTION_NAM
 // developer's machine.
 func refuse(c *gin.Context, reason string) {
 	id := c.Request.Header.Get(requestIDHeader)
-	log.Printf("[apso] 401 %s %s request=%s: %s", c.Request.Method, c.Request.URL.Path, id, reason)
+	c.Set(deniedKey, reason)
 	if !local {
 		reason = "Unauthorized"
 	}
@@ -279,16 +285,7 @@ var chosenKeySource = sync.OnceValue(chooseKeySource)
 func AuthMiddleware(_ *gorm.DB) gin.HandlerFunc {
 	source := chosenKeySource()
 	return func(c *gin.Context) {
-		// The caller's x-request-id is kept, or one is created; the response echoes it.
-		id := c.GetHeader(requestIDHeader)
-		if id == "" {
-			b := make([]byte, 16)
-			_, _ = rand.Read(b)
-			id = hex.EncodeToString(b)
-			c.Request.Header.Set(requestIDHeader, id)
-		}
-		c.Header(requestIDHeader, id)
-
+		ensureRequestID(c)
 		caller, refused := source.serviceCaller(c)
 		if refused {
 			return
@@ -508,6 +505,60 @@ func roles(v interface{}) []string {
 var authEntityRoutes = map[string]bool{<%~ it.authRoutes.map((r) => JSON.stringify(r) + ': true').join(', ') %>}
 
 <% } %>
+<% if (it.clerk) { %>
+func clerkGrantedOrg(claims map[string]interface{}, org string) bool {
+	raw, present := claims["granted_orgs"]
+	if !present {
+		return true
+	}
+	grants, _ := raw.([]interface{})
+	for _, grant := range grants {
+		entry, _ := grant.(map[string]interface{})
+		if entry["id"] == org {
+			return true
+		}
+	}
+	return false
+}
+
+func clerkMembershipRole(ctx context.Context, userID, organizationID string) string {
+	key := os.Getenv("CLERK_SECRET_KEY")
+	if key == "" {
+		return ""
+	}
+	endpoint := "https://api.clerk.com/v1/organizations/" + url.PathEscape(organizationID) + "/memberships?user_id=" + url.QueryEscape(userID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Data []struct {
+			Organization struct{ ID string }
+			User struct{ ID string `json:"user_id"` } `json:"public_user_data"`
+			Role string
+		}
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&result) != nil || len(result.Data) != 1 {
+		return ""
+	}
+	m := result.Data[0]
+	if m.Organization.ID != organizationID || m.User.ID != userID || strings.TrimSpace(m.Role) == "" {
+		return ""
+	}
+	return strings.TrimPrefix(m.Role, "org:")
+}
+
+<% } -%>
 // userAuth verifies the caller's JWT and attaches the signed-in user. With
 // serviceOnly, a caller who signs in is refused with a 403.
 func userAuth(c *gin.Context, serviceOnly bool) {
@@ -597,10 +648,32 @@ func userAuth(c *gin.Context, serviceOnly bool) {
 		tenant = str(claim(claims, p.organization))
 	}
 	if serviceOnly {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "This route is for service callers only"})
+		const reason = "This route is for service callers only"
+		c.Set(deniedKey, reason)
+		// Retain the verified identity for logging only.
+		c.Set(deniedUserKey, &AuthContext{UserID: userID, WorkspaceID: tenant, Claims: claims})
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": reason})
 		return
 	}
+<% if (it.clerk) { %>
+	accessToken := token.Header["typ"] == "at+jwt"
+	_, hasOrg := claims["org_id"]
+	_, hasGrants := claims["granted_orgs"]
+	canLookup := !accessToken && !hasOrg && !hasGrants
+	org, _ := claims["org_id"].(string)
+	aud, _ := mc.GetAudience()
+	validAudience := (p.audience != "" && contains(aud, p.audience)) || (mcpResource != "" && contains(aud, mcpResource))
+	if accessToken && validAudience &&
+		strings.TrimSpace(org) != "" && clerkGrantedOrg(claims, org) {
+		if tenant == "" && p.workspace == "o.id" && p.organization == "" {
+			tenant = org
+		}
+		canLookup = tenant == org
+	}
+	auth := &AuthContext{
+<% } else { -%>
 	setAuth(c, &AuthContext{
+<% } -%>
 		UserID:         userID,
 		Email:          str(claim(claims, p.email)),
 		WorkspaceID:    tenant,
@@ -610,7 +683,15 @@ func userAuth(c *gin.Context, serviceOnly bool) {
 		Provider:       p.name,
 		Permissions:    roles(claim(claims, p.permissions)),
 		Claims:         claims,
+<% if (it.clerk) { %>
+	}
+	if canLookup && tenant != "" && len(auth.Roles) == 0 && userID == claims["sub"] {
+		auth.membershipRole = clerkMembershipRole(c.Request.Context(), userID, tenant)
+	}
+	setAuth(c, auth)
+<% } else { -%>
 	})
+<% } -%>
 	c.Next()
 }
 <% if (it.jwt.some((p) => p.provider === 'cognito')) { %>

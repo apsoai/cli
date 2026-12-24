@@ -8,10 +8,12 @@ import Generate from "../../../src/commands/generate";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { GeneratorConfig, Entity, Relationship } from "../../../src/lib/types";
 import { generateAll, generateAllFrom } from "../../helpers/generate-all";
-import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { ApiType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
 import { snakeCase } from "../../../src/lib/utils/casing";
 import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
+import { ticketApsorc } from "../../helpers/ticket-apsorc";
+import { stripLockHeaderLine } from "../../../src/lib/utils/autogen-lock";
 
 // A regular expression from a quoted source. The acceptance check reads this file with a
 // tokenizer that cannot tell a quote mark in a regex literal from the start of a string.
@@ -884,23 +886,21 @@ describe("GoGenerator", () => {
       types = findFileContent(files, "types.go")!;
     });
 
-    test("emits dialect detection with header precedence", () => {
-      expect(query).toContain("func DetectDialect(");
-      expect(query).toContain("X-Crud-Dialect");
-      expect(query).toContain("DialectPostgrest");
-      expect(query).toContain("DialectNestjsx");
-      // ambiguous mixed-dialect query is a client error
-      expect(query).toContain("Ambiguous query");
-      // param-shape signal keys
-      expect(query).toContain("postgrestOpRe");
+    test("parses PostgREST regardless of the presence of the header", () => {
+      expect(query).toContain("func ParseQuery(");
+      expect(query).toContain('case "", "postgrest":');
+      expect(query).toContain("return parsePostgrestParams(params)");
+      expect(query).toContain("postgrestEquivalent");
+      expect(query).not.toContain("func DetectDialect(");
     });
 
     test("emits the full PostgREST operator map (eq..in) and not.<op>", () => {
       for (const op of [
-        "eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in",
+        "eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike",
       ]) {
         expect(query).toContain(`"${op}":`);
       }
+      expect(query).toContain('case "in":');
       expect(query).toContain("postgrestNotMap");
       // is.null / is.true handling
       expect(query).toContain(`case "is":`);
@@ -929,9 +929,9 @@ describe("GoGenerator", () => {
       expect(query).toContain("buildGroupExpr");
     });
 
-    test("select alias rename => col AS alias (#57)", () => {
-      expect(query).toContain("parsePostgrestSelect");
-      expect(query).toContain(`"%s AS %s"`);
+    test("select aliases stay separate from database columns (#57)", () => {
+      expect(query).toContain("ParsePostgrestSelect");
+      expect(query).toContain("out[field.Output] = values[field.Column]");
     });
 
     test("order carries nullsfirst/nullslast", () => {
@@ -940,11 +940,10 @@ describe("GoGenerator", () => {
       expect(query).toContain("NULLS LAST");
     });
 
-    test("bare-array response + offset windowing (#58)", () => {
-      expect(query).toContain("opts.Bare = true");
-      expect(query).toContain("opts.Offset");
-      expect(types).toContain("Bare bool");
-      expect(types).toContain("Offset int");
+    test("PostgREST offset windows the list without a legacy envelope", () => {
+      expect(query).toContain("query.Offset(opts.Offset).Limit(opts.Limit)");
+      expect(types).not.toContain("PaginatedResult");
+      expect(types).not.toContain("Bare bool");
     });
 
     test("unknown column on postgrest path is a *QueryError => 400 (#60)", () => {
@@ -953,14 +952,12 @@ describe("GoGenerator", () => {
       expect(query).toContain(`queryErr("Unknown column '%s' in query"`);
     });
 
-    test("nestjsx ParseQueryParams remains available and unchanged in shape", () => {
-      // The incumbent entry point still exists and delegates to the nestjsx parser.
-      expect(query).toContain("func ParseQueryParams(params url.Values) QueryOptions");
-      expect(query).toContain("func parseNestjsxParams(");
-      // The nestjsx filter/or/sort parsing is preserved.
-      expect(query).toContain(`params["filter"]`);
-      expect(query).toContain(`params["or"]`);
-      expect(query).toContain(`params["sort"]`);
+    test("does not emit legacy parsers or legacy paging options", () => {
+      for (const name of ["ParseQueryParams", "parseNestjsxParams", "parseFilterParam", "parseSortParam", "parseJoinParam"]) {
+        expect(query).not.toContain(`func ${name}(`);
+      }
+      expect(types).not.toContain("OrFilters");
+      expect(types).not.toContain("PageCount");
     });
   });
 
@@ -986,13 +983,13 @@ describe("GoGenerator", () => {
         `utils.ParseQuery(c.Request.URL.Query(), c.GetHeader("X-Crud-Dialect"))`
       );
       expect(content).toContain("http.StatusBadRequest");
-      // bare-array branch for postgrest
-      expect(content).toContain("opts.Bare");
-      expect(content).toContain("FindAllBare");
+      expect(content).toContain("FindAllBareWithCount");
+      expect(content).toContain("c.JSON(status, rows)");
+      expect(content).not.toContain("PaginatedResponse");
       expect(content).toContain("utils.AsQueryError");
     });
 
-    test("service emits FindAllBare returning a bare slice and propagating query errors", async () => {
+    test("service emits FindAll returning a bare slice and propagating query errors", async () => {
       const files = await generator.generateService({
         entity,
         relationships: [],
@@ -1002,9 +999,10 @@ describe("GoGenerator", () => {
       });
       const content = files[0].content;
       expect(content).toContain(
-        "func (s *WidgetService) FindAllBare(ctx context.Context, opts utils.QueryOptions) ([]dto.WidgetResponse, error)"
+        "func (s *WidgetService) FindAll(ctx context.Context, opts utils.QueryOptions) ([]dto.WidgetResponse, error)"
       );
       expect(content).toContain("utils.ApplyQueryE(");
+      expect(content).not.toContain("PaginatedResponse");
     });
   });
 
@@ -1072,7 +1070,8 @@ describe("GoGenerator", () => {
       );
       const query = files.get("utils/query.go")!;
       expect(query).toContain("field = quoteColumn(field)");
-      expect(query).toContain("query = query.Preload(preloadName(load.Path), load.Conds...)");
+      expect(query).toContain("scope := relationConditions(conds, embed.Filters)");
+      expect(query).toContain("query = query.Preload(preloadName(path), scope)");
     });
 
     test("the create DTO requires NOT NULL fields with no default", () => {
@@ -1486,25 +1485,28 @@ const authSmokeSchema = {
   ],
 } as any;
 
-// sha256 of every file but the two middleware files that apso generate wrote
-// at origin/main (7945ddb) for the REST .apsorc in [318.5].
+// REST baseline for [318.5] from 7945ddb, updated for #303 in the entity
+// handlers, entity services, utils/query.go and utils/types.go. #315 updates
+// the Go scope helpers and the Project service. #326 updates the DTOs,
+// handlers, services, and query helpers for PostgREST-only reads.
 const restBaseline: Record<string, string> = {
-  "dto/organization.go": "3162056c566b383bbf17164bd252bad271046720eae0c33aaf0a5e49ae6fc2bb",
-  "dto/project.go": "129d958922036629767890eed5052a6aac118fc545b562fabbbda66c36ce94df",
-  "handlers/organization.go": "a350d8ea38ab7134884a443e55149774bb7053a5d3398f6c4bd60f3a65491586",
-  "handlers/project.go": "86a43b7f410b131aa8f7183b7dece798a3b1b920812bb67c3fc474337e7c2101",
-  "handlers/scope.go": "3faed48be237556600a69f40d3b62a6efb7ad0408ecaff5a6f9d93f1292065e1",
+  "dto/organization.go": "1635dd589e04c4b8c1957c2cdc2754bcfe0a4851158769e64d84033681667090",
+  "dto/project.go": "e194083e54e69e1fd19e7a39a5229eed1220706cce8d6cd5ea1e24903afee25b",
+  "handlers/organization.go": "a310637b57c59577fe648c9e8584e2519fd2fc5d78a4036f62b9f4c2c35c775c",
+  "handlers/project.go": "aadae31d2862e5e180d4e81772c21be2cc68c914c0e865e2032de00c5868d1e3",
+  "handlers/scope.go": "4729bef1e01a69cc44d52d9b8820e1a2d4e44cbbe92287fa97f372c478dcba65",
   "models/bigint.go": "d9c1867b6641f1dd52586edc0fe389fc02fdfb81d220cb40715fdef471267cc2",
   "models/organization.go": "43e634644a82a5223c95387cc3c0164e2b28864b00d0f0adbd6675619cfc2484",
   "models/project.go": "9a86b9b5debea82bb192f9f766cb8ba1c7b0a989c8312f286b0c1f60923ea9fb",
   "models/registry.go": "c2562728ad1fe4d0b2aaa3eb32a0a32ba1c1c610b34dd66174615a42b0502f94",
   "models/schema.go": "ce7a0dce3ce7f0859c533650e29f925572bb75d4c66dc28131cf17ef1ed0b9e5",
-  "routes/routes.go": "dfe8dfc38570fe5fccd3c0421d53ab4635d2ce029e687deb5f86098f2ac5d0b7",
-  "services/organization.go": "dfa360e56f8f62568157adfbb15fa8513818255c74e350e0819d76149043a689",
-  "services/project.go": "2c1d026263a5cc81c61ef1b84bc2ef2c7d5d8562a7c715a95e499779f91b6ada",
-  "services/scope.go": "6afeccf36751858c43a021693cfaf248332a855c3b50644259697a237de281d2",
-  "utils/query.go": "56da05160c640e81aa1879ac68b802b15a820242c577c9dda34d09b5ed67fe6c",
-  "utils/types.go": "8c9870f9afd3a76ea856f1f7ee5a700619aada7f34b3dfe01d5ee49893f197cc"
+  "middleware/request_log.go": "2993adf8135cbc6b7228f8d3652d03e7a15237194b1cbda56213108f06818775",
+  "routes/routes.go": "f6c5b1203056e421e6cee403bf633551c31f33fcf02214dcf057171b852a6881",
+  "services/organization.go": "be9d70904feccd77b6ce7542834ae88565807a5c06c53eea781671e769cdc43f",
+  "services/project.go": "4d370723bb9d539a62cfa2cb5c1262942a3e44a5a8e8e2c07880fd328be35c9e",
+  "services/scope.go": "e06d81da7440a2441c545fb9a79e3a0842a88e4a15ed969dadbd110be82afb87",
+  "utils/query.go": "550043bd4d34862e19f538276dea1d1ab1d30bd9e2e89acab4a27d636b3f58c5",
+  "utils/types.go": "0626e981d57bf6ac770d88db0e9e9312adfcd9ac836a09c915c74937531174db"
 };
 
 const graphqlNoAuth = (apsorc: any) => generateAllFrom("go", apsorc, { apiType: "graphql" });
@@ -1552,8 +1554,8 @@ test.each([
   expect(objectType(schema, name)).toBe(fields);
 });
 
-// Writes generated files into a Go module, runs go mod tidy and go build, and returns go.mod after tidy.
-const goBuild = (files: Map<string, string>) => {
+// Write a Go module and run go build or test one package.
+const goBuild = (files: Map<string, string>, testPackage?: string) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-graphql-"));
   try {
     for (const [file, content] of files) {
@@ -1563,13 +1565,33 @@ const goBuild = (files: Map<string, string>) => {
     }
     fs.writeFileSync(path.join(dir, "go.mod"), "module app\n\ngo 1.23\n");
     const env = { ...process.env, GOFLAGS: "-mod=mod", GOPROXY: process.env.GOPROXY || "https://proxy.golang.org,direct" };
-    execFileSync("go", ["mod", "tidy"], { cwd: dir, env, stdio: "pipe" });
-    execFileSync("go", ["build", "./..."], { cwd: dir, env, stdio: "pipe" });
+    const tidy = spawnSync("go", ["mod", "tidy"], { cwd: dir, env, encoding: "utf8" });
+    if (tidy.status !== 0) throw new Error(tidy.stderr || tidy.error?.message);
+    const result = spawnSync("go", testPackage ? ["test", testPackage] : ["build", "./..."], { cwd: dir, env, encoding: "utf8" });
+    if (result.status !== 0) throw new Error(result.error?.message ?? (result.stdout + result.stderr));
     return fs.readFileSync(path.join(dir, "go.mod"), "utf8");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 };
+
+(spawnSync("go", ["version"]).status === 0 ? test : test.skip)(
+  "[406] generated Go request logs cover REST and MCP once per HTTP request",
+  async () => {
+    const files = await generateAllFrom("go", {
+      version: 2,
+      apiType: ApiType.Rest,
+      rootFolder: "src",
+      entities: [{ name: "Sample", mcp: ["read"], fields: [{ name: "title", type: "text" }] }],
+      relationships: [],
+    });
+    files.set("routes/request_log_test.go", fs.readFileSync(
+      path.join(__dirname, "../../fixtures/go-request-log_test.go"), "utf8"
+    ));
+    goBuild(files, "./autogen/routes");
+  },
+  120_000
+);
 
 // apiType "Graphql" (apsoai/cli#318): a GraphQL endpoint at POST /api/graphql
 // whose resolvers call the generated services and the shared access check.
@@ -1660,17 +1682,15 @@ describe("GraphQL for Go (cli#318)", () => {
     expect(result.errors).toEqual([]);
   });
 
-  test("[318.5] REST output has no GraphQL and matches origin/main except middleware/auth.go and middleware/permission.go", async () => {
+  test("[318.5] REST output has no GraphQL and matches the release baseline except middleware/auth.go and middleware/permission.go", async () => {
     const files = await generateAllFrom("go", twoEntities, { apiType: "rest", auth: jwtAuth as any });
     expect([...files.keys()].filter((f) => f.startsWith("gqlapi/"))).toEqual([]);
     expect(files.get("routes/routes.go")!.toLowerCase()).not.toContain("graphql");
-    // sha256 of each file generate wrote for this .apsorc at origin/main 7945ddb,
-    // and again at 9d0b8da (v1.5.0), which gives the same files.
     // A later change that edits the REST output on purpose updates this list.
     const hashes = Object.fromEntries(
       [...files]
         .filter(([f]) => !["middleware/auth.go", "middleware/permission.go"].includes(f))
-        .map(([f, content]) => [f, crypto.createHash("sha256").update(content).digest("hex")])
+        .map(([f, content]) => [f, crypto.createHash("sha256").update(stripLockHeaderLine(content)).digest("hex")])
     );
     expect(hashes).toEqual(restBaseline);
   });
@@ -1731,6 +1751,17 @@ describe("GraphQL for Go (cli#318)", () => {
         createConfig([{ name: "Sample", fields: [{ name: "input", type: "text", primary: true }, { name: "value", type: "text" }] }])
       ).errors
     ).toEqual([]);
+  });
+
+  test("allows a primary key named input when there is no update mutation", async () => {
+    const entities: Entity[] = [{ name: "Sample", fields: [{ name: "input", type: "text", primary: true }] }];
+    const result = generator.validateConfig({ ...createConfig(entities), apiType: "graphql" });
+    expect(result.errors).toEqual([]);
+    const schema = await schemaOf(graphqlNoAuth({ version: 2, rootFolder: "src", entities, relationships: [] }));
+    const keyArgs = schema.split("sampleKeyArgs :=")[1].split("sampleKey :=")[0];
+    expect(keyArgs).toContain('"input": &graphql.ArgumentConfig');
+    expect(entry(schema, "query", "sample")).toContain("Args: sampleKeyArgs");
+    expect(entry(schema, "mutation", "updateSample")).toBe("");
   });
 
   test("a non-null scopeBy column is optional in the create input and skips the required rule only when absent", async () => {
@@ -1825,6 +1856,7 @@ describe("GraphQL for Go (cli#318)", () => {
   test("[318.27] apso generate writes no file when an entity is named Query", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-graphql-query-"));
     const cwd = process.cwd();
+    const exitCode = process.exitCode;
     try {
       fs.writeFileSync(
         path.join(dir, ".apsorc"),
@@ -1840,14 +1872,13 @@ describe("GraphQL for Go (cli#318)", () => {
       process.chdir(dir);
       jest.spyOn(console, "log").mockReturnValue();
       jest.spyOn(console, "error").mockReturnValue();
-      // PGlite, used by other tests in this worker, sets 0, and oclif keeps a code that is set.
       process.exitCode = undefined;
       await expect(Generate.run(["--language", "go"])).rejects.toThrow(/Query/);
       expect(process.exitCode).toBe(1);
       expect(fs.readdirSync(dir)).toEqual([".apsorc"]);
     } finally {
       // oclif sets process.exitCode when the command fails; a leaked code makes the jest run exit 1.
-      process.exitCode = undefined;
+      process.exitCode = exitCode;
       process.chdir(cwd);
       jest.restoreAllMocks();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -1953,6 +1984,43 @@ describe("GraphQL for Go (cli#318)", () => {
   })();
   const maybe = goAvailable ? test : test.skip;
 
+  maybe("rejects empty bigint input and preserves zero and large bigint values", async () => {
+    const files = await graphqlNoAuth({
+      version: 2,
+      rootFolder: "src",
+      entities: [{ name: "Sample", fields: [{ name: "value", type: "bigint" }] }],
+      relationships: [],
+    });
+    files.set("gqlapi/decode_input_test.go", `package gqlapi
+
+import "testing"
+
+func TestBigintDecode(t *testing.T) {
+  var out struct {
+    Value int64
+    Values []int64
+  }
+  numeric := []string{"value", "values"}
+  for _, input := range []map[string]interface{}{
+    {"value": ""},
+    {"values": []interface{}{"0", ""}},
+  } {
+    if err := decodeInput(input, numeric, &out); err == nil {
+      t.Fatal("accepted an empty bigint")
+    }
+  }
+  input := map[string]interface{}{"value": "9223372036854775807", "values": []interface{}{"0", "-9223372036854775808"}}
+  if err := decodeInput(input, numeric, &out); err != nil {
+    t.Fatal(err)
+  }
+  if out.Value != 9223372036854775807 || len(out.Values) != 2 || out.Values[0] != 0 || out.Values[1] != -9223372036854775808 {
+    t.Fatalf("wrong bigint values: %+v", out)
+  }
+}
+`);
+    goBuild(files, "./autogen/gqlapi");
+  }, 300_000);
+
   maybe(
     "[318.6] the Go GraphQL service from the auth-smoke schema compiles with go build",
     async () => {
@@ -2005,4 +2073,45 @@ describe("GraphQL for Go (cli#318)", () => {
     },
     300_000
   );
+});
+
+// apsoai/cli#296
+test("[296.4] the Go schema sync creates the check constraint under its checkName", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-ticket-"));
+  try {
+    const file = path.join(dir, ".apsorc");
+    fs.writeFileSync(file, JSON.stringify(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"], checkName: "ticket_status_ck" }])));
+    const files = await generateAll("go", file);
+    const all = [...files.values()].join("\n");
+    expect(all).toContain(JSON.stringify(`CONSTRAINT "ticket_status_ck" CHECK ("status" IN ('open', 'closed'))`).slice(1, -1));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Gin binds field shorthands before create and update reach the service", async () => {
+  const entity: Entity = { name: "Task", fields: [
+    { name: "state", type: "text", nullable: true, values: ["open", "in progress"] },
+    { name: "score", type: "integer", min: 0, max: 5 },
+    { name: "title", type: "text", minLength: 2, maxLength: 8 },
+    { name: "price", type: "decimal", nullable: true, min: -1.2, max: 3.5 },
+    { name: "label", type: "text", nullable: true, values: ["O'Brien", "a,b"] },
+  ] };
+  const generator = new GoGenerator(createConfig([entity]));
+  const options = { entity, relationships: [], relationshipMap: {}, allEntities: [entity], apiType: "rest" };
+  const [{ content: dto }] = await generator.generateDto(options);
+  const [{ content: handler }] = await generator.generateController(options);
+  expect(dto.split("type TaskCreate")[0]).not.toContain('binding:"');
+  expect(dto).toContain(`case "O'Brien", "a,b":`);
+  for (const mode of ["Create", "Update"]) {
+    const body = dto.split(`type Task${mode} struct {`)[1].split("}")[0];
+    const prefix = mode === "Update" ? "omitempty," : "";
+    expect(body).toContain(`State *string \`json:"state,omitempty" binding:"omitempty,oneof=open 'in progress'"`);
+    expect(body).toContain(`binding:"${prefix}gte=0,lte=5"`);
+    expect(body).toContain(`binding:"${prefix}min=2,max=8"`);
+    expect(body).toContain('binding:"omitempty,gte=-1.2,lte=3.5"');
+    expect(body).toContain('binding:"omitempty,apsoValues_4_Task_label"');
+    const action = handler.split(`var input dto.Task${mode}`)[1].split(`h.service.${mode}`)[0];
+    expect(action).toMatch(/ShouldBindJSON\(&input\); err != nil {\s*c\.JSON\(http\.StatusBadRequest,.*\s*return/);
+  }
 });

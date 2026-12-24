@@ -4,7 +4,7 @@ export * from './key.guard';
 <% if (it.hasAuth) { %>
 export * from './auth.guard';
 <% } %>
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
 export { PermissionGuard, ENTITY_PERMISSIONS, Permission } from './permission.guard';
 <% } %>
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>
@@ -18,9 +18,19 @@ export {
   ScopeConfig,
   ScopeField,
   ENTITY_SCOPES,
+  Scoped,
+  ScopedRoute,
+  SCOPED_ENTITY,
+  ScopeWhere,
+  SCOPE_CONTEXT_RESOLVER,
+  ScopeContextResolver,
+  ScopeContextValue,
+  ScopeContextValues,
 } from './scope.guard';
 <% } else { %>
 export * from './scope.guard';
 <% } %>
+export * from './scoped-repository';
+export * from './request-context';
 <% } %>
 export * from './guards.module';

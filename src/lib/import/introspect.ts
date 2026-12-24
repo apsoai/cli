@@ -12,6 +12,7 @@
 
 import { isIPv4 } from "node:net";
 import { parse } from "pg-connection-string";
+import type { RangePartitioning } from "../types/entity";
 import {
   IntrospectedColumn,
   IntrospectedEnum,
@@ -213,6 +214,7 @@ export async function introspectClient(
     enumRows,
     schemaRows,
     checkRows,
+    partitionRows,
   ] = [
     await client.query(TABLES_SQL, [schema]),
     await client.query(COLUMNS_SQL, [schema]),
@@ -223,6 +225,7 @@ export async function introspectClient(
     await client.query(ENUMS_SQL, [schema]),
     await client.query(SCHEMAS_SQL),
     await client.query(CHECKS_SQL, [schema]),
+    await client.query(PARTITIONS_SQL, [schema]),
   ];
 
   return buildSchema(schema, {
@@ -235,6 +238,7 @@ export async function introspectClient(
     enumRows: enumRows.rows,
     schemaRows: schemaRows.rows,
     checkRows: checkRows.rows,
+    partitionRows: partitionRows.rows,
   });
 }
 
@@ -243,6 +247,36 @@ const TABLES_SQL = `
   FROM information_schema.tables
   WHERE table_schema = $1 AND table_type IN ('BASE TABLE', 'VIEW')
   ORDER BY table_name`;
+
+const PARTITIONS_SQL = `
+  SELECT p.relname AS parent_name, pn.nspname AS parent_schema,
+         a.attname AS column_name,
+         COALESCE(a.atttypid IN ('date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype)
+           AND pg_get_partkeydef(p.oid) = 'RANGE (' || quote_ident(a.attname) || ')', false) AS supported_key,
+         c.relname AS child_name, cn.nspname AS child_schema, c.relkind AS child_kind,
+         pg_get_expr(c.relpartbound, c.oid) AS child_bound,
+         EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conrelid = c.oid
+           AND con.conislocal AND con.coninhcount = 0 AND con.conparentid = 0)
+         OR EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND NOT EXISTS
+           (SELECT 1 FROM pg_inherits ii WHERE ii.inhrelid = i.indexrelid))
+         OR EXISTS (
+           SELECT 1 FROM pg_attribute ca
+           JOIN pg_attribute pa ON pa.attrelid = p.oid AND pa.attname = ca.attname
+           LEFT JOIN pg_attrdef cd ON cd.adrelid = c.oid AND cd.adnum = ca.attnum
+           LEFT JOIN pg_attrdef pd ON pd.adrelid = p.oid AND pd.adnum = pa.attnum
+           WHERE ca.attrelid = c.oid AND ca.attnum > 0 AND NOT ca.attisdropped
+             AND (ca.attnotnull <> pa.attnotnull OR
+               pg_get_expr(cd.adbin, c.oid) IS DISTINCT FROM pg_get_expr(pd.adbin, p.oid))
+         ) AS child_overrides
+  FROM pg_partitioned_table pt
+  JOIN pg_class p ON p.oid = pt.partrelid
+  JOIN pg_namespace pn ON pn.oid = p.relnamespace
+  LEFT JOIN pg_attribute a ON a.attrelid = p.oid AND a.attnum = pt.partattrs[0]
+  LEFT JOIN pg_inherits i ON i.inhparent = p.oid
+  LEFT JOIN pg_class c ON c.oid = i.inhrelid
+  LEFT JOIN pg_namespace cn ON cn.oid = c.relnamespace
+  WHERE pn.nspname = $1 OR cn.nspname = $1
+  ORDER BY p.relname, c.relname`;
 
 const COLUMNS_SQL = `
   SELECT table_name, column_name, udt_name, data_type, is_nullable,
@@ -320,13 +354,13 @@ export function checkExpression(definition: string): string {
  */
 export function valueLists(sql: string): string {
   return sql.replace(
-    /\((\w+)\)::text (=|<>) (ANY|ALL) \(\(ARRAY\[((?:'(?:[^']|'')*'::character varying(?:, )?)+)]\)::text\[]\)/g,
+    /\(("[^"]+"|[\w$]+)\)::text (=|<>) (ANY|ALL) \(\(ARRAY\[((?:'(?:[^']|'')*'::character varying(?:, )?)+)]\)::text\[]\)/g,
     (_all, column, op, quantifier, list) =>
       (op === "=" && quantifier === "ANY") ||
       (op === "<>" && quantifier === "ALL")
         ? `${column} ${op === "=" ? "IN" : "NOT IN"} (${list.replace(
-            /::character varying/g,
-            ""
+            /('(?:[^']|'')*')::character varying/g,
+            "$1"
           )})`
         : _all
   );
@@ -377,6 +411,38 @@ interface RawRows {
   enumRows: any[];
   schemaRows: any[];
   checkRows?: any[];
+  partitionRows?: any[];
+}
+
+function partitionLayout(schema: string, rows: NonNullable<RawRows["partitionRows"]>) {
+  const parents = new Map<string, RangePartitioning>();
+  const children = new Set<string>();
+  for (const row of rows) {
+    const name: string = row.parent_name;
+    if (row.parent_schema !== schema || !row.supported_key) {
+      throw new Error(`${row.parent_schema}.${name}: import supports an in-schema range partition key on one date or timestamp column.`);
+    }
+    const layout: RangePartitioning = parents.get(name) ?? { strategy: "range", column: String(row.column_name), partitions: [] };
+    parents.set(name, layout);
+    if (!row.child_name) continue;
+    if (row.child_schema !== schema || row.child_kind !== "r" || row.child_overrides) {
+      throw new Error(`${row.child_schema}.${row.child_name}: import supports same-schema leaf partitions that inherit their table definitions.`);
+    }
+    const child: string = row.child_name;
+    children.add(child);
+    if (row.child_bound === "DEFAULT") {
+      layout.partitions.push({ name: child, default: true });
+      continue;
+    }
+    const bounds = String(row.child_bound).match(/^FOR VALUES FROM \((MINVALUE|'(?:[^']|'')*')\) TO \((MAXVALUE|'(?:[^']|'')*')\)$/);
+    if (!bounds) throw new Error(`${child}: could not read the range partition bounds.`);
+    layout.partitions.push({
+      name: child,
+      from: bounds[1] === "MINVALUE" ? null : bounds[1].slice(1, -1).replace(/''/g, "'"),
+      to: bounds[2] === "MAXVALUE" ? null : bounds[2].slice(1, -1).replace(/''/g, "'"),
+    });
+  }
+  return { parents, children };
 }
 
 /**
@@ -384,6 +450,7 @@ interface RawRows {
  * the DB connection) so it can be unit-tested with fixture rows.
  */
 export function buildSchema(schema: string, raw: RawRows): IntrospectedSchema {
+  const { parents, children } = partitionLayout(schema, raw.partitionRows ?? []);
   // Enums
   const enumMap = new Map<string, string[]>();
   for (const row of raw.enumRows) {
@@ -397,7 +464,7 @@ export function buildSchema(schema: string, raw: RawRows): IntrospectedSchema {
 
   // Tables / views
   const baseTables = raw.tableRows
-    .filter((r) => r.table_type === "BASE TABLE")
+    .filter((r) => r.table_type === "BASE TABLE" && !children.has(r.table_name))
     .map((r) => r.table_name as string);
   const views = raw.tableRows
     .filter((r) => r.table_type === "VIEW")
@@ -553,6 +620,7 @@ export function buildSchema(schema: string, raw: RawRows): IntrospectedSchema {
 
   const tables: IntrospectedTable[] = baseTables.map((name) => ({
     name,
+    ...(parents.has(name) && { partitionBy: parents.get(name) }),
     columns: columnsByTable.get(name) ?? [],
     primaryKey: pkByTable.get(name) ?? [],
     primaryKeyName: pkNameByTable.get(name),

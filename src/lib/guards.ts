@@ -14,6 +14,7 @@ import {
 import pluralize from "pluralize";
 import { snakeCase } from "./utils/casing";
 import { isUuidGenerator } from "./utils/field";
+import { OnDelete, onDeleteOf } from "./types/relationship";
 import {
   getRelationshipIdField,
   getRelationshipName,
@@ -46,11 +47,11 @@ export interface ScopeFieldConfig {
 }
 
 /**
- * How a list of allowed values for a scopeBy field compares with its column
- * (apsoai/cli#293): integers compare as canonical integer text, decimals fail
- * closed because Postgres rounds them, and every other type compares as text.
+ * How a list of allowed values for a scopeBy field compares with its column.
+ * Integers and UUIDs compare in canonical form. Decimals fail closed because
+ * Postgres rounds them. Other types compare as text.
  */
-export type ScopeColumnKind = "integer" | "decimal" | "text";
+export type ScopeColumnKind = "integer" | "decimal" | "uuid" | "text";
 
 /**
  * The kind of a direct scopeBy column and whether the database computes its
@@ -66,10 +67,11 @@ export function scopeColumnOf(
   const entity = entities.find((e) => e.name === entityName);
   const declared = entity?.fields?.find((f) => f.name === field);
   if (declared) {
+    const type = declared.type as string;
     const kind: ScopeColumnKind =
-      declared.type === "integer"
-        ? "integer"
-        : ["decimal", "float", "numeric"].includes(declared.type)
+      type === "integer" || type === "uuid"
+        ? type
+        : ["decimal", "float", "numeric"].includes(type)
           ? "decimal"
           : "text";
     return { kind, generated: Boolean(declared.generated) };
@@ -84,7 +86,7 @@ export function scopeColumnOf(
       entity.primaryKeyDefault !== null &&
       (!entity.primaryKeyDefault || isUuidGenerator(entity.primaryKeyDefault));
     return {
-      kind: type === "serial" || type === "bigserial" ? "integer" : "text",
+      kind: type === "serial" || type === "bigserial" ? "integer" : type,
       generated: type === "uuid" ? uuidGenerated : type !== "text",
     };
   }
@@ -256,20 +258,126 @@ export function hasScopedEntities(entities: Entity[]): boolean {
 }
 
 /**
+ * True when the entity is appendOnly: its rows can be added and read, never
+ * changed or removed. Only the boolean true turns it on. Any other value
+ * that is not false is an error, so a typo such as "true" cannot silently
+ * keep the update and delete routes.
+ * @param {Entity} entity - The .apsorc entity
+ * @returns {boolean} True when the entity sets appendOnly to true
+ */
+export function isAppendOnly(entity: Entity): boolean {
+  const value: unknown = entity.appendOnly;
+  if (value === undefined || value === false) return false;
+  if (value === true) return true;
+  throw new Error(`${entity.name}.appendOnly must be true or false`);
+}
+
+/** The operations an appendOnly entity does not have. */
+const APPEND_ONLY_REMOVED: PermissionOperation[] = ["update", "delete"];
+
+/** Foreign key actions that change or remove rows. */
+const ROW_CHANGING_RULES = new Set(["CASCADE", "SET NULL", "SET DEFAULT"]);
+
+/**
+ * Throws when a foreign key can change or remove appendOnly rows. The
+ * relationship map holds each ManyToOne on the entity with the key, whether
+ * the .apsorc declares it there or as the parent's OneToMany.
+ * @param {Entity[]} entities - The .apsorc entities
+ * @param {RelationshipMap} relationshipMap - The parsed relationships
+ * @returns {void}
+ */
+export function checkAppendOnly(entities: Entity[], relationshipMap: RelationshipMap): void {
+  for (const entity of entities) {
+    if (!isAppendOnly(entity)) continue;
+    const checkRule = (target: string, action: "DELETE" | "UPDATE", rule?: OnDelete) => {
+      if (rule && ROW_CHANGING_RULES.has(rule)) {
+        throw new Error(
+          `${entity.name}.appendOnly: the foreign key to ${target} uses ON ${action} ${rule}, which changes or removes ${entity.name} rows. Use RESTRICT or NO ACTION.`
+        );
+      }
+    };
+    for (const r of relationshipMap[entity.name] ?? []) {
+      // A OneToOne that owns its key is always generated with ON DELETE CASCADE.
+      const owned = r.type === "ManyToOne" || (r.type === "OneToOne" && r.join);
+      if (!owned) continue;
+      checkRule(r.name, "DELETE", r.type === "OneToOne" ? "CASCADE" : onDeleteOf(r));
+      checkRule(r.name, "UPDATE", r.onUpdate);
+    }
+    for (const key of entity.foreignKeys ?? []) {
+      checkRule(key.to, "DELETE", key.onDelete);
+      checkRule(key.to, "UPDATE", key.onUpdate);
+    }
+  }
+}
+
+/** The permissions error for an appendOnly entity, if it names an operation it does not have. */
+const appendOnlyPermissionError = (entity: Entity): string | undefined => {
+  const op = APPEND_ONLY_REMOVED.find((o) => entity.permissions?.[o] !== undefined);
+  return op
+    ? `${entity.name}.permissions.${op}: ${entity.name} is appendOnly, so it has no ${op} route. Remove permissions.${op}.`
+    : undefined;
+};
+
+/**
+ * Every appendOnly problem in a schema, one message per entity, so
+ * `apso generate` and `apso schema validate` refuse it before any file is
+ * written: a value that is not a boolean, permissions or mcp that name
+ * update or delete, and a foreign key with an action that can change its rows.
+ * @param {Entity[]} entities - The .apsorc entities
+ * @param {RelationshipMap} relationshipMap - The parsed relationships
+ * @returns {string[]} One message per problem, empty when there is none
+ */
+export function appendOnlyErrors(entities: Entity[], relationshipMap: RelationshipMap): string[] {
+  const errors: string[] = [];
+  const check = (run: () => unknown) => {
+    try {
+      run();
+    } catch (error) {
+      errors.push((error as Error).message);
+    }
+  };
+  for (const entity of entities) {
+    check(() => {
+      if (!isAppendOnly(entity)) return;
+      const permission = appendOnlyPermissionError(entity);
+      if (permission) throw new Error(permission);
+      mcpOperations(entity);
+    });
+  }
+  if (errors.length === 0) check(() => checkAppendOnly(entities, relationshipMap));
+  return errors;
+}
+
+/**
  * Operations an entity exposes as MCP tools, from its `mcp` setting.
- * Empty when the entity has not opted in.
+ * Empty when the entity has not opted in. An appendOnly entity has no update
+ * or delete tool: `true` gives read and create, and a list that names update
+ * or delete is an error.
  */
 export function mcpOperations(entity: Entity): PermissionOperation[] {
-  if (!entity.mcp) return [];
-  if (entity.mcp === true) return [...PERMISSION_OPERATIONS];
-  const bad =
-    !Array.isArray(entity.mcp) ||
-    entity.mcp.find((op) => !PERMISSION_OPERATIONS.includes(op));
-  if (bad)
+  if (entity.mcp === undefined || entity.mcp === false) return [];
+  const appendOnly = isAppendOnly(entity);
+  if (entity.mcp === true)
+    return PERMISSION_OPERATIONS.filter((op) => !appendOnly || !APPEND_ONLY_REMOVED.includes(op));
+  const map = mcpMap(entity);
+  const ops = map ? (Object.keys(map) as PermissionOperation[]) : entity.mcp;
+  if (!Array.isArray(ops) || ops.some((op) => !PERMISSION_OPERATIONS.includes(op)))
     throw new Error(
-      `${entity.name}.mcp must be true or a list of ${PERMISSION_OPERATIONS.join(", ")}`
+      `${entity.name}.mcp must be true or a list of ${PERMISSION_OPERATIONS.join(", ")}, or a map keyed by those operations`
     );
-  return [...new Set(entity.mcp)];
+  for (const [op, value] of Object.entries(map ?? {})) {
+    if (value !== true && (!Array.isArray(value) || value.some((r) => typeof r !== "string" || !r.trim())))
+      throw new Error(`${entity.name}.mcp.${op} must be true or a list of role names`);
+  }
+  if (appendOnly && ops.some((op) => APPEND_ONLY_REMOVED.includes(op)))
+    throw new Error(
+      `${entity.name}.mcp: ${entity.name} is appendOnly, so it has no update or delete tool. Remove update and delete from mcp.`
+    );
+  return [...new Set(ops)];
+}
+
+export function mcpMap({ mcp }: Entity) {
+  return mcp && typeof mcp === "object" && !Array.isArray(mcp) ? mcp : undefined;
 }
 
 /**
@@ -322,9 +430,9 @@ export function authEntityNames(entities: Entity[], auth?: AuthConfig): string[]
   });
   const tool = found.find((entity) => mcpOperations(entity).length > 0);
   if (tool)
-    throw new Error(
+    throw Object.assign(new Error(
       `${tool.name}.mcp: ${tool.name} is an auth entity, which only a service caller (API key) may call, so it cannot be exposed as MCP tools`
-    );
+    ), { userError: true });
   return found.map((entity) => entity.name);
 }
 
@@ -349,12 +457,14 @@ export const authEntityRoutes = (entities: Entity[], auth?: AuthConfig): string[
 /**
  * An entity's MCP operations and the names its tools get, the same in every
  * language: list_line_items, get_line_item, create_line_item and so on.
- * `mcp` does not need an auth block: without one the tools are served to
- * service callers only. The second argument is no longer read.
+ * Python and Go use this helper and cannot enforce agent role lists yet.
  */
 export function mcpToolNames(entity: Entity, _auth?: AuthConfig) {
+  const mcp = mcpOperations(entity);
+  if (Object.values(mcpMap(entity) ?? {}).some((roles) => Array.isArray(roles)))
+    throw new Error(`${entity.name}.mcp: agent role lists require TypeScript with a JWT auth block`);
   return {
-    mcp: mcpOperations(entity),
+    mcp,
     mcpName: snakeCase(entity.name),
     mcpPluralName: snakeCase(pluralize(entity.name)),
   };
@@ -372,6 +482,8 @@ export interface PermissionRule {
 
 /** What the permission guard template needs. */
 export interface PermissionConfig {
+  /** Additional role lists for agent requests only, keyed by the same route names. */
+  agentRoutes?: PermissionConfig["routes"];
   /** Guarded operations by route name (projects). */
   routes: Record<string, Partial<Record<PermissionOperation, PermissionRule>>>;
   /**
@@ -380,11 +492,25 @@ export interface PermissionConfig {
    */
   joins: Record<string, PermissionRule[]>;
   /** The entity whose rows grant permissions to roles at runtime, if declared. */
-  grants?: { entity: string; tenantField?: string };
+  grants?: { entity: string; tenantField?: string; agentScope?: DirectScopeField[] };
 }
 
 const permissionKey = (entityName: string): string =>
   entityName.charAt(0).toLowerCase() + entityName.slice(1);
+
+/** Operation scopes by route and the list published to the identity provider's clients. */
+export function mcpScopeConfig(entities: Entity[]) {
+  const byRoute = Object.fromEntries<Record<string, string>>(entities.flatMap((entity) => {
+    const operations = mcpOperations(entity);
+    return operations.length === 0 ? [] : [
+      [toRouteName(entity.name), Object.fromEntries<string>(
+        operations.map((operation) => [operation, `${permissionKey(entity.name)}:${operation}`])
+      )],
+    ];
+  }));
+  const supported = [...new Set(Object.values(byRoute).flatMap((route) => Object.values(route)))].sort();
+  return { byRoute, supported };
+}
 
 /**
  * The grants entity, checked so it cannot become an escalation path: its
@@ -393,7 +519,8 @@ const permissionKey = (entityName: string): string =>
  */
 function resolveGrants(
   entities: Entity[],
-  auth?: AuthConfig
+  auth: AuthConfig | undefined,
+  agentRoleGrants: boolean
 ): PermissionConfig["grants"] {
   // One grants entity per service, whichever provider signed the caller in.
   const named = [
@@ -422,27 +549,51 @@ function resolveGrants(
   const scopes = entity.scopeBy ? [entity.scopeBy].flat() : [];
   const tenantField = scopes.find((s) => !s.includes("."));
   if (!tenantField && entities.some((e) => e !== entity && e.scopeBy))
-    throw new Error(
+    throw Object.assign(new Error(
       `${name} needs a direct scopeBy field: this schema is tenant-scoped, and an unscoped grant would apply in every tenant`
-    );
-  return { entity: name, tenantField };
+    ), { userError: true });
+  const fieldsForAgent = agentRoleGrants && scopes.every((s) => !s.includes("."))
+    ? entityScope(entity, true)?.fields
+    : undefined;
+  const agentScope = fieldsForAgent?.some((field) => field.source === "tenant") ? fieldsForAgent : undefined;
+  return { entity: name, tenantField, ...(agentScope ? { agentScope } : {}) };
 }
 
 /**
  * Validates every entity's permissions and resolves them to permission names
  * ("invoice:delete") by route and by join name, so a role that cannot read
  * Task cannot read it through /projects?join=tasks either. Undefined when no
- * entity has permissions.
+ * entity has permissions or agent role lists.
  */
 export function getPermissionConfig(
   entities: Entity[],
   relationshipMap?: RelationshipMap,
   auth?: AuthConfig
 ): PermissionConfig | undefined {
-  if (!hasPermissions(entities)) return undefined;
+  const agentRoutes: PermissionConfig["routes"] = {};
+  let hasAgentRules = false;
+  for (const entity of entities) {
+    const map = mcpMap(entity);
+    if (!map) continue;
+    for (const op of mcpOperations(entity)) {
+      const roles = map[op];
+      if (!Array.isArray(roles)) continue;
+      if (!hasAgentRules && resolveJwtProviders(auth).length === 0)
+        throw Object.assign(new Error(
+          `${entity.name}.mcp.${op}: agent role lists need an auth block with a provider that issues JWTs`
+        ), { userError: true });
+      hasAgentRules = true;
+      const route = toRouteName(entity.name);
+      agentRoutes[route] ??= {};
+      agentRoutes[route][op] = { permission: `agent:${permissionKey(entity.name)}:${op}`, roles };
+    }
+  }
+  if (!hasAgentRules && !hasPermissions(entities)) return undefined;
   const byEntity: Record<string, Partial<Record<PermissionOperation, PermissionRule>>> = {};
   for (const entity of entities) {
     if (!entity.permissions) continue;
+    const appendOnly = isAppendOnly(entity) && appendOnlyPermissionError(entity);
+    if (appendOnly) throw new Error(appendOnly);
     const rules: Partial<Record<PermissionOperation, PermissionRule>> = {};
     for (const [op, roles] of Object.entries(entity.permissions)) {
       if (!(PERMISSION_OPERATIONS as readonly string[]).includes(op))
@@ -477,7 +628,7 @@ export function getPermissionConfig(
       }
     }
   }
-  return { routes, joins, grants: resolveGrants(entities, auth) };
+  return { routes, joins, ...(hasAgentRules && { agentRoutes }), grants: resolveGrants(entities, auth, hasAgentRules) };
 }
 
 /** A direct scopeBy field and the auth context value that fills it. */
@@ -680,12 +831,11 @@ export function tenantClaimWarnings(
     scoped.length > 2
       ? `${scoped[0]}, ${scoped[1]} and ${scoped.length - 2} more are`
       : `${scoped.join(" and ")} ${scoped.length === 1 ? "is" : "are"}`;
-  const listed = Array.isArray(auth) && auth.length > 1;
   return resolveJwtProviders(auth)
     .filter((p) => !p.claims.workspaceId && !p.claims.organizationId)
     .map(
       (p) =>
-        `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but ${names} tenant-scoped. Tokens from this provider will get 403 "No tenant in the auth context" on ${scoped.length === 1 ? "that entity" : "those entities"}. Set ${listed ? "claims.organizationId on that provider" : "auth.claims.organizationId"} to the claim that holds the tenant.`
+        `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but ${names} tenant-scoped. Tokens from this provider will get 403 "No tenant in the auth context" on ${scoped.length === 1 ? "that entity" : "those entities"}. Set auth.claims.organizationId to the claim that holds the tenant.`
     );
 }
 

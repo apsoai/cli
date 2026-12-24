@@ -1,7 +1,7 @@
 <%~ includeFile('../header.eta', it) %>
 
 from __future__ import annotations
-from typing import Annotated, Optional, List, Any
+from typing import Annotated<% if (it.columns.some((field) => field.requestAnnotation?.includes('Literal['))) { %>, Literal<% } %>, Optional, List, Any
 from datetime import datetime, date
 from decimal import Decimal
 from uuid import UUID
@@ -10,6 +10,9 @@ from sqlalchemy import inspect as sa_inspect
 <% if (it.importEnums) { -%>
 from ..models import enums
 <% } -%>
+<% it.nestedImports.forEach((name) => { -%>
+from .<%= name.toLowerCase() %> import <%= name %>Create
+<% }) -%>
 
 
 
@@ -55,7 +58,7 @@ class <%= it.entityName %>Base(BaseModel):
 <% }); -%>
 
 
-class <%= it.entityName %>Create(BaseModel):
+class <%= it.entityName %><%= it.nestedParents.length ? 'CreateFields' : 'Create' %>(BaseModel):
     """Schema for creating a new <%= it.entityName %>"""
 <% if (it.suppliesId) { -%>
 <% const idType = it.primaryKeyType === 'text' ? 'str' : 'UUID'; -%>
@@ -63,7 +66,11 @@ class <%= it.entityName %>Create(BaseModel):
     id: <%~ it.idScoped ? `Optional[${idType}] = None` : idType === 'str' ? 'Annotated[str, Field(min_length=1)]' : idType %>
 <% } -%>
 <% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).forEach((field) => { -%>
+<% if (field.requestAnnotation) { -%>
+    <%= field.name %>: <%~ !field.required ? `Optional[${field.requestAnnotation}] = None` : field.requestAnnotation %>
+<% } else { -%>
 <%~ includeFile(`./schema-col-${field.schemaTemplate || field.type}`, { field, entityName: it.entityName, forCreate: true }) %>
+<% } -%>
 <% }); -%>
 <% /* Add foreign key fields for ManyToOne relationships */ -%>
 <% it.associations.filter(a => a.type === 'ManyToOne' || (a.type === 'OneToOne' && a.joinTable)).forEach((assoc) => { -%>
@@ -83,7 +90,29 @@ class <%= it.entityName %>Create(BaseModel):
 
 
 <% } -%>
-class <%= it.entityName %>Replace(<%= it.entityName %>Create):
+<% if (it.nestedParents.length) { -%>
+class <%= it.entityName %>Create(<%= it.entityName %>CreateFields):
+<% it.nestedParents.forEach((parent) => { -%>
+    <%= parent.camelCasedId %>: Optional[<%= parent.fkIn %>] = None
+    <%= parent.relationshipName %>: Optional[<%= parent.name %>Create] = None
+<% }) -%>
+
+    @model_validator(mode="after")
+    def _validate_nested_parents(self) -> Any:
+<% it.nestedParents.forEach((parent) => { -%>
+        if {"<%= parent.camelCasedId %>", "<%= parent.relationshipName %>"} <= self.model_fields_set:
+            raise ValueError("Send either <%= parent.camelCasedId %> or <%= parent.relationshipName %>")
+<% if (!parent.nullable) { -%>
+        if self.<%= parent.camelCasedId %> is None and self.<%= parent.relationshipName %> is None:
+            raise ValueError("Send <%= parent.camelCasedId %> or a new <%= parent.relationshipName %>")
+<% } -%>
+<% }) -%>
+        return self
+
+
+<% } -%>
+<% if (!it.appendOnly) { -%>
+class <%= it.entityName %>Replace(<%= it.entityName %><%= it.nestedParents.length ? 'CreateFields' : 'Create' %>):
     """Schema for replacing a <%= it.entityName %>: the path names the row, so its key columns are optional"""
 <% it.replaceKeys.forEach((name) => { -%>
     <%= name %>: Optional[Any] = None
@@ -96,7 +125,11 @@ class <%= it.entityName %>Replace(<%= it.entityName %>Create):
 class <%= it.entityName %>Update(BaseModel):
     """Schema for updating an existing <%= it.entityName %>"""
 <% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).forEach((field) => { -%>
+<% if (field.requestAnnotation) { -%>
+    <%= field.name %>: Optional[<%~ field.requestAnnotation %>] = None
+<% } else { -%>
 <%~ includeFile(`./schema-col-${field.schemaTemplate || field.type}`, { field, entityName: it.entityName, forUpdate: true }) %>
+<% } -%>
 <% }); -%>
 <% /* Add foreign key fields for ManyToOne relationships */ -%>
 <% it.associations.filter(a => a.type === 'ManyToOne' || (a.type === 'OneToOne' && a.joinTable)).forEach((assoc) => { -%>
@@ -104,6 +137,7 @@ class <%= it.entityName %>Update(BaseModel):
 <% }); -%>
 
 
+<% } -%>
 class <%= it.entityName %>(BaseModel):
     """Full schema for <%= it.entityName %> including all fields"""
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -152,12 +186,3 @@ class <%= it.entityName %>(BaseModel):
     def _serialize_relations(self, value: Any) -> Any:
         return _columns(value)
 <% } -%>
-
-
-class <%= it.entityName %>List(BaseModel):
-    """Paginated list response for <%= it.entityName %>"""
-    data: List[<%= it.entityName %>]
-    count: int
-    total: int
-    page: int
-    pageCount: int

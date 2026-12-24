@@ -8,6 +8,8 @@
  * without a real database connection.
  */
 
+import type { RangePartitioning } from "../types/entity";
+
 /** ON DELETE referential action of a foreign key. */
 export type OnDeleteAction =
   | "CASCADE"
@@ -91,6 +93,7 @@ export interface IntrospectedEnum {
 export interface IntrospectedTable {
   name: string;
   columns: IntrospectedColumn[];
+  partitionBy?: RangePartitioning;
   /** Ordered primary-key column names ([] if the table has no primary key). */
   primaryKey: string[];
   /** The primary key constraint's name in the source database. */

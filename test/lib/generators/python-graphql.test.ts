@@ -1,4 +1,4 @@
-import { expect, describe, test, afterEach, jest } from "@jest/globals";
+import { expect, describe, test, beforeEach, afterEach, jest } from "@jest/globals";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -10,6 +10,7 @@ import { AuthConfig, GeneratedFile } from "../../../src/lib/types";
 import { generateAll } from "../../helpers/generate-all";
 import Generate from "../../../src/commands/generate";
 import { PYTHON_GRAPHQL_DEP } from "../../../src/lib/utils/crud-deps";
+import { stripLockHeaderLine } from "../../../src/lib/utils/autogen-lock";
 
 // apsoai/cli#317: a guarded Strawberry GraphQL API for Python services.
 
@@ -101,10 +102,15 @@ function writeProject(dir: string, files: Map<string, string>, under = "app/auto
 }
 
 // [317.12] Each REST file's SHA-256, recorded from the CLI before apsoai/cli#317.
-const digest = (content: string) => createHash("sha256").update(content).digest("hex");
+const digest = (content: string) => createHash("sha256").update(stripLockHeaderLine(content)).digest("hex");
 
 const cwd = process.cwd();
+let exitCode: typeof process.exitCode;
+beforeEach(() => {
+  exitCode = process.exitCode;
+});
 afterEach(() => {
+  process.exitCode = exitCode;
   process.chdir(cwd);
   jest.restoreAllMocks();
 });

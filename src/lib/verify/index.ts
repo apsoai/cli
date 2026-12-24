@@ -20,8 +20,10 @@ import { migrationSql, typeormMigration } from "../ddl/migration-file";
 import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
+import { LOCK_PATH } from "../utils/autogen-lock";
 import { kebabCase } from "../utils/casing";
-import { planCrud } from "./crud-plan";
+import { PlannedEntity, planCrud, planNestedInserts } from "./crud-plan";
+import { isAppendOnly } from "../guards";
 import { Finding, reviewMigration } from "./review";
 
 export interface Step {
@@ -42,7 +44,7 @@ export function run(
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv = {}
-): Promise<{ ok: boolean; output: string }> {
+): Promise<{ ok: boolean; output: string; error?: NodeJS.ErrnoException }> {
   return new Promise((resolve) => {
     const p = spawn(cmd, args, { cwd, env: { ...process.env, ...env } });
     let output = "";
@@ -52,7 +54,7 @@ export function run(
     p.stderr.on("data", (d) => {
       output += d;
     });
-    p.on("error", (e) => resolve({ ok: false, output: output + e.message }));
+    p.on("error", (e) => resolve({ ok: false, output: output + e.message, error: e }));
     p.on("close", (code) => resolve({ ok: code === 0, output }));
   });
 }
@@ -108,10 +110,12 @@ export async function buildBaseline(
   try {
     fs.cpSync(projectDir, copy, {
       recursive: true,
-      filter: (src) =>
-        !["node_modules", "dist", ".git"].includes(
-          path.relative(projectDir, src).split(path.sep)[0]
-        ),
+      filter: (src) => {
+        const relative = path.relative(projectDir, src);
+        // The scratch service generates a different schema from an empty autogen tree.
+        return relative !== path.normalize(LOCK_PATH) &&
+          !["node_modules", "dist", ".git"].includes(relative.split(path.sep)[0]);
+      },
     });
     fs.symlinkSync(
       path.join(projectDir, "node_modules"),
@@ -369,12 +373,16 @@ export async function verifyMigration(
     acceptLoss = [],
   }: { skipBuild?: boolean; seedFile?: string; checkFile?: string; acceptLoss?: string[] } = {}
 ): Promise<CheckResult> {
-  if (/\.(py|sql)$/.test(migrationFile))
+  const targetApsorc = path.join(projectDir, ".apsorc");
+  if (/\.(py|sql)$/.test(migrationFile) ||
+      [baselineApsorc, targetApsorc].some((file) =>
+        fs.existsSync(file) && JSON.parse(fs.readFileSync(file).toString()).entities?.some((entity: Entity) => entity.partitionBy))) {
     return verifySqlMigration(projectDir, baselineApsorc, migrationFile, cliBin, {
       seedFile,
       checkFile,
       acceptLoss,
     });
+  }
   if (!supportsPglite(projectDir)) return NO_PGLITE;
   const source = fs.readFileSync(path.resolve(projectDir, migrationFile), "utf8");
   const findings = reviewMigration(source);
@@ -474,8 +482,7 @@ const ddlOf = (apsorcFile: string) =>
   schemaDdl(parseApsorcV2(JSON.parse(fs.readFileSync(apsorcFile).toString()))).join(";\n");
 
 /**
- * verifyMigration for an Alembic or goose migration. Python and Go services
- * have no TypeORM, so Apso's DDL writer builds the deployed schema, the
+ * Verify a migration against PostgreSQL catalogs. Apso's DDL writer builds the deployed schema, the
  * migration's SQL runs as written, and drift is a catalog diff against a
  * fresh build of the new .apsorc. down then runs and must give back the
  * deployed schema.
@@ -588,6 +595,13 @@ const freePort = () =>
     s.on("error", reject);
   });
 
+/**
+ * The address a started service answers on; its MCP_RESOURCE_URL is built from the same string.
+ * @param {number} port - The service's port
+ * @returns {string} The base URL
+ */
+const baseUrl = (port: number) => `http://127.0.0.1:${port}`;
+
 type Res = { status: number; body: string };
 
 // The smoke test's own API key: the service is started with it and every
@@ -662,12 +676,65 @@ export const entityRoute = (language: TargetLanguage, name: string): string => {
   return `/${plural}`;
 };
 
+/**
+ * The created rows the smoke check must not delete, each with the reason.
+ * An appendOnly row keeps every row it references, and a kept row keeps the
+ * rows it references in turn, to a fixed point. A row is referenced through
+ * a foreign key the check filled from a parent, or through a `foreignKeys`
+ * entry, which names the created row of the entity in its `to`. When an
+ * appendOnly row and a kept row both reference a row, the appendOnly reason
+ * is used.
+ * @param {Entity[]} entities - The .apsorc entities
+ * @param {PlannedEntity[]} order - The planned creates
+ * @param {Set<string>} created - The entities with a created row
+ * @returns {Map<string, string>} Why each kept row is kept, by entity
+ */
+export function keptRows(
+  entities: Entity[],
+  order: PlannedEntity[],
+  created: Set<string>
+): Map<string, string> {
+  const appendOnly = (name: string) =>
+    isAppendOnly(entities.find((e) => e.name === name)!);
+  const references = (name: string): string[] => [
+    ...(order.find((p) => p.name === name)?.parents ?? []).map((p) => p.entity),
+    ...(entities.find((e) => e.name === name)?.foreignKeys ?? []).map((k) => k.to),
+  ];
+  const kept = new Map<string, string>();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const name of created) {
+      const holds = appendOnly(name);
+      if (!holds && !kept.has(name)) continue;
+      const why = holds
+        ? `an appendOnly ${name} row still references it`
+        : `a kept ${name} row still references it`;
+      for (const target of references(name)) {
+        if (!created.has(target) || target === name) continue;
+        const current = kept.get(target);
+        // The appendOnly reason outranks the reason of a kept row.
+        const outranked =
+          current === undefined || (holds && !current.startsWith("an appendOnly "));
+        if (outranked && current !== why) {
+          kept.set(target, why);
+          changed = true;
+        }
+      }
+    }
+  }
+  return kept;
+}
+
 /* eslint-disable no-await-in-loop */
 /**
  * List every entity, then create, read and delete one row of each: parents
  * before children on the way in, children before parents on the way out.
+ * An appendOnly entity has no DELETE route, so its DELETE must fail
+ * and its row stays. Every row a kept row references is kept too, through
+ * each foreign key the check filled, and reported as a skip.
  */
-async function checkEndpoints(
+export async function checkEndpoints(
   base: string,
   language: TargetLanguage,
   entities: Entity[],
@@ -727,13 +794,106 @@ async function checkEndpoints(
       ...expectStatus(await get(`${base}${r}/${row}`), 200),
     });
   }
+  await checkNestedInserts(base, language, entities, relationships, plan, ids, done);
+  const kept = keptRows(entities, plan.order, new Set(paths.keys()));
   for (const p of [...plan.order].reverse()) {
     if (!paths.has(p.name)) continue;
     const url = `${route(p.name)}/${paths.get(p.name)}`;
+    // A FastAPI resource with no DELETE route answers 405.
+    if (isAppendOnly(entities.find((e) => e.name === p.name)!)) {
+      done({
+        name: `DELETE ${url}`,
+        ...expectStatus(await request("DELETE", base + url), language === "python" ? 405 : 404),
+      });
+      continue;
+    }
+    const why = kept.get(p.name);
+    if (why) {
+      done({ name: `skip DELETE ${url}`, ok: true, output: why });
+      continue;
+    }
     done({
       name: `DELETE ${url}`,
       ...expectStatus(await request("DELETE", base + url), 200, 204),
     });
+  }
+}
+
+/**
+ * For each ManyToOne with "cascadeInsert": create the child with a new parent
+ * as a nested object and no foreign key, check that the parent row exists and
+ * that the child's foreign key is its id, then delete both rows.
+ */
+async function checkNestedInserts(
+  base: string,
+  language: TargetLanguage,
+  entities: Entity[],
+  relationships: RelationshipMap,
+  plan: ReturnType<typeof planCrud>,
+  ids: Map<string, unknown>,
+  done: (s: Step) => boolean
+): Promise<void> {
+  const route = (name: string) => entityRoute(language, name);
+  for (const n of planNestedInserts(entities, relationships, plan)) {
+    const r = route(n.child);
+    const name = `POST ${r} with a new ${n.parent} in "${n.property}" (cascadeInsert)`;
+    const missing = [...n.parents, ...n.parentParents].find((p) => !ids.has(p.entity));
+    if (missing) {
+      done({
+        name: `skip ${name}`,
+        ok: true,
+        output: `needs a ${missing.entity} row, which failed to create`,
+      });
+      continue;
+    }
+    const nested: Record<string, unknown> = {
+      ...(n.payload[n.property] as Record<string, unknown>),
+    };
+    if (n.parentSuppliesId) nested.id = randomUUID();
+    for (const p of n.parentParents) nested[p.property] = ids.get(p.entity);
+    const body: Record<string, unknown> = { ...n.payload, [n.property]: nested };
+    if (n.childSuppliesId) body.id = randomUUID();
+    for (const p of n.parents) body[p.property] = ids.get(p.entity);
+    const created = await request("POST", base + r, body);
+    const childPath =
+      created.status === 201 ? rowPath(created.body, n.childKeys) : undefined;
+    if (
+      !done({
+        name,
+        ok: childPath !== undefined,
+        output:
+          childPath === undefined
+            ? `${created.status} ${tail(created.body, 500)}`
+            : undefined,
+      })
+    )
+      continue;
+    const childUrl = `${r}/${childPath}`;
+    const stored = await get(base + childUrl);
+    const parentId = idOf(stored.body, n.foreignKey);
+    const parentUrl = `${route(n.parent)}/${encodeURIComponent(String(parentId))}`;
+    const parent = parentId === undefined ? undefined : await get(base + parentUrl);
+    const isNew = parent?.status === 200 && parentId !== ids.get(n.parent);
+    done({
+      name: `GET ${parentUrl} (the new ${n.parent} that ${n.child}.${n.foreignKey} names)`,
+      ok: isNew,
+      output: isNew
+        ? undefined
+        : parentId === undefined
+        ? `${childUrl} has no ${n.foreignKey}: ${stored.status} ${tail(stored.body, 500)}`
+        : `${parent?.status} ${tail(parent?.body ?? "", 500)}`,
+    });
+    const childAppendOnly = isAppendOnly(entities.find((e) => e.name === n.child)!);
+    const parentAppendOnly = isAppendOnly(entities.find((e) => e.name === n.parent)!);
+    done({
+      name: `DELETE ${childUrl}`,
+      ...expectStatus(await request("DELETE", base + childUrl), ...(childAppendOnly ? [404] : [200, 204])),
+    });
+    if (isNew && (parentAppendOnly || !childAppendOnly))
+      done({
+        name: `DELETE ${parentUrl}`,
+        ...expectStatus(await request("DELETE", base + parentUrl), ...(parentAppendOnly ? [404] : [200, 204])),
+      });
   }
 }
 
@@ -743,10 +903,12 @@ async function serve(
   port: number,
   timeoutMs: number,
   done: (s: Step) => boolean,
-  check: (base: string) => Promise<void>
+  check: NonNullable<SmokeOptions["check"]>
 ): Promise<void> {
   let log = "";
+  let stdout = "";
   server.stdout?.on("data", (d) => {
+    stdout += d;
     log += d;
   });
   server.stderr?.on("data", (d) => {
@@ -757,7 +919,7 @@ async function serve(
     log += e.message;
   });
   try {
-    const base = `http://127.0.0.1:${port}`;
+    const base = baseUrl(port);
     const deadline = Date.now() + timeoutMs;
     let health = await get(`${base}/health`);
     while (
@@ -778,7 +940,7 @@ async function serve(
         output: health.status === 200 ? undefined : tail(log),
       })
     )
-      await check(base);
+      await check(base, done, () => stdout);
   } finally {
     server.kill();
   }
@@ -792,7 +954,11 @@ export interface SmokeOptions {
   /** Added to the service's environment. */
   env?: NodeJS.ProcessEnv;
   /** Runs against the started service in place of the endpoint checks. */
-  check?: (base: string, done: (s: Step) => boolean) => Promise<void>;
+  check?: (
+    base: string,
+    done: (s: Step) => boolean,
+    readStdout: () => string
+  ) => Promise<void>;
 }
 
 /**
@@ -850,10 +1016,12 @@ export async function smokeTest(
         ...pgliteEnv(dataDir),
         APP_PORT: String(port),
         APSO_API_KEY: SMOKE_KEY,
+        // Tokens issued for this address are agent tokens (apsoai/cli#285).
+        MCP_RESOURCE_URL: `${baseUrl(port)}/mcp`,
         ...extraEnv,
       },
     });
-    await serve(server, port, timeoutMs, done, (base) => check(base, done));
+    await serve(server, port, timeoutMs, done, check);
     return { ok: steps.every((s) => s.ok), steps };
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -937,6 +1105,7 @@ async function smokeTestOnDatabaseUrl(
     ...env,
     PORT: String(port),
     APSO_API_KEY: SMOKE_KEY,
+    MCP_RESOURCE_URL: `${baseUrl(port)}/mcp`,
     ...extraEnv,
   };
   const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-smoke-"));
@@ -972,7 +1141,7 @@ async function smokeTestOnDatabaseUrl(
         { cwd: projectDir, env: serverEnv }
       );
     }
-    await serve(server, port, timeoutMs, done, (base) => check(base, done));
+    await serve(server, port, timeoutMs, done, check);
     return { ok: steps.every((s) => s.ok), steps };
   } finally {
     fs.rmSync(binDir, { recursive: true, force: true });

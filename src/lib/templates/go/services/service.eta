@@ -4,17 +4,18 @@
 // How a method names one row: the id, or every key column and its value when
 // the key is the entity's own (several columns, or one not named "id"). The
 // row is matched on the whole key, on top of the caller's tenant scope.
+const embeds = it.associations.filter(a => !a.hidden && (a.type !== 'ManyToMany' || a.join));
 const keyArg = it.ownKey ? 'key map[string]interface{}' : 'id string';
 const stringId = it.primaryKeyType === 'uuid' || it.primaryKeyType === 'text';
 const first = (q) => it.ownKey
   ? `${q}.Where(key).First(&item)`
-  : stringId ? `${q}.Where("id = ?", id).First(&item)` : `${q}.First(&item, id)`;
+  : stringId || it.scope ? `${q}.Where("id = ?", id).First(&item)` : `${q}.First(&item, id)`;
 %>
 package services
 
 import (
 	"context"
-<% if (it.columns.some(c => c.gormTag.includes('serializer:json'))) { %>
+<% if (!it.appendOnly && it.columns.some(c => c.gormTag.includes('serializer:json'))) { %>
 	"encoding/json"
 <% } %>
 	"errors"
@@ -25,10 +26,13 @@ import (
 <% } %>
 	"app/autogen/models"
 	"app/autogen/utils"
-<% if (it.columns.some(c => c.type === 'array')) { %>
+<% if (!it.appendOnly && it.columns.some(c => c.type === 'array')) { %>
 	"github.com/lib/pq"
 <% } %>
 	"gorm.io/gorm"
+<% if (it.insertsNestedRow) { -%>
+	"gorm.io/gorm/clause"
+<% } -%>
 )
 
 // AllowedFields<%= it.entityName %> defines the column names that can be used in
@@ -60,6 +64,43 @@ var parents<%= it.entityName %> = map[string]string{
 }
 
 <% } -%>
+func resolve<%= it.entityName %>Relation(name string) utils.Relation {
+	switch name {
+<% embeds.forEach((a) => { -%>
+	case "<%= a.jsonName %>":
+		return utils.Relation{Route: "<%= a.readRoute %>", Columns: AllowedFields<%= a.name %>, Next: resolve<%= a.name %>Relation}
+<% }) -%>
+	}
+	return utils.Relation{Embeddable: <%~ JSON.stringify(embeds.map(a => a.jsonName).sort().join(', ') || '(none)') %>}
+}
+
+// Project<%= it.entityName %> applies the select list independently at each level.
+func Project<%= it.entityName %>(row dto.<%= it.entityName %>Response, fields []utils.SelectedColumn, embeds []utils.Embed) map[string]interface{} {
+	out := utils.Project(dto.<%= it.entityName %>Columns(row), fields)
+<% if (embeds.length) { -%>
+	for _, embed := range embeds {
+		switch embed.Relation {
+<% embeds.forEach((a) => { -%>
+		case "<%= a.jsonName %>":
+<% if (a.type === 'ManyToOne' || a.type === 'OneToOne') { -%>
+			out[embed.Relation] = nil
+			if related := row.<%= a.fieldName %>; related != nil {
+				out[embed.Relation] = Project<%= a.name %>(*related, embed.Fields, embed.Children)
+			}
+<% } else { -%>
+			items := make([]map[string]interface{}, len(row.<%= a.fieldName %>))
+			for i, related := range row.<%= a.fieldName %> {
+				items[i] = Project<%= a.name %>(related, embed.Fields, embed.Children)
+			}
+			out[embed.Relation] = items
+<% } -%>
+<% }) -%>
+		}
+	}
+<% } -%>
+	return out
+}
+
 type <%= it.entityName %>Service struct {
 	db *gorm.DB
 }
@@ -75,7 +116,7 @@ func New<%= it.entityName %>Service(db *gorm.DB) *<%= it.entityName %>Service {
 func (s *<%= it.entityName %>Service) scoped(ctx context.Context, q *gorm.DB, op string) (*gorm.DB, map[string]string, error) {
 	_ = op
 	a, ok := middleware.FromContext(ctx)
-	if !ok {
+	if !ok || a == nil {
 		return nil, nil, ErrForbidden
 	}
 	// A service caller (valid API key) is not tenant-scoped.
@@ -112,50 +153,19 @@ func (s *<%= it.entityName %>Service) scoped(ctx context.Context, q *gorm.DB, op
 }
 <% } %>
 
-// FindAll retrieves a paginated list of <%= it.pluralName %> with filtering, sorting, and joins.
-// Used by the nestjsx dialect ({data,count,total,page,pageCount} envelope).
-func (s *<%= it.entityName %>Service) FindAll(ctx context.Context, opts utils.QueryOptions) (*dto.<%= it.entityName %>PaginatedResponse, error) {
-	var items []models.<%= it.entityName %>
-
-	query := s.db.WithContext(ctx).Model(&models.<%= it.entityName %>{})
-<% it.associations.filter(a => a.eager && !a.hidden).forEach((assoc) => { %>
-	query = query.Preload("<%= assoc.fieldName %>")
-<% }) %>
-<% if (it.scope) { %>
-	query, _, scopeErr := s.scoped(ctx, query, "find")
-	if scopeErr != nil {
-		return nil, scopeErr
-	}
-<% } %>
-
-	query, total, pageCount, err := utils.ApplyQueryE(query, opts, AllowedFields<%= it.entityName %>)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := query.Find(&items).Error; err != nil {
-		return nil, err
-	}
-
-	response := make([]dto.<%= it.entityName %>Response, len(items))
-	for i, item := range items {
-		response[i] = s.toResponse(&item)
-	}
-
-	return &dto.<%= it.entityName %>PaginatedResponse{
-		Data:      response,
-		Count:     len(response),
-		Total:     total,
-		Page:      opts.Page,
-		PageCount: pageCount,
-	}, nil
+// FindAll returns a list of <%= it.pluralName %> with the requested filters and window.
+func (s *<%= it.entityName %>Service) FindAll(ctx context.Context, opts utils.QueryOptions) ([]dto.<%= it.entityName %>Response, error) {
+	return s.FindAllBare(ctx, opts)
 }
 
-// FindAllBare retrieves <%= it.pluralName %> as a bare slice (no pagination
-// envelope), used by the PostgREST dialect (apso #58). An unknown filter/sort/
-// select column surfaces as a *utils.QueryError so the handler answers 400
-// rather than 500 (apso #60).
+// FindAllBare returns the rows without a total.
 func (s *<%= it.entityName %>Service) FindAllBare(ctx context.Context, opts utils.QueryOptions) ([]dto.<%= it.entityName %>Response, error) {
+	rows, _, err := s.FindAllBareWithCount(ctx, opts)
+	return rows, err
+}
+
+// FindAllBareWithCount returns the rows and the requested total.
+func (s *<%= it.entityName %>Service) FindAllBareWithCount(ctx context.Context, opts utils.QueryOptions) ([]dto.<%= it.entityName %>Response, int64, error) {
 	var items []models.<%= it.entityName %>
 
 	query := s.db.WithContext(ctx).Model(&models.<%= it.entityName %>{})
@@ -165,28 +175,46 @@ func (s *<%= it.entityName %>Service) FindAllBare(ctx context.Context, opts util
 <% if (it.scope) { %>
 	query, _, scopeErr := s.scoped(ctx, query, "find")
 	if scopeErr != nil {
-		return nil, scopeErr
+		return nil, 0, scopeErr
 	}
 <% } %>
 
-	query, _, _, err := utils.ApplyQueryE(query, opts, AllowedFields<%= it.entityName %>)
+	opts.Resolve = resolve<%= it.entityName %>Relation
+	if len(opts.Embeds) > 0 {
+		var err error
+		query, err = utils.ApplyEmbeds(query, opts.Projection, opts.Embeds, AllowedFields<%= it.entityName %>, resolve<%= it.entityName %>Relation, "")
+		if err != nil {
+			return nil, 0, err
+		}
+		opts.Projection = nil // retain preload keys until the handler projects the DTO
+	}
+	query, total, err := utils.ApplyQueryE(query, opts, AllowedFields<%= it.entityName %>)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	if err := query.Find(&items).Error; err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	response := make([]dto.<%= it.entityName %>Response, len(items))
 	for i, item := range items {
 		response[i] = s.toResponse(&item)
 	}
-	return response, nil
+	return response, total, nil
 }
 
 // FindOne retrieves a single <%= it.entityName %> by <%= it.byKey %>
 func (s *<%= it.entityName %>Service) FindOne(ctx context.Context, <%= keyArg %>) (*dto.<%= it.entityName %>Response, error) {
+	return s.FindOneSelected(ctx, <%= it.ownKey ? 'key' : 'id' %>, nil)
+}
+
+// FindOneSelected applies the same column allowlist as list reads.
+func (s *<%= it.entityName %>Service) FindOneSelected(ctx context.Context, <%= keyArg %>, fields []utils.SelectedColumn) (*dto.<%= it.entityName %>Response, error) {
+	return s.FindOneWithEmbeds(ctx, <%= it.ownKey ? 'key' : 'id' %>, fields, nil)
+}
+
+func (s *<%= it.entityName %>Service) FindOneWithEmbeds(ctx context.Context, <%= keyArg %>, fields []utils.SelectedColumn, embeds []utils.Embed) (*dto.<%= it.entityName %>Response, error) {
 	var item models.<%= it.entityName %>
 
 	query := s.db.WithContext(ctx)
@@ -199,6 +227,16 @@ func (s *<%= it.entityName %>Service) FindOne(ctx context.Context, <%= keyArg %>
 		return nil, scopeErr
 	}
 <% } %>
+
+	var err error
+	if len(embeds) > 0 {
+		query, err = utils.ApplyEmbeds(query.Model(&item), fields, embeds, AllowedFields<%= it.entityName %>, resolve<%= it.entityName %>Relation, "")
+	} else {
+		query, err = utils.ApplyProjection(query, fields, AllowedFields<%= it.entityName %>)
+	}
+	if err != nil {
+		return nil, err
+	}
 
 	if err := <%~ first('query') %>.Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -213,6 +251,26 @@ func (s *<%= it.entityName %>Service) FindOne(ctx context.Context, <%= keyArg %>
 
 // Create creates a new <%= it.entityName %>
 func (s *<%= it.entityName %>Service) Create(ctx context.Context, input *dto.<%= it.entityName %>Create) (*dto.<%= it.entityName %>Response, error) {
+<% if (it.insertsNestedRow) { -%>
+<% if (it.nestedParents.length) { -%>
+	var item *models.<%= it.entityName %>
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var insertErr error
+		item, insertErr = New<%= it.entityName %>Service(tx).insert(ctx, input)
+		return insertErr
+	})
+<% } else { -%>
+	item, err := s.insert(ctx, input)
+<% } -%>
+	if err != nil {
+		return nil, err
+	}
+	response := s.toResponse(item)
+	return &response, nil
+}
+
+func (s *<%= it.entityName %>Service) insert(ctx context.Context, input *dto.<%= it.entityName %>Create) (*models.<%= it.entityName %>, error) {
+<% } -%>
 	item := models.<%= it.entityName %>{
 <% if (it.suppliesId) { %>
 		ID: input.ID,
@@ -267,14 +325,34 @@ func (s *<%= it.entityName %>Service) Create(ctx context.Context, input *dto.<%=
 	}
 <% } %>
 
+<% it.nestedParents.forEach((parent) => { -%>
+	if input.<%= parent.fieldName %> != nil {
+		parent, err := New<%= parent.name %>Service(s.db).insert(ctx, input.<%= parent.fieldName %>)
+		if err != nil {
+			return nil, err
+		}
+		if err := setNestedParentKey(ctx, s.db, &item, "<%= parent.fieldName %>", parent); err != nil {
+			return nil, err
+		}
+	}
+<% }) -%>
+<% if (it.insertsNestedRow) { -%>
+	// Use a plain insert, even if the caller enables GORM association updates.
+	if err := s.db.WithContext(ctx).Session(&gorm.Session{NewDB: true}).Omit(clause.Associations).Create(&item).Error; err != nil {
+		return nil, err
+	}
+	return &item, nil
+<% } else { -%>
 	if err := s.db.WithContext(ctx).Create(&item).Error; err != nil {
 		return nil, <%~ it.parents.length ? `utils.WriteError(err, parents${it.entityName})` : 'err' %>
 	}
 
 	response := s.toResponse(&item)
 	return &response, nil
+<% } -%>
 }
 
+<% if (!it.appendOnly) { -%>
 // Update updates an existing <%= it.entityName %>
 func (s *<%= it.entityName %>Service) Update(ctx context.Context, <%= keyArg %>, input *dto.<%= it.entityName %>Update) (*dto.<%= it.entityName %>Response, error) {
 	var item models.<%= it.entityName %>
@@ -343,18 +421,43 @@ func (s *<%= it.entityName %>Service) Update(ctx context.Context, <%= keyArg %>,
 <% } %>
 
 	if len(updates) > 0 {
-<% if (it.ownKey) { %>
+<% if (it.scope) { -%>
+		writeQuery, _, err := s.scoped(ctx, s.db.WithContext(ctx).Model(&models.<%= it.entityName %>{}), "update")
+		if err != nil {
+			return nil, err
+		}
+<% if (it.ownKey) { -%>
+		writeQuery = writeQuery.Where(key)
+<% } else { -%>
+		writeQuery = writeQuery.Where("id = ?", id)
+<% } -%>
+		result := writeQuery.Updates(updates)
+		if result.Error != nil {
+			return nil, <%~ it.parents.length ? `utils.WriteError(result.Error, parents${it.entityName})` : 'result.Error' %>
+		}
+		if result.RowsAffected == 0 {
+			return nil, errors.New("<%= it.entityName %> not found")
+		}
+<% } else if (it.ownKey) { %>
 		// By the whole key, as written: gorm leaves a zero value out of a key it reads from the row.
 		if err := s.db.WithContext(ctx).Model(&models.<%= it.entityName %>{}).Where(key).Updates(updates).Error; err != nil {
 <% } else { %>
 		if err := s.db.WithContext(ctx).Model(&item).Updates(updates).Error; err != nil {
 <% } %>
+<% if (!it.scope) { -%>
 			return nil, <%~ it.parents.length ? `utils.WriteError(err, parents${it.entityName})` : 'err' %>
 		}
+<% } -%>
 	}
 
 	// Reload with associations
 	query := s.db.WithContext(ctx)
+<% if (it.scope) { -%>
+	query, _, scopeErr = s.scoped(ctx, query, "update")
+	if scopeErr != nil {
+		return nil, scopeErr
+	}
+<% } -%>
 <% it.associations.filter(a => a.eager && !a.hidden).forEach((assoc) => { %>
 	query = query.Preload("<%= assoc.fieldName %>")
 <% }) %>
@@ -377,7 +480,7 @@ func (s *<%= it.entityName %>Service) Delete(ctx context.Context, <%= keyArg %>)
 <% } %>
 <% if (it.ownKey) { %>
 	result := deleteQuery.Where(key).Delete(&models.<%= it.entityName %>{})
-<% } else if (stringId) { %>
+<% } else if (stringId || it.scope) { %>
 	result := deleteQuery.Where("id = ?", id).Delete(&models.<%= it.entityName %>{})
 <% } else { %>
 	result := deleteQuery.Delete(&models.<%= it.entityName %>{}, id)
@@ -391,6 +494,7 @@ func (s *<%= it.entityName %>Service) Delete(ctx context.Context, <%= keyArg %>)
 	return nil
 }
 
+<% } -%>
 // toResponse converts a model to a response DTO
 func (s *<%= it.entityName %>Service) toResponse(item *models.<%= it.entityName %>) dto.<%= it.entityName %>Response {
 	response := dto.<%= it.entityName %>Response{
@@ -426,3 +530,6 @@ func (s *<%= it.entityName %>Service) toResponse(item *models.<%= it.entityName 
 <% }) %>
 	return response
 }
+<% if (it.scope) { -%>
+<%~ includeFile("./scoped-repository.eta", it) %>
+<% } -%>

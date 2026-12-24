@@ -232,6 +232,13 @@ exports[`schemaDdl required-field runs on Postgres and matches its snapshot 1`] 
 ]
 `;
 
+exports[`schemaDdl shorthands runs on Postgres and matches its snapshot 1`] = `
+[
+  "CREATE TYPE "public"."ticket_priority_enum" AS ENUM('low', 'high')",
+  "CREATE TABLE "ticket" ("id" SERIAL NOT NULL, "created_at" TIMESTAMP NOT NULL DEFAULT now(), "updated_at" TIMESTAMP NOT NULL DEFAULT now(), "status" character varying(20), "quantity" integer NOT NULL, "score" numeric(6,2), "title" character varying(120), "resolution" character varying(255), "code" text, "priority" "public"."ticket_priority_enum" NOT NULL DEFAULT 'low', CONSTRAINT "ticket_status_ck" CHECK ("status" IN ('open', 'closed')), CONSTRAINT "CHK_3e9b57c9f635113cbbd5adb8c5" CHECK ("quantity" >= 0), CONSTRAINT "CHK_98b346a9240ab999162766a3f1" CHECK ("score" >= -10.5 AND "score" <= 99.5), CONSTRAINT "CHK_62a44fd8b3d0f59e208b557bd5" CHECK (char_length("title") >= 3 AND char_length("title") <= 80), CONSTRAINT "CHK_91081b105ed5a7060b60a2ea2b" CHECK ("resolution" IN ('won''t fix', 'done')), CONSTRAINT "CHK_996a9584c0d824c5943584899b" CHECK ("code" IN ('a', 'bb') AND char_length("code") <= 2), CONSTRAINT "PK_d9a0835407701eb86f874474b7c" PRIMARY KEY ("id"))",
+]
+`;
+
 exports[`schemaDdl split-field runs on Postgres and matches its snapshot 1`] = `
 [
   "CREATE TYPE "public"."contact_status_enum" AS ENUM('lead', 'active', 'archived')",

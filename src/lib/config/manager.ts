@@ -188,6 +188,15 @@ export const credentials = {
     if (envCreds) {
       return envCreds;
     }
+    return this.readStored();
+  },
+
+  /**
+   * Read the credentials file only. APSO_TOKEN is ignored, so the caller never
+   * acts on a token that a CI job owns.
+   * @returns the stored credentials, or null when there is no readable file
+   */
+  readStored(): CredentialsFile | null {
     return readJsonFile<CredentialsFile>(getCredentialsPath());
   },
 

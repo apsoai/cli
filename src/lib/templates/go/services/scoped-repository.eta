@@ -1,0 +1,123 @@
+<% const name = it.entityName; %>
+// <%= name %>ScopedRepository applies the generated tenant scope and entity permissions.
+type <%= name %>ScopedRepository struct {
+	service *<%= name %>Service
+}
+
+func New<%= name %>ScopedRepository(db *gorm.DB) *<%= name %>ScopedRepository {
+	return &<%= name %>ScopedRepository{service: New<%= name %>Service(db)}
+}
+
+func (r *<%= name %>ScopedRepository) query(ctx context.Context, op string) (*gorm.DB, error) {
+	db := r.service.db
+	q, _, err := r.service.scoped(ctx, db.WithContext(ctx).Model(&models.<%= name %>{}), op)
+	if err != nil {
+		return nil, err
+	}
+	if err := middleware.Authorize(ctx, db, <%~ JSON.stringify(it.route) %>, op); err != nil {
+		return nil, scopePermissionError{err}
+	}
+	return q, nil
+}
+
+func (r *<%= name %>ScopedRepository) Find(ctx context.Context, where map[string]string) ([]dto.<%= name %>Response, error) {
+	q, err := r.query(ctx, "read")
+	if err != nil {
+		return nil, err
+	}
+	if err := checkScopeFilters(where, AllowedFields<%= name %>); err != nil {
+		return nil, err
+	}
+	var rows []models.<%= name %>
+	if err := q.Where(scopeKeyValues(where)).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]dto.<%= name %>Response, len(rows))
+	for i := range rows {
+		out[i] = r.service.toResponse(&rows[i])
+	}
+	return out, nil
+}
+
+func (r *<%= name %>ScopedRepository) Count(ctx context.Context, where map[string]string) (int64, error) {
+	q, err := r.query(ctx, "read")
+	if err != nil {
+		return 0, err
+	}
+	if err := checkScopeFilters(where, AllowedFields<%= name %>); err != nil {
+		return 0, err
+	}
+	var count int64
+	err = q.Where(scopeKeyValues(where)).Count(&count).Error
+	return count, err
+}
+
+func (r *<%= name %>ScopedRepository) FindOne(ctx context.Context, key map[string]string) (*dto.<%= name %>Response, error) {
+	q, err := r.query(ctx, "read")
+	if err != nil {
+		return nil, err
+	}
+	if err := checkScopeKey(key, <%~ it.key.map(k => JSON.stringify(k.name)).join(", ") %>); err != nil {
+		return nil, err
+	}
+	var row models.<%= name %>
+	if err := q.Where(scopeKeyValues(key)).First(&row).Error; err != nil {
+		return nil, err
+	}
+	out := r.service.toResponse(&row)
+	return &out, nil
+}
+
+func (r *<%= name %>ScopedRepository) Create(ctx context.Context, input *dto.<%= name %>Create) (*dto.<%= name %>Response, error) {
+	if _, err := r.query(ctx, "create"); err != nil {
+		return nil, err
+	}
+	return r.service.Create(ctx, input)
+}
+<% if (!it.appendOnly) { %>
+
+func (r *<%= name %>ScopedRepository) Update(ctx context.Context, key map[string]string, input *dto.<%= name %>Update) (*dto.<%= name %>Response, error) {
+	if _, err := r.query(ctx, "update"); err != nil {
+		return nil, err
+	}
+	if err := checkScopeKey(key, <%~ it.key.map(k => JSON.stringify(k.name)).join(", ") %>); err != nil {
+		return nil, err
+	}
+	return r.service.Update(ctx, <% if (it.ownKey) { %>scopeKeyValues(key)<% } else { %>key["id"]<% } %>, input)
+}
+
+func (r *<%= name %>ScopedRepository) Delete(ctx context.Context, key map[string]string) error {
+	if _, err := r.query(ctx, "delete"); err != nil {
+		return err
+	}
+	if err := checkScopeKey(key, <%~ it.key.map(k => JSON.stringify(k.name)).join(", ") %>); err != nil {
+		return err
+	}
+	return r.service.Delete(ctx, <% if (it.ownKey) { %>scopeKeyValues(key)<% } else { %>key["id"]<% } %>)
+}
+<% } %>
+
+// CheckScope checks scope and permission before a custom route runs.
+func (r *<%= name %>ScopedRepository) CheckScope(ctx context.Context, op string, key map[string]string) error {
+	q, err := r.query(ctx, op)
+	if err != nil {
+		return err
+	}
+	if key == nil {
+		return nil
+	}
+	if err := checkScopeKey(key, <%~ it.key.map(k => JSON.stringify(k.name)).join(", ") %>); err != nil {
+		return err
+	}
+	var row models.<%= name %>
+	err = q.Where(scopeKeyValues(key)).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return scopePermissionError{err}
+	}
+	return err
+}
+
+// Unscoped returns a GORM query with no tenant or entity permission check.
+func (r *<%= name %>ScopedRepository) Unscoped(ctx context.Context) *gorm.DB {
+	return r.service.db.WithContext(ctx).Model(&models.<%= name %>{})
+}

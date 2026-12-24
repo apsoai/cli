@@ -60,3 +60,39 @@ func setFromString(model interface{}, field, value string) error {
 	}
 	return nil
 }
+
+// ErrInvalidScopeKey means a scoped operation did not receive the full key.
+var ErrInvalidScopeKey = errors.New("expected the complete primary key")
+
+type scopePermissionError struct{ error }
+
+func (scopePermissionError) Is(target error) bool { return target == ErrForbidden }
+
+func checkScopeKey(key map[string]string, columns ...string) error {
+	if len(key) != len(columns) {
+		return ErrInvalidScopeKey
+	}
+	for _, column := range columns {
+		if _, ok := key[column]; !ok {
+			return ErrInvalidScopeKey
+		}
+	}
+	return nil
+}
+
+func checkScopeFilters(where map[string]string, allowed map[string]bool) error {
+	for column := range where {
+		if !allowed[column] {
+			return fmt.Errorf("unknown filter column %q", column)
+		}
+	}
+	return nil
+}
+
+func scopeKeyValues(key map[string]string) map[string]interface{} {
+	values := make(map[string]interface{}, len(key))
+	for col, value := range key {
+		values[col] = value
+	}
+	return values
+}

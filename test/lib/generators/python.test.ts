@@ -6,7 +6,7 @@ import { generateAll, generateAllFrom } from "../../helpers/generate-all";
 import * as fs from "fs";
 import * as os from "os";
 import { spawnSync } from "child_process";
-import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+import { ApiType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
 import { pointerFirst, workspaceApsorc } from "../../helpers/pointer-and-back-reference";
 
@@ -500,33 +500,12 @@ describe("PythonGenerator", () => {
     });
   });
 
-  describe("PostgREST/Supabase dialect (parity with TS #36/#56-#60)", () => {
-    test("query utils emit both dialect parsers and detection", async () => {
+  describe("PostgREST query syntax", () => {
+    test("[325.1] the query utilities use one parser for reads", async () => {
       const files = await generator.generateQueryUtils([], "rest");
       const query = findFileContent(files, "query.py");
-      expect(query).toBeDefined();
-
-      // Both parser paths + the unified entrypoint exist.
-      expect(query).toContain("def parse_nestjsx_params");
-      expect(query).toContain("def parse_postgrest_params");
-      expect(query).toContain("def detect_dialect");
-      expect(query).toContain("def parse_query_params");
-      // Unified entrypoint takes the X-Crud-Dialect header.
-      expect(query).toContain("def parse_query_params(params: Any, dialect_header");
-    });
-
-    test("dialect detection mirrors dialect.ts key sets", async () => {
-      const files = await generator.generateQueryUtils([], "rest");
-      const query = findFileContent(files, "query.py")!;
-
-      // nestjsx-only, postgrest-only, neutral key sets.
-      expect(query).toContain('_NESTJSX_KEYS = frozenset(["fields", "filter", "or", "join", "sort", "s", "per_page"])');
-      expect(query).toContain('_POSTGREST_KEYS = frozenset(["select", "order"])');
-      expect(query).toContain('_NEUTRAL_KEYS = frozenset(["limit", "offset", "page", "cache"])');
-      // Header wins; invalid header is a parse error (=> 400 in the router).
-      expect(query).toContain("Invalid X-Crud-Dialect header");
-      // Both families present => refuse to guess.
-      expect(query).toContain("Ambiguous query:");
+      expect(query).toContain("return parse_postgrest_params(params)");
+      expect(query).not.toMatch(/parse_nestjsx_params|detect_dialect|PaginatedResult/);
     });
 
     test("postgrest operator mapping matches the TS core", async () => {
@@ -570,19 +549,7 @@ describe("PythonGenerator", () => {
       expect(query).toContain("is not supported yet");
     });
 
-    test("bare-array pagination (#58) and unknown-column 400 (#60)", async () => {
-      const files = await generator.generateQueryUtils([], "rest");
-      const query = findFileContent(files, "query.py")!;
-
-      // PostgREST path returns a bare list; nestjsx keeps the envelope.
-      expect(query).toContain("async def get_many_list");
-      expect(query).toContain("async def get_many");
-      // Unknown column => QueryParseError (mapped to 400 in the router).
-      expect(query).toContain("Unknown column '");
-      expect(query).toContain("class QueryParseError");
-    });
-
-    test("router detects dialect and shapes the response", async () => {
+    test("[325.7] the router returns list responses as JSON arrays", async () => {
       const widget: Entity = { name: "Widget", fields: [{ name: "title", type: "text" }] };
       const files = await generator.generateController({
         entity: widget,
@@ -597,41 +564,16 @@ describe("PythonGenerator", () => {
       // Reads the header, passes it to the parser.
       expect(router).toContain('alias="X-Crud-Dialect"');
       expect(router).toContain("parse_query_params(request.query_params, x_crud_dialect)");
-      // postgrest branch returns a bare JSON array; nestjsx keeps the envelope.
-      expect(router).toContain('if options.dialect == "postgrest"');
+      expect(router).toContain("response_model=List[WidgetSchema]");
       expect(router).toContain("get_many_list");
       expect(router).toContain("JSONResponse");
-      expect(router).toContain("WidgetList(");
+      expect(router).not.toContain("WidgetList");
+      expect(router).toContain("get_one_projected");
       // Parse errors => 400.
       expect(router).toContain("HTTP_400_BAD_REQUEST");
       expect(router).toContain("QueryParseError");
     });
 
-    test("service exposes both envelope and bare-list retrieval", async () => {
-      const widget: Entity = { name: "Widget", fields: [{ name: "title", type: "text" }] };
-      const files = await generator.generateService({
-        entity: widget,
-        relationships: [],
-        relationshipMap: {},
-        allEntities: [widget],
-        apiType: "rest",
-      });
-      const service = findFileContent(files, "widget.py");
-      expect(service).toBeDefined();
-      expect(service).toContain("async def get_many(");
-      expect(service).toContain("async def get_many_list(");
-    });
-
-    test("nestjsx parser surface is preserved (byte-compatible entry points)", async () => {
-      const files = await generator.generateQueryUtils([], "rest");
-      const query = findFileContent(files, "query.py")!;
-
-      // The original nestjsx helpers and pipe-delimited filter format remain.
-      expect(query).toContain('parts = raw.split("||")');
-      expect(query).toContain("def _parse_filter_param");
-      expect(query).toContain("def _parse_sort_param");
-      expect(query).toContain("def _parse_join_param");
-    });
   });
 
   describe("emitEvents / domain events manifest (cli#81)", () => {
@@ -875,7 +817,7 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
       expect(router).toContain(`@router.${method}(\n    "/{bucket}/{window_start}",`);
     // Each segment is parsed to its column's type.
     expect(router).toContain('    key_0: str = Path(alias="bucket"),\n    key_1: datetime = Path(alias="window_start"),\n');
-    expect(router).toContain('service.get_one({"bucket": key_0, "window_start": key_1}, joins=joins)');
+    expect(router).toContain('service.get_one_projected({"bucket": key_0, "window_start": key_1}, options)');
     expect(router).toContain('service.update_one({"bucket": key_0, "window_start": key_1}, data)');
     expect(router).toContain('service.replace_one({"bucket": key_0, "window_start": key_1}, data)');
     expect(router).toContain('service.delete_one({"bucket": key_0, "window_start": key_1})');
@@ -923,10 +865,10 @@ describe("bigserial ids, caller-supplied uuid ids, enum type names and composite
 
   test("one row is matched on its whole key and the caller's tenant scope in one query", async () => {
     const query = files.get("utils/query.py")!;
+    expect(query).toContain('key = id if isinstance(id, dict) else {"id": id}');
     expect(query).toContain(
       [
-        '        key = id if isinstance(id, dict) else {"id": id}',
-        "        query = select(self.model).where(",
+        '        query = (select(*cols).select_from(self.model) if cols else select(self.model)).where(',
         "            *(getattr(self.model, name) == value for name, value in key.items()),",
         "            *self.scope,",
         "        )",
@@ -1011,4 +953,498 @@ test("[308.15] the Python models name the foreign key of each collection", async
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// apsoai/cli#296
+const model = async (fields: Entity["fields"]) => {
+  const rendered = await renderEmail(fields);
+  return rendered.model;
+};
+
+describe("field shorthands", () => {
+  test("[296.4] the model has a CheckConstraint under the checkName", async () => {
+    expect(await model([{ name: "status", type: "varchar" as any, values: ["open", "closed"], checkName: "ticket_status_ck" } as any])).toContain(
+      `CheckConstraint("\\"status\\" IN ('open', 'closed')", name="ticket_status_ck")`
+    );
+  });
+  test("[296.7] the CheckConstraint keeps the doubled quote", async () => {
+    expect(await model([{ name: "resolution", type: "varchar" as any, values: ["won't fix", "done"] } as any])).toContain(
+      `CheckConstraint("\\"resolution\\" IN ('won''t fix', 'done')"`
+    );
+  });
+});
+
+test("Pydantic validates field shorthands on writes and generated routes return 400", async () => {
+  const entity: Entity = { name: "Email", fields: [
+    { name: "state", type: "text", nullable: true, values: ["open", "in progress"] },
+    { name: "score", type: "integer", min: 0, max: 5 },
+    { name: "title", type: "text", minLength: 2, maxLength: 8 },
+    { name: "price", type: "decimal", nullable: true, min: -1.2, max: 3.5 },
+  ] };
+  const { schema } = await renderEmail(entity.fields);
+  for (const mode of ["Create", "Update"]) {
+    const body = schema.split(`class Email${mode}(`)[1].split("class ")[0];
+    expect(body).toContain('state: Optional[Literal["open", "in progress"]] = None');
+    expect(body).toContain("Annotated[int, Field(ge=0, le=5)]");
+    expect(body).toContain("Annotated[str, Field(min_length=2, max_length=8)]");
+    expect(body).toContain("Optional[Annotated[Decimal, Field(ge=-1.2, le=3.5)]] = None");
+  }
+  expect(schema).toContain("score: Optional[Annotated[int, Field(ge=0, le=5)]] = None");
+  expect(schema.split("class Email(BaseModel)")[1]).not.toContain("Literal[");
+  const generator = new PythonGenerator(createConfig([entity]));
+  const [{ content }] = await generator.generateController({
+    entity, relationships: [], relationshipMap: {}, allEntities: [entity], apiType: "rest",
+  });
+  expect(content).toContain("route_class=_RequestRoute");
+  expect(content).toMatch(/except RequestValidationError as exc:.*response\.status_code = status\.HTTP_400_BAD_REQUEST/s);
+  expect(content).toContain('shorthand_fields = ["state","score","title","price"]');
+  const plain = { ...entity, fields: [{ name: "title", type: "text" as const }] };
+  const [plainRouter] = await generator.generateController({
+    entity: plain, relationships: [], relationshipMap: {}, allEntities: [plain], apiType: "rest",
+  });
+  expect(plainRouter.content).not.toContain("_RequestRoute");
+});
+
+// apsoai/cli#314: scoped() and ScopedQuery in auth.py for custom routes and
+// extension queries. Their runtime behaviour is proven over HTTP by the Python
+// leg of scripts/auth-smoke.mjs; these check what the generator renders.
+// The auth.py `apso generate` writes for a schema.
+async function renderAuth(schema: any) {
+  const { entities, relationshipMap } = parseApsorcV2({ version: 2, rootFolder: "src", ...schema });
+  const generator = new PythonGenerator(createConfig(entities, relationshipMap));
+  const files = await generator.generateGuards(entities, schema.auth, relationshipMap);
+  return files.find((f) => f.path === "auth.py")!.content;
+}
+
+// A json.loads("...") table in a rendered Python file.
+function pythonTable(content: string, name: string) {
+  const line = content.split("\n").find((l) => l.startsWith(`${name}: dict = json.loads(`))!;
+  return JSON.parse(JSON.parse(line.slice(line.indexOf("(") + 1, line.lastIndexOf(")"))));
+}
+
+test("[404] validate the final tenant values on every generated write", async () => {
+  const auth = {
+    provider: "jwt",
+    jwt: { issuer: "https://issuer.example.com/" },
+    claims: { workspaceId: "org_id" },
+    permissionEntity: "AccessGrant",
+  } as const;
+  const files = await generateAllFrom("python", {
+    version: 2,
+    rootFolder: "app",
+    apiType: ApiType.Rest,
+    entities: [
+      { name: "Project", scopeBy: "orgId", fields: [{ name: "orgId", type: "integer", nullable: true }] },
+      {
+        name: "Task",
+        scopeBy: ["orgId", "project.orgId"],
+        scopeOptions: { bypassRoles: ["support"] },
+        fields: [{ name: "orgId", type: "integer", nullable: true }],
+      },
+      { name: "Invoice", fields: [{ name: "amount", type: "integer" }] },
+      {
+        name: "AccessGrant",
+        scopeBy: "orgId",
+        permissions: { create: ["owner"], update: ["owner"], delete: ["owner"] },
+        fields: [
+          { name: "orgId", type: "integer", nullable: true },
+          { name: "role", type: "text" },
+          { name: "permission", type: "text" },
+        ],
+      },
+    ],
+    relationships: [{ from: "Project", to: "Task", type: "OneToMany", nullable: true }],
+  }, { auth });
+  const task = files.get("services/task.py");
+  expect(task).toContain('for field in ["orgId","projectId"]:');
+  expect(task).toMatch(
+    /payload = self\._with_tenant\(payload\)\s+self\._require_tenant\(\[payload], create=True\)\s+await check_parents/
+  );
+  expect(task).toMatch(
+    /payloads = \[self\._with_tenant\(payload\) for payload in payloads]\s+self\._require_tenant\(payloads, create=True\)\s+await check_parents/
+  );
+  for (const payload of ["update_data", "replace_data"]) {
+    expect(task).toMatch(new RegExp(
+      `${payload}\\.pop\\(field, None\\)\\s+self\\._require_tenant\\(\\[${payload}\\]\\)\\s+await check_parents`
+    ));
+  }
+  expect(task).not.toContain(".property.columns[0].nullable");
+  const grant = files.get("services/accessgrant.py");
+  expect(grant).toContain('if field == "orgId" and value is None:');
+  expect(grant).toContain("if AccessGrant.orgId.property.columns[0].nullable:");
+  expect(files.get("services/invoice.py")).not.toContain("_require_tenant");
+});
+
+describe("tenant scope for custom routes and extension queries", () => {
+  const jwtAuth = { provider: "jwt", jwt: { issuer: "https://issuer.example.com/" }, claims: { workspaceId: "org_id" } } as any;
+  const scopedSchema = {
+    auth: jwtAuth,
+    entities: [
+      { name: "Organization", fields: [{ name: "name", type: "text" }] },
+      { name: "Project", scopeBy: "organizationId", fields: [{ name: "title", type: "text" }] },
+      { name: "Task", scopeBy: "project.organizationId", fields: [{ name: "title", type: "text" }] },
+      { name: "Tag", primaryKeyType: "uuid", scopeBy: "organizationId", fields: [{ name: "label", type: "text" }] },
+    ],
+    relationships: [
+      { from: "Organization", to: "Project", type: "OneToMany" },
+      { from: "Organization", to: "Tag", type: "OneToMany" },
+      { from: "Project", to: "Task", type: "OneToMany" },
+    ],
+  };
+  const unscopedSchema = {
+    auth: jwtAuth,
+    entities: [{ name: "Organization", fields: [{ name: "name", type: "text" }] }],
+    relationships: [],
+  };
+  test("[314.1] auth.py defines the scoped() dependency and the ScopedQuery helper", async () => {
+    const auth = await renderAuth(scopedSchema);
+    expect(auth).toContain("def scoped(entity: str, id_param: str = \"id\")");
+    expect(auth).toContain("class ScopedQuery:");
+    expect(auth).toContain("class UnscopedQuery:");
+  });
+
+  test("[314.4] SCOPED_KEYS names each entity's key column and its Python type", async () => {
+    const keys = pythonTable(await renderAuth(scopedSchema), "SCOPED_KEYS");
+    expect(keys.Project).toEqual([{ name: "id", type: "int", range: ["-2147483648", "2147483647"] }]);
+    expect(keys.Tag).toEqual([{ name: "id", type: "UUID" }]);
+  });
+
+  test("[314.13] SCOPED_REFERENCES lists the foreign keys onto tenant-scoped entities a write must check", async () => {
+    const refs = pythonTable(await renderAuth(scopedSchema), "SCOPED_REFERENCES");
+    expect(refs.Task).toEqual([{ field: "projectId", target: "Project" }]);
+    // Organization is not scoped, so Project's key onto it is not a reference to check.
+    expect(refs.Project).toEqual([]);
+  });
+
+  test("[314.10] a schema with no scopeBy still renders both, and naming an entity refuses it at start-up", async () => {
+    const auth = await renderAuth(unscopedSchema);
+    expect(auth).toContain("def scoped(");
+    expect(auth).toContain("class ScopedQuery:");
+    expect(auth).toContain("has no scopeBy");
+  });
+
+  // Schemas for the runtime checks below: a bigserial key, and a key of its own name.
+  const keyedSchema = {
+    auth: jwtAuth,
+    entities: [
+      { name: "Organization", fields: [{ name: "name", type: "text" }] },
+      { name: "Project", scopeBy: "organizationId", fields: [{ name: "title", type: "text" }] },
+      { name: "Ledger", appendOnly: true, primaryKeyType: "bigserial", scopeBy: "organizationId", fields: [{ name: "label", type: "text" }] },
+      { name: "ReportDay", scopeBy: "organizationId", fields: [{ name: "day", type: "date", primary: true }] },
+      { name: "Region", scopeBy: "organizationId", fields: [{ name: "code", type: "text", primary: true }] },
+      { name: "Site", scopeBy: "region.organizationId", fields: [{ name: "code", type: "text", primary: true }] },
+      { name: "Desk", scopeBy: "site.region.organizationId", fields: [{ name: "label", type: "text" }] },
+      { name: "Tag", primaryKeyType: "uuid", scopeBy: "organizationId", fields: [{ name: "label", type: "text" }] },
+    ],
+    relationships: [
+      { from: "Organization", to: "Project", type: "OneToMany" },
+      { from: "Organization", to: "Ledger", type: "OneToMany" },
+      { from: "Organization", to: "ReportDay", type: "OneToMany" },
+      { from: "Organization", to: "Region", type: "OneToMany" },
+      { from: "Organization", to: "Site", type: "OneToMany" },
+      { from: "Region", to: "Site", type: "OneToMany" },
+      { from: "Site", to: "Desk", type: "OneToMany" },
+      { from: "Organization", to: "Tag", type: "OneToMany" },
+    ],
+  };
+
+  // Hand-written models and a stub get_db run auth.py on its own. A fake
+  // session records dependency queries; SQLite exercises the write races
+  // and nested scopes against real rows.
+  const HARNESS = `
+import asyncio, json, sys, uuid
+from sqlalchemy import BigInteger, Column, Date, Integer, Text, Uuid, create_engine, select, update
+from sqlalchemy.orm import Session, declarative_base
+from starlette.requests import Request
+from fastapi import HTTPException
+from app.autogen import models
+Base = declarative_base()
+class Project(Base):
+    __tablename__ = "project"
+    id = Column(Integer, primary_key=True)
+    organizationId = Column(Integer)
+    title = Column(Text)
+class Ledger(Base):
+    __tablename__ = "ledger"
+    id = Column(BigInteger, primary_key=True)
+    organizationId = Column(Integer)
+class ReportDay(Base):
+    __tablename__ = "report_day"
+    day = Column(Date, primary_key=True)
+    organizationId = Column(Integer)
+class Region(Base):
+    __tablename__ = "region"
+    code = Column(Text, primary_key=True)
+    organizationId = Column(Integer)
+class Site(Base):
+    __tablename__ = "site"
+    code = Column(Text, primary_key=True)
+    organizationId = Column(Integer)
+    regionId = Column(Text)
+class Desk(Base):
+    __tablename__ = "desk"
+    id = Column(Integer, primary_key=True)
+    siteId = Column(Text)
+class Tag(Base):
+    __tablename__ = "tag"
+    id = Column(Uuid, primary_key=True)
+    organizationId = Column(Integer)
+for m in (Project, Ledger, Region, Site, Desk, Tag, ReportDay):
+    setattr(models, m.__name__, m)
+from app.autogen import auth as a
+
+class Result:
+    def __init__(self, n): self.n = n
+    def scalar(self): return self.n
+    def scalars(self): return self
+    def first(self): return object() if self.n else None
+class FakeDb:
+    def __init__(self, n): self.n, self.sql = n, []
+    async def execute(self, statement):
+        self.sql.append(str(statement.compile(compile_kwargs={"literal_binds": True})))
+        return Result(self.n)
+
+# A real database and a session adapter exercise the generated SQL without
+# requiring a running Postgres server for these regression tests.
+class Db:
+    def __init__(self, session): self.session = session
+    async def execute(self, statement): return self.session.execute(statement)
+    def add(self, item): self.session.add(item)
+    async def flush(self): self.session.flush()
+    async def refresh(self, item): self.session.refresh(item)
+    async def delete(self, item): self.session.delete(item)
+
+async def refused(awaitable):
+    try:
+        await awaitable
+    except HTTPException as error:
+        return error.status_code
+    return 200
+
+async def database_checks(member):
+    engine = create_engine("sqlite:///regressions.db")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add_all([
+            Project(id=1, organizationId=1, title="Mine"),
+            Project(id=2, organizationId=1, title="Keep"),
+            Ledger(id=12, organizationId=1),
+            Region(code="north", organizationId=1), Region(code="south", organizationId=2),
+            Site(code="a", regionId="north"), Site(code="b", regionId="south"),
+            Desk(id=1, siteId="a"), Desk(id=2, siteId="b"),
+        ])
+        session.commit()
+
+    # Commit a tenant transfer after the ownership SELECT but before the write.
+    class MovedQuery(a.ScopedQuery):
+        async def get(self, id):
+            item = await super().get(id)
+            if item is not None:
+                with Session(engine) as other:
+                    other.execute(update(Project).where(Project.id == id).values(organizationId=2))
+                    other.commit()
+            return item
+
+    out = {}
+    with Session(engine, expire_on_commit=False) as session:
+        q = MovedQuery(Db(session), member, "Project")
+        out["movedUpdateMissing"] = await q.update(1, {"title": "Taken"}) is None
+        session.commit()
+        out["movedDeleteMissing"] = not await q.delete(2)
+        session.commit()
+    with Session(engine, expire_on_commit=False) as session:
+        out["storedProjects"] = [[p.id, p.organizationId, p.title] for p in session.scalars(select(Project).order_by(Project.id))]
+        db = Db(session)
+        project = a.ScopedQuery(db, a.AuthContext(service_id="job"), "Project")
+        ledger = a.ScopedQuery(db, member, "Ledger")
+        out["invalidWrite"] = await refused(project.add({"title": "Report", "unknown": True}))
+        out["keyWrite"] = await refused(project.update(1, {"id": 20}))
+        out["appendOnlyUpdate"] = await refused(ledger.update(12, {"organizationId": 2}))
+        out["appendOnlyDelete"] = await refused(ledger.delete(12))
+        sites = a.ScopedQuery(db, member, "Site")
+        desks = a.ScopedQuery(db, member, "Desk")
+        out["nestedSites"] = [p.code for p in await sites.all()]
+        out["nestedDesks"] = [p.id for p in await desks.all()]
+        out["createdSite"] = (await sites.add({"code": "new", "regionId": "north"})).regionId
+        for entity, id, changes in [("Site", "a", {"regionId": "south"}), ("Desk", 1, {"siteId": "b"})]:
+            try:
+                await a.ScopedQuery(db, member, entity).update(id, changes)
+                out[entity + "CrossParent"] = 200
+            except HTTPException as e:
+                out[entity + "CrossParent"] = e.status_code
+        out["updatedSite"] = (await sites.update("a", {"regionId": "north"})).regionId
+        out["deletedDesk"] = await desks.delete(1)
+        # Service callers can still transfer tenants, and RETURNING updates a
+        # row already loaded in the session rather than returning stale data.
+        service = a.ScopedQuery(db, a.AuthContext(service_id="job"), "Project")
+        before = await service.get(1)
+        changed = await service.update(1, {"title": "Service", "organizationId": 3})
+        out["serviceUpdate"] = [changed is before, changed.title, changed.organizationId]
+        out["serviceDelete"] = await service.delete(2)
+        session.commit()
+    engine.dispose()
+    return out
+
+async def call(entity, path_params, auth):
+    request = Request({"type": "http", "path_params": path_params, "headers": []})
+    db = FakeDb(1)
+    try:
+        await a.scoped(entity)(request, auth, db)
+        return {"status": 200, "sql": db.sql}
+    except HTTPException as e:
+        return {"status": e.status_code, "detail": e.detail, "sql": db.sql}
+
+async def main():
+    member = a.AuthContext(user_id="u1", workspace_id="1")
+    nobody = a.AuthContext(user_id="u2")
+    out = {
+        "noTenantCollection": await call("Project", {}, nobody),
+        "memberCollection": await call("Project", {}, member),
+        "bigintWord": await call("Ledger", {"id": "abc"}, member),
+        "bigintTooBig": await call("Ledger", {"id": "9223372036854775808"}, member),
+        "bigintOk": await call("Ledger", {"id": "9223372036854775807"}, member),
+        "intSpaced": await call("Project", {"id": " 5"}, member),
+        "dateKey": await call("ReportDay", {"id": "2026-12-22"}, member),
+        "badDateKey": await call("ReportDay", {"id": "2026-02-30"}, member),
+        "serviceKey": await call("Project", {"id": "15"}, a.AuthContext(service_id="job")),
+        # A route path with {id:int} or {id:uuid}: Starlette converts the value first.
+        "intConverted": await call("Project", {"id": 5}, member),
+        "intConvertedTooBig": await call("Project", {"id": 2147483648}, member),
+        "uuidConverted": await call("Tag", {"id": uuid.UUID("12345678-1234-5678-1234-567812345678")}, member),
+        "uuidText": await call("Tag", {"id": "12345678-1234-5678-1234-567812345678"}, member),
+    }
+    db = FakeDb(1)
+    await a.check_references(member, db, {"Region": ["north"]})
+    out["referenceSql"] = db.sql
+    out.update(await database_checks(member))
+    print(json.dumps(out))
+
+asyncio.run(main())
+`;
+
+  // Runs HARNESS against the auth.py rendered for keyedSchema; null when this
+  // machine's Python has no FastAPI or SQLAlchemy (the smoke run covers it).
+  async function runAuth() {
+    const probe = spawnSync("python3", ["-c", "import fastapi, sqlalchemy, jwt"]);
+    if (probe.status !== 0) return null;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-py314-run-"));
+    fs.mkdirSync(path.join(dir, "app", "autogen"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "app", "__init__.py"), "");
+    fs.writeFileSync(path.join(dir, "app", "database.py"), "async def get_db():\n    yield None\n");
+    fs.writeFileSync(path.join(dir, "app", "autogen", "__init__.py"), "");
+    fs.writeFileSync(path.join(dir, "app", "autogen", "models.py"), "");
+    fs.writeFileSync(path.join(dir, "app", "autogen", "auth.py"), await renderAuth(keyedSchema));
+    const harness = path.join(dir, "harness.py");
+    fs.writeFileSync(harness, HARNESS);
+    const out = spawnSync("python3", ["-W", "ignore::DeprecationWarning", harness], { cwd: dir, encoding: "utf8" });
+    expect(out.stderr).toBe("");
+    expect(out.status).toBe(0);
+    // auth.py prints its start-up notice first; the result is the last line.
+    return JSON.parse(out.stdout.trim().split("\n").pop()!);
+  }
+
+  test("[314.3] scoped() answers 403 to a caller with no tenant on a route whose path names no row", async () => {
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.noTenantCollection).toMatchObject({ status: 403, detail: "No tenant in the auth context" });
+    expect(out.memberCollection.status).toBe(200);
+  });
+
+  test("[314.1] scoped() answers 422 for a bigint key that is not a whole number in range, and finds one that is", async () => {
+    const keys = pythonTable(await renderAuth(keyedSchema), "SCOPED_KEYS");
+    expect(keys.Ledger).toEqual([{ name: "id", type: "int", range: ["-9223372036854775808", "9223372036854775807"] }]);
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.bigintWord.status).toBe(422);
+    expect(out.bigintTooBig.status).toBe(422);
+    expect(out.intSpaced.status).toBe(422);
+    // No query reaches the database with a key it would refuse.
+    expect(out.bigintWord.sql).toEqual([]);
+    expect(out.bigintOk.status).toBe(200);
+    expect(out.bigintOk.sql[0]).toContain("ledger.id = 9223372036854775807");
+  });
+
+  test("[314.1] scoped() accepts a key a typed path converter such as {id:int} or {id:uuid} already converted", async () => {
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.intConverted.status).toBe(200);
+    expect(out.intConverted.sql[0]).toContain("project.id = 5");
+    expect(out.intConvertedTooBig.status).toBe(422);
+    expect(out.uuidConverted.status).toBe(200);
+    expect(out.uuidText.status).toBe(200);
+    expect(out.uuidConverted.sql[0]).toBe(out.uuidText.sql[0]);
+  });
+
+  test("[314.13] a write's reference onto an entity keyed by another column is checked against that column", async () => {
+    const auth = await renderAuth(keyedSchema);
+    expect(pythonTable(auth, "SCOPED_REFERENCES").Site).toEqual([{ field: "regionId", target: "Region" }]);
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.referenceSql[0]).toContain("region.code IN ('north')");
+  });
+
+  test("[314.12] an update cannot write a row transferred to another tenant after the ownership read", async () => {
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.movedUpdateMissing).toBe(true);
+    expect(out.storedProjects[0]).toEqual([1, 2, "Mine"]);
+    expect(out.serviceUpdate).toEqual([true, "Service", 3]);
+  });
+
+  test("[314.14] a delete cannot remove a row transferred to another tenant after the ownership read", async () => {
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.movedDeleteMissing).toBe(true);
+    expect(out.storedProjects[1]).toEqual([2, 2, "Keep"]);
+    expect(out.serviceDelete).toBe(true);
+  });
+
+  test("[314.9] nested reads resolve named parent keys at every hop", async () => {
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.nestedSites).toEqual(["a"]);
+    expect(out.nestedDesks).toEqual([1]);
+  });
+
+  test("[314.13] nested writes check named parent keys for creates and updates", async () => {
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.createdSite).toBe("north");
+    expect(out.updatedSite).toBe("north");
+    expect(out.SiteCrossParent).toBe(403);
+    expect(out.DeskCrossParent).toBe(403);
+    expect(out.deletedDesk).toBe(true);
+  });
+
+  test("[314.1] scoped() parses date keys and leaves service callers unrestricted", async () => {
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.dateKey.status).toBe(200);
+    expect(out.dateKey.sql[0]).toContain("report_day.day = '2026-12-22'");
+    expect(out.badDateKey).toMatchObject({ status: 422, sql: [] });
+    expect(out.serviceKey).toEqual({ status: 200, sql: [] });
+  });
+
+  test("[314.13] ScopedQuery validates columns and respects append-only entities", async () => {
+    const out = await runAuth();
+    if (!out) return;
+    expect(out.invalidWrite).toBe(422);
+    expect(out.keyWrite).toBe(422);
+    expect(out.appendOnlyUpdate).toBe(405);
+    expect(out.appendOnlyDelete).toBe(405);
+  });
+
+  test("[314.6] the rendered auth.py compiles for a scoped and an unscoped schema", async () => {
+    const python = spawnSync("python3", ["--version"]);
+    if (python.status !== 0) return; // No interpreter here; the smoke run imports it.
+    const rendered = await Promise.all([scopedSchema, unscopedSchema].map((schema) => renderAuth(schema)));
+    for (const content of rendered) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-py314-"));
+      const file = path.join(dir, "auth.py");
+      fs.writeFileSync(file, content);
+      const out = spawnSync("python3", ["-m", "py_compile", file], { encoding: "utf8" });
+      expect(out.stderr).toBe("");
+      expect(out.status).toBe(0);
+    }
+  });
 });

@@ -1,29 +1,26 @@
 import { spawnSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
+import type { QueryConfig } from "../types/generator";
 
 /**
- * Runtime packages the generated TypeScript code imports (entities, services,
- * controllers, guards). These are the first releases with the `dialects`
- * option, Content-Range counts and PostgREST OpenAPI parameters, which the
- * generated controllers rely on. The service template declares the same
- * ranges (see TEMPLATE_REFS in ./template.ts); bump both together.
- * @apso/crud and @apso/crud-typeorm start at 1.2.0: the routes that address
- * one row take a path segment per key column, and a tenant-scoped create
- * keeps a key the caller sends and never writes over the row that has it.
- * @apso/crud-core 1.2.0 has the CrudAuth insertOnly option the controllers set.
- *
- * @apso/postgrest-request is not imported by generated code. It is listed so
- * a project whose lockfile holds an older copy moves to the one @apso/crud
- * needs.
+ * Minimum runtime versions for generated TypeScript services. The parser
+ * and TypeORM engine share the CRUD Core contract for projection,
+ * relation queries, and negated wildcard patterns. Regeneration raises
+ * these minimums in older projects.
  */
 export const APSO_CRUD_DEPS: Record<string, string> = {
-  "@apso/crud": "^1.2.0",
-  "@apso/crud-core": "^1.2.0",
-  "@apso/crud-request": "^1.0.1",
-  "@apso/crud-typeorm": "^1.2.0",
-  "@apso/postgrest-request": "^1.1.0",
+  "@apso/crud": "^1.5.0",
+  "@apso/crud-core": "^1.3.2",
+  "@apso/crud-request": "^1.0.4",
+  "@apso/crud-typeorm": "^1.5.3",
+  "@apso/postgrest-request": "^1.2.4",
 };
+
+export function isPostgrestOnly(query?: QueryConfig): boolean {
+  const dialects = query?.dialects;
+  return dialects !== undefined && dialects.length > 0 && dialects.every((dialect) => dialect === "postgrest");
+}
 
 /**
  * Declare the @apso/crud runtime packages in the project's package.json, and
@@ -35,10 +32,13 @@ export const APSO_CRUD_DEPS: Record<string, string> = {
  * hand-written code may still import them.
  *
  * @param {string} projectDir - Directory holding the project's package.json.
+ * @param {boolean} [postgrestOnly] - Apply the legacy version floor only to an existing entry.
  * @returns {string[]} Names added or raised (empty when nothing changed or no package.json).
  */
-export function ensureCrudDeps(projectDir: string): string[] {
-  return addMissingDeps(projectDir, APSO_CRUD_DEPS, true);
+export function ensureCrudDeps(projectDir: string, postgrestOnly = false): string[] {
+  // CRUD declares its own legacy parser dependency.
+  const declaredOnly = postgrestOnly ? "@apso/crud-request" : undefined;
+  return addMissingDeps(projectDir, APSO_CRUD_DEPS, true, declaredOnly);
 }
 
 /** The first x.y.z in a version range, as numbers; undefined for a range with none (file:, a tag). */
@@ -46,7 +46,7 @@ const firstVersion = (range: string): number[] | undefined =>
   /^[^\d:]*(\d+)\.(\d+)\.(\d+)/.exec(range)?.slice(1).map(Number);
 
 /** True when `declared` starts at a lower version than `wanted`. */
-function startsBelow(declared: string, wanted: string): boolean {
+export function startsBelow(declared: string, wanted: string): boolean {
   const [a, b] = [firstVersion(declared), firstVersion(wanted)];
   if (!a || !b) return false;
   for (let i = 0; i < 3; i += 1) if (a[i] !== b[i]) return a[i] < b[i];
@@ -59,12 +59,14 @@ function startsBelow(declared: string, wanted: string): boolean {
  * @param {string} projectDir - Directory holding the project's package.json.
  * @param {Record<string, string>} deps - Package names and version ranges.
  * @param {boolean} [raise] - Also replace a declared range that starts below the given one.
+ * @param {string} [declaredOnly] - Apply changes to this package only if the manifest declares it.
  * @returns {string[]} Names added or raised (empty when nothing changed or no package.json).
  */
 export function addMissingDeps(
   projectDir: string,
   deps: Record<string, string>,
-  raise = false
+  raise?: boolean,
+  declaredOnly?: string
 ): string[] {
   const pkgPath = path.join(projectDir, "package.json");
   if (!fs.existsSync(pkgPath)) return [];
@@ -73,7 +75,9 @@ export function addMissingDeps(
   const pkg = JSON.parse(raw);
   const declared = { ...pkg.devDependencies, ...pkg.dependencies };
   const missing = Object.keys(deps).filter(
-    (name) => !declared[name] || (raise && startsBelow(declared[name], deps[name]))
+    (name) =>
+      (name !== declaredOnly || Object.prototype.hasOwnProperty.call(declared, name)) &&
+      (!declared[name] || (raise && startsBelow(declared[name], deps[name])))
   );
   if (missing.length === 0) return [];
 
@@ -93,8 +97,24 @@ export function addMissingDeps(
   return missing;
 }
 
-/** MCP library the generated controllers import when an entity sets `mcp`. 0.3.0 is the first that serves /mcp/internal next to /mcp. */
-export const MCP_DEP: Record<string, string> = { "@apso/mcp": "^0.3.0" };
+/**
+ * Packages a TypeScript GraphQL service's generated modules, DTOs and guards
+ * import (apiType graphql). The service template from apsoai/service-template-ts#63
+ * declares the same ranges; a project made from an older template gets them here.
+ */
+export const TS_GRAPHQL_DEPS: Record<string, string> = {
+  "@apollo/server": "^4.10.0",
+  "@nestjs/apollo": "^12.0.11",
+  "@nestjs/graphql": "^12.0.11",
+  "@ptc-org/nestjs-query-core": "^7.1.0",
+  "@ptc-org/nestjs-query-graphql": "^7.1.0",
+  "@ptc-org/nestjs-query-typeorm": "^7.1.0",
+  graphql: "^16.14.2",
+  "graphql-scalars": "^1.22.4",
+};
+
+/** MCP library with both audiences and OAuth scopes in its 401 challenge. */
+export const MCP_DEP: Record<string, string> = { "@apso/mcp": "0.5.0" };
 
 const SWAGGER_SETUP = "SwaggerModule.setup('_docs', app, document);";
 
@@ -198,6 +218,29 @@ export function ensureAppMcpWiring(
     );
   fs.writeFileSync(file, text.replace(anchor, anchor + call));
   return [...changed, relative];
+}
+
+/**
+ * Install request logging at the stock Go entry point.
+ * @param {string} projectDir - The root of the Go service.
+ */
+export function ensureGoLogging(projectDir: string): void {
+  const file = path.join(projectDir, "cmd", "main.go");
+  const source = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  const handler = /^(\t\tHandler:[\t ]+)r,(?=\r?$)/m;
+  const loggedHandler = /^\t\tHandler:[\t ]+routes\.RequestHandler\(r\),\r?$/m;
+  if (/^\tr := routes\.NewRouter\(\)\r?$/m.test(source) && loggedHandler.test(source)) return;
+
+  const stockRouter = /^(\t\/\/ Create Gin router\r?\n\t)r := gin\.Default\(\)(?=\r?$)/m;
+  const routesImport = /^\t"app\/autogen\/routes"\r?$/m;
+  const registerRoutes = /^\troutes\.RegisterAllRoutes\(api, db\)\r?$/m;
+  if (stockRouter.test(source) && routesImport.test(source) && registerRoutes.test(source) && handler.test(source)) {
+    fs.writeFileSync(file, source
+      .replace(stockRouter, "$1r := routes.NewRouter()")
+      .replace(handler, "$1routes.RequestHandler(r),"));
+    return;
+  }
+  console.warn("[apso] Could not wire request logging in cmd/main.go. Create the Gin engine with routes.NewRouter(). Set the server handler to routes.RequestHandler(r).");
 }
 
 /** Request logging library every generated TypeScript service uses. */

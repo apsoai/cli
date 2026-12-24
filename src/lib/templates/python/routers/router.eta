@@ -7,6 +7,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
 from fastapi.encoders import jsonable_encoder
+<% if (it.shorthandFields.length > 0) { -%>
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+<% } -%>
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,14 +21,15 @@ from ..models.<%= it.entityName.toLowerCase() %> import <%= it.entityName -%>
 from ..schemas.<%= it.entityName.toLowerCase() %> import (
     <%= it.entityName %> as <%= it.entityName %>Schema,
     <%= it.entityName %>Create,
+<% if (!it.appendOnly) { -%>
     <%= it.entityName %>Replace,
     <%= it.entityName %>Update,
-    <%= it.entityName %>List,
+<% } -%>
 )
 from ..services.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>Service
 from ..utils.query import parse_query_params, postgrest_list_headers, prefers_exact_count, QueryParseError
 <% if (it.mcp.length) { %>
-from ..mcp import LIST_PARAMETERS, mcp_tool
+from ..mcp import list_parameters, mcp_tool
 <% } %>
 
 <%
@@ -36,7 +42,35 @@ const keyValue = it.ownKey ? `{${it.key.map((k) => `${JSON.stringify(k.name)}: $
 const byKey = it.ownKey ? `its key (${it.key.map((k) => k.name).join(', ')})` : 'id';
 const notFound = it.ownKey ? `"${it.entityName} not found"` : `f"${it.entityName} with id {id} not found"`;
 %>
+<% if (it.shorthandFields.length > 0) { -%>
+class _RequestRoute(APIRoute):
+    """Return HTTP 400 for invalid shorthand fields in the request body."""
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def validated(request: Request):
+            try:
+                return await handle(request)
+            except RequestValidationError as exc:
+                shorthand_fields = <%~ JSON.stringify(it.shorthandFields) %>
+                if not any(
+                    len(error["loc"]) > 1 and error["loc"][0] == "body"
+                    and error["loc"][-1] in shorthand_fields
+                    for error in exc.errors()
+                ):
+                    raise
+                response = await request_validation_exception_handler(request, exc)
+                response.status_code = status.HTTP_400_BAD_REQUEST
+                return response
+
+        return validated
+
+
+<% } -%>
 router = APIRouter(
+<% if (it.shorthandFields.length > 0) { -%>
+    route_class=_RequestRoute,
+<% } -%>
     prefix="/<%= it.pluralEntityName.toLowerCase() %>",
     tags=["<%= it.pluralEntityName %>"],
 )
@@ -46,9 +80,13 @@ router = APIRouter(
     "",
     summary="Retrieve multiple <%= it.pluralEntityName %>",
 <% if (it.mcp.includes('read')) { %>
-    openapi_extra=mcp_tool("list_<%= it.mcpPluralName %>", "List <%= it.pluralEntityName %>. Supports filter, sort, join, limit and page.", LIST_PARAMETERS),
+    openapi_extra=mcp_tool(
+        "list_<%= it.mcpPluralName %>",
+        "List <%= it.pluralEntityName %> with PostgREST. Use op.value for column filters.",
+        list_parameters(<%= it.entityName %>Schema, <%= it.entityName %>),
+    ),
 <% } %>
-    response_model=Union[<%= it.entityName %>List, List[<%= it.entityName %>Schema]],
+    response_model=List[<%= it.entityName %>Schema],
 )
 async def get_many(
     request: Request,
@@ -56,20 +94,8 @@ async def get_many(
     x_crud_dialect: Optional[str] = Header(default=None, alias="X-Crud-Dialect"),
 ):
     """
-    Retrieve <%= it.pluralEntityName %> under either query dialect.
+    Retrieve <%= it.pluralEntityName %> as a JSON array with PostgREST.
 
-    Dialect is chosen by the `X-Crud-Dialect` header (postgrest|nestjsx), else
-    inferred from the param shape (parity with the TypeScript services).
-
-    nestjsx (default) — envelope response {data,count,total,page,pageCount}:
-    - filter=field||$operator||value (repeatable)
-    - or=field||$operator||value (repeatable)
-    - sort=field,ASC (repeatable)
-    - fields=field1,field2
-    - join=relation (repeatable)
-    - limit=25&page=1
-
-    postgrest — bare JSON array response:
     - select=col,alias:col,rel(cols)
     - col=op.value filters (eq/neq/gt/gte/lt/lte/like/ilike/in/is), is.not_null,
       and not.<op> (not.eq, not.gt, not.gte, not.lt, not.lte, not.in, ...)
@@ -78,68 +104,25 @@ async def get_many(
       taken literally, for example or=(name.eq."Doe, Jane",qty.eq.1)
     - order=col.asc|desc[.nullsfirst|nullslast]
     - limit=..&offset=.. (windows the bare array)
-    - every response sets Content-Range (<from>-<to>/<total>, the total is *
-      unless counted); send Prefer: count=exact for the total, which answers
-      206 when the page holds only part of it
+    - every response has Content-Range. Send Prefer: count=exact for the total.
+      A full default page also includes the total. A partial counted page returns 206.
     """
     service = <%= it.entityName %>Service(db, getattr(request.state, "auth", None))
     try:
         options = parse_query_params(request.query_params, x_crud_dialect)
-    except QueryParseError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        )
-
-    if options.dialect == "postgrest":
-        # PostgREST always returns a bare JSON array (never the envelope), even
-        # when limit/offset are present. Prefer: count=exact adds the total to
-        # Content-Range, counted with the same tenant scope and filters.
         counted = prefers_exact_count(request.headers.getlist("prefer"))
-        try:
-            rows = await service.get_many_list(options)
-            total = await service.count_many_list(options) if counted else None
-        except QueryParseError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(exc),
-            )
-        payload = [
-            r if isinstance(r, dict) else <%= it.entityName %>Schema.model_validate(r)
-            for r in rows
-        ]
-        status_code, headers = postgrest_list_headers(options.offset or 0, len(rows), total, counted)
-        return JSONResponse(content=jsonable_encoder(payload), status_code=status_code, headers=headers)
-
-    try:
-        result = await service.get_many(options)
+        rows = await service.get_many_list(options)
+        full_default_page = not options.limit_present and len(rows) == options.limit
+        total = await service.count_many_list(options) if counted or full_default_page else None
     except QueryParseError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    if result.data and isinstance(result.data[0], dict):
-        # A fields= list: each row holds only the chosen columns.
-        return JSONResponse(
-            content=jsonable_encoder(
-                {
-                    "data": result.data,
-                    "count": result.count,
-                    "total": result.total,
-                    "page": result.page,
-                    "pageCount": result.page_count,
-                }
-            )
-        )
-
-    return <%= it.entityName %>List(
-        data=result.data,
-        count=result.count,
-        total=result.total,
-        page=result.page,
-        pageCount=result.page_count,
-    )
+    payload = [
+        row if isinstance(row, dict) else <%= it.entityName %>Schema.model_validate(row)
+        for row in rows
+    ]
+    status_code, headers = postgrest_list_headers(options.offset or 0, len(rows), total, counted)
+    return JSONResponse(content=jsonable_encoder(payload), status_code=status_code, headers=headers)
 
 
 @router.get(
@@ -153,30 +136,27 @@ async def get_many(
 async def get_one(
     request: Request,
 <%~ keyParams %>    db: AsyncSession = Depends(get_db),
-) -> <%= it.entityName %>Schema:
+    x_crud_dialect: Optional[str] = Header(default=None, alias="X-Crud-Dialect"),
+) -> Union[<%= it.entityName %>Schema, JSONResponse]:
     """
     Retrieve a single <%= it.entityName %> by <%= byKey %>.
 
-    Supports query parameters:
-    - join=relation (repeatable)
+    Use select=col,alias:col,relation(col) to select fields and related rows.
     """
     service = <%= it.entityName %>Service(db, getattr(request.state, "auth", None))
 
     try:
-        options = parse_query_params(request.query_params)
+        options = parse_query_params(request.query_params, x_crud_dialect)
+        item = await service.get_one_projected(<%~ keyValue %>, options)
     except QueryParseError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        )
-    joins = [j.relation for j in options.joins] if options.joins else None
-
-    item = await service.get_one(<%~ keyValue %>, joins=joins)
-    if not item:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if item is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=<%~ notFound %>,
         )
+    if isinstance(item, dict):
+        return JSONResponse(content=jsonable_encoder(item))
     return item
 
 
@@ -219,6 +199,7 @@ async def create_many(
     return await service.create_many(data)
 
 
+<% if (!it.appendOnly) { -%>
 @router.patch(
     "<%~ keyPath %>",
     response_model=<%= it.entityName %>Schema,
@@ -290,3 +271,4 @@ async def delete_one(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=<%~ notFound %>,
         )
+<% } -%>

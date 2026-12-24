@@ -33,6 +33,8 @@ const cases: [string, string][] = [
   ["coverage", path.join(fixtures, "ddl", "coverage.apsorc")],
   // apsoai/cli#241, #243: kept foreign key column names and timestamptz.
   ["join-column", path.join(fixtures, "ddl", "join-column.apsorc")],
+  // [296.4] [296.5] apsoai/cli#296: field shorthands, named and unnamed checks.
+  ["shorthands", path.join(fixtures, "ddl", "shorthands.apsorc")],
 ];
 
 const catalogOf = async (

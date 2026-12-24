@@ -3,12 +3,14 @@ import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { ApiType } from "../../../src/lib/apsorc-parser";
 import { changeDdl, downDdl } from "../../../src/lib/ddl/change";
 import {
   alembicHead,
   alembicMigration,
   gooseMigration,
   migrationSql,
+  typeormMigration,
   writePlannedMigration,
 } from "../../../src/lib/ddl/migration-file";
 import { PythonGenerator } from "../../../src/lib/generators/python";
@@ -64,6 +66,47 @@ describe.each(Object.keys(answers))("%s", (c) => {
 });
 
 describe("wrappers", () => {
+  test("generated TypeScript SQL round-trips through its template literals", () => {
+    const up = [`SELECT 'a\`b \${c} and d\\e'`, "SELECT\n  2"];
+    const down = ["SELECT 3"];
+    const source = typeormMigration("Sample", up, { down });
+    expect(migrationSql("sample.ts", source)).toEqual({ up: up.join(";\n"), down: down[0] });
+    expect(migrationSql("sample.ts", typeormMigration("Sample", up, { irreversible: ["data"] })).down).toBeUndefined();
+    expect(() => migrationSql("sample.ts", source.replace("await queryRunner", "custom(); await queryRunner"))).toThrow();
+  });
+
+  test("a partitioned TypeScript migration verifies against the PostgreSQL catalog", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-partition-verify-"));
+    const baseline = path.join(dir, "before.apsorc");
+    const before = { version: 2, rootFolder: "src", apiType: ApiType.Rest, entities: [], relationships: [] };
+    const after = {
+      ...before,
+      entities: [{
+        name: "Event",
+        fields: [
+          { name: "id", type: "integer", primary: true },
+          { name: "created_at", type: "date", primary: true },
+        ],
+        partitionBy: {
+          strategy: "range",
+          column: "created_at",
+          partitions: [{ name: "event_dec", from: "2026-12-01", to: "2027-01-01" }],
+        },
+      }],
+    };
+    try {
+      fs.writeFileSync(baseline, JSON.stringify(before));
+      fs.writeFileSync(path.join(dir, ".apsorc"), JSON.stringify(after));
+      const planned = writePlannedMigration(dir, before, "Range", path.join(dir, "plan.json"));
+      expect(planned.needed).toBe(true);
+      const result = await verifyMigration(dir, baseline, planned.file!, cliBin);
+      expect(result.steps).toEqual(["baseline", "migrate", "drift", "down", "down drift"].map((name) => ({ name, ok: true })));
+      expect(result.ok).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("SQL ending in a quoted identifier stays valid Python (#148)", async () => {
     const [file] = await new PythonGenerator({
       language: "python",

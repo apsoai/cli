@@ -68,6 +68,11 @@
             "description": "Indicates if deleting the 'from' entity should cascade delete related 'to' entities.",
             "type": "boolean"
           },
+          "cascadeInsert": {
+            "description": "(Optional, opt-in) On a ManyToOne or OneToMany: a create request of the ManyToOne entity may send a new parent as a nested object in place of its foreign key, for example POST /Books with { \"title\": \"Dune\", \"author\": { \"name\": \"Frank Herbert\" } }. Both rows are inserted in one transaction. It inserts a new parent only and never updates a stored parent; a PATCH ignores the nested object. The parent route's guards do not run for the nested parent, so generation refuses a parent that sets 'scopeBy', 'permissions' or 'http': false, a Better Auth entity, and a parent with a foreign key to an entity that sets 'scopeBy'. TypeScript, Python and Go REST services.",
+            "type": "boolean",
+            "default": false
+          },
           "primary": {
             "description": "(Optional) The foreign key column of this ManyToOne is the entity's primary key, or part of it: a table keyed by the row it extends. No 'id' column is generated. TypeScript services only.",
             "type": "boolean"
@@ -169,10 +174,10 @@
       ]
     },
     "auth": {
-      "description": "Sign-in and tenant configuration: a provider block, or a list of them. See the CLI's access rules for the fields of each provider.",
-      "type": [
-        "object",
-        "array"
+      "description": "Configure one sign-in provider for the service. Use a provider block or a list with one provider.",
+      "oneOf": [
+        { "$ref": "#/definitions/authProvider" },
+        { "type": "array", "minItems": 1, "maxItems": 1, "items": { "$ref": "#/definitions/authProvider" } }
       ]
     },
     "emitEvents": {
@@ -222,6 +227,23 @@
   ],
   "additionalProperties": false,
   "definitions": {
+    "authProvider": {
+      "type": "object",
+      "properties": {
+        "scopes": {
+          "description": "Require operation scopes for signed-in agents in a TypeScript service.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "if": { "required": ["scopes"] },
+      "then": {
+        "required": ["provider"],
+        "properties": {
+          "provider": { "enum": ["better-auth", "auth0", "clerk", "cognito", "jwt"] }
+        }
+      }
+    },
     "entity": {
       "type": "object",
       "properties": {
@@ -468,7 +490,7 @@
           }
         },
         "mcp": {
-          "description": "Expose the entity's operations as MCP tools: true for all, or a list of operations.",
+          "description": "Expose the entity's operations as MCP tools: true for all, a list of operations, or an operation map with true or allowed agent roles. Role lists require JWT sign-in.",
           "anyOf": [
             {
               "type": "boolean"
@@ -484,6 +506,18 @@
                   "delete"
                 ]
               }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "patternProperties": {
+                "^(read|create|update|delete)$": {
+                  "anyOf": [
+                    { "const": true },
+                    { "type": "array", "items": { "type": "string", "pattern": "\\S" } }
+                  ]
+                }
+              }
             }
           ]
         },
@@ -494,6 +528,38 @@
         "http": {
           "description": "Generate an HTTP controller for this entity, overriding the top-level default.",
           "type": "boolean"
+        },
+        "appendOnly": {
+          "description": "Rows are added and read, never changed or removed. The generated API serves list, get and create only: no update, replace or delete route, no update DTO and no update or delete MCP tool, and a create that names an existing key answers 409. permissions.update, permissions.delete, an mcp list with update or delete, and a foreign key with ON DELETE CASCADE, SET NULL or SET DEFAULT are errors. TypeScript services only.",
+          "type": "boolean"
+        },
+        "partitionBy": {
+          "description": "A PostgreSQL range partition layout with explicit child tables. Use the Apso SQL migration generator.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["strategy", "column", "partitions"],
+          "properties": {
+            "strategy": { "const": "range" },
+            "column": { "type": "string", "minLength": 1 },
+            "partitions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name"],
+                "oneOf": [
+                  { "required": ["from", "to"], "not": { "required": ["default"] } },
+                  { "required": ["default"], "not": { "anyOf": [{ "required": ["from"] }, { "required": ["to"] }] } }
+                ],
+                "properties": {
+                  "name": { "type": "string", "minLength": 1 },
+                  "from": { "type": ["string", "null"], "minLength": 1 },
+                  "to": { "type": ["string", "null"], "minLength": 1 },
+                  "default": { "const": true }
+                }
+              }
+            }
+          }
         },
         "checks": {
           "description": "CHECK constraints: rules every row must satisfy, whatever writes it. 'apso import' carries the ones an existing database has.",
@@ -731,12 +797,36 @@
           ]
         },
         "values": {
-          "description": "The allowed values for an enum field.",
+          "description": "The allowed values for an enum field. On a text, varchar or string field, the allowed strings: they become a CHECK constraint and an @IsIn request rule.",
           "type": "array",
           "items": {
             "type": "string",
             "minLength": 1
           }
+        },
+        "min": {
+          "description": "The lowest allowed value of an integer, float, decimal or numeric field. It becomes a CHECK constraint and a @Min request rule.",
+          "type": "number"
+        },
+        "max": {
+          "description": "The highest allowed value of an integer, float, decimal or numeric field. It becomes a CHECK constraint and a @Max request rule.",
+          "type": "number"
+        },
+        "minLength": {
+          "description": "The fewest characters a text, varchar or string field allows. It becomes a CHECK constraint and a @MinLength or @Length request rule.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxLength": {
+          "description": "The most characters a text, varchar or string field allows. It becomes a CHECK constraint and a @MaxLength or @Length request rule.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "checkName": {
+          "description": "The name of the CHECK constraint that values, min, max, minLength or maxLength makes. Defaults to the CHK_ name TypeORM derives.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63
         },
         "precision": {
           "description": "The total number of digits for decimal/numeric types.",
@@ -749,6 +839,14 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 16383
+        },
+        "encrypted": {
+          "description": "Include this text field in the TypeScript @apso/field-encryption manifest. Requires a direct tenant scopeBy column and library registration.",
+          "type": "boolean"
+        },
+        "blindIndex": {
+          "description": "Generate a hidden text column for the encrypted field's blind index.",
+          "type": "boolean"
         },
         "index": {
           "description": "Index this field.",
@@ -796,6 +894,16 @@
       "required": [
         "name",
         "type"
+      ],
+      "allOf": [
+        {
+          "if": { "anyOf": [{ "required": ["encrypted"] }, { "required": ["blindIndex"] }] },
+          "then": { "properties": { "type": { "const": "text" } } }
+        },
+        {
+          "if": { "required": ["blindIndex"], "properties": { "blindIndex": { "const": true } } },
+          "then": { "required": ["encrypted"], "properties": { "encrypted": { "const": true } } }
+        }
       ],
       "if": {
         "properties": {

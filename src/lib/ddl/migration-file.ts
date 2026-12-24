@@ -151,14 +151,40 @@ const calls = (body: string) =>
     .map((m) => JSON.parse(m[1]) as string)
     .join(";\n");
 
+function typeormMigrationSql(source: string): { up: string; down?: string } {
+  const name = source.match(/^export class (\w+) implements MigrationInterface {$/m)?.[1];
+  const methods = source.match(/public async up\(queryRunner: QueryRunner\): Promise<void> {\n([\S\s]*?)\n {4}}\n\n {4}public async down\(queryRunner: QueryRunner\): Promise<void> {\n([\S\s]*?)\n {4}}/);
+  if (name && methods) {
+    const statements = (body: string) =>
+      [...body.matchAll(/await queryRunner\.query\(`((?:\\[\S\s]|[^\\`])*)`\);/g)].map((match) => match[1].replace(/\\(\\|`|\${)/g, "$1"));
+    const [, upBody, downBody] = methods;
+    const up = statements(upBody);
+    const down = statements(downBody);
+    if (typeormMigration(name, up, { down }) === source) {
+      return { up: up.join(";\n"), down: down.join(";\n") };
+    }
+    const refusal = downBody.trim();
+    const throws = "throw new Error(";
+    if (refusal.startsWith(throws) && refusal.endsWith(");")) {
+      const message = JSON.parse(refusal.slice(throws.length, -2));
+      const prefix = "This migration can't be reversed automatically: ";
+      if (typeof message === "string" && message.startsWith(prefix) && typeormMigration(name, up, {
+        irreversible: message.slice(prefix.length).split("; "),
+      }) === source) return { up: up.join(";\n") };
+    }
+  }
+  throw new Error("Partitioned tables require a TypeScript migration from apso migrate generate. Verify custom SQL against a disposable PostgreSQL database.");
+}
+
 /**
- * The up and down SQL of an Alembic or goose migration, for running it on a
+ * The up and down SQL of a generated migration, for running it on a
  * database without the framework. down is undefined when it refuses to run.
  */
 export function migrationSql(
   file: string,
   source: string
 ): { up: string; down?: string } {
+  if (file.endsWith(".ts")) return typeormMigrationSql(source);
   if (file.endsWith(".sql")) {
     const [up, down = ""] = source
       .split(/^-- \+goose Down\b.*$/m)

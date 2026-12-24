@@ -29,19 +29,19 @@ const generate = (alg: string): crypto.KeyPairKeyObjectResult => {
  * @param {object} payload - The claims; undefined values are dropped
  * @param {string} alg - The JWS algorithm
  * @param {crypto.KeyObject | string} key - The private key, or the secret for HS256
- * @param {string} kid - The key id in the header
+ * @param {object} header - The key id (kid) and token type (typ, at+jwt for an OAuth access token) in the header
  * @returns {string} The token
  */
 export function sign(
   payload: Record<string, unknown>,
   alg: string,
   key: crypto.KeyObject | string,
-  kid = "apso-test"
+  { kid = "apso-test", typ = "JWT" }: { kid?: string; typ?: string } = {}
 ): string {
   const now = Math.floor(Date.now() / 1000);
   const body: Record<string, unknown> = { iat: now, exp: now + 600, ...payload };
   for (const k of Object.keys(body)) if (body[k] === undefined) delete body[k];
-  const head = `${b64url({ alg, typ: "JWT", kid })}.${b64url(body)}`;
+  const head = `${b64url({ alg, typ, kid })}.${b64url(body)}`;
   const data = Buffer.from(head);
   const hash = `sha${alg.slice(2)}`;
   let sig = "";
@@ -90,6 +90,8 @@ export interface Issuer {
   /** True when the auth block names a roles claim, so a token can carry roles. */
   roles: boolean;
   user(caller?: Caller): Headers;
+  /** A user token issued for `resource`, the MCP address: an agent's token. */
+  agent(resource: string, caller?: Caller): Headers;
   /** Tokens a service must refuse, each named for what is wrong with it. */
   badTokens(): { label: string; headers: Headers }[];
   close(): void;
@@ -98,9 +100,10 @@ export interface Issuer {
 /**
  * Start the issuer on a free local port.
  * @param {ResolvedJwtAuth} auth - The project's auth block, defaults filled in
+ * @param {string} [scope] - Tool scopes for the policy checks on test callers
  * @returns {Promise<Issuer>} The running issuer
  */
-export async function startIssuer(auth: ResolvedJwtAuth): Promise<Issuer> {
+export async function startIssuer(auth: ResolvedJwtAuth, scope?: string): Promise<Issuer> {
   const alg = auth.algorithms[0];
   const keys = generate(alg);
   const impostor = generate(alg);
@@ -122,6 +125,7 @@ export async function startIssuer(auth: ResolvedJwtAuth): Promise<Issuer> {
       iss: issuer,
       aud: audience,
       azp: auth.authorizedParties[0],
+      scope,
       // Cognito access tokens carry client_id where others carry aud.
       // eslint-disable-next-line camelcase
       ...(auth.provider === "cognito" ? { client_id: auth.audience, token_use: "access" } : {}),
@@ -140,6 +144,11 @@ export async function startIssuer(auth: ResolvedJwtAuth): Promise<Issuer> {
     env: { AUTH_JWT_ISSUER: issuer, AUTH_JWKS_URI: `${issuer}jwks.json` },
     roles: Boolean(auth.claims.roles),
     user: (caller) => bearer(sign(claims(caller), alg, keys.privateKey)),
+    // Better Auth accepts the MCP audience only on an OAuth access token that names its client.
+    agent: (resource, caller) =>
+      auth.provider === "better-auth"
+        ? bearer(sign({ ...claims(caller), aud: resource, azp: auth.authorizedParties[0] ?? "apso-access-test" }, alg, keys.privateKey, { typ: "at+jwt" }))
+        : bearer(sign({ ...claims(caller), aud: resource }, alg, keys.privateKey)),
     badTokens: () => [
       bad("a token that is not a JWT", "not.a.jwt"),
       bad("an expired token", sign({ ...valid, exp: Math.floor(Date.now() / 1000) - 60 }, alg, keys.privateKey)),
