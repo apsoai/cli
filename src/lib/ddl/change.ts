@@ -67,9 +67,6 @@ function applyRenames(
     const e = copy.entities.find((y) => y.name === from);
     if (!e) continue;
     e.name = to;
-    const target = after.entities.find((y) => y.name === to);
-    if (target?.table) e.table = target.table;
-    else delete e.table;
     for (const r of copy.relationships ?? []) {
       // A link without "to_name" takes its column name from the entity.
       const other = r.from === from ? r.to : r.to === from ? r.from : undefined;
@@ -88,6 +85,16 @@ function applyRenames(
     for (const k of copy.entities.flatMap((y) => y.foreignKeys ?? []))
       if (k.to === from) k.to = to;
   }
+  // The entity is the same one, so a new "table" is a new name for its table.
+  for (const e of copy.entities) {
+    const target = after.entities.find((y) => y.name === e.name);
+    if (target?.table) e.table = target.table;
+    else if (target) delete e.table;
+  }
+  // A removed entity steps aside if its table name goes to another entity.
+  const inUse = new Set(after.entities.map((e) => tableName(e)));
+  for (const [i, e] of copy.entities.entries())
+    if (!after.entities.some((y) => y.name === e.name) && inUse.has(tableName(e))) e.table = `apso_old_table_${i}`;
   // Then the links that move: each one gets its new column or join table name.
   const { links, cleared } = linkRenames(copy, after, plan.questions);
   // A cleared link steps aside, so its column or table is dropped and made again.
@@ -127,16 +134,22 @@ function applyRenames(
 }
 
 /** Renames in an order that works when a name is still in use by another one. */
-function inOrder(pairs: [string, string][], sql: (from: string, to: string) => string): string[] {
+function inOrder(
+  pairs: [from: string, to: string, table?: string][],
+  sql: (from: string, to: string, table?: string) => string
+): string[] {
   const moves = pairs.filter(([from, to]) => from !== to);
   const taken = new Set(moves.map(([from]) => from));
   const wait = moves.filter(([, to]) => taken.has(to));
   return [
-    ...wait.map(([from], i) => sql(from, `apso_tmp_${i}`)),
-    ...moves.filter((x) => !wait.includes(x)).map(([from, to]) => sql(from, to)),
-    ...wait.map(([, to], i) => sql(`apso_tmp_${i}`, to)),
+    ...wait.map(([from, , table], i) => sql(from, `apso_tmp_${i}`, table)),
+    ...moves.filter((x) => !wait.includes(x)).map((x) => sql(...x)),
+    ...wait.map(([, to, table], i) => sql(`apso_tmp_${i}`, to, table)),
   ];
 }
+
+const tableSql = (from: string, to: string) => `ALTER TABLE ${q(from)} RENAME TO ${q(to)}`;
+const sequenceSql = (from: string, to: string) => `ALTER SEQUENCE ${q(from)} RENAME TO ${q(to)}`;
 
 function renames(was: Model, now: Model): string[] {
   const same = (k: keyof Model) => was[k].length === now[k].length;
@@ -150,19 +163,26 @@ function renames(was: Model, now: Model): string[] {
       "Renaming changed the schema's shape; this rename can't be rendered."
     );
   const out: string[] = [];
+  const moves = was.tables.map((t, i) => {
+    const n = now.tables[i];
+    return {
+      table: [t.name, n.name] as [string, string],
+      sequences: t.columns.flatMap((c, j): [string, string][] =>
+        c.serial && t.name !== n.name ? [[`${t.name}_${c.name}_seq`, `${n.name}_${n.columns[j].name}_seq`]] : []
+      ),
+    };
+  });
+  // Tables that take each other's names all move first; else each one moves with its columns.
+  const old = new Set(was.tables.map((t) => t.name));
+  const together = moves.some(({ table: [from, to] }) => from !== to && old.has(to));
+  if (together)
+    out.push(
+      ...inOrder(moves.map((x) => x.table), tableSql),
+      ...inOrder(moves.flatMap((x) => x.sequences), sequenceSql)
+    );
   was.tables.forEach((t, i) => {
     const n = now.tables[i];
-    if (t.name !== n.name)
-      out.push(`ALTER TABLE ${q(t.name)} RENAME TO ${q(n.name)}`);
-    t.columns.forEach((c, j) => {
-      const nc = n.columns[j];
-      if (c.serial && t.name !== n.name)
-        out.push(
-          `ALTER SEQUENCE ${q(`${t.name}_${c.name}_seq`)} RENAME TO ${q(
-            `${n.name}_${nc.name}_seq`
-          )}`
-        );
-    });
+    if (!together) out.push(...inOrder([moves[i].table], tableSql), ...inOrder(moves[i].sequences, sequenceSql));
     out.push(
       ...inOrder(
         t.columns.map((c, j) => [c.name, n.columns[j].name]),
@@ -170,27 +190,25 @@ function renames(was: Model, now: Model): string[] {
       )
     );
   });
-  for (const table of new Set(now.constraints.map((c) => c.table)))
-    out.push(
-      ...inOrder(
-        was.constraints.flatMap((c, i): [string, string][] =>
-          now.constraints[i].table === table ? [[c.name, now.constraints[i].name]] : []
-        ),
-        (from, to) => `ALTER TABLE ${q(table)} RENAME CONSTRAINT ${q(from)} TO ${q(to)}`
-      )
-    );
+  // All tables together: the index of a primary or unique key has its name in the schema.
+  out.push(
+    ...inOrder(
+      was.constraints.map((c, i) => [c.name, now.constraints[i].name, now.constraints[i].table]),
+      (from, to, table) => `ALTER TABLE ${q(table!)} RENAME CONSTRAINT ${q(from)} TO ${q(to)}`
+    )
+  );
   out.push(
     ...inOrder(
       was.indexes.map((x, i) => [x.name, now.indexes[i].name]),
       (from, to) => `ALTER INDEX "public".${q(from)} RENAME TO ${q(to)}`
     )
   );
-  was.enums.forEach((e, i) => {
-    if (e.name !== now.enums[i].name)
-      out.push(
-        `ALTER TYPE "public".${q(e.name)} RENAME TO ${q(now.enums[i].name)}`
-      );
-  });
+  out.push(
+    ...inOrder(
+      was.enums.map((e, i) => [e.name, now.enums[i].name]),
+      (from, to) => `ALTER TYPE "public".${q(from)} RENAME TO ${q(to)}`
+    )
+  );
   return out;
 }
 
