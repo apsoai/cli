@@ -142,6 +142,91 @@ describe("downDdl reverses each eval case", () => {
   });
 });
 
+const ticketStatus = (values: string[], length?: number) =>
+  ({
+    version: 2,
+    rootFolder: "src",
+    entities: [{ name: "Ticket", fields: [{ name: "status", type: "varchar", values, ...(length ? { length } : {}) }] }],
+    relationships: [],
+  }) as unknown as ApsorcType;
+
+/** Runs the change from before to after on PGlite with one row whose status was removed (apsoai/cli#296). */
+const migrateStatus = async (before: ApsorcType, after: ApsorcType, removed: string, answer: string) => {
+  const plan = planMigration(before, after);
+  const id = `enum:Ticket.status:${removed}`;
+  expect(plan.questions.map((x) => x.id)).toContain(id);
+  for (const x of plan.questions) if (x.id === id) x.answer = answer;
+  const db = await pglite();
+  await db.exec(schemaDdl(parseApsorcV2(before)).join(";\n"));
+  await db.query(`INSERT INTO "ticket" ("status") VALUES ($1)`, [removed]);
+  await db.exec(changeDdl(before, after, plan).up.join(";\n"));
+  const rows = await db.query<{ status: string }>(`SELECT "status" FROM "ticket"`);
+  return { db, rows: rows.rows.map((r) => r.status) };
+};
+
+describe("a removed value of a text field with values", () => {
+
+  test("[296.23] a removed value is mapped before a narrower column length is applied", async () => {
+    const before = ticketStatus(["pending_approval", "open", "closed"], 25);
+    const after = ticketStatus(["open", "closed"], 10);
+    const { db, rows } = await migrateStatus(before, after, "pending_approval", "closed");
+    expect(rows).toEqual(["closed"]);
+    const fresh = await pglite();
+    await fresh.exec(schemaDdl(parseApsorcV2(after)).join(";\n"));
+    expect(catalogDiff(await readCatalog(fresh), await readCatalog(db))).toEqual([]);
+    await db.close();
+    await fresh.close();
+  });
+
+  test.each([
+    [25, ["pending.approval", "open"], "pending.approval", 25, ["open", "closed"], "closed"],
+    [10, ["a:b", "open"], "a:b", 10, ["open", "closed"], "open"],
+    [1, ["a", "b"], "a", 20, ["approved", "b"], "approved"],
+  ])(
+    "[296.25] length %i values %j: %s is mapped with length %i values %j to %s",
+    async (oldLength, oldValues, removed, newLength, newValues, answer) => {
+      const { db, rows } = await migrateStatus(ticketStatus(oldValues, oldLength), ticketStatus(newValues, newLength), removed, answer);
+      expect(rows).toEqual([answer]);
+      await db.close();
+    }
+  );
+  test("the answered mapping moves rows before the new check is added, and the reverse maps back", async () => {
+    const before = ticketStatus(["open", "pending", "closed"]);
+    const after = ticketStatus(["open", "closed"]);
+    const plan = planMigration(before, after);
+    expect(plan.questions.map((x) => x.id)).toEqual(["enum:Ticket.status:pending"]);
+    plan.questions[0].answer = "closed";
+    const db = await pglite();
+    await db.exec(schemaDdl(parseApsorcV2(before)).join(";\n"));
+    await db.exec(`INSERT INTO "ticket" ("status") VALUES ('open'), ('pending')`);
+    await db.exec(changeDdl(before, after, plan).up.join(";\n"));
+    const rows = await db.query<{ status: string }>(`SELECT "status" FROM "ticket" ORDER BY "id"`);
+    expect(rows.rows.map((r) => r.status)).toEqual(["open", "closed"]);
+    const fresh = await pglite();
+    await fresh.exec(schemaDdl(parseApsorcV2(after)).join(";\n"));
+    expect(catalogDiff(await readCatalog(fresh), await readCatalog(db))).toEqual([]);
+    const reverse = downDdl(before, after, plan);
+    expect(reverse).toHaveProperty("down");
+    await db.exec((reverse as { down: string[] }).down.join(";\n"));
+    await db.close();
+    await fresh.close();
+  });
+
+  test("the answered mapping also runs when the column length changes in the same migration", async () => {
+    const before = ticketStatus(["open", "pending", "closed"], 20);
+    const after = ticketStatus(["open", "closed"], 50);
+    const plan = planMigration(before, after);
+    for (const x of plan.questions) if (x.id === "enum:Ticket.status:pending") x.answer = "closed";
+    const db = await pglite();
+    await db.exec(schemaDdl(parseApsorcV2(before)).join(";\n"));
+    await db.exec(`INSERT INTO "ticket" ("status") VALUES ('open'), ('pending')`);
+    await db.exec(changeDdl(before, after, plan).up.join(";\n"));
+    const rows = await db.query<{ status: string }>(`SELECT "status" FROM "ticket" ORDER BY "id"`);
+    expect(rows.rows.map((r) => r.status)).toEqual(["open", "closed"]);
+    await db.close();
+  });
+});
+
 describe("array fields", () => {
   const schema = (fields: Field[]): ApsorcType => ({
     version: 2,
@@ -274,9 +359,9 @@ describe("generated columns", () => {
     await db.close();
   });
 
-  test("a default or a primary key on one is refused", () => {
+  test("a default is refused but a generated column can be a primary key", () => {
     expect(lineDdl({ default: "0" })).toThrow(/sets "generated" and "default"/);
-    expect(lineDdl({ primary: true })).toThrow(/sets "generated" and "primary"/);
+    expect(lineDdl({ primary: true })().join("\n")).toContain('PRIMARY KEY ("total")');
   });
 });
 

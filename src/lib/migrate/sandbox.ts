@@ -147,6 +147,11 @@ function buildEntityClasses(
       if (entityDef.created_at && field.name === "created_at") continue;
       if (entityDef.updated_at && field.name === "updated_at") continue;
 
+      if (field.blindIndex)
+        typeorm.Column({ type: "text", nullable: true, select: false })(
+          EntityClass.prototype,
+          field.name + "_bidx"
+        );
       const normalizedType = normalizeFieldType(field.type);
       const colType = fieldTypeToColumnType[normalizedType] || "varchar";
 
@@ -402,6 +407,8 @@ export async function runMigrationSandbox(
         unique: f.unique,
         default: f.default ?? undefined,
         index: f.index,
+        encrypted: f.encrypted,
+        blindIndex: f.blindIndex,
       })),
       primaryKeyType: e.primaryKeyType,
       created_at: e.created_at,
@@ -438,6 +445,8 @@ export async function runMigrationSandbox(
             unique: f.unique,
             default: f.default as string | null | undefined,
             index: f.index,
+            encrypted: f.encrypted,
+            blindIndex: f.blindIndex,
           })),
           primaryKeyType: se.primaryKeyType as "serial" | "uuid" | undefined,
           created_at: se.created_at,
@@ -553,6 +562,8 @@ export function applyMigration(
         unique: f.unique,
         default: f.default ?? undefined,
         index: f.index,
+        encrypted: f.encrypted,
+        blindIndex: f.blindIndex,
       })),
       primaryKeyType: e.primaryKeyType,
       created_at: e.created_at,

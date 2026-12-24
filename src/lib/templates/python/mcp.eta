@@ -78,17 +78,27 @@ NOT_FORWARDED = {
     "transfer-encoding",
 }
 
-_strings = {"type": "array", "items": {"type": "string"}}
-# The generated list routes read these from the query string.
-LIST_PARAMETERS = [
-    {"name": "filter", "in": "query", "schema": _strings, "description": "field||$operator||value, one per condition"},
-    {"name": "or", "in": "query", "schema": _strings, "description": "field||$operator||value, any of which may match"},
-    {"name": "sort", "in": "query", "schema": _strings, "description": "field,ASC or field,DESC"},
-    {"name": "join", "in": "query", "schema": _strings, "description": "relation to load with each row"},
-    {"name": "fields", "in": "query", "schema": {"type": "string"}, "description": "field1,field2"},
-    {"name": "limit", "in": "query", "schema": {"type": "integer"}, "description": "page size"},
-    {"name": "page", "in": "query", "schema": {"type": "integer"}, "description": "page number, from 1"},
-]
+_LIST_PARAMETERS = {
+    "select": ("string", "Column and relation selection, for example id,posts(title)"),
+    "order": ("string", "Column order, for example name.asc"),
+    "limit": ("integer", "Maximum rows in the response"),
+    "offset": ("integer", "Number of rows to skip"),
+    "or": ("string", "PostgREST OR group, for example (age.lt.18,age.gt.65)"),
+    "and": ("string", "PostgREST AND group, for example (age.gte.18,age.lt.65)"),
+}
+
+
+def list_parameters(schema: Any, model: Any) -> List[dict]:
+    """Describe the PostgREST query and filters for exposed columns."""
+    parameters = dict(_LIST_PARAMETERS)
+    columns = model.__mapper__.column_attrs
+    for name, field in schema.model_fields.items():
+        if name in columns:
+            parameters.setdefault(field.serialization_alias or name, ("string", "Column filter in op.value form, for example eq.Alpha"))
+    return [
+        {"name": name, "in": "query", "schema": {"type": kind}, "description": description}
+        for name, (kind, description) in parameters.items()
+    ]
 
 
 def mcp_tool(name: str, description: str, parameters: Optional[List[dict]] = None) -> dict:
@@ -200,7 +210,11 @@ async def _call_tool(app: FastAPI, tool: dict, args: Dict[str, Any], caller_head
         if key.lower() not in NOT_FORWARDED:
             headers[key] = value
 
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async def dispatch(scope: Any, receive: Any, send: Any) -> None:
+        scope["apso.mcp_dispatch"] = True
+        await app(scope, receive, send)
+
+    transport = httpx.ASGITransport(app=dispatch, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://mcp.internal") as client:
         response = await client.request(
             tool["method"],
@@ -249,6 +263,8 @@ def mount_mcp(app: FastAPI) -> None:
         tool = tools.get(params.name)
         if tool is None:
             return _text(f"Unknown tool {params.name}", True)
+        if ctx.request is not None:
+            ctx.request.state.apso_mcp_tool = tool["name"]
         # No caller headers means no credentials, and the route refuses the call.
         return await _call_tool(app, tool, params.arguments or {}, getattr(ctx.request, "headers", {}))
 
@@ -266,6 +282,7 @@ def mount_mcp(app: FastAPI) -> None:
             self.ignored = {b"authorization"} if suffix else {b"x-api-key", b"x-apso-service-token"}
 
         async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            scope.setdefault("state", {})["apso_mcp_route"] = MCP_PATH + self.suffix
             sent_token = any(h[0].lower() == b"authorization" for h in scope["headers"])
             scope = {**scope, "headers": [h for h in scope["headers"] if h[0].lower() not in self.ignored]}
             request = Request(scope, receive)
@@ -290,6 +307,7 @@ def mount_mcp(app: FastAPI) -> None:
 
     def metadata(suffix: str, issuers: List[str]) -> Any:
         async def document(request: Request) -> Response:
+            request.state.apso_mcp_route = request.scope["path"]
             # Tells an MCP client where to sign in. Public by design, and readable
             # from a browser-based client on another origin.
             return JSONResponse(

@@ -1,0 +1,29 @@
+<%~ includeFile('../header.eta') %>
+
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Injectable, NestMiddleware } from '@nestjs/common';
+
+/**
+ * The request being served, for code that is not handed one. It holds the live
+ * request object: the guards set request.auth after the middleware has run, so
+ * read the caller from it when it is needed, not before.
+ */
+export class RequestContext {
+  static readonly #storage = new AsyncLocalStorage<any>();
+
+  static run<T>(request: any, callback: () => T): T {
+    return RequestContext.#storage.run(request, callback);
+  }
+
+  /** Undefined outside a request, for example in a job or at start-up. */
+  static current(): any {
+    return RequestContext.#storage.getStore();
+  }
+}
+
+@Injectable()
+export class RequestContextMiddleware implements NestMiddleware {
+  use(request: any, _response: any, next: () => void): void {
+    RequestContext.run(request, next);
+  }
+}

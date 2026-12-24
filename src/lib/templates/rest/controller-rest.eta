@@ -1,13 +1,22 @@
 <%~ includeFile('./header.eta') %>
 
-import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %> } from "@nestjs/common";
-import { Crud, <% if (it.crudAuth.length || it.crudAuthNested.length) { %>CrudAuth, <% } %>CrudController, Override, ParsedRequest, CrudRequest, ParsedBody, CreateManyDto<% if (it.keyParams.length > 1) { %>, oneRowRoute<% } %> } from '@apso/crud';
+import { Controller, Body<% if (it.relationAccess) { %>, UseInterceptors<% } %><% if (it.appendOnly || ((it.nestedParents || []).length && !it.shorthandRules)) { %>, BadRequestException<% } %><% if (it.appendOnly) { %>, ConflictException<% } %><% if ((it.nestedParents || []).length && !it.shorthandRules) { %>, ValidationPipe<% } %> } from "@nestjs/common";
+<% if (it.shorthandRules) { %>
+// The field shorthand rules (values, min, max, minLength, maxLength) of the
+// create, bulk create, update and replace bodies. Entity names cannot use the dollar sign.
+import { ValidationPipe as $apsoBodyPipe } from '@nestjs/common';
+import { BadRequestException as $apsoBulkBadRequest } from '@nestjs/common';
+<% } %>
+<% if (it.appendOnly && (it.shorthandRules || (it.nestedParents || []).length)) { %>
+import { Req as $apsoRawRequest } from '@nestjs/common';
+<% } %>
+import { Crud, <% if (it.crudAuth.length || it.crudAuthNested.length || it.appendOnly) { %>CrudAuth, <% } %>CrudController, Override, ParsedRequest, CrudRequest, ParsedBody, CreateManyDto<% if (it.keyParams.length > 1) { %>, oneRowRoute<% } %> } from '@apso/crud';
 import { ApiTags, ApiResponse, ApiOperation, ApiBody, ApiExtraModels, ApiUnauthorizedResponse<% if (it.hasAuth) { %>, ApiForbiddenResponse<% } %> } from '@nestjs/swagger';
 <% if (it.mcp.length) { %>
 import { McpTool } from '@apso/mcp';
 <% } %>
 // The row schema is named after the entity (<%= it.entityName %>), the name the responses reference.
-import {<%= it.entityName %>Create, <%= it.entityName %>Update, <%= it.entityName %> as <%= it.entityName %>Row} from './dtos/<%= it.entityName%>.dto'
+import {<%= it.entityName %>Create, <% if (!it.appendOnly) { %><%= it.entityName %>Update, <% } %><%= it.entityName %> as <%= it.entityName %>Row} from './dtos/<%= it.entityName%>.dto'
 // The entity, not the response DTO: the documented filter parameters (one per
 // column, which is also what an MCP list tool accepts) come from its columns.
 import { <%= it.entityName %> } from './<%= it.entityName %>.entity';
@@ -26,11 +35,28 @@ import { DescribeRoles } from '../guards/permission.guard';
 // Postgres computes a generated column, so a value sent for one is dropped
 // before it can come back in the response as if it had been stored.
 const writable = (dto) => it.generatedFields.length ? `writable(${dto})` : dto;
+// A nested parent ("cascadeInsert") is inserted only by a create of one row.
+const nested = (it.nestedParents || []).length > 0;
+const kept = (dto) => nested ? `withoutNested(${writable(dto)})` : writable(dto);
 %>
 <% if (it.generatedFields.length) { %>
 const GENERATED = <%~ JSON.stringify(it.generatedFields) %>;
 const writable = <T>(dto: T): T =>
     Object.fromEntries(Object.entries(dto as object).filter(([key]) => !GENERATED.includes(key))) as T;
+
+<% } %>
+<% if (it.appendOnly) { %>
+// .apsorc appendOnly: the key columns a create body can name.
+const KEY_FIELDS: string[] = [<%~ it.keyParams.map((p) => `'${p.field}'`).join(', ') %>];
+
+<% } %>
+<% if (nested) { %>
+// The relations a create of one row may carry as a new parent ("cascadeInsert").
+// An update, a replace or a bulk create drops them, so those requests never
+// insert or change a parent.
+const NESTED_PARENTS = <%~ JSON.stringify(it.nestedParents) %>;
+const withoutNested = <T>(dto: T): T =>
+    Object.fromEntries(Object.entries(dto as object).filter(([key]) => !NESTED_PARENTS.includes(key))) as T;
 
 <% } %>
 <% if (it.keyParams.length > 1) { %>
@@ -46,7 +72,7 @@ if (typeof oneRowRoute !== 'function') {
 // A direct scopeBy field matches the caller's value. When that value is a list
 // (apsoai/cli#293), the field matches any value in it, and an empty list
 // matches no rows.
-const scopeFilter = (req: any, key: string, kind: 'integer' | 'decimal' | 'text') => {
+const scopeFilter = (req: any, key: string, kind: 'integer' | 'decimal' | 'uuid' | 'text') => {
     const value = scopeValue(req, key, kind);
     if (!Array.isArray(value)) return value;
     return value.length ? { $in: value } : { $isnull: true, $notnull: true };
@@ -92,9 +118,18 @@ const skipScope = (req: any) => {
     },
     dto: {
         create: <%= it.entityName %>Create,
+<% if (!it.appendOnly) { %>
         update: <%= it.entityName %>Update,
         replace: <%= it.entityName %>Update,
+<% } %>
     },
+<% if (it.appendOnly) { %>
+    // .apsorc appendOnly: rows are added and read, never changed or removed.
+    // These routes are not served, so PATCH, PUT and DELETE answer 404.
+    routes: {
+        exclude: ['updateOneBase', 'replaceOneBase', 'deleteOneBase', 'recoverOneBase'],
+    },
+<% } %>
     validation: false,
 <% if (it.dialects.length === 1 && it.dialects[0] === 'postgrest') { %>
     // List queries are PostgREST syntax only (?status=eq.open&select=id,name&order=id.desc).
@@ -117,6 +152,9 @@ const skipScope = (req: any) => {
 <% }) %>
     },
     query: {
+<% if (it.blindColumns.length) { %>
+        exclude: <%~ JSON.stringify(it.blindColumns) %>,
+<% } %>
         // The default page: a list with no limit returns at most this many
         // rows. When more exist the answer is a 206 and its Content-Range
         // header has the total (0-24/42). The largest limit is 100.
@@ -178,10 +216,20 @@ const skipScope = (req: any) => {
         ...scopePersist(req, '<%= s.field %>', '<%= s.contextKey %>'),
 <% }) %>
     }),
+<% if (it.appendOnly) { %>
+    // appendOnly: a create only adds rows, for every caller, a service caller
+    // too. A key the body names that exists answers 409 (needs @apso/crud 1.2.0).
+    insertOnly: () => true,
+<% } else { %>
     // A tenant-scoped create only adds rows: a key the body names that exists
     // answers 409, in the same transaction as the save (needs @apso/crud 1.2.0).
     insertOnly: (req: any) => <% if (it.scopeOptions) { %>!skipScope(req)<% } else { %>true<% } %>,
+<% } %>
 })
+<% } else if (it.appendOnly) { %>
+// .apsorc appendOnly: a create only adds rows, for every caller. A key the
+// body names that exists answers 409 instead of changing that row (needs @apso/crud 1.2.0).
+@CrudAuth({ insertOnly: () => true })
 <% } %>
 
 @Controller('<%= it.pluralEntityName %>')
@@ -281,21 +329,73 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 <% if (it.mcp.includes('create')) { %>
     @McpTool({ name: 'create_<%= it.mcpName %>', description: 'Create a <%= it.entityName %>.' })
 <% } %>
-    create(
+    <% if (it.appendOnly) { %>async <% } %>create(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: <%= it.entityName %>Create,
+<% if (it.appendOnly && (it.shorthandRules || nested)) { %>
+        @$apsoRawRequest() raw: { body: unknown },
+<% } %>
+        @Body(<% if (it.shorthandRules) { %>new $apsoBodyPipe({ whitelist: true, transform: true })<% } else if (nested) { %>new ValidationPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Create,
     ) {
+<% if (it.appendOnly) { %>
+        await this.refuseTakenKeys([<%= (it.shorthandRules || nested) ? 'raw.body' : 'dto' %>]);
+<% } %>
         return this.base.createOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
     }
 
     @Override('createManyBase')
     @ApiOperation({ summary: 'Create multiple<%= it.pluralEntityName %>' })
-    createMany(
+    <% if (it.appendOnly || it.shorthandRules) { %>async <% } %>createMany(
         @ParsedRequest() req: CrudRequest,
         @Body() dto: CreateManyDto<<%= it.entityName %>Create>
     ) {
-        return this.base.createManyBase(req, <%~ it.generatedFields.length ? '{ ...dto, bulk: dto.bulk.map((row) => writable(row)) }' : 'dto' %> as unknown as CreateManyDto<<%= it.entityName %>>);
+<% if (nested || it.shorthandRules) { %>
+        if (!Array.isArray(dto?.bulk) || dto.bulk.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
+            throw new <%= it.shorthandRules ? '$apsoBulkBadRequest' : 'BadRequestException' %>('bulk must be an array of objects');
+        }
+<% } %>
+<% if (it.appendOnly) { %>
+        await this.refuseTakenKeys(Array.isArray(dto?.bulk) ? dto.bulk : []);
+<% } %>
+<% if (it.shorthandRules) { %>
+        const pipe = new $apsoBodyPipe({ whitelist: true, transform: true });
+        const bulk = await Promise.all(dto.bulk.map((row) =>
+            pipe.transform(<%= kept('row') %>, { type: 'body', metatype: <%= it.entityName %>Create })));
+        return this.base.createManyBase(req, { ...dto, bulk } as unknown as CreateManyDto<<%= it.entityName %>>);
+<% } else { %>
+        return this.base.createManyBase(req, <%~ (it.generatedFields.length || nested) ? `{ ...dto, bulk: dto.bulk.map((row) => ${kept('row')}) }` : 'dto' %> as unknown as CreateManyDto<<%= it.entityName %>>);
+<% } %>
     }
+<% if (it.appendOnly) { %>
+
+    /**
+     * .apsorc appendOnly: a create that names the key of an existing row answers
+     * 409, for every caller. @apso/crud drops a key the database generates (a
+     * default uuid, a serial) from the body and adds a row with a new key, so
+     * the check is made here, before the create.
+     */
+    private async refuseTakenKeys(rows: unknown[]): Promise<void> {
+        for (const row of rows) {
+            const body = (row ?? {}) as Record<string, unknown>;
+            if (!KEY_FIELDS.every((field) => body[field] !== undefined && body[field] !== null)) continue;
+            for (const field of KEY_FIELDS) {
+                if (typeof body[field] === 'object' && !(body[field] instanceof Date)) {
+                    throw new BadRequestException(`'${field}' must be a single value`);
+                }
+            }
+            const where = Object.fromEntries(KEY_FIELDS.map((field) => [field, body[field]]));
+            let found: unknown;
+            try {
+                // repo: the service's TypeORM repository (@apso/crud-typeorm 1.2.0 and later).
+                found = await this.service['repo'].findOne({ where, withDeleted: true });
+            } catch (e: any) {
+                // A value the key column cannot hold ("abc" for a uuid) names no row.
+                if (/^22/.test(String(e?.code ?? e?.driverError?.code ?? ''))) continue;
+                throw e;
+            }
+            if (found) throw new ConflictException('A <%= it.entityName %> with this key already exists');
+        }
+    }
+<% } else { %>
 
     @Override('updateOneBase')
     @ApiOperation({ summary: 'Update a single <%= it.entityName %>' })
@@ -304,18 +404,18 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
 <% } %>
     update(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: <%= it.entityName %>Update,
+        @Body(<% if (it.shorthandRules) { %>new $apsoBodyPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Update,
     ) {
-        return this.base.updateOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
+        return this.base.updateOneBase(req, <%= kept('dto') %> as unknown as <%= it.entityName %>);
     }
 
     @Override('replaceOneBase')
     @ApiOperation({ summary: 'Replace a single <%= it.entityName %>' })
     replace(
         @ParsedRequest() req: CrudRequest,
-        @Body() dto: <%= it.entityName %>Update,
+        @Body(<% if (it.shorthandRules) { %>new $apsoBodyPipe({ whitelist: true, transform: true })<% } %>) dto: <%= it.entityName %>Update,
     ) {
-        return this.base.replaceOneBase(req, <%= writable('dto') %> as unknown as <%= it.entityName %>);
+        return this.base.replaceOneBase(req, <%= kept('dto') %> as unknown as <%= it.entityName %>);
     }
 
     @Override('deleteOneBase')
@@ -328,5 +428,6 @@ export class <%= it.ctrlName %> implements CrudController<<%= it.entityName %>>{
     ) {
         return this.base.deleteOneBase(req);
     }
+<% } %>
 }
   

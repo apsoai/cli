@@ -73,6 +73,16 @@ export const timestampDefaultOf = (
   return (typeof d === "object" ? d?.[column] : d) !== false;
 };
 
+export type RangePartition =
+  | { name: string; from: string | null; to: string | null }
+  | { name: string; default: true };
+
+export interface RangePartitioning {
+  strategy: "range";
+  column: string;
+  partitions: RangePartition[];
+}
+
 export interface Entity {
   name: string;
   /**
@@ -81,6 +91,8 @@ export interface Entity {
    * (e.g. an entity `Order` deriving to the reserved word `order`).
    */
   table?: string;
+  /** Existing date or timestamp range partitions for PostgreSQL migrations. */
+  partitionBy?: RangePartitioning;
   /* eslint-disable-next-line  camelcase */
   created_at?: boolean;
   /* eslint-disable-next-line  camelcase */
@@ -157,9 +169,19 @@ export interface Entity {
    * create, update and delete; a list exposes only those operations. Off by
    * default. The tools are served to service callers (API key) at
    * /mcp/internal, and to signed-in users at /mcp when `auth` is set.
-   * Example: ["read", "create"]
+   * An operation map exposes each named operation to all agents (true) or listed roles.
    */
-  mcp?: boolean | PermissionOperation[];
+  mcp?: boolean | PermissionOperation[] | Partial<Record<PermissionOperation, true | string[]>>;
+
+  /**
+   * Rows of this entity can be added and read but never changed or removed:
+   * the generated API serves list, get and create only. It has no update,
+   * replace or delete route, no update DTO and no update or delete MCP tool,
+   * and a duplicate key on insert returns 409. A foreign key from it cannot
+   * use CASCADE, SET NULL or SET DEFAULT for ON DELETE or ON UPDATE.
+   * Only the boolean true turns it on. A non-boolean value is an error.
+   */
+  appendOnly?: boolean;
 
   /**
    * When true, state changes to this entity (insert/update/remove) emit a

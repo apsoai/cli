@@ -39,6 +39,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { requestOf } from './request';
 import { createRemoteJWKSet, decodeJwt,<% if (it.jwt.some((p) => p.provider === 'better-auth')) { %> decodeProtectedHeader,<% } %> jwtVerify, JWTPayload } from 'jose';
 
 export const IS_PUBLIC_KEY = 'isPublic';
@@ -62,20 +63,47 @@ export interface AuthContext {
   workspaceId?: string;
   organizationId?: string;
   roles: string[];
+<% if (it.clerk) { %>
+  membershipRole?: string;
+<% } %>
   /** Permission strings from the token ("invoice:delete"), read by PermissionGuard. */
   permissions: string[];
   /** The issuer that signed the caller in, and its provider type in .apsorc. */
   issuer: string;
   provider: string;
   claims: JWTPayload;
+  /**
+   * True when the token was issued for the MCP address (its aud is
+   * MCP_RESOURCE_URL, or with that unset any URL whose path is /mcp). PermissionGuard lets such a caller reach only routes
+   * marked as MCP tools.
+   */
+  mcp?: boolean;
 }
 
 <% if (it.mcpAuth) { %>
 // Public URL of the MCP endpoint (https://api.example.com/mcp). MCP clients ask
 // the identity provider for a token for this URL, so it is an accepted audience.
 const MCP_RESOURCE = process.env.MCP_RESOURCE_URL || '';
+
+/**
+ * Whether an aud value names the MCP address. When MCP_RESOURCE_URL is set only
+ * that value counts, so a service audience that also ends in /mcp stays a user's.
+ * With it unset @apso/mcp builds the address from the request's host, so any URL
+ * whose path is /mcp counts, except the verified provider's ordinary audience.
+ */
+function isMcpAudience(aud: unknown, ordinaryAudience?: string): boolean {
+  if (typeof aud !== 'string') return false;
+  if (MCP_RESOURCE) return aud === MCP_RESOURCE;
+  if (aud === ordinaryAudience) return false;
+  try {
+    return /^\/mcp\/?$/.test(new URL(aud).pathname);
+  } catch {
+    return false;
+  }
+}
 <% } else { %>
 const MCP_RESOURCE = '';
+const isMcpAudience = (_aud: unknown, _ordinaryAudience?: string): boolean => false;
 <% } %>
 
 /** One trusted issuer: its own keys, audience and claim names. */
@@ -91,7 +119,7 @@ const PROVIDERS = (<%~ JSON.stringify(it.jwt) %> as any[]).map((p, i) => {
     issuer,
     issuers: origin ? [...new Set([issuer, origin])] : [issuer],
     audience,
-    // No configured audience means none is checked (Clerk and Cognito tokens carry no aud).
+    // No configured audience means none is checked.
     audiences: audience ? [audience, MCP_RESOURCE].filter(Boolean) : [],
     jwks: createRemoteJWKSet(new URL(env('AUTH_JWKS_URI') || p.jwksUri)),
     algorithms: p.algorithms as string[],
@@ -123,6 +151,34 @@ function roles(v: unknown): string[] {
   return typeof v === 'string' && v ? [v] : [];
 }
 
+<% if (it.clerk) { %>
+// Membership can grant operations, never a scopeBy bypass. Keep token roles intact.
+async function clerkMembershipRole(userId: string, organizationId: string): Promise<string | undefined> {
+  const key = process.env.CLERK_SECRET_KEY;
+  if (!key) return;
+  try {
+    const url = new URL('https://api.clerk.com/v1/organizations/' + encodeURIComponent(organizationId) + '/memberships');
+    url.searchParams.set('user_id', userId);
+    const response = await fetch(url, {
+      headers: { Authorization: 'Bearer ' + key },
+      redirect: 'error',
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!response.ok) return;
+    const { data } = await response.json() as { data: unknown };
+    if (!Array.isArray(data) || data.length !== 1) return;
+    const membership = data[0];
+    if (membership?.organization?.id === organizationId &&
+        membership.public_user_data?.user_id === userId &&
+        typeof membership.role === 'string' && membership.role.trim()) {
+      return membership.role.replace(/^org:/, '') || undefined;
+    }
+  } catch {
+    // An unavailable membership supplies no permissions.
+  }
+}
+<% } %>
+
 @Injectable()
 export class AuthGuard implements CanActivate {
   constructor(private reflector: Reflector) {}
@@ -137,12 +193,12 @@ export class AuthGuard implements CanActivate {
     }
 
     // The template's health check stays public for load balancer probes.
-    const req = context.switchToHttp().getRequest();
+    const req = requestOf(context);
     if (req.method === 'GET' && /^\/health\/?$/.test(req.path)) {
       return true;
     }
 
-    await this.authenticate(context.switchToHttp().getRequest());
+    await this.authenticate(req);
     return true;
   }
 
@@ -158,6 +214,9 @@ export class AuthGuard implements CanActivate {
 
     const token = header.substring(7);
     let payload: JWTPayload;
+<% if (it.jwt.length === 1 && it.jwt[0].provider === 'clerk') { %>
+    let accessToken = false;
+<% } %>
     let provider: (typeof PROVIDERS)[number] | undefined;
     try {
       // The token's own issuer picks the provider, before anything is
@@ -171,12 +230,21 @@ export class AuthGuard implements CanActivate {
       const accessToken = provider.provider === 'better-auth' && decodeProtectedHeader(token).typ === 'at+jwt';
       if (provider.provider === 'better-auth' && !accessToken) audiences = [provider.audience];
 <% } %>
-      ({ payload } = await jwtVerify(token, provider.jwks, {
+      <% if (it.clerk) { %>const verified =<% } else { %>({ payload } =<% } %> await jwtVerify(token, provider.jwks, {
         issuer: iss,
         algorithms: provider.algorithms,
+<% if (it.clerk) { %>
+        requiredClaims: ['exp'],
+<% } %>
         // Cognito's audience is checked below.
         audience: provider.provider !== 'cognito' && audiences.length > 0 ? audiences : undefined,
+<% if (it.clerk) { %>
+      });
+      payload = verified.payload;
+      accessToken = verified.protectedHeader?.typ === 'at+jwt';
+<% } else { %>
       }));
+<% } %>
 <% if (it.jwt.some((p) => p.provider === 'better-auth')) { %>
       if (accessToken && typeof (payload as any).azp !== 'string') throw new Error('access token without azp');
 <% } %>
@@ -204,9 +272,24 @@ export class AuthGuard implements CanActivate {
     if (!userId) {
       throw new UnauthorizedException('Token has no user id');
     }
-    const tenant =
+    const <% if (it.clerk) { %>mappedTenant<% } else { %>tenant<% } %> =
       str(claim(payload, CLAIMS.workspaceId)) ??
       str(claim(payload, CLAIMS.organizationId));
+<% if (it.clerk) { %>
+    // Use the organization in the verified access token.
+    const org = payload.org_id;
+    const grants = payload.granted_orgs;
+    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    const expectedAudience = [provider.audience, MCP_RESOURCE].filter(Boolean);
+    const oauthOrg = accessToken && expectedAudience.some((expected) => aud.includes(expected)) &&
+      typeof org === 'string' && org.trim() &&
+      (grants === undefined || (Array.isArray(grants) && grants.some((g) => g?.id === org)))
+      ? org : undefined;
+    const defaults = CLAIMS.workspaceId === 'o.id' && !CLAIMS.organizationId;
+    const tenant = mappedTenant ?? (defaults ? oauthOrg : undefined);
+    const canLookup = (org === undefined && grants === undefined && !accessToken) ||
+      (oauthOrg !== undefined && tenant === oauthOrg);
+<% } %>
     const auth: AuthContext = {
       userId,
       email: str(claim(payload, CLAIMS.email)),
@@ -217,8 +300,16 @@ export class AuthGuard implements CanActivate {
       issuer: payload.iss as string,
       provider: provider.provider,
       claims: payload,
+      // An aud list that names the MCP address is an agent's token, whatever else it names.
+      mcp: (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).some((aud) => isMcpAudience(aud, provider.audience)),
     };
 
+<% if (it.clerk) { %>
+    if (canLookup && tenant && !auth.roles.length && userId === payload.sub) {
+      const role = await clerkMembershipRole(userId, tenant);
+      if (role) auth.membershipRole = role;
+    }
+<% } %>
     request.auth = auth;
     request.user = { id: userId, ...auth };
     // Read by ScopeGuard's scope lookup.
@@ -233,6 +324,9 @@ export class AuthGuard implements CanActivate {
 export const MCP_SIGN_IN = {
   authorizationServers: PROVIDERS.map((p) => p.issuer),
   resource: MCP_RESOURCE || undefined,
+<% if (it.scopesSupported) { %>
+  scopesSupported: <%~ JSON.stringify(it.scopesSupported) %>,
+<% } %>
 };
 <% } %>
 

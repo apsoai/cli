@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { applySchemaToolToFile, registerSchemaTools } from "../../../src/lib/mcp-schema-tools";
+import { ticketApsorc } from "../../helpers/ticket-apsorc";
 
 const apsorc = {
   version: 2,
@@ -80,6 +81,51 @@ describe("MCP schema tools", () => {
     expect(result.lint.errorCount).toBe(1);
     expect(result.lint.report).toContain("ENTITY_TABLE_COLLISION");
     expect(result.saved).toBe(false);
+    expect(fs.readFileSync(file, "utf-8")).toBe(before);
+  });
+
+  test("[296.12] lint_schema reports FIELD_SHORTHAND_TYPE for values on an integer field", () => {
+    const file = tempApsorc(ticketApsorc([{ name: "quantity", type: "integer", values: ["1", "2"] }]));
+    const before = fs.readFileSync(file, "utf-8");
+    const result = applySchemaToolToFile(file, "lint_schema", {});
+    expect(result.lint.report).toContain("FIELD_SHORTHAND_TYPE");
+    expect(result.lint.errorCount).toBeGreaterThan(0);
+    // The message and data agree with the lint report.
+    expect(result.message).toContain("FIELD_SHORTHAND_TYPE");
+    expect(result.message).not.toContain("No schema issues found");
+    expect((result.data as { errorCount: number }).errorCount).toBe(result.lint.errorCount);
+    expect(result.saved).toBe(false);
+    expect(fs.readFileSync(file, "utf-8")).toBe(before);
+  });
+
+  test("[296.22] update_field keeps the values of a text field when it changes another setting", () => {
+    const file = tempApsorc(ticketApsorc([{ name: "status", type: "varchar", values: ["open", "closed"] }]));
+    const result = applySchemaToolToFile(file, "update_field", { entity: "Ticket", field: "status", changes: { nullable: true } });
+    expect(result.saved).toBe(true);
+    const saved = JSON.parse(String(fs.readFileSync(file)));
+    const status = saved.entities[0].fields.find((f: { name: string }) => f.name === "status");
+    expect(status.nullable).toBe(true);
+    expect(status.values).toEqual(["open", "closed"]);
+  });
+
+  test("a change that swaps one field shorthand error for another is refused, though the count stays the same", () => {
+    const file = tempApsorc(ticketApsorc([{ name: "title", type: "text", min: 1 }]));
+    const before = fs.readFileSync(file, "utf-8");
+    // The error on Ticket.title goes, and the same error on Ticket.heading comes.
+    const result = applySchemaToolToFile(file, "rename_field", { entity: "Ticket", field: "title", newName: "heading" });
+    expect(result.saved).toBe(false);
+    expect(result.ok).toBe(false);
+    expect(fs.readFileSync(file, "utf-8")).toBe(before);
+  });
+
+  test("a write that adds a field shorthand error is refused and the file is untouched", () => {
+    const file = tempApsorc(ticketApsorc([{ name: "quantity", type: "integer", min: 0 }]));
+    const before = fs.readFileSync(file, "utf-8");
+    // min stays on the field, which is now text.
+    const result = applySchemaToolToFile(file, "update_field", { entity: "Ticket", field: "quantity", changes: { type: "text" } });
+    expect(result.ok).toBe(false);
+    expect(result.saved).toBe(false);
+    expect(result.message).toContain("FIELD_SHORTHAND_TYPE");
     expect(fs.readFileSync(file, "utf-8")).toBe(before);
   });
 });

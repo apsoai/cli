@@ -89,11 +89,45 @@ export function installCoAuthorHook(
   projectRoot: string,
   opts: InstallCoAuthorHookOptions = {}
 ): InstallCoAuthorHookResult {
-  try {
-    if (opts.disabled || process.env.APSO_NO_COAUTHOR === "1") {
-      return { installed: false, reason: "disabled" };
-    }
+  if (opts.disabled || process.env.APSO_NO_COAUTHOR === "1") {
+    return { installed: false, reason: "disabled" };
+  }
+  return installManagedHook(projectRoot, "prepare-commit-msg", buildCoAuthorHookScript());
+}
 
+export function installVerifyHook(projectRoot: string): InstallCoAuthorHookResult {
+  return installManagedHook(projectRoot, "pre-commit", `#!/usr/bin/env bash
+set -euo pipefail
+
+# Managed by Apso (@apso/cli). Check the generated files in the Git index.
+autogen_paths=':(glob)**/autogen/**'
+staged=$(git diff --cached --no-renames --name-only -- "$autogen_paths")
+if [ -z "$staged" ]; then
+  exit 0
+fi
+
+# Resolve the CLI here so relative PATH entries work from the temporary directory.
+apso_cli=$(command -v apso) || { echo 'Install apso to verify staged generated files.' >&2; exit 1; }
+case "$apso_cli" in
+  /*) ;;
+  *) apso_cli="$PWD/$apso_cli" ;;
+esac
+
+snapshot=$(mktemp -d "\${TMPDIR:-/tmp}/apso-verify.XXXXXXXX")
+trap 'rm -rf -- "$snapshot"' EXIT
+git ls-files -z -- .apsorc .apso/autogen.lock "$autogen_paths" |
+  git checkout-index --force --prefix="$snapshot/" --stdin -z
+cd "$snapshot"
+APSO_NONINTERACTIVE=1 "$apso_cli" generate --verify
+`);
+}
+
+function installManagedHook(
+  projectRoot: string,
+  name: string,
+  script: string
+): InstallCoAuthorHookResult {
+  try {
     // Verify we're inside a git work tree.
     try {
       execFileSync("git", ["-C", projectRoot, "rev-parse", "--is-inside-work-tree"], {
@@ -104,10 +138,10 @@ export function installCoAuthorHook(
     }
 
     // Write the hook script.
-    const hooksDir = path.join(projectRoot, ".apso", "hooks");
+    const hooksDir = path.join(projectRoot, APSO_HOOKS_DIR);
     fs.mkdirSync(hooksDir, { recursive: true });
-    const hookPath = path.join(hooksDir, "prepare-commit-msg");
-    fs.writeFileSync(hookPath, buildCoAuthorHookScript(), { mode: 0o755 });
+    const hookPath = path.join(hooksDir, name);
+    fs.writeFileSync(hookPath, script, { mode: 0o755 });
     // writeFileSync's mode is subject to umask on create and ignored on
     // overwrite; chmod explicitly so the hook is always executable.
     fs.chmodSync(hookPath, 0o755);

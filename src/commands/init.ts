@@ -368,7 +368,7 @@ export default class Init extends BaseCommand {
     this.log("Next steps:");
     this.log(`  cd ${projectName}`);
     this.log("  # edit .apsorc to shape your schema, then:");
-    this.log("  apso generate            # scaffold code from the schema");
+    this.log("  apso generate --adopt    # replace template-generated files and create the lock");
     this.log(
       "  apso deploy              # ship it (prompts to connect GitHub if needed)"
     );

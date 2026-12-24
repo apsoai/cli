@@ -1,10 +1,11 @@
-import { expect, describe, test } from "@jest/globals";
+import { expect, describe, jest, test } from "@jest/globals";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import {
   APSO_CRUD_DEPS,
   ensureCrudDeps,
+  ensureGoLogging,
   ensureLoggingWiring,
   writeAccessManifest,
 } from "../../../src/lib/utils/crud-deps";
@@ -22,6 +23,55 @@ const readPkg = (dir: string) =>
   // eslint-disable-next-line unicorn/prefer-json-parse-buffer -- JSON.parse's TS type requires a string
   JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
 
+describe("Go request logging wiring", () => {
+  const stock = [
+    "package main",
+    "import (",
+    '\t"app/autogen/routes"',
+    '\t"github.com/gin-gonic/gin"',
+    ")",
+    "func main() {",
+    "\t// Create Gin router",
+    "\tr := gin.Default()",
+    '\tr.GET("/health", health)',
+    '\tapi := r.Group("/api")',
+    "\troutes.RegisterAllRoutes(api, db)",
+    "\tsrv := &http.Server{",
+    "\t\tHandler: r,",
+    "\t}",
+    "}",
+    "",
+  ].join("\n");
+
+  test.each([
+    { name: "stock", before: stock, wired: true },
+    { name: "custom router", before: stock.replace("Create Gin router", "Configure our engine"), wired: false },
+    { name: "custom handler", before: stock.replace("Handler: r,", "Handler: myHandler(r),"), wired: false },
+  ])("handles the $name entry point", ({ before, wired }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-logging-"));
+    const warn = jest.spyOn(console, "warn").mockReturnValue();
+    try {
+      fs.mkdirSync(path.join(dir, "cmd"));
+      const file = path.join(dir, "cmd", "main.go");
+      fs.writeFileSync(file, before);
+      ensureGoLogging(dir);
+      ensureGoLogging(dir);
+      if (wired) {
+        expect(fs.readFileSync(file, "utf8")).toBe(stock
+          .replace("gin.Default()", "routes.NewRouter()")
+          .replace("Handler: r,", "Handler: routes.RequestHandler(r),"));
+        expect(warn).not.toHaveBeenCalled();
+      } else {
+        expect(fs.readFileSync(file, "utf8")).toBe(before);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("cmd/main.go"));
+      }
+    } finally {
+      warn.mockRestore();
+      fs.rmSync(dir, { recursive: true });
+    }
+  });
+});
+
 describe("ensureCrudDeps", () => {
   test("adds @apso/crud* to a v1 (@nestjsx/crud) project and keeps @nestjsx", () => {
     const dir = projectWith({
@@ -38,22 +88,38 @@ describe("ensureCrudDeps", () => {
     expect(fs.readFileSync(path.join(dir, "package.json"), "utf8").endsWith("\n")).toBe(true);
   });
 
-  test("leaves a v2 project untouched", () => {
-    const dir = projectWith({ dependencies: { ...APSO_CRUD_DEPS, "@apso/crud": "^1.2.0" } });
+  test("keeps an absent legacy parser out of a PostgREST-only manifest", () => {
+    const dir = projectWith({ dependencies: {} });
+
+    expect(ensureCrudDeps(dir, true)).toEqual(
+      Object.keys(APSO_CRUD_DEPS).filter((name) => name !== "@apso/crud-request")
+    );
+    expect(readPkg(dir).dependencies["@apso/crud-request"]).toBeUndefined();
+    expect(ensureCrudDeps(dir, true)).toEqual([]);
+  });
+
+  test.each([false, true])("leaves a current manifest untouched (PostgREST-only=%s)", (postgrestOnly) => {
+    const dir = projectWith({ dependencies: { ...APSO_CRUD_DEPS } });
     const before = fs.readFileSync(path.join(dir, "package.json"), "utf8");
 
-    expect(ensureCrudDeps(dir)).toEqual([]);
+    expect(ensureCrudDeps(dir, postgrestOnly)).toEqual([]);
     expect(fs.readFileSync(path.join(dir, "package.json"), "utf8")).toBe(before);
   });
 
-  test("raises a range that starts below the release the generated code needs", () => {
+  test.each([false, true])("raises declared ranges below the minimum (PostgREST-only=%s)", (postgrestOnly) => {
     const dir = projectWith({
-      dependencies: { "@apso/crud": "^1.0.1", "@apso/crud-core": "1.0.3", "@apso/crud-request": "^1.0.1", "@apso/crud-typeorm": "~1.0.2" },
+      dependencies: {
+        "@apso/crud": "^1.0.1",
+        "@apso/crud-core": "^1.3.1",
+        "@apso/crud-request": "^1.0.1",
+        "@apso/crud-typeorm": "^1.5.2",
+        "@apso/postgrest-request": "^1.2.2",
+      },
     });
 
-    expect(ensureCrudDeps(dir)).toEqual(["@apso/crud", "@apso/crud-core", "@apso/crud-typeorm", "@apso/postgrest-request"]);
+    expect(ensureCrudDeps(dir, postgrestOnly)).toEqual(Object.keys(APSO_CRUD_DEPS));
     expect(readPkg(dir).dependencies).toEqual(APSO_CRUD_DEPS);
-    expect(ensureCrudDeps(dir)).toEqual([]);
+    expect(ensureCrudDeps(dir, postgrestOnly)).toEqual([]);
   });
 
   test("leaves a local build or a tag alone", () => {
@@ -74,7 +140,7 @@ describe("ensureCrudDeps", () => {
 // failed the in-browser build (9 entities, 13 relationships, 5 FKs on one
 // entity) so the import surface is broad.
 describe("generated TypeScript imports", () => {
-  test("only import @apso packages listed in APSO_CRUD_DEPS", async () => {
+  test.each([false, true])("only import declared @apso packages (PostgREST-only=%s)", async (postgrestOnly) => {
     const rc = JSON.parse(
       // eslint-disable-next-line unicorn/prefer-json-parse-buffer -- JSON.parse's TS type requires a string
       fs.readFileSync(path.join(__dirname, "../../fixtures/inventory-multi-fk.apsorc"), "utf8")
@@ -97,6 +163,7 @@ describe("generated TypeScript imports", () => {
         allEntities: entities,
         apiType: "rest",
         relationshipMap,
+        postgrestOnly,
       };
       files.push(
         ...(await generator.generateEntity(args)),
@@ -114,6 +181,7 @@ describe("generated TypeScript imports", () => {
       for (const m of f.content.matchAll(/from ["'](@apso\/[\w-]+)/g)) imported.add(m[1]);
     }
     expect(imported.size).toBeGreaterThan(0);
+    expect(imported.has("@apso/crud-request")).toBe(!postgrestOnly);
     for (const name of imported) expect(Object.keys(APSO_CRUD_DEPS)).toContain(name);
   });
 });
@@ -217,10 +285,10 @@ describe("writeAccessManifest", () => {
 });
 
 describe("GraphQL", () => {
-  test("TypeScript generation refuses apiType graphql: no guard runs on resolvers", () => {
+  test("[316.2] TypeScript generation accepts apiType graphql: the guards check resolvers", () => {
     const config = { rootFolder: "src", entities: [{ name: "A", fields: [] }], relationshipMap: {}, apiType: "graphql", language: "typescript" as const };
     const result = new TypeScriptGenerator(config).validateConfig(config);
-    expect(result.valid).toBe(false);
-    expect(result.errors.join("\n")).toContain('"apiType": "Rest"');
+    expect(result.errors).toEqual([]);
+    expect(result.valid).toBe(true);
   });
 });

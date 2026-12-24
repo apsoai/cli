@@ -1,3 +1,6 @@
+import { encryptionErrors } from "../field-encryption";
+import { validShorthands } from "../field-shorthands";
+import * as fs from "fs";
 import * as path from "path";
 import * as Eta from "eta";
 import { BaseGenerator } from "./base";
@@ -26,7 +29,9 @@ import {
   fieldToEnumType,
 } from "../utils/field";
 import {
+  cascadeInsertErrors,
   getRelationshipForTemplate,
+  getRelationshipIdField,
   getRelationshipsForImport,
   joinColumnErrors,
 } from "../utils/relationships";
@@ -34,6 +39,8 @@ import { camelCase } from "../utils/casing";
 import { getEventEmittingEntities } from "../events";
 import {
   authEntityRoutes,
+  authEntityNames,
+  appendOnlyErrors,
   hidesRelation,
   entityScope,
   getPermissionConfig,
@@ -42,6 +49,7 @@ import {
   nestedScopes,
   relationScopes,
   removedScopeOptionErrors,
+  isAppendOnly,
   scopedReferences,
   toRouteName,
 } from "../guards";
@@ -50,6 +58,7 @@ import {
   columnSpec,
   enumTypeName,
   joinTableOf,
+  pkColumn,
   relationColumn,
   ModelColumn,
   ModelConstraint,
@@ -83,6 +92,24 @@ const arrayElementTypes: Record<string, [string, string]> = {
   timestamp: ["DateTime", "datetime"],
   timestamptz: ["DateTime(timezone=True)", "datetime"],
 };
+
+/* Pydantic request annotation, leaving response and database types unchanged. */
+function shorthandAnnotation(field: Field) {
+  const rules = validShorthands(field);
+  if (!rules) return;
+  const types: Record<string, string> = { integer: "int", float: "float", decimal: "Decimal", numeric: "Decimal" };
+  const type = rules.values
+    ? `Literal[${rules.values.map((value) => JSON.stringify(value)).join(", ")}]`
+    : types[field.type] || "str";
+  const bounds = [];
+  if (rules.min !== undefined) bounds.push(`ge=${rules.min}`);
+  if (rules.max !== undefined) bounds.push(`le=${rules.max}`);
+  if (rules.minLength !== undefined) bounds.push(`min_length=${rules.minLength}`);
+  const limit = ["varchar", "string"].includes(field.type) ? field.length ?? 255 : Number.POSITIVE_INFINITY;
+  const max = Math.min(limit, rules.maxLength ?? Number.POSITIVE_INFINITY);
+  if (Number.isFinite(max)) bounds.push(`max_length=${max}`);
+  return bounds.length > 0 ? `Annotated[${type}, Field(${bounds.join(", ")})]` : type;
+}
 
 // Field type -> Pydantic schema template, where the type has none of its own.
 const schemaTemplates: Record<string, string> = {
@@ -190,6 +217,21 @@ const idParamType = (c: ModelColumn) =>
     ? `Annotated[str, Path(pattern=${JSON.stringify(BIGINT_PATTERN)})]`
     : "Annotated[int, Path(ge=1, le=2147483647)]";
 
+/**
+ * @param {ModelColumn} c The key column.
+ * @returns {object} The Python type and integer range for a custom route key.
+ */
+function scopedKey(c: ModelColumn): {
+  name: string;
+  type: string;
+  range?: [string, string];
+} {
+  const type = /^uuid/i.test(c.type) ? "UUID" : pyKeyType(c);
+  return type === "int"
+    ? { name: c.name, type, range: INT_RANGE[c.type] ?? INT_RANGE.integer }
+    : { name: c.name, type };
+}
+
 /** The Python type a path segment of a key column is parsed to. */
 function pyKeyType(c: ModelColumn): string {
   try {
@@ -294,10 +336,61 @@ function pyColumnArgs(
   return { args, pyType: c.notNull ? enumOrPyType : `Optional[${enumOrPyType}]` };
 }
 
+/** Check the shared cascade rules and Python's foreign keys that carry tenant scope. */
+export function pythonCascadeInsertErrors(
+  entities: Entity[],
+  relationshipMap: RelationshipMap,
+  apiType?: string,
+  http?: boolean,
+  auth?: AuthConfig
+): string[] {
+  if (!Object.values(relationshipMap).some((relations) => relations.some((r) => r.cascadeInsert))) return [];
+  let protectedEntities: string[];
+  try {
+    protectedEntities = authEntityNames(entities, auth);
+  } catch (error) {
+    return [error instanceof Error ? error.message : String(error)];
+  }
+  const errors = cascadeInsertErrors(entities, relationshipMap, apiType, http, protectedEntities);
+  for (const entity of entities) {
+    const nested = (relationshipMap[entity.name] ?? []).filter((r) => r.type === "ManyToOne" && r.cascadeInsert);
+    if (nested.length === 0) continue;
+    const scope = entityScope(entity, Boolean(auth), relationshipMap);
+    const scopeKeys = new Set([...(scope?.fields ?? []), ...(scope?.nested ?? [])].map((s) => s.field));
+    for (const parent of nested) {
+      const key = getRelationshipIdField(parent);
+      if (scopeKeys.has(key))
+        errors.push(`${entity.name} ManyToOne ${parent.name} sets "cascadeInsert", but "${key}" carries scopeBy. Use an existing scoped parent.`);
+    }
+  }
+  return errors;
+}
+
 /**
- * Python/FastAPI generator that produces SQLAlchemy models, Pydantic schemas,
- * and FastAPI routers.
+ * Install logging at the application entry point.
+ * @param {string} projectDir - The root of the Python service.
  */
+export function ensurePythonLogging(projectDir: string): void {
+  const file = path.join(projectDir, "app", "main.py");
+  const source = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  if (/^install_request_logging\(app\)/m.test(source)) return;
+  // Keep the router and logger imports in one block.
+  const anchor = /^(?:(from app\.autogen import autogen_router\b[^\n\r]*\r?\n)(?:[\t ]*\r?\n)*)?(app\.include_router\(autogen_router\))/m;
+  if (!anchor.test(source)) {
+    console.warn("[apso] In app/main.py import install_request_logging from app.autogen.request_logging and call install_request_logging(app) after creating the FastAPI app.");
+    return;
+  }
+  const lineEnding = source.match(/\r?\n/)?.[0] ?? "\n";
+  const setup = [
+    "from app.autogen.request_logging import install_request_logging  # noqa: E402",
+    "",
+    "install_request_logging(app)",
+    "",
+  ].join(lineEnding);
+  fs.writeFileSync(file, source.replace(anchor, `$1${setup}$2`));
+}
+
+/** Generate SQLAlchemy models, Pydantic schemas, and FastAPI routers. */
 export class PythonGenerator extends BaseGenerator {
   constructor(config: GeneratorConfig) {
     super(config);
@@ -325,8 +418,11 @@ export class PythonGenerator extends BaseGenerator {
     if (!config.entities || config.entities.length === 0) {
       errors.push("No entities defined in configuration");
     }
+    errors.push(...encryptionErrors(config.entities ?? [], this.getLanguage()));
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...joinColumnErrors(config.relationshipMap, "Python"));
+    errors.push(...pythonCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
+    errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
     for (const e of config.entities ?? [])
       if (e.sqlIndexes?.length)
         errors.push(
@@ -488,7 +584,10 @@ export class PythonGenerator extends BaseGenerator {
       name,
       relationships,
       allEntities
-    );
+    ).map((relation) => ({
+      ...relation,
+      hidden: hidesRelation(name, relation.name, allEntities, this.config.auth),
+    }));
     const byName = new Map(allEntities.map((e) => [e.name, e]));
     const joinTables = relationshipsForTemplate
       .filter((r) => r.type === "ManyToMany" && r.joinTable && byName.get(r.name))
@@ -607,6 +706,10 @@ export class PythonGenerator extends BaseGenerator {
       primaryKeyType,
       ...this.keyData(entity, relationships, options.allEntities),
       associations: [...new Set(relationshipsForTemplate)],
+      appendOnly: isAppendOnly(entity),
+      shorthandFields: (entity.fields ?? [])
+        .filter((field) => shorthandAnnotation(field))
+        .map((field) => field.name),
       // Operations exposed as MCP tools, and the names the tools get.
       ...mcpToolNames(entity, options.auth),
     };
@@ -634,6 +737,15 @@ export class PythonGenerator extends BaseGenerator {
 
     const pluralEntityName = pluralize(entityName);
     const primaryKeyType = entity.primaryKeyType || "serial";
+    const relationshipMap = options.relationshipMap ?? this.config.relationshipMap ?? {};
+    const nestedParents = relationshipsForTemplate.filter((r) => r.type === "ManyToOne" && r.cascadeInsert);
+    const buildsNestedRow = nestedParents.length > 0 || Object.values(relationshipMap).some((rs) =>
+      rs.some((r) => r.type === "ManyToOne" && r.cascadeInsert && r.name === entityName)
+    );
+    const scope = entityScope(entity, Boolean(options.auth), relationshipMap);
+    const grants = scope && entity.permissions
+      ? getPermissionConfig(options.allEntities, relationshipMap, options.auth)?.grants
+      : undefined;
 
     const data = {
       entityName,
@@ -641,11 +753,12 @@ export class PythonGenerator extends BaseGenerator {
       primaryKeyType,
       keyFields: this.keyData(entity, relationships, options.allEntities).keyFields,
       associations: [...new Set(relationshipsForTemplate)],
-      scope: entityScope(
-        entity,
-        Boolean(options.auth),
-        options.relationshipMap ?? this.config.relationshipMap ?? {}
-      ),
+      nestedParents,
+      nestedImports: [...new Set(nestedParents.map((r) => r.name))],
+      buildsNestedRow,
+      appendOnly: isAppendOnly(entity),
+      scope,
+      grantTenantField: grants?.entity === entityName ? grants.tenantField : undefined,
       // Foreign keys a write must check: those onto tenant-scoped entities.
       references: Object.entries(
         scopedReferences(
@@ -693,6 +806,7 @@ export class PythonGenerator extends BaseGenerator {
       const spec = columnSpec(table, c);
       return {
         ...c,
+        requestAnnotation: shorthandAnnotation(c),
         schemaTemplate: schemaTemplates[c.type] || c.type,
         // NOT NULL with no default: the create schema requires it.
         required: spec.notNull && spec.default === undefined,
@@ -737,6 +851,19 @@ export class PythonGenerator extends BaseGenerator {
     const updatedAt = entity.updated_at;
     const primaryKeyType = entity.primaryKeyType || "serial";
 
+    // Auth entities are for service callers only, so other responses omit them.
+    const associations = relationshipsTemplate.map((r) => {
+      const keyType = String(r.referencedEntityPrimaryKeyType ?? "serial");
+      return {
+        ...r,
+        hidden: hidesRelation(entityName, r.name, allEntities, options.auth),
+        // A key onto a bigint id is a string of digits in the API document,
+        // in a request as in a response. A JSON number is read too.
+        fkIn: keyType === "uuid" ? "UUID" : keyType === "bigserial" ? "BigIntKey" : "int",
+        fkOut: keyType === "uuid" ? "UUID" : keyType === "bigserial" ? "str" : "int",
+      };
+    });
+    const nestedParents = associations.filter((r) => r.type === "ManyToOne" && r.cascadeInsert);
     const data = {
       entityName,
       addDefaultPKProperty,
@@ -744,19 +871,10 @@ export class PythonGenerator extends BaseGenerator {
       createdAt,
       updatedAt,
       columns,
-      // Auth entities are for service callers only, so no other entity's
-      // response carries one.
-      associations: relationshipsTemplate.map((r: any) => {
-        const keyType = r.referencedEntityPrimaryKeyType;
-        return {
-          ...r,
-          hidden: hidesRelation(entityName, r.name, allEntities, options.auth),
-          // A key onto a bigint id is a string of digits in the API document,
-          // in a request as in a response. A JSON number is read too.
-          fkIn: keyType === "uuid" ? "UUID" : keyType === "bigserial" ? "BigIntKey" : "int",
-          fkOut: keyType === "uuid" ? "UUID" : keyType === "bigserial" ? "str" : "int",
-        };
-      }),
+      associations,
+      nestedParents,
+      nestedImports: [...new Set(nestedParents.map((r) => r.name))],
+      appendOnly: isAppendOnly(entity),
       bigintPattern: BIGINT_PATTERN,
       // Text key columns: a row is addressed by its key in the URL path and the
       // router matches the decoded path, so a value with "/" is refused.
@@ -985,6 +1103,7 @@ ${downStatements || "    pass"}
           output,
           create,
           update,
+          appendOnly: dto.appendOnly,
           key,
           ownKey,
           route: toRouteName(entity.name),
@@ -1103,30 +1222,59 @@ ${downStatements || "    pass"}
     // Fails on a grants entity that would be an escalation path.
     const permissions = getPermissionConfig(entities, relationshipMap, auth);
     if (permissions && !auth)
-      throw new Error(
+      throw Object.assign(new Error(
         "permissions in .apsorc need an auth block: roles come from the signed-in caller"
-      );
+      ), { userError: true });
     // The API key check is part of every service; auth adds user sign-in.
     // One entry per trusted issuer; undefined when there is no sign-in.
-    const jwt = resolveJwtProviders(auth);
+    const jwt = resolveJwtProviders(auth, "python");
+    const schema = { entities, relationshipMap };
+    const relations = relationScopes(entities, relationshipMap, Boolean(auth)) ?? {};
     const data = {
       jwt: jwt.length > 0 ? jwt : undefined,
+      clerk: jwt[0]?.provider === "clerk",
       mcp,
       // Routes only a service caller reaches (sessions, accounts, ...).
       authRoutes: authEntityRoutes(entities, auth),
-      relationScopes: relationScopes(entities, relationshipMap, Boolean(auth)) ?? {},
+      relationScopes: relations,
       // Each entity's scopeBy paths through a parent, resolved to foreign keys.
       nestedScopes: Object.fromEntries(
         entities.map((e) => [e.name, auth ? nestedScopes(e, relationshipMap) : []])
       ),
+      // For scoped() and ScopedQuery: each entity's key columns with the
+      // Python type a path value converts to, and the foreign keys onto
+      // tenant-scoped entities a write must check (as its service does).
+      scopedKeys: Object.fromEntries(
+        entities.map((e) => [
+          e.name,
+          keyColumns(e, relationshipMap[e.name] ?? [], entities, relationshipMap).map((c) => scopedKey(c)),
+        ])
+      ),
+      referencedColumns: Object.fromEntries(entities.map((e) => [e.name, pkColumn(e, schema)])),
+      appendOnlyEntities: entities.filter((entity) => isAppendOnly(entity)).map((e) => e.name),
+      scopedReferences: Object.fromEntries(
+        entities.map((e) => [
+          e.name,
+          Object.entries(
+            scopedReferences(
+              e,
+              getRelationshipForTemplate(e.name, relationshipMap[e.name] ?? [])
+                .filter((a) => a.type === "ManyToOne" || (a.type === "OneToOne" && a.joinTable))
+                .map((a) => [a.camelCasedId, a.name]),
+              relations
+            )
+          ).map(([field, target]) => ({ field, target })),
+        ])
+      ),
     };
     const files: GeneratedFile[] = [
       { path: "auth.py", content: await this.renderTemplate("./auth", data) },
+      { path: "request_logging.py", content: await this.renderTemplate("./request_logging", {}) },
     ];
     if (permissions)
       files.push({
         path: "permissions.py",
-        content: await this.renderTemplate("./permissions", { permissions }),
+        content: await this.renderTemplate("./permissions", { permissions, clerk: data.clerk }),
       });
     // The MCP addresses; app/main.py mounts them (see ensurePythonMcpWiring).
     // The external one, /mcp, needs sign-in; /mcp/internal takes the API key.

@@ -3,7 +3,8 @@ import BaseCommand from "../../lib/base-command";
 import { tenantClaimWarnings } from "../../lib/guards";
 import { credentials, projectLink } from "../../lib/config";
 import { schemaApi } from "../../lib/api/services";
-import { formatLintReport, lintSchema } from "@apso/schema-tools";
+import { formatLintReport } from "@apso/schema-tools";
+import { lintApsorcSchema } from "../../lib/field-shorthands";
 import {
   ParsedApsorc,
   parseApsorc,
@@ -109,7 +110,7 @@ export async function localSchemaCheck(): Promise<LocalSchemaCheck> {
   // Lint first so every issue is listed, not just the first one parseApsorc throws on
   const file = readApsorcFile();
   if (file.apsorc.version === 2) {
-    const lint = lintSchema(file.apsorc);
+    const lint = lintApsorcSchema(file.apsorc as never);
     if (lint.issues.length > 0) result.lintReport = formatLintReport(lint);
     if (lint.errorCount > 0) {
       result.errors.push(

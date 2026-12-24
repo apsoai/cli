@@ -3,15 +3,16 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import SchemaValidate, { accessRuleErrors, localSchemaCheck } from "../../../src/commands/schema/validate";
-import { parseApsorcV2, ApsorcType } from "../../../src/lib/apsorc-parser";
 import { TargetLanguage } from "../../../src/lib/types";
 import { createGenerator } from "../../../src/lib/generators";
+import { parseApsorcV2, ApsorcType, ApsorcNamingError } from "../../../src/lib/apsorc-parser";
+import { ticketApsorc, ticketProject } from "../../helpers/ticket-apsorc";
 
-const JWT = { provider: "jwt", jwt: { issuer: "https://issuer.test" } };
+const JWT = { provider: "jwt", jwt: { issuer: "https://issuer.test" } } as const;
 
 /** accessRuleErrors for an .apsorc with one Invoice entity. */
 const check = (
-  rc: { auth?: unknown; invoice?: object; entities?: object[] },
+  rc: { auth?: unknown; invoice?: object; entities?: object[]; relationships?: object[] },
   language: TargetLanguage = "typescript"
 ) => {
   const entities = [
@@ -24,7 +25,7 @@ const check = (
     },
     ...(rc.entities ?? []),
   ];
-  const parsed = parseApsorcV2({ version: 2, entities, relationships: [] } as unknown as ApsorcType);
+  const parsed = parseApsorcV2({ version: 2, entities, relationships: rc.relationships ?? [] } as unknown as ApsorcType);
   return accessRuleErrors({ ...parsed, rootFolder: "src", apiType: "Rest", auth: rc.auth as never, language });
 };
 
@@ -38,6 +39,18 @@ describe("apso schema validate: the rules apso generate enforces", () => {
   describe("auth", () => {
     test("a JWT provider with an issuer passes", async () => {
       expect(await check({ auth: JWT })).toEqual([]);
+    });
+    test("[286] OAuth scopes require a JWT sign-in provider", async () => {
+      expect(await check({ auth: { scopes: true } })).toEqual([
+        expect.stringContaining("auth.scopes needs a JWT sign-in provider"),
+      ]);
+      expect(await check({ auth: { ...JWT, scopes: "true" } })).toEqual([
+        expect.stringContaining("auth.scopes must be true or false"),
+      ]);
+      expect(await check({ auth: { ...JWT, scopes: true } })).toEqual([]);
+      expect(await check({ auth: { ...JWT, scopes: true } }, "go")).toEqual([
+        expect.stringContaining("auth.scopes is supported for TypeScript services only"),
+      ]);
     });
     test("a JWT provider with no issuer fails", async () => {
       expect(await check({ auth: { provider: "auth0", jwt: {} } })).toEqual([
@@ -54,6 +67,13 @@ describe("apso schema validate: the rules apso generate enforces", () => {
         expect(await check({ auth: { provider: "better-auth" } }, language)).toEqual([
           expect.stringContaining("auth.url is required"),
         ]);
+    });
+    test("Python cascade validation returns the invalid auth error", async () => {
+      const entities = [{ name: "Workspace", fields: [{ name: "name", type: "text" }] }];
+      const relationships = [{ from: "Invoice", to: "Workspace", type: "ManyToOne", cascadeInsert: true }];
+      expect(await check({ auth: { provider: "better-auth" }, entities, relationships }, "python")).toEqual([
+        expect.stringContaining("auth.url is required"),
+      ]);
     });
     test("the removed providers fail with what replaced them", async () => {
       for (const language of ["typescript", "python", "go"] as TargetLanguage[]) {
@@ -115,6 +135,15 @@ describe("apso schema validate: the rules apso generate enforces", () => {
   });
 
   describe("mcp", () => {
+    test("R27 requires JWT sign-in only for operation maps with role lists", async () => {
+      const invoice = { mcp: { read: true, delete: ["owner"] } };
+      expect(await check({ invoice })).toEqual([expect.stringContaining("Invoice.mcp.delete: agent role lists need an auth block")]);
+      expect(await check({ invoice, auth: JWT })).toEqual([]);
+      expect(await check({ invoice: { mcp: { read: true } } })).toEqual([]);
+      expect(await check({ invoice: { mcp: { read: false } }, auth: JWT })).toEqual([
+        expect.stringContaining("Invoice.mcp.read must be true or a list of role names"),
+      ]);
+    });
     test("opted-in operations with sign-in pass", async () => {
       expect(await check({ auth: JWT, invoice: { mcp: ["read"] } })).toEqual([]);
       expect(await check({ auth: JWT, invoice: { mcp: true } })).toEqual([]);
@@ -138,10 +167,40 @@ describe("apso schema validate: the rules apso generate enforces", () => {
   });
 
   describe("configuration", () => {
-    test("a GraphQL API type fails, as it does at generate", async () => {
-      const parsed = parseApsorcV2({ version: 2, entities: [], relationships: [] } as unknown as ApsorcType);
+    test("[316.2] a GraphQL API type on a TypeScript schema reports no GraphQL error, as generate accepts it", async () => {
+      const parsed = parseApsorcV2({
+        version: 2,
+        entities: [{ name: "Project", fields: [{ name: "title", type: "text" }] }],
+        relationships: [],
+      } as unknown as ApsorcType);
       const errors = await accessRuleErrors({ ...parsed, rootFolder: "src", apiType: "Graphql", language: "typescript" });
-      expect(errors.join(" ")).toMatch(/graphql/i);
+      expect(errors).toEqual([]);
+    });
+
+    test.each(["and", "or"])("TypeScript GraphQL reserves the direct scope field %s", async (field) => {
+      const parsed = parseApsorcV2({
+        version: 2,
+        entities: [{ name: "Project", fields: [{ name: field, type: "text" }], scopeBy: field }],
+        relationships: [],
+      } as unknown as ApsorcType);
+      const config = { ...parsed, rootFolder: "src", language: "typescript" as const, auth: JWT };
+      await expect(accessRuleErrors({ ...config, apiType: "Graphql" })).resolves.toEqual([
+        expect.stringContaining(`Project.scopeBy: GraphQL reserves filter name "${field}"`),
+      ]);
+      await expect(accessRuleErrors({ ...config, apiType: "Rest" })).resolves.toEqual([]);
+    });
+
+    test("TypeScript GraphQL uses the generated foreign key property for a nested scope", async () => {
+      const parsed = parseApsorcV2({
+        version: 2,
+        entities: [
+          { name: "Workspace", fields: [{ name: "tenantId", type: "text" }] },
+          { name: "Project", fields: [{ name: "title", type: "text" }], scopeBy: "workspace.tenantId" },
+        ],
+        relationships: [{ from: "Project", to: "Workspace", type: "ManyToOne", joinColumnName: "and" }],
+      } as unknown as ApsorcType);
+      const config = { ...parsed, rootFolder: "src", apiType: "Graphql", language: "typescript" as const, auth: JWT };
+      await expect(accessRuleErrors(config)).resolves.toEqual([]);
     });
 
     test("[318.24] apso schema validate and apso generate agree when top-level http is false", async () => {
@@ -289,5 +348,37 @@ describe("apso schema validate --local on check expressions", () => {
     const output = logged.join("\n");
     expect(output).toContain("CHECK_UNKNOWN_COLUMN");
     expect(output).toContain("finish_date");
+  });
+});
+// apsoai/cli#296
+describe("apso schema validate on field shorthands", () => {
+  const cwd = process.cwd();
+  let dir: string;
+  afterEach(() => {
+    process.chdir(cwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  test("[296.11] min on a text field fails validate --local and parseApsorcV2", async () => {
+    const apsorc = ticketApsorc([{ name: "title", type: "text", min: 1 }]);
+    dir = ticketProject(apsorc);
+    process.chdir(dir);
+    const logged: string[] = [];
+    jest.spyOn(SchemaValidate.prototype, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    jest.spyOn(console, "log").mockReturnValue();
+    jest.spyOn(console, "error").mockReturnValue();
+    await expect(SchemaValidate.run(["--local"])).rejects.toThrow();
+    expect(logged.join("\n")).toContain("FIELD_SHORTHAND_TYPE");
+    let thrown: unknown;
+    try {
+      parseApsorcV2(apsorc as unknown as ApsorcType);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(ApsorcNamingError);
+    expect(thrown).toMatchObject({ code: "FIELD_SHORTHAND_TYPE", entity: "Ticket" });
   });
 });

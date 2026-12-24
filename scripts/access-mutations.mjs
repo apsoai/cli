@@ -216,7 +216,7 @@ export const MUTATIONS = [
     rules: ["R8"],
     legs: ["jwt"],
     typescript: [
-      [TS.scope, /if \(column\.isGenerated \|\| request\.method !== "POST"\) \{\s*delete item\[property\];/, "if (false) {"],
+      [TS.scope, /if \(column\.isGenerated \|\| operation !== "create"\) \{\s*delete item\[property\];/, "if (false) {"],
       [TS.scope, /if \(\s*metadata\.primaryColumns\.length > 0 &&\s*Object\.keys\(chosen\)\.length === metadata\.primaryColumns\.length\s*\) \{/, "if (false) {"],
       // @apso/crud-typeorm 1.2.0 holds the same rule for a scoped create: it
       // drops a generated id and refuses an existing key. Turned off in the
@@ -281,7 +281,8 @@ export const MUTATIONS = [
     rules: ["R13"],
     legs: ["jwt"],
     typescript: [
-      [TS.scope, /if \(request\.auth\?\.serviceId\) \{\s*return true;\s*\}/, ""],
+      // The whole branch: on a @Scoped route it also sets an empty @ScopeWhere().
+      [TS.scope, /if \(request\.auth\?\.serviceId\) \{\s*if \(scoped\) \{\s*request\.apsoScopeWhere = \{\};\s*\}\s*return true;\s*\}/, ""],
       [TS.controllers, /if \(req\.auth\?\.serviceId\) return true;/g, ""],
     ],
     python: [[PY.services, /if a\.service_id:/g, "if False:"]],
@@ -374,6 +375,20 @@ export const MUTATIONS = [
     go: [["autogen/routes/mcp.go", /serve\("", true, "x-api-key", "x-apso-service-token"\)/, 'serve("", true)']],
   },
   {
+    id: "agent-limit",
+    removes: "the refusal of an agent (a token for /mcp) on a route that is not an MCP tool",
+    rules: ["R31"],
+    legs: ["jwt"],
+    typescript: [[TS.permission, /if \(agent && !tool\) {/, "if (false) {"]],
+  },
+  {
+    id: "agent-too-broad",
+    removes: "the agent test, so every user token is treated as an agent's",
+    rules: ["R32"],
+    legs: ["jwt"],
+    typescript: [[TS.permission, /const agent = Boolean\(request\.apso\?\.mcp\) \|\| request\.auth\?\.mcp === true;/, "const agent = Boolean(request.apso?.mcp) || request.auth?.mcp !== undefined;"]],
+  },
+  {
     id: "mcp-internal-user-token",
     removes: "the removal of the Authorization header on the internal MCP address (a user's token becomes a credential there)",
     rules: ["R29"],
@@ -385,10 +400,12 @@ export const MUTATIONS = [
 
 /** Rules with no removal, and why. A rule marked enforced must be here or in MUTATIONS. */
 export const NOT_BREAKABLE = {
+  R33: "Covered with the generated guard active. The PGlite cases compare tenant, global and token permissions with role defaults, and auth-smoke checks the same operation across tenants.",
   R23: "A tool call is the REST route run through the app's own HTTP pipeline: inside @apso/mcp in TypeScript, and as an in-memory request to the app in Python and Go. There is no separate tool path to remove a check from.",
   R25: "What a log line holds is decided inside @apso/logging, a library. The generated guards hand it the caller and the reason, never a credential, so there is no generated redaction to remove.",
   R26: "Enforced by `apso generate`, not by generated code. The suite's cases run the CLI; test/lib covers the check itself.",
-
+  R34: "The OAuth scope cases verify admission and refusal with the generated guards active.",
+  R35: "The OAuth scope cases verify metadata and challenges from the published MCP library.",
 };
 
 function expand(project, pattern) {
@@ -408,23 +425,35 @@ function expand(project, pattern) {
  * Apply the mutation named in AUTH_SMOKE_MUTATION to a freshly generated
  * project. Throws when an edit matches nothing: a removal that no longer
  * applies would otherwise pass for the wrong reason.
+ * Returns a function that restores the generated fixture after the check.
  */
 export function mutate(project, language) {
   const id = process.env.AUTH_SMOKE_MUTATION;
-  if (!id) return;
+  if (!id) return () => {};
   const mutation = MUTATIONS.find((m) => m.id === id);
   if (!mutation?.[language]) throw new Error(`no mutation "${id}" for ${language}`);
-  for (const [pattern, find, replace] of mutation[language]) {
-    let changed = 0;
-    for (const file of expand(project, pattern)) {
-      const before = fs.readFileSync(file, "utf8");
-      const after = before.replace(find, replace);
-      if (after !== before) {
-        fs.writeFileSync(file, after);
-        changed += 1;
+  const originals = new Map();
+  const restore = () => {
+    for (const [file, contents] of originals) fs.writeFileSync(file, contents);
+  };
+  try {
+    for (const [pattern, find, replace] of mutation[language]) {
+      let changed = 0;
+      for (const file of expand(project, pattern)) {
+        const before = fs.readFileSync(file, "utf8");
+        const after = before.replace(find, replace);
+        if (after !== before) {
+          if (!originals.has(file)) originals.set(file, before);
+          fs.writeFileSync(file, after);
+          changed += 1;
+        }
       }
+      if (changed === 0) throw new Error(`MUTATION DID NOT APPLY: "${id}" found nothing to change in ${pattern} (${find})`);
     }
-    if (changed === 0) throw new Error(`MUTATION DID NOT APPLY: "${id}" found nothing to change in ${pattern} (${find})`);
+  } catch (error) {
+    restore();
+    throw error;
   }
   console.log(`==> mutation "${id}" applied: removed ${mutation.removes}`);
+  return restore;
 }

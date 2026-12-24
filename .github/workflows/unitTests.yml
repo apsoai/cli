@@ -41,6 +41,7 @@ jobs:
     # greenlet, which sqlalchemy.ext.asyncio needs to import. SQLAlchemy 2.1
     # adds type casts to the compiled SQL that the tests match, so pin 2.0.
     - run: pip install "sqlalchemy[asyncio]==2.0.59" "starlette==1.11.2"
+        "fastapi==0.168.4" "aiosqlite==0.22.1" "httpx==0.29.0"
 
     - run: npm ci
     - run: npm run build

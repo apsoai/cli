@@ -1,6 +1,6 @@
 import { expect, describe, test } from "@jest/globals";
 import { authEntityNames, authEntityRoutes, hidesRelation } from "../../../src/lib/guards";
-import { AuthConfig, Entity } from "../../../src/lib/types";
+import { AuthProviderConfig, Entity } from "../../../src/lib/types";
 
 const text = (name: string) => ({ name, type: "text" as const });
 const entities: Entity[] = [
@@ -11,7 +11,7 @@ const entities: Entity[] = [
   { name: "AccountUser", fields: [text("role")] },
   { name: "Project", fields: [text("title")] },
 ];
-const betterAuth: AuthConfig = { provider: "better-auth", url: "https://app.example.com/api/auth" };
+const betterAuth: AuthProviderConfig = { provider: "better-auth", url: "https://app.example.com/api/auth" };
 
 describe("authEntityNames", () => {
   test("names the session, user and membership entities and Better Auth's tables", () => {
@@ -21,10 +21,9 @@ describe("authEntityNames", () => {
 
   test("follows the entity names in the auth block", () => {
     const renamed = [{ name: "Login", fields: [text("token")] }, { name: "Person" }, { name: "Member" }, { name: "User" }];
-    const auth: AuthConfig = { ...(betterAuth as any), sessionEntity: "Login", userEntity: "Person", accountUserEntity: "Member" };
+    const auth: AuthProviderConfig = { ...betterAuth, sessionEntity: "Login", userEntity: "Person", accountUserEntity: "Member" };
     expect(authEntityNames(renamed, auth)).toEqual(["Login", "Person", "Member"]);
-    // Also when Better Auth is one of several providers.
-    expect(authEntityNames(renamed, [{ provider: "jwt", jwt: { issuer: "https://staff.example.com" } }, auth as any])).toEqual(["Login", "Person", "Member"]);
+    expect(authEntityNames(renamed, [auth])).toEqual(["Login", "Person", "Member"]);
   });
 
   test("names the organization, JWT and OAuth provider plugins' tables", () => {

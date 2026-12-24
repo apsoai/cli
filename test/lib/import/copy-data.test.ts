@@ -405,9 +405,12 @@ describe("executeCopy", () => {
 });
 
 describe("targetColumnsFromSchema", () => {
-  test("builds a table -> column-set map", () => {
+  test("excludes generated target columns from inserts", () => {
     const map = targetColumnsFromSchema(
-      schema([table("users", { columns: [col("id"), col("email", "text", 2)] })])
+      schema([table("users", { columns: [
+        col("id"), col("email", "text", 2),
+        { ...col("domain"), generated: "split_part(email, '@', 2)" },
+      ] })])
     );
     expect(map.get("users")).toEqual(
       new Map([

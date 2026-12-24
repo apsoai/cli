@@ -12,6 +12,7 @@
  * (src/lib/utils/relationships/parse.ts) so imported relationships round-trip.
  */
 
+import { fieldShorthandExpression, shorthandKind } from "../field-shorthands";
 import { camelCase } from "../utils/casing";
 import { ENUM_NAME, fieldTypeToColumnType } from "../utils/field";
 import {
@@ -38,6 +39,11 @@ export interface ApsorcImportFieldOutput {
   generated?: string;
   index?: boolean;
   values?: string[];
+  min?: number;
+  max?: number;
+  minLength?: number;
+  maxLength?: number;
+  checkName?: string;
   enumName?: string;
   length?: number;
   precision?: number;
@@ -48,6 +54,7 @@ export interface ApsorcImportFieldOutput {
 
 export interface ApsorcImportEntityOutput {
   name: string;
+  partitionBy?: Entity["partitionBy"];
   primaryKeyType?: "serial" | "bigserial" | "uuid" | "text";
   primaryKeyName?: string;
   primaryKeyDefault?: string | null;
@@ -101,6 +108,63 @@ export interface ApsorcImportOutput {
   apiType: string;
   entities: ApsorcImportEntityOutput[];
   relationships: ApsorcImportRelationshipOutput[];
+}
+
+/** Match only complete expressions that the field writer can reproduce. */
+function importFieldCheck(
+  fields: ApsorcImportFieldOutput[],
+  check: NonNullable<IntrospectedTable["checks"]>[number]
+): boolean {
+  if (check.notValid || !check.name || check.name.trim() !== check.name) return false;
+  const sql = check.expression.replace(/^\((.*)\)$/s, "$1");
+  const column = (id: string) =>
+    fields.find((f) => !f.checkName && f.name === id.replace(/^"(.*)"$/, "$1"));
+
+  // valueLists rewrites varchar lists to IN. Text lists retain their
+  // ARRAY spelling, and Postgres reduces a singleton IN to equality.
+  const list = sql.match(/^("[^"]+"|[\w$]+) IN \(('(?:[^']|'')*'(?:, '(?:[^']|'')*')*)\)$/s)
+    ?? sql.match(/^("[^"]+"|[\w$]+) = ANY \(ARRAY\[('(?:[^']|'')*'::text(?:, '(?:[^']|'')*'::text)*)]\)$/s)
+    ?? sql.match(/^("[^"]+"|[\w$]+) = ('(?:[^']|'')*')::text$/s)
+    ?? sql.match(/^\(("[^"]+"|[\w$]+)\)::text = ('(?:[^']|'')*')::text$/s);
+  if (list) {
+    const field = column(list[1]);
+    if (!field || shorthandKind(field.type) !== "text") return false;
+    const values = [...list[2].matchAll(/'((?:[^']|'')*)'/g)].map((m) => m[1].replace(/''/g, "'"));
+    if (!fieldShorthandExpression({ ...field, values })) return false;
+    Object.assign(field, { values, checkName: check.name });
+    return true;
+  }
+
+  const bounds: Pick<ApsorcImportFieldOutput, "min" | "max" | "minLength" | "maxLength"> = {};
+  let field: ApsorcImportFieldOutput | undefined;
+  const parts = sql.split(" AND ");
+  if (parts.length > 2) return false;
+  for (const part of parts) {
+    const comparison = part.replace(/^\((.*)\)$/s, "$1").match(/^(.+) (>=|<=) (.+)$/);
+    if (!comparison) return false;
+    const [, lhs, op, rhs] = comparison;
+    const length = lhs.match(/^char_length\((.+)\)$/);
+    const id = length ? length[1].replace(/^\((.*)\)::text$/, "$1") : lhs;
+    if (!/^(?:"[^"]+"|[\w$]+)$/.test(id)) return false;
+    const target = column(id);
+    if (!target || (field && field !== target)) return false;
+    field = target;
+
+    // Postgres quotes negative constants and casts integer literals on
+    // numeric columns. Reject any number that JSON would round.
+    if (rhs.endsWith("::numeric") && field.type !== "numeric") return false;
+    const literal = rhs.replace(/^\((.*)\)::numeric$/, "$1")
+      .replace(/^'(-\d+(?:\.\d+)?)'::(?:integer|numeric)$/, "$1");
+    if (!/^-?\d+(?:\.\d+)?$/.test(literal)) return false;
+    const n = Number(literal);
+    if (String(n) !== literal) return false;
+    const key = length ? (op === ">=" ? "minLength" : "maxLength") : (op === ">=" ? "min" : "max");
+    if (bounds[key] !== undefined) return false;
+    bounds[key] = n;
+  }
+  if (!field || !fieldShorthandExpression({ ...field, ...bounds })) return false;
+  Object.assign(field, bounds, { checkName: check.name });
+  return true;
 }
 
 /** Maps a Postgres udt_name to the closest `.apsorc` field type. */
@@ -411,7 +475,10 @@ export function pgToApsorc(schema: IntrospectedSchema): {
       report.warnings.joinTablesDetected.push(table.name);
     }
 
-    const entity: ApsorcImportEntityOutput = { name: table.name };
+    const entity: ApsorcImportEntityOutput = {
+      name: table.name,
+      ...(table.partitionBy && { partitionBy: table.partitionBy }),
+    };
     // Keep the source's constraint names, so a first migration against the
     // existing database does not drop and recreate every key.
     if (table.primaryKeyName) entity.primaryKeyName = table.primaryKeyName;
@@ -422,6 +489,9 @@ export function pgToApsorc(schema: IntrospectedSchema): {
     // of an imported table. Any other single-column key is reported and its
     // column stays a plain field.
     const fkColumns = new Map<string, IntrospectedTable["foreignKeys"][number]>();
+    const generatedColumns = new Set(
+      table.columns.filter((c) => c.generated).map((c) => c.name)
+    );
     const singleKeys: IntrospectedFk[] = [];
     for (const fk of table.foreignKeys) {
       if (fk.columns.length !== 1) {
@@ -440,6 +510,9 @@ export function pgToApsorc(schema: IntrospectedSchema): {
         continue;
       }
       singleKeys.push(fk);
+      // Only a field can carry a generation expression. Keep its FK as
+      // a named constraint without creating a second, writable column.
+      if (generatedColumns.has(fk.columns[0])) continue;
       // The first key on a column is the relationship's.
       if (!fkColumns.has(fk.columns[0])) fkColumns.set(fk.columns[0], fk);
     }
@@ -450,7 +523,8 @@ export function pgToApsorc(schema: IntrospectedSchema): {
     let pkAsField = false;
     if (pk.length === 1) {
       const pkCol = table.columns.find((c) => c.name === pk[0]);
-      if (pk[0] === "id" && pkCol) {
+      if (pkCol?.generated) pkAsField = true;
+      else if (pk[0] === "id" && pkCol) {
         const t = pgTypeToApsorcType(pkCol).type;
         // A varchar(n) or char(n) id is kept as a primary field, so its
         // length and the columns that reference it keep theirs.
@@ -487,7 +561,7 @@ export function pgToApsorc(schema: IntrospectedSchema): {
     const stampDefault: Partial<Record<TimestampColumn, boolean>> = {};
     for (const name of ["created_at", "updated_at"] as const) {
       const col = table.columns.find((c) => c.name === name);
-      if (col && TIMESTAMP_UDTS.has(col.udtName)) {
+      if (col && !col.generated && !pkSet.has(name) && TIMESTAMP_UDTS.has(col.udtName)) {
         entity[name] = true;
         autoTimestamps.add(name);
         stampTypes[name] = col.udtName as TimestampType;
@@ -663,7 +737,11 @@ export function pgToApsorc(schema: IntrospectedSchema): {
     if (uniqueComposite.length > 0) entity.uniques = uniqueComposite;
     if (indexes.length > 0) entity.indexes = indexes;
     if (sqlIndexes.length > 0) entity.sqlIndexes = sqlIndexes;
-    const checks = table.checks ?? [];
+    // A field can carry just one named check. Keep additional checks separate.
+    const checks = [];
+    for (const check of table.checks ?? []) {
+      if (!importFieldCheck(fields, check)) checks.push(check);
+    }
     if (checks.length > 0)
       entity.checks = checks.map((c) => ({
         name: c.name,
@@ -681,7 +759,7 @@ export function pgToApsorc(schema: IntrospectedSchema): {
       const sourceColumn = fk.columns[0];
       // A relationship holds one key per column. A second key on the same
       // column (usually an exact duplicate) is kept as a constraint only.
-      if (keyed.has(sourceColumn)) {
+      if (generatedColumns.has(sourceColumn) || keyed.has(sourceColumn)) {
         // Postgres names every constraint, so the name is always there.
         (entity.foreignKeys ??= []).push({
           name: fk.name ?? "",

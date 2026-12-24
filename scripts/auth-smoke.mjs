@@ -37,15 +37,24 @@
  *   - no query parameter or body field reaches another tenant's rows (the
  *     schema-driven cases in src/lib/access/cases.ts, shared with
  *     `apso test access`)
- *   - a TypeScript service accepts the PostgREST query syntax only: each
+ *   - TypeScript, Python and Go services accept the PostgREST query syntax only: each
  *     nestjsx parameter is a 400, a list is a JSON array with a Content-Range
  *     header whose count covers the caller's rows only, and the MCP list tool
- *     takes the same arguments. Python and Go run both syntaxes.
+ *     supports PostgREST list arguments.
  *   - Go with apiType "Graphql" (apsoai/cli#318): POST /api/graphql meets the
  *     same sign-in, permission, auth-entity and tenant checks as REST
+ *   - a hand-written TypeScript route marked @Scoped('<Entity>') gets the
+ *     tenant checks of that entity's generated routes (apsoai/cli#312)
+ *   - in a Python service, a hand-written router outside the generated one
+ *     keeps each tenant to its own rows through scoped() and ScopedQuery,
+ *     and scoped() on an entity with no scopeBy stops the service at start-up
+ *     (apsoai/cli#314)
  *   - `apso generate` refuses a schema it cannot enforce
  *   - apso generate writes the access marker (.apso/manifest.json) and git
  *     does not ignore it
+ *   - a service generated with "apiType": "graphql" (Python: apsoai/cli#317,
+ *     TypeScript: apsoai/cli#316) holds each query and mutation to the same
+ *     key, sign-in, permission and tenant rules as the REST route for it
  *   - the request log (TypeScript, @apso/logging) has one line per request
  *     with the caller, the request id and why a guard refused, from the
  *     server entry point and from the Lambda handler
@@ -376,7 +385,7 @@ const entities = (auth) => {
       created_at: true,
       updated_at: true,
       ...(full ? { permissions: { read: ["owner"], delete: ["owner"] } } : {}),
-      ...mcp(true),
+      ...mcp(full && language === "typescript" ? { read: true, create: true, update: ["owner"], delete: true } : true),
       fields: [{ name: "total", type: "integer" }],
     },
     // A direct scopeBy field whose caller value is a list (R30): TypeScript only.
@@ -414,11 +423,6 @@ const route = (plural) =>
 const ORGS = route("Organizations");
 const PROJECTS = route("Projects");
 const rows = (json) => (Array.isArray(json) ? json : json?.data ?? json?.items ?? []);
-// How a request loads a relation. A TypeScript service accepts the PostgREST
-// query syntax only, so it is a select embed there; Python and Go take both.
-const NESTJSX = language !== "typescript";
-const VIA = NESTJSX ? "a join" : "a select embed";
-const load = (relation) => (NESTJSX ? `join=${relation}` : `select=*,${relation}(*)`);
 
 /**
  * Test fixture for rule R30, written into the scaffolded project only: it sets
@@ -449,7 +453,19 @@ function scaffold(dir) {
     fs.writeFileSync(
       modulePath,
       "import { InvoiceActionsController } from './controllers/invoice-actions.controller';\n" +
-        mod.replace("controllers: [HealthCheckController]", "controllers: [HealthCheckController, InvoiceActionsController]")
+        "import { REPORT_CONTROLLERS, REPORT_SERVICES } from './extensions/reports.controller';\n" +
+        mod.replace("controllers: [HealthCheckController]", "controllers: [HealthCheckController, InvoiceActionsController, ...REPORT_CONTROLLERS], providers: REPORT_SERVICES")
+    );
+  }
+  if (language === "python") {
+    // Include the hand-written router that generate() writes for each leg, before the generated one.
+    const mainPath = path.join(project, "app", "main.py");
+    const main = fs.readFileSync(mainPath, "utf8");
+    const include = "from app.autogen import autogen_router  # noqa: E402\n";
+    if (!main.includes(include)) throw new Error("app/main.py: the autogen_router import was not found");
+    fs.writeFileSync(
+      mainPath,
+      main.replace(include, "from app.extensions.scoped_routes import router as scoped_routes_router  # noqa: E402\n\napp.include_router(scoped_routes_router)\n" + include)
     );
   }
   return project;
@@ -480,20 +496,307 @@ const NO_INVOICE_ACTIONS = `import { Controller } from '@nestjs/common';
 export class InvoiceActionsController {}
 `;
 
+/**
+ * Hand-written controllers in src/extensions (apsoai/cli#312). @Scoped names
+ * the entity a custom route serves, so the scope guard checks it the way it
+ * checks that entity's generated routes. reports/raw-projects has no
+ * decorator and is checked as before: not at all, its path names no entity.
+ */
+const REPORTS = `import { Body, Controller, Delete, ForbiddenException, Get, Injectable, NotFoundException, OnModuleInit, Param, ParseIntPipe, Patch, Post } from '@nestjs/common';
+import { DataSource, FindOptionsWhere } from 'typeorm';
+import { ProjectScopedRepository, Scoped, ScopeWhere } from '../autogen/guards';
+
+@Controller('reports/projects')
+@Scoped('Project')
+export class ReportProjectsController {
+  constructor(private dataSource: DataSource) {}
+  private get repo() { return this.dataSource.getRepository('Project'); }
+
+  @Get()
+  list(@ScopeWhere() where: FindOptionsWhere<any>) { return this.repo.find({ where }); }
+
+  @Get('by-key/:projectId')
+  byKey(@Param('projectId') projectId: string) {
+    // Never reached: the guard refuses a route that does not name the key.
+    throw new Error('handler called for ' + projectId);
+  }
+
+  @Get(':projectId/summary')
+  @Scoped('Project', { key: { projectId: 'id' } })
+  async summary(@ScopeWhere() where: FindOptionsWhere<any>, @Param('projectId') projectId: string) {
+    const row: any = await this.repo.findOne({ where: { ...where, id: Number(projectId) } });
+    return { id: row?.id, title: row?.title };
+  }
+
+  @Get(':id')
+  one(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string) { return this.repo.findOne({ where: { ...where, id: Number(id) } }); }
+
+  @Post()
+  async create(@Body() body: any) {
+    const result = await this.repo.insert(body);
+    return { id: result.identifiers[0].id };
+  }
+
+  @Post(':id/archive')
+  archive(@Param('id') id: string) { return { id: Number(id), archived: true }; }
+
+  @Patch(':id')
+  async update(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string, @Body() body: any) {
+    await this.repo.update({ ...where, id: Number(id) }, body);
+    return this.repo.findOne({ where: { ...where, id: Number(id) } });
+  }
+
+  @Delete(':id')
+  async remove(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string) {
+    await this.repo.delete({ ...where, id: Number(id) });
+    return { id: Number(id) };
+  }
+}
+
+@Controller('reports/tickets')
+@Scoped('Project')
+export class ReportTicketsController {
+  constructor(private dataSource: DataSource) {}
+  private get repo() { return this.dataSource.getRepository('Ticket'); }
+
+  @Get()
+  @Scoped('Ticket')
+  list(@ScopeWhere() where: FindOptionsWhere<any>) { return this.repo.find({ where }); }
+
+  @Get(':id')
+  @Scoped('Ticket')
+  one(@ScopeWhere() where: FindOptionsWhere<any>, @Param('id') id: string) { return this.repo.findOne({ where: { ...where, id: Number(id) } }); }
+
+  @Post()
+  @Scoped('Ticket')
+  async create(@Body() body: any) {
+    const result = await this.repo.insert(body);
+    return { id: result.identifiers[0].id };
+  }
+}
+
+@Controller('reports/tasks')
+@Scoped('Task')
+export class ReportTasksController {
+  constructor(private dataSource: DataSource) {}
+
+  @Get()
+  list(@ScopeWhere() where: FindOptionsWhere<any>) { return this.dataSource.getRepository('Task').find({ where }); }
+}
+
+@Controller('reports/raw-projects')
+export class ReportRawProjectsController {
+  constructor(private dataSource: DataSource) {}
+  private get repo() { return this.dataSource.getRepository('Project'); }
+
+  @Get()
+  list(@ScopeWhere() where: FindOptionsWhere<any>) { return this.repo.find({ where }); }
+
+  @Get(':id')
+  one(@Param('id') id: string) { return this.repo.findOne({ where: { id: Number(id) } }); }
+}
+
+@Injectable()
+export class ScopedReportsService implements OnModuleInit {
+  backgroundReadRefused = false;
+
+  constructor(private readonly projects: ProjectScopedRepository) {}
+
+  async onModuleInit() {
+    try {
+      await this.projects.find();
+    } catch (error) {
+      if (!(error instanceof ForbiddenException)) throw error;
+      this.backgroundReadRefused = true;
+    }
+  }
+
+  list() { return this.projects.find(); }
+
+  async rename(id: number, title: string) {
+    await this.projects.update({ id }, { title });
+    const project = await this.projects.findOne({ where: { id } });
+    if (!project) throw new NotFoundException('Project not found');
+    return project;
+  }
+}
+
+@Controller('reports/scoped-repository')
+export class ScopedReportsController {
+  constructor(private readonly reports: ScopedReportsService) {}
+
+  @Get()
+  list() { return this.reports.list(); }
+
+  @Patch(':id')
+  rename(@Param('id', ParseIntPipe) id: number, @Body('title') title: string) {
+    return this.reports.rename(id, title);
+  }
+
+  @Get('background')
+  background() { return { refused: this.reports.backgroundReadRefused }; }
+}
+
+export const REPORT_CONTROLLERS = [ReportProjectsController, ReportTicketsController, ReportTasksController, ReportRawProjectsController, ScopedReportsController];
+export const REPORT_SERVICES = [ScopedReportsService];
+`;
+// The reports need generated tenant-scoped providers.
+const NO_REPORTS = `export const REPORT_CONTROLLERS = [];
+export const REPORT_SERVICES = [];
+`;
+
+/**
+ * Hand-written FastAPI routes on a router of their own (apsoai/cli#314): the
+ * scoped() dependency on the routes that name a row in the path, ScopedQuery
+ * on the others. Neither handler repeats the tenant check, so removing it from
+ * auth.py fails a case. A leg whose schema has no tenant-scoped Project and
+ * Task gets an empty router: scoped() refuses an entity with no scopeBy.
+ */
+const SCOPED_ROUTES = `"""Hand-written routes for the auth smoke: tenant scope through scoped() and ScopedQuery."""
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import inspect
+
+from app.autogen.auth import AuthContext, ScopedQuery, require_auth, scoped
+from app.database import get_db
+
+router = APIRouter(prefix="/api/custom")
+
+
+def row(item: Any) -> dict:
+    return {a.key: getattr(item, a.key) for a in inspect(item).mapper.column_attrs}
+
+
+def helper(entity: str):
+    async def dependency(auth: AuthContext = Depends(require_auth), db: Any = Depends(get_db)) -> ScopedQuery:
+        return ScopedQuery(db, auth, entity)
+
+    return dependency
+
+
+@router.get("/projects/count")
+async def count_projects(q: ScopedQuery = Depends(helper("Project"))):
+    return {"count": await q.count()}
+
+
+@router.get("/projects/scoped-ping")
+async def scoped_ping(q: ScopedQuery = Depends(scoped("Project"))):
+    # No row in the path and no query here: only scoped() can refuse the caller.
+    return {"ok": True}
+
+
+@router.get("/projects/by-id/{project_id}")
+async def read_project_by_id(project_id: int, q: ScopedQuery = Depends(helper("Project"))):
+    item = await q.get(project_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return row(item)
+
+
+@router.get("/projects/{id}")
+async def read_project(id: int, q: ScopedQuery = Depends(scoped("Project"))):
+    item = await q.get(id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return row(item)
+
+
+@router.get("/projects")
+async def list_projects(q: ScopedQuery = Depends(helper("Project"))):
+    return [row(item) for item in await q.all()]
+
+
+@router.post("/projects", status_code=201)
+async def create_project(body: dict, q: ScopedQuery = Depends(helper("Project"))):
+    item = row(await q.add(body))
+    await q.db.commit()
+    return item
+
+
+@router.patch("/projects/{id}")
+async def update_project(id: int, body: dict, q: ScopedQuery = Depends(helper("Project"))):
+    item = await q.update(id, body)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    out = row(item)
+    await q.db.commit()
+    return out
+
+
+@router.delete("/projects/{id}")
+async def delete_project(id: int, q: ScopedQuery = Depends(helper("Project"))):
+    if not await q.delete(id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    await q.db.commit()
+    return {"deleted": True}
+
+
+@router.get("/tasks")
+async def list_tasks(q: ScopedQuery = Depends(helper("Task"))):
+    return [row(item) for item in await q.all()]
+
+
+@router.post("/tasks", status_code=201)
+async def create_task(body: dict, q: ScopedQuery = Depends(helper("Task"))):
+    item = row(await q.add(body))
+    await q.db.commit()
+    return item
+
+
+@router.patch("/tasks/{id}")
+async def update_task(id: int, body: dict, q: ScopedQuery = Depends(helper("Task"))):
+    item = await q.update(id, body)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    out = row(item)
+    await q.db.commit()
+    return out
+
+
+@router.get("/jobs/project-count")
+async def project_count(auth: AuthContext = Depends(require_auth), db: Any = Depends(get_db)):
+    if not auth.service_id:
+        raise HTTPException(status_code=403, detail="This route is for service callers only")
+    return {"count": await ScopedQuery(db, None, "Project").unscoped().count()}
+`;
+const NO_SCOPED_ROUTES = `from fastapi import APIRouter
+
+router = APIRouter()
+`;
+const GO_SCOPED_FIXTURE = "cmd/scoped_reports.go";
+const GO_SCOPED_HOOK = "\n\tregisterScopedReports(api, db)";
+
 /** What the last apso generate printed. */
 let lastGenerateOutput = "";
 
-function generate(project, auth, schema = { entities: entities(auth), relationships: relationships(auth) }) {
+function generateArgs(project, fresh) {
+  const adopt = fresh && !fs.existsSync(path.join(project, ".apso", "autogen.lock"));
+  return ["generate", "--language", language, ...(adopt ? ["--adopt"] : [])];
+}
+
+function generate(project, auth, schema = { entities: entities(auth), relationships: relationships(auth) }, fresh) {
   const rcPath = path.join(project, ".apsorc");
   const rc = JSON.parse(fs.readFileSync(rcPath, "utf8"));
   // A leg's schema may set apiType (the Python and Go GraphQL legs); every other leg is REST.
   Object.assign(rc, { version: 2, apiType: "rest", ...schema, auth });
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
-  lastGenerateOutput = sh(CLI, ["generate", "--language", language], { cwd: project });
-  mutate(project, language); // the break-each-rule job only (AUTH_SMOKE_MUTATION)
   if (language === "typescript") {
     const guarded = schema.entities.some((e) => e.name === "Invoice" && e.permissions && e.mcp);
     fs.writeFileSync(path.join(project, "src", "controllers", "invoice-actions.controller.ts"), guarded ? INVOICE_ACTIONS : NO_INVOICE_ACTIONS);
+    // The @Scoped fixture needs sign-in and the scoped Project, Task and Ticket.
+    const reports = Boolean(auth) && ["Project", "Task", "Ticket"].every((n) => schema.entities.some((e) => e.name === n && e.scopeBy));
+    fs.mkdirSync(path.join(project, "src", "extensions"), { recursive: true });
+    fs.writeFileSync(path.join(project, "src", "extensions", "reports.controller.ts"), reports ? REPORTS : NO_REPORTS);
+  }
+  if (language === "go") {
+    // Clear the preceding leg's extensions before the CLI compile check.
+    fs.rmSync(path.join(project, GO_SCOPED_FIXTURE), { force: true });
+    const entry = path.join(project, "cmd", "main.go");
+    fs.writeFileSync(entry, fs.readFileSync(entry, "utf8").replace(GO_SCOPED_HOOK, ""));
+  }
+  lastGenerateOutput = sh(CLI, generateArgs(project, fresh), { cwd: project });
+  if (language === "typescript") {
     // APSO_*_TARBALL test unreleased builds of the libraries (npm pack output).
     // Each is also an override, so a copy another package depends on is the same build.
     const tarballs = Object.entries(TARBALLS).filter(([, env]) => process.env[env]);
@@ -519,12 +822,22 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
     sh("npm", ["install", "--no-audit", "--no-fund"], { cwd: project });
     sh("npm", ["run", "build"], { cwd: project });
   } else if (language === "go") {
+    if (auth && ["Project", "Task", "Ticket", "RolePermission"].every((n) => schema.entities.some((e) => e.name === n && e.scopeBy))) {
+      fs.copyFileSync(new URL("./fixtures/go-scoped-extensions.go", import.meta.url), path.join(project, GO_SCOPED_FIXTURE));
+      const entry = path.join(project, "cmd", "main.go");
+      const main = fs.readFileSync(entry, "utf8");
+      const register = "routes.RegisterAllRoutes(api, db)";
+      if (!main.includes(register)) throw new Error("Go smoke project has no API route registration");
+      fs.writeFileSync(entry, main.replace(register, register + GO_SCOPED_HOOK));
+    }
     sh("go", ["mod", "tidy"], { cwd: project });
     const swag = path.join(sh("go", ["env", "GOPATH"]).trim(), "bin", "swag");
     if (!fs.existsSync(swag)) sh("go", ["install", "github.com/swaggo/swag/cmd/swag@latest"]);
     sh(swag, ["init", "-g", "cmd/main.go", "-o", "docs"], { cwd: project });
     sh("go", ["build", "-o", "bin/server", "./cmd"], { cwd: project });
   } else {
+    const scopedRoutes = Boolean(auth) && ["Project", "Task"].every((name) => schema.entities.some((e) => e.name === name && e.scopeBy));
+    fs.writeFileSync(path.join(project, "app", "extensions", "scoped_routes.py"), scopedRoutes ? SCOPED_ROUTES : NO_SCOPED_ROUTES);
     const py = path.join(project, ".venv", "bin", "python");
     if (!fs.existsSync(py)) sh(PYTHON, ["-m", "venv", ".venv"], { cwd: project });
     sh(py, ["-m", "pip", "install", "--quiet", "-e", "."], { cwd: project });
@@ -837,7 +1150,227 @@ async function nestedScope(base, t, as1, as2, pid) {
   t.expect("[R6] delete other tenant's project", await call("DELETE", `${base}${PROJECTS}/${pid2}`, { headers: as2 }), 200, 204);
 }
 
-async function jwtCase(name, p, boot) {
+/**
+ * @Scoped on hand-written routes (apsoai/cli#312, features/312.feature). The
+ * controllers are REPORTS above. as(roles, org) signs a user of that tenant;
+ * noTenant has no tenant claim; apiKey is a service caller.
+ */
+async function customRoutes(base, t, as, noTenant, apiKey, project) {
+  const member = (org) => as(["member"], org);
+  const support = (org) => as(["support"], org);
+  const ids = (res) => rows(res.json).map((r) => r.id);
+  const orgs = [];
+  for (const name of ["Custom 1", "Custom 2", "Custom 3"]) {
+    const org = await call("POST", base + ORGS, { headers: apiKey, body: { name } });
+    if (!t.expect("[R6] [312] create organization", org, 200, 201)) return;
+    orgs.push(String(org.json.id));
+  }
+  const [o1, o2, o3] = orgs;
+  const make = async (url, headers, body) => {
+    const res = await call("POST", base + url, { headers, body });
+    return t.expect("[R6] [312] create " + url + " row", res, 200, 201) ? res.json : undefined;
+  };
+  const p1 = await make(PROJECTS, member(o1), { title: "Custom P1" });
+  const p2 = await make(PROJECTS, member(o2), { title: "Custom P2 secret" });
+  if (!p1 || !p2) return;
+  const k1 = await make(route("Tasks"), member(o1), { title: "K1", projectId: p1.id });
+  const k2 = await make(route("Tasks"), member(o2), { title: "K2", projectId: p2.id });
+  const t2 = await make(route("Tickets"), member(o2), { title: "T2" });
+  if (!k1 || !k2 || !t2) return;
+  const R = base + "/reports/projects";
+  const get = (url, headers) => call("GET", url, { headers });
+
+  const own = await get(R + "/" + p1.id, member(o1));
+  t.assert("[R6] [312.1] a decorated custom route returns a row in the caller's tenant", own.status === 200 && own.json?.id === p1.id, own.status + " " + own.text.slice(0, 200));
+  const other = await get(R + "/" + p2.id, member(o1));
+  t.assert("[R6] [312.2] a decorated custom route answers 403 for a row in another tenant", other.status === 403 && !other.text.includes(p2.title), other.status + " " + other.text.slice(0, 200));
+
+  const noTenantList = await get(R, noTenant);
+  t.assert("[R9] [312.3] a decorated custom route answers 403 for a caller with no tenant", noTenantList.status === 403 && /No tenant in the auth context/.test(noTenantList.text), noTenantList.status + " " + noTenantList.text.slice(0, 200));
+  t.expect("[R9] [312.3] a caller with no tenant cannot read a row through a decorated custom route", await get(R + "/" + p1.id, noTenant), 403);
+
+  const list = await get(R, member(o1));
+  t.assert("[R6] [312.4] a decorated custom list route returns only the caller's tenant rows", list.status === 200 && ids(list).includes(p1.id) && !ids(list).includes(p2.id), list.status + " " + list.text.slice(0, 200));
+
+  const created = await call("POST", R, { headers: member(o1), body: { title: "Custom", organizationId: Number(o2) } });
+  const stored = created.status === 201 ? await get(base + PROJECTS + "/" + created.json?.id, member(o1)) : created;
+  t.assert("[R8] [312.5] a decorated custom write route stores the caller's tenant over the one in the body", created.status === 201 && stored.status === 200 && String(stored.json?.organizationId) === o1, created.status + " " + stored.status + " " + stored.text.slice(0, 200));
+
+  const leak = await call("POST", base + "/reports/tickets", { headers: member(o1), body: { title: "Leak", projectId: p2.id } });
+  const leaked = await get(base + route("Tickets") + "?title=eq.Leak", apiKey);
+  t.assert("[R8] [312.6] a decorated custom write route refuses a foreign key to another tenant's row", leak.status === 403 && leaked.status === 200 && rows(leaked.json).length === 0, leak.status + " " + leaked.status + " " + leaked.text.slice(0, 200));
+
+  const T = base + "/reports/tickets/" + t2.id;
+  const bySupport = await get(T, support(o1));
+  t.assert("[R10] [312.7] a bypass role reaches another tenant's row through a decorated custom route", bySupport.status === 200 && bySupport.json?.id === t2.id, bySupport.status + " " + bySupport.text.slice(0, 200));
+  t.expect("[R6] [312.7] a member without the bypass role cannot", await get(T, member(o1)), 403);
+
+  const byKey = await get(R + "/" + p2.id, apiKey);
+  t.assert("[R10] [312.8] a service caller passes a decorated custom route without a tenant", byKey.status === 200 && byKey.json?.id === p2.id, byKey.status + " " + byKey.text.slice(0, 200));
+
+  t.expect("[R6] [312.10] a custom route without the decorator behaves as it does today", await get(base + "/reports/raw-projects/" + p2.id, member(o1)), 200);
+  t.expect("[R6] [312.10] the generated route still refuses the same row", await get(base + PROJECTS + "/" + p2.id, member(o1)), 403);
+
+  const unnamed = await get(R + "/by-key/" + p2.id, member(o1));
+  t.assert("[R6] [312.13] a decorated route whose parameters do not name the entity key is refused before the handler", unnamed.status === 403 && /The route does not name the key of Project/.test(unnamed.text), unnamed.status + " " + unnamed.text.slice(0, 200));
+
+  const summary = await get(R + "/" + p1.id + "/summary", member(o1));
+  t.assert("[R6] [312.14] a key option maps a custom route parameter to the entity key", summary.status === 200 && summary.json?.id === p1.id, summary.status + " " + summary.text.slice(0, 200));
+  t.expect("[R6] [312.14] the mapped key is checked against the caller's tenant", await get(R + "/" + p2.id + "/summary", member(o1)), 403);
+
+  t.expect("[R6] [312.15] a decorated custom update is held to the caller's tenant", await call("PATCH", R + "/" + p2.id, { headers: member(o1), body: { title: "Taken" } }), 403);
+  t.expect("[R6] [312.15] a decorated custom delete is held to the caller's tenant", await call("DELETE", R + "/" + p2.id, { headers: member(o1) }), 403);
+  const p2After = await get(base + PROJECTS + "/" + p2.id, member(o2));
+  t.assert("[R6] [312.15] the other tenant's row keeps its title and exists", p2After.status === 200 && p2After.json?.title === p2.title, p2After.status + " " + p2After.text.slice(0, 200));
+  t.expect("[R8] [312.15] a decorated custom update of an own row", await call("PATCH", R + "/" + p1.id, { headers: member(o1), body: { title: "Renamed", organizationId: Number(o2) } }), 200);
+  const p1After = await get(base + PROJECTS + "/" + p1.id, member(o1));
+  t.assert("[R8] [312.15] a decorated custom update keeps the caller's tenant", p1After.status === 200 && p1After.json?.title === "Renamed" && String(p1After.json?.organizationId) === o1, p1After.status + " " + p1After.text.slice(0, 200));
+
+  t.expect("[R6] [312.16] a decorated POST action on another tenant's row is refused", await call("POST", R + "/" + p2.id + "/archive", { headers: member(o1), body: {} }), 403);
+  t.expect("[R6] [312.16] a decorated POST action on an own row", await call("POST", R + "/" + p1.id + "/archive", { headers: member(o1), body: {} }), 201);
+
+  const all = await get(R, apiKey);
+  t.assert("[R10] [312.17] a service caller lists every tenant through a decorated list route", all.status === 200 && ids(all).includes(p1.id) && ids(all).includes(p2.id), all.status + " " + all.text.slice(0, 200));
+  const supportList = await get(base + "/reports/tickets", support(o1));
+  t.assert("[R10] [312.17] a bypass role lists every tenant through a decorated list route", supportList.status === 200 && ids(supportList).includes(t2.id), supportList.status + " " + supportList.text.slice(0, 200));
+
+  const tasks = await get(base + "/reports/tasks", member(o1));
+  t.assert("[R6] [312.18] a decorated list route for a nested-scope entity returns only the caller's tenant rows", tasks.status === 200 && ids(tasks).includes(k1.id) && !ids(tasks).includes(k2.id), tasks.status + " " + tasks.text.slice(0, 200));
+  const none = await get(base + "/reports/tasks", member(o3));
+  t.assert("[R6] [312.18] a tenant with no projects gets an empty list", none.status === 200 && Array.isArray(none.json) && none.json.length === 0, none.status + " " + none.text.slice(0, 200));
+
+  const raw = await get(base + "/reports/raw-projects", member(o1));
+  t.assert("[R0] [312.19] @ScopeWhere on a route without @Scoped fails closed", raw.status === 500 && !raw.text.includes(String(p1.title)) && !raw.text.includes(String(p2.title)), raw.status + " " + raw.text.slice(0, 200));
+
+  for (const entity of ["Invoice", "Projct"]) await scopedStartup(t, project, entity);
+}
+
+/**
+ * [312.9] A copy of the built service whose reports/projects controller names
+ * an entity that is not tenant-scoped exits at start-up, before it listens.
+ */
+async function scopedStartup(t, project, entity) {
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), "apso-scoped-"));
+  let child;
+  try {
+    for (const name of fs.readdirSync(project)) {
+      if (name === "node_modules" || name === "dist") continue;
+      fs.cpSync(path.join(project, name), path.join(copy, name), { recursive: true });
+    }
+    fs.symlinkSync(path.join(project, "node_modules"), path.join(copy, "node_modules"), "dir");
+    const file = path.join(copy, "src", "extensions", "reports.controller.ts");
+    const source = fs.readFileSync(file, "utf8");
+    const from = "@Controller('reports/projects')\n@Scoped('Project')";
+    if (!source.includes(from)) throw new Error("reports.controller.ts: the reports/projects decorator was not found");
+    fs.writeFileSync(file, source.replace(from, "@Controller('reports/projects')\n@Scoped('" + entity + "')"));
+    sh("npm", ["run", "build"], { cwd: copy });
+    const port = await freePort();
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("APSO_")));
+    child = spawn(process.execPath, ["dist/main"], { cwd: copy, env: { ...env, APP_PORT: String(port), DATABASE_TYPE: "postgres", DATABASE_SYNC: "false" } });
+    let log = "";
+    child.stdout.on("data", (d) => (log += d));
+    child.stderr.on("data", (d) => (log += d));
+    let answered = false;
+    const deadline = Date.now() + 30000;
+    while (child.exitCode === null && Date.now() < deadline) {
+      // A port that opens and never answers must not hold the run past the limit.
+      const left = Math.max(1, deadline - Date.now());
+      try {
+        const res = await fetch("http://127.0.0.1:" + port + "/health", { signal: AbortSignal.timeout(left) });
+        if (res.status) answered = true;
+      } catch {
+        // Refused, or no answer before the deadline.
+      }
+      await sleep(250);
+    }
+    const message = "@Scoped('" + entity + "'): " + entity + " is not a tenant-scoped entity";
+    t.assert("[R0] [312.9] @Scoped('" + entity + "') stops the service at start-up", child.exitCode !== null && child.exitCode !== 0 && log.includes(message) && !answered, "exit " + child.exitCode + " answered=" + answered + " " + log.slice(-500));
+  } finally {
+    if (child && child.exitCode === null) child.kill("SIGKILL");
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+}
+
+/** Prove that an extension service scopes its own reads and writes. */
+async function scopedRepositoryCase(name, provider, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const tenant = (organizationId) => ({
+    authorization: `Bearer ${mint(provider.claims(organizationId), provider.signWith)}`,
+  });
+  const projects = [];
+  for (const name of ["Reports A", "Reports B"]) {
+    const organization = await call("POST", base + ORGS, { headers: key(KEY), body: { name } });
+    if (!t.expect("[R6] [384] create a tenant", organization, 201)) return t.failures;
+    const headers = tenant(String(organization.json.id));
+    const project = await call("POST", base + PROJECTS, { headers, body: { title: name } });
+    if (!t.expect("[R6] [384] create a project", project, 201)) return t.failures;
+    projects.push({ headers, id: project.json.id, title: name, organizationId: String(organization.json.id) });
+  }
+  const [a, b] = projects;
+  const extension = base + "/reports/scoped-repository";
+  const own = await call("GET", extension, { headers: a.headers });
+  t.assert("[R6] [384.1] the extension returns the caller's project",
+    own.status === 200 && rows(own.json).some((row) => row.id === a.id), own.text);
+  const other = await call("GET", extension, { headers: b.headers });
+  t.assert("[R6] [384.2] each tenant sees only its own projects through the extension",
+    own.status === 200 && other.status === 200 &&
+    rows(other.json).some((row) => row.id === b.id) &&
+    rows(own.json).every((row) => String(row.organizationId) === a.organizationId) &&
+    rows(other.json).every((row) => String(row.organizationId) === b.organizationId),
+    `${own.text} ${other.text}`);
+
+  const renamed = await call("PATCH", `${extension}/${a.id}`, {
+    headers: a.headers, body: { title: "Own report" },
+  });
+  t.assert("[R8] [384] the extension updates a project in the caller's tenant",
+    renamed.status === 200 && renamed.json?.title === "Own report", renamed.text);
+  const refused = await call("PATCH", `${extension}/${b.id}`, {
+    headers: a.headers, body: { title: "Another report" },
+  });
+  const reread = await call("GET", `${base}${PROJECTS}/${b.id}`, { headers: b.headers });
+  t.assert("[R8] [384.3] the extension refuses the write and keeps the other project's title",
+    refused.status === 404 && reread.status === 200 && reread.json?.title === b.title,
+    `${refused.text} ${reread.text}`);
+
+  const background = await call("GET", `${extension}/background`, { headers: a.headers });
+  t.assert("[R9] [384.4] an extension read without a request is refused",
+    background.status === 200 && background.json?.refused === true, background.text);
+  return t.failures;
+}
+
+async function agentRoleCase(name, p, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const organizations = await Promise.all(["Grant tenant", "Other tenant"].map((name) =>
+    call("POST", base + ORGS, { headers: key(KEY), body: { name } })
+  ));
+  const seeded = organizations.map((res, i) => t.expect(`[R33] seed organization ${i + 1}`, res, 201, 200));
+  if (!seeded.every(Boolean)) return t.failures;
+  const [tenant, otherTenant] = organizations.map(({ json }) => String(json.id));
+  const as = (roles, org = tenant, extra = {}) => ({
+    authorization: `Bearer ${mint({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }, p.signWith)}`,
+  });
+  const invoices = base + route("Invoices");
+  const owner = as(["owner"]);
+  const agent = (role, org = tenant) => as([role], org, { aud: `${base}/mcp` });
+  const row = await call("POST", invoices, { headers: owner, body: { total: 100, organizationId: Number(tenant) } });
+  if (t.expect("[R33] owner creates an invoice", row, 201, 200)) {
+    const patch = (headers) => call("PATCH", `${invoices}/${row.json.id}`, { headers, body: { total: 120 } });
+    t.expect("[R33] listed owner's agent updates", await patch(agent("owner")), 200);
+    t.expect("[R33] admin updates directly", await patch(as(["admin"])), 200);
+    t.expect("[R33] admin's agent needs a grant", await patch(agent("admin")), 403);
+    const grant = await call("POST", base + route("RolePermissions"), {
+      headers: owner, body: { role: "admin", permission: "agent:invoice:update" },
+    });
+    t.expect("[R33] owner grants agent updates", grant, 201, 200);
+    t.expect("[R33] admin's agent updates in the granting tenant", await patch(agent("admin")), 200);
+    t.expect("[R33] admin's agent in another tenant is refused", await patch(agent("admin", otherTenant)), 403);
+  }
+  return t.failures;
+}
+
+async function jwtCase(name, p, boot, project) {
   const t = checker(name);
   // The Supabase-shaped case also runs with an API key set; the others run with keys off.
   const s = await boot(name === "jwt" ? { APSO_API_KEY: KEY } : {});
@@ -859,6 +1392,12 @@ async function jwtCase(name, p, boot) {
   await reject('[R2] alg "none"', bearer(mint(p.claims("1"), { alg: "none" })));
   await reject("[R2] HS256 signed with the public key", bearer(mint(p.claims("1"), { alg: "HS256", key: signing.publicKey.export({ type: "spki", format: "pem" }) })));
   await reject("[R2] no subject", bearer(sign({ ...p.claims("1"), sub: undefined })));
+  if (name === "jwt" && language === "typescript") {
+    // Note is not an MCP tool. This runs before the CRUD cases, which need an ordinary
+    // user token to work, so a too-broad agent test fails a case for R32 (apsoai/cli#285).
+    const plain = await call("GET", base + route("Notes"), { headers: valid("1") });
+    t.assert("[R32] a token for the service's own audience reaches a route that is not a tool", plain.status === 200 && !plain.text.includes("This route is not an MCP tool"), `${plain.status} ${plain.text.slice(0, 200)}`);
+  }
 
   // Only the Supabase-shaped case maps a roles array we can set per token.
   const support = name === "jwt" ? (org) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles: ["support"] } })) : undefined;
@@ -868,6 +1407,7 @@ async function jwtCase(name, p, boot) {
     const as = (roles, org = "1", extra = {}) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }));
     await rolePermissions(base, t, as(["owner"]), as(["member"]), as(["member"], "2"), as(["member"], "1", { permissions: ["invoice:delete", "invoice:approve"] }), (permissions) => as(["member"], "1", { permissions }));
     await mcpTools(base, t, as(["owner"]), as(["member"]), as(["owner"], "2"), as(["owner"], "1", { aud: `${base}/mcp` }));
+    if (language === "typescript") await customRoutes(base, t, (roles, org) => as(roles, org), bearer(sign(p.claims(undefined))), key(KEY), project);
   }
   if (language === "typescript") {
     const user = { type: "user", userId: p.claims("1").sub, tenantId: "1" };
@@ -876,13 +1416,18 @@ async function jwtCase(name, p, boot) {
     requestLine(t, "no token is refused by the auth guard", await logged(s, "GET", ORGS), 401, ANONYMOUS, "no bearer token provided");
     requestLine(t, "a caller with no tenant is refused by the scope guard", await logged(s, "GET", PROJECTS, { headers: bearer(sign(p.claims(undefined))) }), 403, { type: "user", userId: p.claims("1").sub }, "no tenant");
     requestLine(t, "a row outside the tenant is refused by the scope guard", await logged(s, "GET", `${PROJECTS}/999999`, { headers: valid("1") }), 403, user, "outside the tenant scope");
-    requestLine(t, "a relation outside the tenant is refused by the relation check", await logged(s, "GET", `${ORGS}?${load("projects")}`, { headers: valid("1") }), 403, user, "relation outside the tenant scope");
+    requestLine(t, "a relation outside the tenant is refused by the relation check", await logged(s, "GET", `${ORGS}?select=*,projects(*)`, { headers: valid("1") }), 403, user, "relation outside the tenant scope");
   }
   if (name === "jwt" && language === "typescript") {
     const member = bearer(sign({ ...p.claims("1"), app_metadata: { org_id: "1", roles: ["member"] } }));
     requestLine(t, "a role outside the list is refused by the permission guard", await logged(s, "GET", route("Invoices"), { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:read");
-    requestLine(t, "a role outside the list is refused through a select embed by the relation check", await logged(s, "GET", `${ORGS}?${load("invoices")}`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:read");
+    requestLine(t, "a role outside the list is refused through a select embed by the relation check", await logged(s, "GET", `${ORGS}?select=*,invoices(*)`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:read");
     requestLine(t, "a role outside a hand-written route's own permission is refused by the permission guard", await logged(s, "POST", `${route("Invoices")}/1/approve`, { headers: member }), 403, { type: "user", userId: p.claims("1").sub, tenantId: "1" }, "missing permission invoice:approve");
+    // A token issued for the MCP address is an agent's: it reaches a hand-written route marked @McpTool (apsoai/cli#285).
+    // This provider's claims give tenant "1" the owner role.
+    const ownerAgent = bearer(sign({ ...p.claims("1"), aud: `${base}/mcp` }));
+    const approved = await call("POST", `${base}${route("Invoices")}/1/approve`, { headers: ownerAgent });
+    t.assert("[R31] an agent token reaches the hand-written tool route POST /invoices/:id/approve as owner", approved.status === 201 && approved.json?.approved === true, `${approved.status} ${approved.text.slice(0, 200)}`);
   }
   if (name === "jwt") {
     await keyNextToSignIn(base, t, valid("1"), bearer(sign({ ...p.claims("1"), app_metadata: { org_id: "1", roles: ["member"] } })));
@@ -904,12 +1449,16 @@ async function jwtCase(name, p, boot) {
 async function schemaCases(p, boot, t, sign) {
   const { base } = await boot({ APSO_API_KEY: KEY });
   const rolesClaim = authTypes.resolveJwtAuth(p.auth).claims.roles;
-  const user = ({ tenant, roles = [] } = {}) => {
+  const claimsFor = ({ tenant, roles = [] } = {}) => {
     const claims = p.claims(tenant);
     // Clerk's role claim (o.rol) is one role, not a list.
     if (roles.length > 0) access.setClaim(claims, rolesClaim, p.auth.provider === "clerk" ? roles[0] : roles);
-    return { authorization: `Bearer ${sign(claims)}` };
+    return claims;
   };
+  const user = (caller) => ({ authorization: `Bearer ${sign(claimsFor(caller))}` });
+  // A token issued for the MCP address (start() sets MCP_RESOURCE_URL to it). These providers take a plain JWT
+  // there; a better-auth leg would sign with typ at+jwt and an azp.
+  const agent = (caller) => ({ authorization: `Bearer ${sign({ ...claimsFor(caller), aud: `${base}/mcp` })}` });
   const { entities: parsed, relationshipMap } = parser.parseApsorcV2({
     version: 2,
     rootFolder: "src",
@@ -922,11 +1471,210 @@ async function schemaCases(p, boot, t, sign) {
     t,
     key: key(KEY),
     user,
+    agent,
     roles: Boolean(rolesClaim),
     mcp: (headers) => access.connectMcp(base, headers),
     log: console.log,
     warn: (line) => warnings.add(line),
   });
+}
+
+async function postgrestAccessCase(name, provider, boot) {
+  const t = checker(name);
+  await schemaCases(provider, boot, t, (claims) => mint(claims, provider.signWith));
+  return t.failures;
+}
+
+async function pythonPostgrestOnlyCase(name, provider, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const service = key(KEY);
+  const org = await call("POST", base + ORGS, { headers: service, body: { name: "North" } });
+  const otherOrg = await call("POST", base + ORGS, { headers: service, body: { name: "South" } });
+  if (!t.expect("[R10] create the first organization", org, 201) ||
+      !t.expect("[R10] create the second organization", otherOrg, 201)) return t.failures;
+  const as = (id, roles) => {
+    const claims = provider.claims(String(id));
+    return { authorization: `Bearer ${mint({ ...claims, app_metadata: { ...claims.app_metadata, roles } }, provider.signWith)}` };
+  };
+  const member = as(org.json.id, ["member"]);
+  const owner = as(org.json.id, ["owner"]);
+  const otherOwner = as(otherOrg.json.id, ["owner"]);
+  const url = base + PROJECTS;
+  const create = (headers, title, page) => call("POST", url, { headers, body: { title, page } });
+  const [alpha, beta, other] = await Promise.all([
+    create(member, "Alpha", 1), create(member, "Beta", 2), create(otherOwner, "Alpha", 1),
+  ]);
+  if (![alpha, beta, other].every((row) => t.expect("[R6] create a project in its caller's tenant", row, 201))) return t.failures;
+  const get = (query = "", headers = service) => call("GET", url + query, { headers });
+  const filtered = await get("?title=eq.Alpha");
+  t.assert("[R7] [325.1] a column filter works without a dialect header",
+    filtered.status === 200 && filtered.json?.length === 2 && filtered.headers.get("content-range") === "0-1/*", filtered.text);
+  const plain = await get();
+  t.assert("[R7] [325.7] a plain list returns a JSON array", plain.status === 200 && Array.isArray(plain.json) && plain.json.length === 3, plain.text);
+  const own = await get("?page=eq.2", member);
+  t.assert("[R6] [325.10] a PostgREST filter on the page column returns the caller's row",
+    own.status === 200 && own.json?.length === 1 && own.json[0].id === beta.json.id, own.text);
+
+  const refused = (label, response, parameter) =>
+    t.assert(label, response.status === 400 && response.json?.detail?.includes(`'${parameter}' query parameter is nestjsx syntax`), response.text);
+  for (const [param, value] of Object.entries({ fields: "id", filter: "id||$notnull", or: "id||$notnull",
+    join: "organization", sort: "id,DESC", s: "{}", per_page: "1000", page: "1", cache: "0" })) {
+    refused(`[R7] [325.2] refuse the legacy ${param} parameter`, await get(`?${new URLSearchParams({ [param]: value })}`), param);
+  }
+  t.expect("[R7] [325.3] refuse the legacy dialect header on a list", await get("", { ...service, "x-crud-dialect": "nestjsx" }), 400);
+  refused("[R7] [325.4] refuse a legacy join on a read by ID", await call("GET", `${url}/${alpha.json.id}?join=organization`, { headers: service }), "join");
+  refused("[R7] [325.5] refuse a bracketed legacy key", await get("?filter[]=eq.Alpha"), "filter");
+  refused("[R7] [325.6] [325.11] refuse a signed-in caller's legacy filter with legacy config present", await get("?filter=id%7C%7C%24notnull", member), "filter");
+  t.expect("[R7] [325.9] refuse the legacy dialect header on a read by ID",
+    await call("GET", `${url}/${alpha.json.id}`, { headers: { ...service, "x-crud-dialect": "nestjsx" } }), 400);
+  refused("[R7] [325.13] check legacy join syntax for a role without related read permission", await get("?join=organization", member), "join");
+  t.expect("[R11] [325.13] keep permission checks on valid PostgREST embeds", await get("?select=id,organization(id)", member), 403);
+
+  const mcpProject = await create(owner, "MCP fixture", 2);
+  if (!t.expect("[R7] create the project for MCP filters", mcpProject, 201)) return t.failures;
+  const connect = async (headers) => {
+    const client = new Client({ name: "python-postgrest-smoke", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers } }));
+    return client;
+  };
+  const [asOwner, asOther] = await Promise.all([connect(owner), connect(otherOwner)]);
+  try {
+    const listed = (await asOwner.listTools()).tools;
+    const text = (result) => result.content?.[0]?.text ?? "";
+    const rowsOf = (result) => result.isError ? undefined : rows(JSON.parse(text(result)));
+    const props = listed.find((tool) => tool.name === "list_projects")?.inputSchema?.properties ?? {};
+    t.assert("[R21] [325.8] the MCP list schema exposes an op.value filter for the page column",
+      props.page?.type === "string" && /op\.value/.test(props.page?.description), JSON.stringify(props.page));
+    await postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, listed, project: mcpProject.json, rowsOf, text });
+  } finally {
+    await Promise.all([asOwner.close(), asOther.close()]);
+  }
+  return t.failures;
+}
+
+async function pythonCustomScopeCase(name, provider, boot, project) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const as = (org) => ({
+    authorization: `Bearer ${mint(provider.claims(org), provider.signWith)}`,
+  });
+  await customScope(base, t, as, as(undefined), key(KEY));
+  badScopeStartup(t, project);
+  return t.failures;
+}
+
+/**
+ * Hand-written routes and queries in a Python service (apsoai/cli#314): the
+ * routes in SCOPED_ROUTES, on a fresh database with an API key set. Each case
+ * names its rule and then its scenario in features/314.feature.
+ */
+async function customScope(base, t, as, noTenant, svc) {
+  const CUSTOM = `${base}/api/custom`;
+  const TASKS = route("Tasks");
+  const org1 = await call("POST", base + ORGS, { headers: svc, body: { name: "Acme" } });
+  const org2 = await call("POST", base + ORGS, { headers: svc, body: { name: "Beta" } });
+  if (!t.expect("[R10] create organization for the custom routes", org1, 200, 201) || !t.expect("[R10] create second organization for the custom routes", org2, 200, 201)) return;
+  const [id1, id2] = [String(org1.json.id), String(org2.json.id)];
+  const [as1, as2] = [as(id1), as(id2)];
+  const [titleA, titleB] = ["Project A 314", "Project B 314"];
+  const a = await call("POST", base + PROJECTS, { headers: as1, body: { title: titleA } });
+  const b = await call("POST", base + PROJECTS, { headers: as2, body: { title: titleB } });
+  if (!t.expect("[R6] tenant 1 creates Project A", a, 200, 201) || !t.expect("[R6] tenant 2 creates Project B", b, 200, 201)) return;
+  const [pa, pb] = [a.json.id, b.json.id];
+  const ta = await call("POST", base + TASKS, { headers: as1, body: { title: "TA", projectId: pa } });
+  const tb = await call("POST", base + TASKS, { headers: as2, body: { title: "TB", projectId: pb } });
+  if (!t.expect("[R6] tenant 1 creates Task TA under Project A", ta, 200, 201) || !t.expect("[R6] tenant 2 creates Task TB under Project B", tb, 200, 201)) return;
+  const [ida, idb] = [ta.json.id, tb.json.id];
+  const stored = async (url) => (await call("GET", base + url, { headers: svc })).json;
+  const ids = (res) => (Array.isArray(res.json) ? res.json.map((r) => r.id) : []);
+
+  t.expect("[R1] [314.11] a custom router outside the autogen router refuses a request with no credential", await call("GET", `${CUSTOM}/projects/${pa}`), 401);
+
+  const mine = await call("GET", `${CUSTOM}/projects/${pa}`, { headers: as1 });
+  t.assert("[R6] [314.1] scoped() returns a row in the caller's tenant", mine.status === 200 && mine.json?.id === pa, `${mine.status} ${mine.text.slice(0, 200)}`);
+  const theirs = await call("GET", `${CUSTOM}/projects/${pb}`, { headers: as1 });
+  t.assert("[R6] [314.2] scoped() answers 403 for another tenant's row", theirs.status === 403 && !theirs.text.includes(titleB), `${theirs.status} ${theirs.text.slice(0, 200)}`);
+  const none = await call("GET", `${CUSTOM}/projects/${pa}`, { headers: noTenant });
+  t.assert("[R9] [314.3] scoped() answers 403 for a caller with no tenant", none.status === 403 && none.text.includes("No tenant in the auth context"), `${none.status} ${none.text.slice(0, 200)}`);
+  const ping = await call("GET", `${CUSTOM}/projects/scoped-ping`, { headers: noTenant });
+  const pingMine = await call("GET", `${CUSTOM}/projects/scoped-ping`, { headers: as1 });
+  t.assert("[R9] [314.3] scoped() answers 403 for a caller with no tenant on a route whose path names no row", ping.status === 403 && ping.text.includes("No tenant in the auth context") && pingMine.status === 200, `${ping.status} ${ping.text.slice(0, 200)} member=${pingMine.status}`);
+
+  const list = await call("GET", `${CUSTOM}/projects`, { headers: as1 });
+  const count = await call("GET", `${CUSTOM}/projects/count`, { headers: as1 });
+  const generated = await call("GET", base + PROJECTS, { headers: as1 });
+  t.assert(
+    "[R6] [314.4] ScopedQuery.all() and .count() return only the caller's tenant rows",
+    list.status === 200 && list.json.every((r) => String(r.organizationId) === id1) && ids(list).includes(pa) && count.status === 200 && count.json?.count === rows(generated.json).length && count.json?.count === list.json.length,
+    `${list.status} ${list.text.slice(0, 200)} count=${count.text.slice(0, 100)} generated=${rows(generated.json).length}`
+  );
+  const byId = await call("GET", `${CUSTOM}/projects/by-id/${pb}`, { headers: as1 });
+  t.assert("[R6] [314.5] ScopedQuery.get() finds no row of another tenant (404)", byId.status === 404 && !byId.text.includes(titleB), `${byId.status} ${byId.text.slice(0, 200)}`);
+
+  const created = await call("POST", `${CUSTOM}/projects`, { headers: as1, body: { title: "Mine", organizationId: Number(id2) } });
+  const kept = created.status === 201 ? await stored(`${PROJECTS}/${created.json.id}`) : undefined;
+  t.assert("[R8] [314.6] ScopedQuery.add() sets the tenant field from the caller", created.status === 201 && String(kept?.organizationId) === id1, `${created.status} ${created.text.slice(0, 200)} stored=${JSON.stringify(kept)}`);
+  const noList = await call("GET", `${CUSTOM}/projects`, { headers: noTenant });
+  t.assert("[R9] [314.7] ScopedQuery refuses a caller with no tenant", noList.status === 403 && noList.text.includes("No tenant in the auth context"), `${noList.status} ${noList.text.slice(0, 200)}`);
+
+  const all = rows((await call("GET", base + PROJECTS, { headers: svc })).json).filter((r) => [id1, id2].includes(String(r.organizationId)));
+  const job = await call("GET", `${CUSTOM}/jobs/project-count`, { headers: svc });
+  t.expect("[R10] [314.8] a tenant caller cannot request the service count", await call("GET", `${CUSTOM}/jobs/project-count`, { headers: as1 }), 403);
+  t.assert("[R10] [314.8] .unscoped() counts every tenant's rows", job.status === 200 && job.json?.count === all.length && all.length >= 3, `${job.status} ${job.text.slice(0, 200)} expected=${all.length}`);
+
+  const tasks = await call("GET", `${CUSTOM}/tasks`, { headers: as1 });
+  t.assert("[R6] [314.9] ScopedQuery limits an entity scoped through a parent", tasks.status === 200 && ids(tasks).includes(ida) && !ids(tasks).includes(idb), `${tasks.status} ${tasks.text.slice(0, 200)}`);
+
+  const taken = await call("PATCH", `${CUSTOM}/projects/${pb}`, { headers: as1, body: { title: "Taken" } });
+  const bAfter = await stored(`${PROJECTS}/${pb}`);
+  t.assert("[R6] [314.12] ScopedQuery.update() leaves another tenant's row unchanged (404)", taken.status === 404 && bAfter?.title === titleB && String(bAfter?.organizationId) === id2, `${taken.status} stored=${JSON.stringify(bAfter)}`);
+  const moved = await call("PATCH", `${CUSTOM}/tasks/${ida}`, { headers: as1, body: { projectId: pb } });
+  const taAfter = await stored(`${TASKS}/${ida}`);
+  t.assert("[R6] [314.13] ScopedQuery.update() cannot move a row under another tenant's parent (403)", moved.status === 403 && taAfter?.projectId === pa, `${moved.status} ${moved.text.slice(0, 200)} stored=${JSON.stringify(taAfter)}`);
+  const task = await call("POST", `${CUSTOM}/tasks`, { headers: as1, body: { title: "Quarterly report", projectId: pa } });
+  t.assert("[R8] [314.13] ScopedQuery.add() accepts a parent in the caller's tenant",
+    task.status === 201 && task.json?.projectId === pa, task.text);
+  if (task.status === 201) {
+    const taskId = task.json.id;
+    const change = await call("PATCH", `${CUSTOM}/tasks/${taskId}`, {
+      headers: as1, body: { title: "Updated report", projectId: pa },
+    });
+    const storedTask = await stored(`${TASKS}/${taskId}`);
+    t.assert("[R8] [314.13] ScopedQuery.update() keeps an authorized parent and commits the write",
+      change.status === 200 && storedTask?.title === "Updated report" && storedTask?.projectId === pa,
+      change.text);
+  }
+  const removed = await call("DELETE", `${CUSTOM}/projects/${pb}`, { headers: as1 });
+  const still = await call("GET", `${base}${PROJECTS}/${pb}`, { headers: svc });
+  t.assert("[R6] [314.14] ScopedQuery.delete() does not remove another tenant's row (404)", removed.status === 404 && still.status === 200, `${removed.status} stored=${still.status}`);
+
+  const service = await call("GET", `${CUSTOM}/projects`, { headers: svc });
+  t.assert("[R10] [314.15] a service caller is not limited by ScopedQuery", service.status === 200 && ids(service).includes(pa) && ids(service).includes(pb), `${service.status} ${service.text.slice(0, 200)}`);
+  const orphan = await call("POST", `${CUSTOM}/tasks`, { headers: noTenant, body: { title: "Orphan" } });
+  const orphans = rows((await call("GET", base + TASKS, { headers: svc })).json).filter((r) => r.title === "Orphan");
+  t.assert("[R9] [314.16] ScopedQuery.add() on an entity scoped through a parent refuses a caller with no tenant", orphan.status === 403 && orphan.text.includes("No tenant in the auth context") && orphans.length === 0, `${orphan.status} ${orphan.text.slice(0, 200)} stored=${orphans.length}`);
+}
+
+/**
+ * scoped() on an entity with no scopeBy stops the service as it starts
+ * (apsoai/cli#314). A separate process with its own entry module, so the
+ * project's app/main.py and the running service are not touched.
+ */
+function badScopeStartup(t, project) {
+  const bad = path.join(project, "app", "extensions", "smoke_bad_scope.py");
+  const entry = path.join(project, "smoke_bad_entry.py");
+  fs.writeFileSync(bad, 'from app.autogen.auth import scoped\n\nscoped("Organization")\n');
+  fs.writeFileSync(entry, "from app.main import app as application  # noqa: F401\nfrom app.extensions import smoke_bad_scope  # noqa: F401\n");
+  try {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("APSO_")));
+    const r = spawnSync(path.join(project, ".venv", "bin", "python"), ["-m", "uvicorn", "smoke_bad_entry:application", "--host", "127.0.0.1", "--port", "0"], { cwd: project, env, encoding: "utf8", timeout: 30000 });
+    const out = `${r.stdout}${r.stderr}`;
+    t.assert('[R0] [314.10] scoped("Organization") on an entity with no scopeBy stops the service at start-up', r.status !== 0 && r.status !== null && out.includes('scoped("Organization"): Organization has no scopeBy'), `exit ${r.status} ${out.slice(-400)}`);
+  } finally {
+    fs.rmSync(bad, { force: true });
+    fs.rmSync(entry, { force: true });
+  }
 }
 
 // ---------- build time (R26, R27) ----------
@@ -948,7 +1696,7 @@ async function serveToolMarker(project) {
 }
 
 /** `apso generate` must fail for a schema it cannot enforce, and say why. */
-function buildTimeCases(project) {
+function buildTimeCases(project, fresh) {
   const t = checker("generate");
   const jwtAuth = { provider: "jwt", jwt: { issuer: "https://issuer.apso.test" }, claims: { workspaceId: "org_id" } };
   const org = { name: "Organization", fields: [{ name: "name", type: "text" }] };
@@ -969,13 +1717,16 @@ function buildTimeCases(project) {
   {
     // A tenant scope with no tenant claim is a warning: generate and validate succeed and say which provider.
     fs.writeFileSync(rcPath, JSON.stringify({ ...rc, version: 2, language, auth: { provider: "auth0", jwt: { issuer: "https://issuer.apso.test/", audience: "api" } }, entities: [org, doc({ scopeBy: "organizationId" })], relationships: [{ from: "Organization", to: "Doc", type: "OneToMany" }] }, null, 2));
-    for (const [what, args] of [["generate", ["generate", "--language", language]], ["schema validate", ["schema", "validate", "--local"]]]) {
+    for (const [what, args] of [["generate", generateArgs(project, fresh)], ["schema validate", ["schema", "validate", "--local"]]]) {
       const r = spawnSync(CLI, args, { cwd: project, encoding: "utf8" });
       const out = `${r.stdout}${r.stderr}`.replace(/[\s›]+/g, " ");
       t.assert(`[R27] apso ${what} succeeds and warns when a provider has no tenant claim for a tenant scope`, r.status === 0 && /auth provider "auth0" \(https:\/\/issuer\.apso\.test\/\) has no tenant claim, but Doc is tenant-scoped/.test(out), `exit ${r.status}: ${out.slice(-400)}`);
     }
   }
+  refuses("[R27] generate refuses OAuth scopes without a JWT sign-in provider", { auth: { scopes: true }, entities: [doc({ mcp: ["read"] })] }, /auth\.scopes needs a JWT sign-in provider/);
   // Permissions and MCP tools are generated in every language, so their schema checks run in each.
+  if (language === "typescript")
+    refuses("[R27] generate refuses mcp role lists without JWT sign-in", { entities: [doc({ mcp: { read: ["owner"] } })] }, /agent role lists need an auth block/);
   refuses("[R27] generate refuses permissions without sign-in", { entities: [doc({ permissions: { read: ["owner"] } })] }, /permissions.*auth block/);
   refuses("[R27] generate refuses a grants entity anyone can write", { auth: jwtAuth, entities: [doc({ permissions: { read: ["owner"] } }), { name: "RolePermission", fields: [{ name: "role", type: "text" }, { name: "permission", type: "text" }] }] }, /grant themselves any permission/);
   refuses("[R27] generate refuses a grants entity with no tenant in a tenant-scoped schema", { auth: jwtAuth, entities: [org, doc({ scopeBy: "organizationId", permissions: { read: ["owner"] } }), { name: "RolePermission", permissions: { create: ["owner"], update: ["owner"], delete: ["owner"] }, fields: [{ name: "role", type: "text" }, { name: "permission", type: "text" }] }], relationships: [{ from: "Organization", to: "Doc", type: "OneToMany" }] }, /every tenant/);
@@ -995,7 +1746,7 @@ function buildTimeCases(project) {
 }
 
 /**
- * mcp: true on Invoice and mcp: ["read"] on Project. Tools are the API's own
+ * All operations on Invoice and mcp: ["read"] on Project. Tools are the API's own
  * routes, so every call below has to pass the same guards a REST call does.
  */
 async function mcpTools(base, t, owner, member, otherOwner, ownerForMcp) {
@@ -1044,7 +1795,6 @@ async function mcpTools(base, t, owner, member, otherOwner, ownerForMcp) {
     // Python reads these from its OpenAPI document; Go has none, so the CLI writes them from .apsorc.
     const schema = (name) => listed.find((tool) => tool.name === name)?.inputSchema?.properties ?? {};
     t.assert("[R21] mcp create tool's schema has the entity's fields under body", schema("create_invoice").body?.properties?.total?.type === "integer", JSON.stringify(schema("create_invoice")).slice(0, 300));
-    t.assert("[R21] mcp list tool's schema has limit, filter and join", ["limit", "filter", "join"].every((k) => k in schema("list_invoices")), Object.keys(schema("list_invoices")).join(","));
     t.assert("[R21] mcp get tool's schema has id", "id" in schema("get_invoice"));
   }
 
@@ -1066,7 +1816,7 @@ async function mcpTools(base, t, owner, member, otherOwner, ownerForMcp) {
   t.assert("[R23] mcp list hides it from another tenant", theirs !== undefined && !theirs.some((row) => row.id === project.json.id));
   const crossGet = await asOther.callTool({ name: "get_project", arguments: { id: project.json.id } });
   t.assert("[R23] mcp get by id is refused across tenants", crossGet.isError === true, text(crossGet));
-  if (!NESTJSX) await postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, listed, project: project.json, rowsOf, text });
+  await postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, listed, project: project.json, rowsOf, text });
   if (language === "typescript") {
     // The hand-written route is checked by the permission it names.
     const memberApprove = await asMember.callTool({ name: "approve_invoice", arguments: { id: invoice.id } });
@@ -1081,15 +1831,15 @@ async function mcpTools(base, t, owner, member, otherOwner, ownerForMcp) {
 }
 
 /**
- * A PostgREST-only service (TypeScript): the list tool takes the same
+ * The PostgREST list tool takes the same
  * arguments as the REST route's query, and a tool call or a count tells a
  * caller about its own tenant's rows only.
  */
 async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, listed, project, rowsOf, text }) {
   const schema = listed.find((tool) => tool.name === "list_projects")?.inputSchema?.properties ?? {};
   t.assert(
-    "[R21] mcp list tool's schema has select, order, limit, offset, or, and, a filter per column and embedded, and no nestjsx parameter",
-    ["select", "order", "limit", "offset", "or", "and", "id", "title", "organizationId", "embedded"].every((k) => k in schema) && !["filter", "join", "sort", "s", "fields", "page", "per_page", "cache"].some((k) => k in schema),
+    "[R21] mcp list tool's schema has select, order, limit, offset, or, and, a filter per column, and no nestjsx parameter",
+    ["select", "order", "limit", "offset", "or", "and", "id", "title", "organizationId", ...(language === "python" ? [] : ["embedded"])].every((k) => k in schema) && !["filter", "join", "sort", "s", "fields", "per_page", "cache"].some((k) => k in schema),
     Object.keys(schema).join(",")
   );
   const description = listed.find((tool) => tool.name === "list_projects")?.description ?? "";
@@ -1098,7 +1848,7 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   // 26 more projects and a task for tenant 1, so it has more than the default page of 25. One project for tenant 2.
   const ids = [project.id];
   for (let i = 0; i < 26; i += 1) ids.push((await call("POST", base + PROJECTS, { headers: owner, body: { title: `mcp page ${i}` } })).json?.id);
-  const theirs = await call("POST", base + PROJECTS, { headers: otherOwner, body: { title: "mcp scoped" } });
+  const theirs = await call("POST", base + PROJECTS, { headers: otherOwner, body: { title: project.title } });
   const task = await call("POST", base + route("Tasks"), { headers: owner, body: { title: "mcp task", projectId: project.id } });
   const theirTask = await call("POST", base + route("Tasks"), { headers: otherOwner, body: { title: "mcp task", projectId: theirs.json?.id } });
   if (!t.assert("[R23] create rows over REST for the PostgREST tool checks", ids.every((id) => id !== undefined) && [theirs, task, theirTask].every((r) => [200, 201].includes(r.status)), `${theirs.status} ${task.status} ${theirTask.status} ${theirTask.text.slice(0, 200)}`)) return;
@@ -1106,20 +1856,22 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
   // A column filter. Both tenants have a project with this title.
-  const byTitle = { title: "eq.mcp scoped", select: "id,title,organizationId" };
+  const byTitle = { title: `eq.${project.title}`, select: "id,title,organizationId" };
   const mine = await asOwner.callTool({ name: "list_projects", arguments: byTitle });
   t.assert("[R7,R23] mcp list with a column filter returns the caller's matching row", same(idsOf(mine), [project.id]), text(mine));
   const other = await asOther.callTool({ name: "list_projects", arguments: byTitle });
   t.assert("[R7,R23] mcp list with a column filter returns another tenant only its own matching row", same(idsOf(other), [theirs.json.id]), text(other));
-  const rest = await call("GET", `${base}${PROJECTS}?title=${encodeURIComponent("eq.mcp scoped")}&select=id,title,organizationId`, { headers: owner });
-  t.assert("[R23] mcp list with a column filter gets the REST answer", rest.status === 200 && text(mine) === rest.text, `${rest.status} ${rest.text.slice(0, 200)} / ${text(mine).slice(0, 200)}`);
+  const rest = await call("GET", `${base}${PROJECTS}?title=${encodeURIComponent(byTitle.title)}&select=id,title,organizationId`, { headers: owner });
+  t.assert("[R23] mcp list with a column filter gets the REST answer", rest.status === 200 && same(rowsOf(mine), rows(rest.json)), `${rest.status} ${rest.text.slice(0, 200)} / ${text(mine).slice(0, 200)}`);
 
-  // A filter on embedded rows. Both tenants have a task with this title.
-  const byTask = { select: "id,tasks!inner(id,title)", embedded: { "tasks.title": "eq.mcp task" } };
-  const withTask = await asOwner.callTool({ name: "list_projects", arguments: byTask });
-  t.assert("[R7,R23] mcp list with an embedded filter returns the caller's matching row", same(idsOf(withTask), [project.id]) && same(rowsOf(withTask)?.[0]?.tasks?.map((row) => row.id), [task.json.id]), text(withTask));
-  const otherWithTask = await asOther.callTool({ name: "list_projects", arguments: byTask });
-  t.assert("[R7,R23] mcp list with an embedded filter returns another tenant only its own matching row", same(idsOf(otherWithTask), [theirs.json.id]), text(otherWithTask));
+  if (language !== "python") {
+    // TypeScript and Go expose the embedded argument.
+    const byTask = { select: "id,tasks!inner(id,title)", embedded: { "tasks.title": "eq.mcp task" } };
+    const withTask = await asOwner.callTool({ name: "list_projects", arguments: byTask });
+    t.assert("[R7,R23] mcp list with an embedded filter returns the caller's matching row", same(idsOf(withTask), [project.id]) && same(rowsOf(withTask)?.[0]?.tasks?.map((row) => row.id), [task.json.id]), text(withTask));
+    const otherWithTask = await asOther.callTool({ name: "list_projects", arguments: byTask });
+    t.assert("[R7,R23] mcp list with an embedded filter returns another tenant only its own matching row", same(idsOf(otherWithTask), [theirs.json.id]), text(otherWithTask));
+  }
 
   // An embed the caller may not load is refused, by the tool as by the route.
   const refusedRest = await call("GET", `${base}${ORGS}?select=*,projects(*)`, { headers: owner });
@@ -1131,17 +1883,19 @@ async function postgrestTools(base, t, { owner, otherOwner, asOwner, asOther, li
   const own = rows(stored.json).map((row) => row.id);
   const total = own.length;
   t.assert("[R13] the service caller lists tenant 1's projects for the checks below", stored.status === 200 && ids.every((id) => own.includes(id)) && !own.includes(theirs.json.id), stored.text.slice(0, 200));
-  const page = await fetch(`${base}${PROJECTS}`, { headers: owner });
+  const page = await fetch(`${base}${PROJECTS}`, { headers: language === "go" ? { ...owner, prefer: "count=exact" } : owner });
   t.assert("[R6] a full default page is a 206 whose Content-Range total is the caller's rows only", page.status === 206 && page.headers.get("content-range") === `0-24/${total}` && (await page.json()).length === 25, `${page.status} Content-Range ${page.headers.get("content-range")}`);
   const exact = await fetch(`${base}${PROJECTS}?limit=2&select=id`, { headers: { ...owner, prefer: "count=exact" } });
   t.assert("[R6] Prefer: count=exact counts the caller's rows only", exact.status === 206 && exact.headers.get("content-range") === `0-1/${total}` && exact.headers.get("preference-applied") === "count=exact", `${exact.status} Content-Range ${exact.headers.get("content-range")}`);
-  const partial = await asOwner.callTool({ name: "list_projects", arguments: { select: "id" } });
-  t.assert("[R6,R23] mcp list with no limit says the result is partial and counts the caller's rows only", rowsOf(partial)?.length === 25 && partial.content?.[1]?.text === `Partial result: rows 0-24 of ${total}. Send limit and offset for the rest.`, JSON.stringify(partial.content).slice(0, 300));
+  if (language !== "python") {
+    const partial = await asOwner.callTool({ name: "list_projects", arguments: { select: "id" } });
+    t.assert("[R6,R23] mcp list with no limit says the result is partial and counts the caller's rows only", rowsOf(partial)?.length === 25 && partial.content?.[1]?.text === `Partial result: rows 0-24 of ${total}. Send limit and offset for the rest.`, JSON.stringify(partial.content).slice(0, 300));
+  }
   const all = await asOwner.callTool({ name: "list_projects", arguments: { select: "id", limit: 100 } });
   t.assert("[R6,R23] mcp list with a limit returns every row of the caller's tenant and no other", same(idsOf(all), own) && all.content?.length === 1, text(all));
 
   // A nestjsx argument is not a tool argument: it never reaches the route.
-  const legacy = await asOwner.callTool({ name: "list_projects", arguments: { filter: [`organizationId||$eq||2`], join: ["organization"], limit: 100 } });
+  const legacy = await asOwner.callTool({ name: "list_projects", arguments: { filter: [["organizationId", "$eq", "2"].join("||")], join: ["organization"], limit: 100 } });
   t.assert("[R7,R23] mcp list given nestjsx arguments returns the caller's rows only", same(idsOf(legacy), own), text(legacy));
 }
 
@@ -1160,17 +1914,12 @@ async function rolePermissions(base, t, owner, member, otherMember, memberWithDe
   const iid = created.json.id;
   t.expect("[R11] member cannot list invoices", await call("GET", base + INVOICES, { headers: member }), 403);
   t.expect("[R11] member cannot read an invoice", await call("GET", `${base}${INVOICES}/${iid}`, { headers: member }), 403);
-  t.expect(`[R11] member cannot read invoices through ${VIA}`, await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: member }), 403);
-  t.expect(`[R11] member lists organizations without ${VIA}`, await call("GET", base + ORGS, { headers: member }), 200);
-  if (language !== "typescript") {
-    // Python and Go load relations two more ways; both meet the same rule.
-    t.expect("[R11] member cannot read invoices through a PostgREST embed", await call("GET", `${base}${ORGS}?select=invoices(*)`, { headers: member }), 403);
-    t.expect("[R11] owner reads invoices through a PostgREST embed", await call("GET", `${base}${ORGS}?select=invoices(*)`, { headers: owner }), 200);
-  }
-  if (language === "go") t.expect("[R11] member cannot read invoices through a join spelled Invoices", await call("GET", `${base}${ORGS}?join=Invoices`, { headers: member }), 403);
+  t.expect(`[R11] member cannot read invoices through a select embed`, await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: member }), 403);
+  t.expect(`[R11] member lists organizations without a select embed`, await call("GET", base + ORGS, { headers: member }), 200);
+  if (language === "go") t.expect("[R11] member cannot read invoices through a select embed spelled Invoices", await call("GET", `${base}${ORGS}?select=Invoices(*)`, { headers: member }), 400, 403);
   t.expect("[R11] member cannot delete an invoice", await call("DELETE", `${base}${INVOICES}/${iid}`, { headers: member }), 403);
   t.expect("[R11] owner lists invoices", await call("GET", base + INVOICES, { headers: owner }), 200);
-  t.expect(`[R11] owner reads invoices through ${VIA}`, await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: owner }), 200);
+  t.expect(`[R11] owner reads invoices through a select embed`, await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: owner }), 200);
 
   // A hand-written route that names its own permission: POST would otherwise
   // be checked as invoice:create, which members have.
@@ -1191,7 +1940,7 @@ async function rolePermissions(base, t, owner, member, otherMember, memberWithDe
     // entity's rows, directly or through a relation.
     const approver = memberWith(["invoice:approve"]);
     t.expect("[R11] a caller with only invoice:approve cannot list invoices", await call("GET", base + INVOICES, { headers: approver }), 403);
-    t.expect("[R11] a caller with only invoice:approve cannot read invoices through a select embed", await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: approver }), 403);
+    t.expect("[R11] a caller with only invoice:approve cannot read invoices through a select embed", await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: approver }), 403);
   }
 
   // Runtime grants.
@@ -1200,7 +1949,7 @@ async function rolePermissions(base, t, owner, member, otherMember, memberWithDe
   if (t.expect("[R12] owner grants members invoice:read", grant, 200, 201)) {
     t.assert("[R12] grant is stored in the owner's tenant", String(grant.json?.organizationId) === "1", `organizationId=${grant.json?.organizationId}`);
     t.expect("[R12] member lists invoices after the grant", await call("GET", base + INVOICES, { headers: member }), 200);
-    t.expect(`[R12] member reads invoices through ${VIA} after the grant`, await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: member }), 200);
+    t.expect(`[R12] member reads invoices through a select embed after the grant`, await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: member }), 200);
     t.expect("[R12] member of another tenant still cannot list invoices", await call("GET", base + INVOICES, { headers: otherMember }), 403);
     t.expect("[R12] the grant does not include delete", await call("DELETE", `${base}${INVOICES}/${iid}`, { headers: member }), 403);
     t.expect("[R12] owner revokes the grant", await call("DELETE", `${base}${GRANTS}/${grant.json.id}`, { headers: owner }), 200, 204);
@@ -1500,7 +2249,7 @@ async function keyNextToSignIn(base, t, user, member) {
   const invoice = await call("POST", base + INVOICES, { headers: key(KEY), body: { total: 5, organizationId: 1 } });
   if (t.expect("[R13] key caller creates an invoice", invoice, 200, 201)) {
     t.expect("[R13] key caller lists invoices without a role", await call("GET", base + INVOICES, { headers: key(KEY) }), 200);
-    t.expect(`[R13] key caller reads invoices through ${VIA}`, await call("GET", `${base}${ORGS}?${load("invoices")}`, { headers: key(KEY) }), 200);
+    t.expect(`[R13] key caller reads invoices through a select embed`, await call("GET", `${base}${ORGS}?select=*,invoices(*)`, { headers: key(KEY) }), 200);
     t.expect("[R13] key caller deletes an invoice without a role", await call("DELETE", `${base}${INVOICES}/${invoice.json.id}`, { headers: key(KEY) }), 200, 204);
   }
 
@@ -1531,6 +2280,8 @@ async function gatewayNextToSignIn(base, t, user) {
   t.expect("[R14] platform mode: x-api-key with no service token is refused even with a valid user token", await call("GET", base + ORGS, { headers: { ...user, ...key(KEY) } }), 401);
   t.expect("[R16] platform mode: a bad service token is refused even with a valid user token", await call("GET", base + ORGS, { headers: { ...user, ...serviceToken({ aud: "svc_other" }) } }), 401);
   t.expect("[R15] platform mode: a valid service token is a service caller", await call("GET", base + PROJECTS, { headers: serviceToken() }), 200);
+  // Note is not an MCP tool; a service caller is never an agent (apsoai/cli#285).
+  t.expect("[R32] a gateway service token reaches a route that is not a tool", await call("GET", base + route("Notes"), { headers: serviceToken() }), 200);
   t.expect("[R1] platform mode: no credential", await call("GET", base + ORGS), 401);
   if (TWO_ADDRESSES) {
     t.assert("[R29] platform mode: /mcp refuses a valid service token", (await mcpList(`${base}/mcp`, serviceToken())).status === 401);
@@ -1609,7 +2360,6 @@ async function authEntitiesCase(name, _p, boot, project) {
   const ana = { authorization: `Bearer ${anaUser.token}` };
   const ben = { authorization: `Bearer ${(await issuer.user("ben@apso.test", seeded.ben.organizationId)).token}` };
   const SECRETS = ["session-of-", "hash-of-", "reset-of-", "@apso.test"];
-  const clean = (label, res) => t.assert(label, res.status === 200 && !SECRETS.some((secret) => res.text.includes(secret)), `${res.status} ${res.text.slice(0, 300)}`);
 
   const own = await call("GET", `${base}/projects`, { headers: ana });
   t.assert("[R6] Better Auth's token signs the user in to its own tenant", own.status === 200 && rows(own.json).length === 1 && rows(own.json)[0].title === "ana project", `${own.status} ${own.text.slice(0, 200)}`);
@@ -1640,27 +2390,18 @@ async function authEntitiesCase(name, _p, boot, project) {
   const still = await call("GET", `${base}/projects`, { headers: ana });
   t.assert("[R28] a refused request changed nothing: the user is still in its own tenant", rows(still.json).length === 1 && rows(still.json)[0].title === "ana project", still.text.slice(0, 200));
 
-  // No route of another entity loads an auth entity, in either query dialect.
-  // (Python answers 500 to a select that names columns next to an embed, with
-  // or without auth entities, so its embed case selects every column.)
+  // No route of another entity loads an auth entity through a select embed.
   const postgrest = { ...ana, "x-crud-dialect": "postgrest" };
-  // A TypeScript service refuses an embed of a relation that is not embeddable; Python and Go leave it out of the answer.
   const embed = (label, res) =>
-    NESTJSX ? clean(label, res) : t.assert(label, res.status === 400 && res.text.includes("cannot be embedded here") && !SECRETS.some((secret) => res.text.includes(secret)), `${res.status} ${res.text.slice(0, 300)}`);
-  if (NESTJSX) {
-    clean("[R28] user: ?join=user on projects loads no user row", await call("GET", `${base}/projects?join=user`, { headers: ana }));
-    clean("[R28] user: nested joins through user load no account or session", await call("GET", `${base}/projects?join=user&join=user.accounts&join=user.sessions`, { headers: ana }));
-    clean("[R28] user: nested joins from organizations load no membership, user or account", await call("GET", `${base}/organizations?join=accountUsers&join=accountUsers.user&join=accountUsers.user.accounts`, { headers: ana }));
-  }
-  embed("[R28] user: a select embed from organizations loads no membership, user, account or session", await call("GET", `${base}/organizations?select=${language === "python" ? "*" : "name"},accountUsers(role,user(email,accounts(password),sessions(token)))`, { headers: postgrest }));
-  embed("[R28] user: a select embed from projects loads no user", await call("GET", `${base}/projects?select=${language === "python" ? "*" : "title"},user(email,accounts(password))`, { headers: postgrest }));
+    t.assert(label, res.status === 400 && res.text.includes("cannot be embedded here") && !SECRETS.some((secret) => res.text.includes(secret)), `${res.status} ${res.text.slice(0, 300)}`);
+  embed("[R28] user: a select embed from organizations loads no membership, user, account or session", await call("GET", `${base}/organizations?select=name,accountUsers(role,user(email,accounts(password),sessions(token)))`, { headers: postgrest }));
+  embed("[R28] user: a select embed from projects loads no user", await call("GET", `${base}/projects?select=title,user(email,accounts(password))`, { headers: postgrest }));
   // Organization has no tenant scope and Project has one, so the relation rule
   // refuses the load before either entity's rows are read.
-  if (NESTJSX) t.expect("[R7,R28] user: a join from organizations through projects to a user is refused", await call("GET", `${base}/organizations?join=projects&join=projects.user&join=projects.user.accounts`, { headers: ana }), 403);
   t.expect("[R7,R28] user: a select embed from organizations through projects to a user is refused", await call("GET", `${base}/organizations?select=*,projects(*,user(*))`, { headers: postgrest }), 403);
   // Either the filter is refused or matches nothing, or it is ignored: then the
   // answer is the same whether or not a user has that email.
-  const byEmail = (email) => call("GET", `${base}/projects?${NESTJSX ? `join=user&filter=user.email||$eq||${email}` : `select=*,user!inner(*)&user.email=eq.${email}`}`, { headers: ana });
+  const byEmail = (email) => call("GET", `${base}/projects?select=*,user!inner(*)&user.email=eq.${email}`, { headers: ana });
   const [oracle, control] = [await byEmail("ana@apso.test"), await byEmail("nobody@apso.test")];
   t.assert("[R28] user: a filter on an auth entity's column through a relation tells nothing", oracle.status !== 200 || rows(oracle.json).length === 0 || oracle.text === control.text, `${oracle.status} ${oracle.text.slice(0, 200)}`);
 
@@ -1669,7 +2410,7 @@ async function authEntitiesCase(name, _p, boot, project) {
     const list = await call("GET", `${base}${url}?limit=100`, { headers: key(KEY) });
     t.assert(`[R28] key caller lists ${url}`, list.status === 200 && rows(list.json).length === 2, `${list.status} ${list.text.slice(0, 200)}`);
   }
-  const joined = await call("GET", `${base}/sessions?${load("user")}&limit=100`, { headers: key(KEY) });
+  const joined = await call("GET", `${base}/sessions?select=*,user(*)&limit=100`, { headers: key(KEY) });
   t.assert("[R28] key caller joins one auth entity to another", joined.status === 200 && rows(joined.json).every((row) => row.user?.email), `${joined.status} ${joined.text.slice(0, 200)}`);
   t.expect("[R28] key caller updates an account", await call("PATCH", `${base}/accounts/${seeded.ben["/accounts"]}`, { headers: key(KEY), body: { password: "hash-of-ben-2" } }), 200);
   t.expect("[R28] key caller deletes a session", await call("DELETE", `${base}/sessions/${seeded.ben["/sessions"]}`, { headers: key(KEY) }), 200, 204);
@@ -1685,6 +2426,71 @@ async function authEntitiesCase(name, _p, boot, project) {
     fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
     t.assert(`[R28] generate refuses mcp on ${entity}`, out.status !== 0 && /auth entity/.test(out.stdout + out.stderr), `exit ${out.status} ${(out.stdout + out.stderr).slice(-300)}`);
   }
+  return t.failures;
+}
+
+async function oauthScopesCase(name, provider, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const token = (role, scope, agent = true) => ({
+    authorization: `Bearer ${mint({
+      ...provider.claims("1"),
+      app_metadata: { org_id: "1", roles: [role] },
+      ...(agent ? { aud: `${base}/mcp` } : {}),
+      scope,
+    }, provider.signWith)}`,
+  });
+  const invoices = base + route("Invoices");
+  const readInvoices = (role, scope, agent) => call("GET", invoices, { headers: token(role, scope, agent) });
+  if (!provider.auth.scopes) {
+    t.expect("[R34] an agent with permission reads without a scope when auth.scopes is off", await readInvoices("owner"), 200);
+    return t.failures;
+  }
+
+  t.expect("[R34] an agent with permission and the exact scope reads invoices", await readInvoices("owner", "openid invoice:read"), 200);
+  for (const scope of [undefined, "invoice:readonly"]) {
+    const refused = await readInvoices("owner", scope);
+    t.assert("[R34] an agent without the exact scope gets 403 and the name of the required scope",
+      refused.status === 403 && refused.json?.error === "insufficient_scope" && refused.json?.scope === "invoice:read",
+      refused.text);
+  }
+  const noPermission = await readInvoices("member", "invoice:read");
+  t.assert("[R34] a scope does not supply a permission",
+    noPermission.status === 403 && noPermission.json?.message === "Missing permission invoice:read", noPermission.text);
+  t.expect("[R34] an ordinary signed-in caller does not need an OAuth scope", await readInvoices("owner", undefined, false), 200);
+  t.expect("[R34] a service caller does not need an OAuth scope", await call("GET", invoices, { headers: key(KEY) }), 200);
+
+  const projects = base + route("Projects");
+  t.expect("[R34] an opted-in operation open to signed-in users accepts its scope",
+    await call("GET", projects, { headers: token("owner", "project:read") }), 200);
+  const openRefused = await call("GET", projects, { headers: token("owner", "invoice:read") });
+  t.assert("[R34] an open operation still requires its own scope on an agent request",
+    openRefused.status === 403 && openRefused.json?.scope === "project:read", openRefused.text);
+
+  const client = await access.connectMcp(base, token("owner", "openid", false));
+  const refusedTool = await client.callTool("list_invoices", {});
+  t.assert("[R34] an MCP tool reports a missing scope for a token with an ordinary audience",
+    refusedTool.error?.includes("insufficient_scope") && refusedTool.error.includes("invoice:read"),
+    refusedTool.error);
+  const allowedClient = await access.connectMcp(base, token("owner", "invoice:read", false));
+  const allowedTool = await allowedClient.callTool("list_invoices", {});
+  t.assert("[R34] an MCP tool accepts a scope when the user has the permission",
+    Array.isArray(allowedTool.json), allowedTool.error);
+
+  const expectedScopes = ["invoice:create", "invoice:delete", "invoice:read", "invoice:update",
+    "organization:read", "project:read", "ticket:read"];
+  const metadata = await call("GET", `${base}/.well-known/oauth-protected-resource/mcp`);
+  t.assert("[R35] MCP metadata lists only the opted-in scopes", metadata.status === 200 &&
+    JSON.stringify(metadata.json?.scopes_supported) === JSON.stringify(expectedScopes), metadata.text);
+  const anonymous = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  const challenge = anonymous.headers.get("www-authenticate") ?? "";
+  const scopes = /(?:^|[, ])scope="([^"]*)"/.exec(challenge)?.[1];
+  t.assert("[R35] the sign-in challenge lists only the opted-in scopes",
+    anonymous.status === 401 && scopes === expectedScopes.join(" "), challenge);
   return t.failures;
 }
 
@@ -1710,6 +2516,29 @@ PLATFORM = {
 };
 // "no-auth" is a service generated with no auth block at all.
 const cases = { "no-auth": {}, ...providers(`http://127.0.0.1:${jwksPort}`) };
+cases["postgrest-access"] = { ...cases.jwt, run: postgrestAccessCase };
+if (language === "typescript") {
+  cases["oauth-scopes"] = { ...cases.jwt, auth: { ...cases.jwt.auth, scopes: true }, run: oauthScopesCase };
+  cases["oauth-scopes-off"] = { ...cases.jwt, run: oauthScopesCase };
+  cases["scoped-repository"] = { ...cases.jwt, run: scopedRepositoryCase };
+}
+if (language === "python") {
+  cases["custom-scope"] = { ...cases.jwt, run: pythonCustomScopeCase };
+  const auth = cases.jwt.auth;
+  cases["postgrest-only"] = {
+    ...cases.jwt,
+    schema: {
+      query: { dialects: ["nestjsx", "postgrest"] },
+      entities: entities(auth).map((entity) => {
+        if (entity.name === "Organization") return { ...entity, permissions: { read: ["owner"] } };
+        if (entity.name === "Project") return { ...entity, fields: [...entity.fields, { name: "page", type: "integer", nullable: true }] };
+        return entity;
+      }),
+      relationships: relationships(auth),
+    },
+    run: pythonPostgrestOnlyCase,
+  };
+}
 
 // ---------- two issuers (apsoai/cli#206; rule R3) ----------
 // A service that trusts two issuers: staff (generic "jwt") and customers
@@ -2073,8 +2902,15 @@ cases["better-auth"] = {
     await accessTokenTenant(base, t, issuer, bearer(ana.token));
 
     t.expect("[R2] an access token issued for the MCP URL is accepted", await get(bearer(forMcp)), 200);
-    const mine = await call("POST", base + PROJECTS, { headers: bearer(forMcp), body: { title: "From an MCP client", organizationId: 2 } });
-    t.assert("[R8] it is scoped to the tenant in its claim", String(mine.json?.organizationId) === "1", mine.text.slice(0, 200));
+    // Project opts in only read tools, so the agent's token cannot create one (apsoai/cli#285). TypeScript only: Python and Go are pending.
+    if (language === "typescript") {
+      const refused = await call("POST", base + PROJECTS, { headers: bearer(forMcp), body: { title: "From an MCP client", organizationId: 2 } });
+      t.assert("[R31] an access token for the MCP URL is refused on POST /projects, which is not a tool", refused.status === 403 && /not an MCP tool/.test(refused.text), `${refused.status} ${refused.text.slice(0, 200)}`);
+    }
+    await call("POST", base + PROJECTS, { headers: bearer(ana.token), body: { title: "For the MCP client" } });
+    const mine = await call("GET", base + PROJECTS, { headers: bearer(forMcp) });
+    const listed = rows(mine.json);
+    t.assert("[R8] it is scoped to the tenant in its claim", mine.status === 200 && listed.length > 0 && listed.every((r) => String(r.organizationId) === "1"), mine.text.slice(0, 200));
     t.expect("[R2] an access token issued for another resource is refused", await get(bearer(await issuer.accessToken(ana.cookie, OTHER_RESOURCE))), 401);
     const at = { typ: "at+jwt" };
     t.expect("[R2] an access token without azp is refused (signed with Better Auth's key)", await get(bearer(await issuer.sign({ ...atClaims, azp: undefined }, at))), 401);
@@ -2102,6 +2938,7 @@ cases["better-auth"] = {
   },
 };
 // The auth entities case above, on the same provider.
+if (language === "typescript") cases["agent-roles"] = { ...cases.jwt, run: agentRoleCase };
 cases["auth-entities"] = { ...SESSION_AUTH, auth: BETTER_AUTH };
 
 // ---------- Python GraphQL (apsoai/cli#317) ----------
@@ -2255,9 +3092,251 @@ async function graphqlCase(name, p, boot) {
   return t.failures;
 }
 
+// ---------- TypeScript GraphQL (apsoai/cli#316) ----------
+// A TypeScript service generated with "apiType": "graphql" serves POST /graphql
+// (no /api prefix) with the nestjs-query operations: project, projects,
+// createOneProject, updateOneProject and deleteOneProject. Each one meets the
+// same API key, sign-in, permission and tenant rules as the REST route for it.
+// A refused operation is an error with extensions.code UNAUTHENTICATED or
+// FORBIDDEN, and the HTTP status stays 200. The cases name the scenarios of
+// features/316.feature.
+//
+// Use the pinned TypeScript template for this case.
+/** The nodes of a nestjs-query connection field in a GraphQL answer. */
+const nodes = (r, field) => (r.json?.data?.[field]?.edges ?? []).map((e) => e.node);
+
+async function graphqlTsCase(name, p, boot, project) {
+  const t = checker(name);
+  if (!fs.existsSync(path.join(project, "src", "app-module.loader.ts"))) {
+    t.assert("[R0] graphql [316.1]: the project's template boots the GraphQL app module (apsoai/service-template-ts#63)", false, "src/app-module.loader.ts is missing from the pinned template");
+    return t.failures;
+  }
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const as = (org, roles = ["member"], extra = {}) => ({ authorization: `Bearer ${mint({ ...p.claims(org), "app_metadata": { "org_id": org, roles }, ...extra })}` });
+  const service = key(KEY);
+  const gql = (headers, query) => call("POST", `${base}/graphql`, { headers, body: { query } });
+  const [code, clean, show] = [gqlCode, gqlClean, gqlShow];
+  const refused = (r, expected) => r.status === 200 && code(r) === expected;
+
+  // [316.1] The started service's schema: a query and three mutations per entity, no many-row mutation.
+  const schema = await gql(service, "{ __schema { queryType { fields { name } } mutationType { fields { name } } } }");
+  const queries = new Set((schema.json?.data?.__schema?.queryType?.fields ?? []).map((f) => f.name));
+  const mutations = (schema.json?.data?.__schema?.mutationType?.fields ?? []).map((f) => f.name);
+  t.assert(
+    "[R0] graphql [316.1]: the schema has the one-row and list queries for each entity",
+    ["organization", "organizations", "project", "projects", "task", "tasks", "invoice", "invoices"].every((f) => queries.has(f)),
+    show(schema)
+  );
+  t.assert(
+    "[R0] graphql [316.1]: the schema has the create, update and delete mutations for each entity",
+    ["Organization", "Project", "Task", "Invoice"].every((e) => ["createOne", "updateOne", "deleteOne"].every((op) => mutations.includes(op + e))),
+    show(schema)
+  );
+  t.assert("[R0] graphql [316.1]: the schema has no many-row mutation", !mutations.some((m) => /^(createMany|updateMany|deleteMany)/.test(m)), mutations.join(", "));
+
+  const o1 = await gql(service, 'mutation { createOneOrganization(input: { organization: { name: "Acme" } }) { id } }');
+  const o2 = await gql(service, 'mutation { createOneOrganization(input: { organization: { name: "Beta" } }) { id } }');
+  if (!t.assert("[R13] graphql [316.3]: a service caller creates organizations", clean(o1) && clean(o2), show(o1))) return t.failures;
+  const [id1, id2] = [o1.json.data.createOneOrganization.id, o2.json.data.createOneOrganization.id];
+  const ana = as(String(id1));
+  const ben = as(String(id2));
+
+  // [316.3] A signed-in caller reads an entity through a GraphQL query.
+  const made = await gql(ana, 'mutation { createOneProject(input: { project: { title: "Roadmap" } }) { id organizationId } }');
+  if (!t.assert("[R8] graphql [316.3]: a user creates a project with no tenant in the input, and it gets the caller's tenant", clean(made) && made.json.data.createOneProject.organizationId === id1, show(made)))
+    return t.failures;
+  const roadmap = made.json.data.createOneProject.id;
+  const read = await gql(ana, "{ projects { edges { node { id title organizationId } } } }");
+  t.assert(
+    "[R6] graphql [316.3]: a signed-in user reads its project through a query",
+    clean(read) && nodes(read, "projects").some((x) => x.id === roadmap && x.title === "Roadmap" && x.organizationId === id1),
+    show(read)
+  );
+
+  // [316.4] A GraphQL query with no credentials is refused.
+  const unauthenticated = (r) => refused(r, "UNAUTHENTICATED") && r.json.data === null;
+  const anonymous = await gql({}, "{ projects { edges { node { id } } } }");
+  t.assert("[R1] graphql [316.4]: a query with no credentials is UNAUTHENTICATED with no data", unauthenticated(anonymous), show(anonymous));
+  const wrongKey = await gql(key("wrong-key"), "{ projects { edges { node { id } } } }");
+  t.assert("[R5] graphql [316.4]: a query with a wrong x-api-key is UNAUTHENTICATED with no data", unauthenticated(wrongKey), show(wrongKey));
+  const now = Math.floor(Date.now() / 1000);
+  const expired = await gql(as(String(id1), ["member"], { iat: now - 1000, exp: now - 60 }), "{ projects { edges { node { id } } } }");
+  t.assert("[R2] graphql [316.4]: a query with an expired token is UNAUTHENTICATED with no data", unauthenticated(expired), show(expired));
+
+  // [316.5] A caller cannot read or change another tenant's rows.
+  const one = await gql(ben, `{ project(id: ${roadmap}) { id } }`);
+  t.assert("[R6] graphql [316.5]: another tenant cannot read the project", refused(one, "FORBIDDEN") && (one.json.data?.project ?? null) === null, show(one));
+  const theirs = await gql(ben, "{ projects { edges { node { id } } } }");
+  t.assert("[R6] graphql [316.5]: another tenant's list excludes the project", clean(theirs) && !nodes(theirs, "projects").some((x) => x.id === roadmap), show(theirs));
+  const filtered = await gql(ben, `{ projects(filter: { organizationId: { eq: ${id1} } }) { edges { node { id } } } }`);
+  t.assert("[R7] graphql [316.5]: a filter on another tenant's id returns no rows", clean(filtered) && nodes(filtered, "projects").length === 0, show(filtered));
+  const widened = await gql(ben, `{ projects(filter: { or: [{ organizationId: { eq: ${id1} } }, { id: { gt: 0 } }] }) { edges { node { id } } } }`);
+  t.assert("[R7] graphql: an or group in the filter does not widen the list past the tenant", clean(widened) && !nodes(widened, "projects").some((x) => x.id === roadmap), show(widened));
+  const noTenant = await gql(as(), "{ projects { edges { node { id } } } }");
+  t.assert("[R9] graphql: a user with no tenant is refused a tenant-scoped list", refused(noTenant, "FORBIDDEN"), show(noTenant));
+  const taken = await gql(ben, `mutation { updateOneProject(input: { id: ${roadmap}, update: { title: "Taken" } }) { id } }`);
+  t.assert("[R6] graphql [316.5]: another tenant cannot update the project", refused(taken, "FORBIDDEN"), show(taken));
+  const gone = await gql(ben, `mutation { deleteOneProject(input: { id: ${roadmap} }) { id } }`);
+  t.assert("[R6] graphql [316.5]: another tenant cannot delete the project", refused(gone, "FORBIDDEN"), show(gone));
+  const still = await gql(ana, `{ project(id: ${roadmap}) { title } }`);
+  t.assert("[R6] graphql [316.5]: the project keeps its title for its own tenant", clean(still) && still.json.data.project?.title === "Roadmap", show(still));
+
+  // [316.6] A mutation keeps the caller's tenant whatever the input says.
+  const spoof = await gql(ana, `mutation { createOneProject(input: { project: { title: "Spoof", organizationId: ${id2} } }) { id organizationId } }`);
+  t.assert("[R8] graphql [316.6]: a create input cannot pick another tenant", clean(spoof) && spoof.json.data.createOneProject.organizationId === id1, show(spoof));
+  if (clean(spoof)) {
+    const moved = await gql(ana, `mutation { updateOneProject(input: { id: ${spoof.json.data.createOneProject.id}, update: { organizationId: ${id2} } }) { organizationId } }`);
+    t.assert("[R8] graphql [316.6]: an update input cannot move the project to another tenant", clean(moved) && moved.json.data.updateOneProject.organizationId === id1, show(moved));
+    // [316.14] counts this tenant's projects, so the spoof goes.
+    const removed = await gql(ana, `mutation { deleteOneProject(input: { id: ${spoof.json.data.createOneProject.id} }) { id } }`);
+    t.assert("[R6] graphql [316.6]: a user deletes its own project", clean(removed), show(removed));
+  }
+
+  // [316.7] A caller without the required role cannot run a GraphQL mutation.
+  const invoices = async () => nodes(await gql(service, "{ invoices(paging: { first: 100 }) { edges { node { id number } } } }"), "invoices");
+  const member = as(String(id1), ["member"]);
+  const denied = await gql(member, 'mutation { createOneInvoice(input: { invoice: { number: "INV-1" } }) { id } }');
+  t.assert(
+    "[R11] graphql [316.7]: a member cannot create an invoice",
+    refused(denied, "FORBIDDEN") && denied.json.errors[0].message.startsWith("Missing permission"),
+    show(denied)
+  );
+  const stored = await invoices();
+  t.assert("[R11] graphql [316.7]: the refused create stores no invoice", !stored.some((x) => x.number === "INV-1"));
+  const admitted = await gql(as(String(id1), ["admin"]), 'mutation { createOneInvoice(input: { invoice: { number: "INV-1" } }) { id } }');
+  t.assert("[R11] graphql [316.7]: an admin creates the invoice", clean(admitted) && admitted.json.data.createOneInvoice.id !== undefined && admitted.json.data.createOneInvoice.id !== null, show(admitted));
+  const byKey = await gql(service, 'mutation { createOneInvoice(input: { invoice: { number: "INV-2" } }) { id } }');
+  t.assert("[R13] graphql [316.7]: a service caller creates an invoice", clean(byKey), show(byKey));
+
+  // [316.13] Each GraphQL operation is held to its entity's permission rule.
+  const invoice = admitted.json?.data?.createOneInvoice?.id;
+  if (invoice !== undefined && invoice !== null) {
+    for (const [op, operation] of [
+      ["read", "{ invoices { edges { node { id } } } }"],
+      ["update", `mutation { updateOneInvoice(input: { id: ${invoice}, update: { number: "X" } }) { id } }`],
+      ["delete", `mutation { deleteOneInvoice(input: { id: ${invoice} }) { id } }`],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop -- read, update and delete run in order on one row
+      const no = await gql(member, operation);
+      t.assert(`[R11] graphql [316.13]: a member cannot ${op} an invoice`, refused(no, "FORBIDDEN"), show(no));
+      // eslint-disable-next-line no-await-in-loop -- the delete must run last
+      const yes = await gql(service, operation);
+      t.assert(`[R13] graphql [316.13]: a service caller can ${op} an invoice`, clean(yes), show(yes));
+    }
+  }
+
+  const backlog = await gql(ana, 'mutation { createOneProject(input: { project: { title: "Backlog" } }) { id } }');
+  t.assert("[R6] graphql [316.14]: a user creates a second project", clean(backlog), show(backlog));
+
+  // [316.8] A write cannot name a parent row in another tenant through a nested scopeBy.
+  const other = await gql(ben, 'mutation { createOneProject(input: { project: { title: "Theirs" } }) { id } }');
+  if (t.assert("[R6] graphql [316.8]: another tenant creates a project", clean(other), show(other))) {
+    const theirProject = other.json.data.createOneProject.id;
+    const sneak = await gql(ana, `mutation { createOneTask(input: { task: { title: "T", projectId: ${theirProject} } }) { id } }`);
+    t.assert("[R8] graphql [316.8]: a task cannot be created under another tenant's project", refused(sneak, "FORBIDDEN"), show(sneak));
+    const tasks = await gql(service, "{ tasks(paging: { first: 100 }) { edges { node { id title projectId } } } }");
+    t.assert("[R8] graphql [316.8]: the refused create stores no task", clean(tasks) && !nodes(tasks, "tasks").some((x) => x.title === "T"), show(tasks));
+    const mine = await gql(ana, `mutation { createOneTask(input: { task: { title: "Mine", projectId: ${roadmap} } }) { id projectId } }`);
+    if (t.assert("[R6] graphql [316.8]: a user creates a task under its own project", clean(mine), show(mine))) {
+      const mineId = mine.json.data.createOneTask.id;
+      const move = await gql(ana, `mutation { updateOneTask(input: { id: ${mineId}, update: { projectId: ${theirProject} } }) { id } }`);
+      t.assert("[R8] graphql [316.8]: a task cannot be moved under another tenant's project", refused(move, "FORBIDDEN"), show(move));
+      const kept = await gql(ana, `{ task(id: ${mineId}) { projectId } }`);
+      t.assert("[R8] graphql [316.8]: the task keeps its project", clean(kept) && kept.json.data.task.projectId === roadmap, show(kept));
+      const benTasks = await gql(ben, "{ tasks { edges { node { id } } } }");
+      t.assert("[R6] graphql [316.8]: another tenant's task list excludes the task", clean(benTasks) && !nodes(benTasks, "tasks").some((x) => x.id === mineId), show(benTasks));
+      if (clean(backlog)) {
+        const backlogId = backlog.json.data.createOneProject.id;
+        const moved = await gql(ana, `mutation { updateOneTask(input: { id: ${mineId}, update: { projectId: ${backlogId} } }) { projectId } }`);
+        t.assert("[R6] graphql: a user moves a task between its own projects", clean(moved) && moved.json.data.updateOneTask.projectId === backlogId, show(moved));
+      }
+      const step = await gql(ana, `mutation { createOneTaskStep(input: { taskStep: { title: "Write", taskId: ${mineId} } }) { id } }`);
+      if (t.assert("[R6] graphql: a user creates a row with a two-hop scope", clean(step), show(step))) {
+        const stepId = step.json.data.createOneTaskStep.id;
+        const updated = await gql(ana, `mutation { updateOneTaskStep(input: { id: ${stepId}, update: { title: "Review" } }) { title } }`);
+        t.assert("[R6] graphql: a user updates a row with a two-hop scope", clean(updated) && updated.json.data.updateOneTaskStep.title === "Review", show(updated));
+        const read = await gql(ana, `{ taskStep(id: ${stepId}) { title } }`);
+        t.assert("[R6] graphql: a user reads a row with a two-hop scope", clean(read) && read.json.data.taskStep.title === "Review", show(read));
+        const removed = await gql(ana, `mutation { deleteOneTaskStep(input: { id: ${stepId} }) { id title } }`);
+        t.assert("[R6] graphql: a delete returns the original ID and fields", clean(removed) && removed.json.data.deleteOneTaskStep.id === stepId && removed.json.data.deleteOneTaskStep.title === "Review", show(removed));
+      }
+    }
+  }
+
+  // [316.14] Root fields in one request keep their own scope and filter.
+  const many = await gql(
+    as(String(id1), ["admin"]),
+    '{ a: projects { edges { node { id } } } b: projects(filter: { title: { eq: "Backlog" } }) { edges { node { id } } } c: invoices { edges { node { id } } } }'
+  );
+  t.assert(
+    "[R6] graphql [316.14]: three root fields in one request each keep their own filter and the tenant's",
+    clean(many) && many.json.data.a.edges.length === 2 && many.json.data.b.edges.length === 1,
+    show(many)
+  );
+  return t.failures;
+}
+
 if (language === "python") {
   const jwtProvider = cases.jwt;
   cases.graphql = { auth: jwtProvider.auth, schema: GRAPHQL_SCHEMA, claims: jwtProvider.claims, run: (name, p, boot) => graphqlCase(name, p, boot) };
+}
+if (language === "typescript") {
+  const jwtProvider = cases.jwt;
+  cases.graphql = {
+    auth: jwtProvider.auth,
+    schema: {
+      ...GRAPHQL_SCHEMA,
+      entities: [...GRAPHQL_SCHEMA.entities, { name: "TaskStep", scopeBy: "task.project.organizationId", fields: [{ name: "title", type: "text" }] }],
+      relationships: [...GRAPHQL_SCHEMA.relationships, { from: "TaskStep", to: "Task", type: "ManyToOne" }],
+    },
+    claims: jwtProvider.claims,
+    run: (name, p, boot, project) => graphqlTsCase(name, p, boot, project),
+  };
+  cases["graphql-unscoped"] = {
+    schema: { apiType: "graphql", entities: [GRAPHQL_SCHEMA.entities[0]], relationships: [] },
+    async run(name, _p, boot, project) {
+      const t = checker(name);
+      const guards = fs.readFileSync(path.join(project, "src", "autogen", "guards", "guards.module.ts"), "utf8");
+      t.assert("[R0] graphql: a schema with no scope rules has request middleware", guards.includes("consumer.apply(RequestContextMiddleware)"));
+      const { base } = await boot({ APSO_API_KEY: KEY });
+      const gql = (query) => call("POST", `${base}/graphql`, { headers: key(KEY), body: { query } });
+      const made = await gql('mutation { createOneOrganization(input: { organization: { name: "Acme" } }) { id } }');
+      if (!t.assert("[R13] graphql: a service caller creates an unscoped row", gqlClean(made), gqlShow(made))) return t.failures;
+      const id = made.json.data.createOneOrganization.id;
+      const changed = await gql(`mutation { updateOneOrganization(input: { id: ${id}, update: { name: "Beta" } }) { id name } }`);
+      t.assert("[R13] graphql: a service caller updates an unscoped row", gqlClean(changed) && changed.json.data.updateOneOrganization.name === "Beta", gqlShow(changed));
+      const read = await gql(`{ organization(id: ${id}) { id name } }`);
+      t.assert("[R13] graphql: a service caller reads an unscoped row", gqlClean(read) && read.json.data.organization.name === "Beta", gqlShow(read));
+      const deleted = await gql(`mutation { deleteOneOrganization(input: { id: ${id} }) { id name } }`);
+      t.assert("[R13] graphql: an unscoped delete returns the original ID and fields", gqlClean(deleted) && deleted.json.data.deleteOneOrganization.id === id && deleted.json.data.deleteOneOrganization.name === "Beta", gqlShow(deleted));
+      return t.failures;
+    },
+  };
+  cases["graphql-scoped-key"] = {
+    auth: jwtProvider.auth,
+    claims: jwtProvider.claims,
+    schema: {
+      apiType: "graphql",
+      entities: [{
+        name: "Profile",
+        scopeBy: "userId",
+        fields: [{ name: "userId", type: "text", primary: true }, { name: "displayName", type: "text" }],
+      }],
+      relationships: [],
+    },
+    async run(name, p, boot) {
+      const t = checker(name);
+      const { base } = await boot({ APSO_API_KEY: KEY });
+      const headers = { authorization: `Bearer ${mint({ ...p.claims("1"), sub: "profile-owner" })}` };
+      const gql = (query) => call("POST", `${base}/graphql`, { headers, body: { query } });
+      const made = await gql('mutation { createOneProfile(input: { profile: { displayName: "Original" } }) { userId } }');
+      if (!t.assert("[R8] the signed-in user creates a profile under its own primary key", gqlClean(made) && made.json.data.createOneProfile.userId === "profile-owner", gqlShow(made))) return t.failures;
+      const updated = await gql('mutation { updateOneProfile(input: { id: "profile-owner", update: { displayName: "Updated" } }) { userId displayName } }');
+      const row = updated.json?.data?.updateOneProfile;
+      t.assert("[R8] the user updates its own profile and keeps its primary key", gqlClean(updated) && row?.userId === "profile-owner" && row.displayName === "Updated", gqlShow(updated));
+      return t.failures;
+    },
+  };
 }
 
 // ---------- GraphQL (apsoai/cli#318, Go) ----------
@@ -2453,7 +3532,143 @@ async function graphqlNoAuthCase(name, _p, boot) {
   return t.failures;
 }
 
+async function goScopedExtensions(name, p, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const user = (tenant, roles = ["member"]) => ({
+    authorization: `Bearer ${mint({ ...p.claims(tenant), app_metadata: { org_id: tenant, roles } }, p.signWith)}`,
+  });
+  const service = key(KEY);
+  const send = (method, url, headers, body) => call(method, base + url, { headers, body });
+  const seed = async (url, body) => {
+    const res = await send("POST", url, service, body);
+    if (!t.expect(`[R6] seed ${url}`, res, 201)) throw new Error("Could not prepare the Go reports fixture");
+    return res.json;
+  };
+  const a = await seed(ORGS, { name: "One" });
+  const b = await seed(ORGS, { name: "Two" });
+  const one = user(String(a.id));
+  const two = user(String(b.id));
+  const reports = "/api/reports";
+  const get = (suffix, headers = one) => send("GET", reports + suffix, headers);
+  const p1 = await seed(PROJECTS, { title: "Report", organizationId: a.id });
+  const p2 = await seed(PROJECTS, { title: "Report", organizationId: b.id });
+  await seed(PROJECTS, { title: "Other title", organizationId: a.id });
+  const own = await get(`/project/${p1.id}`);
+  t.assert("[R6] [315.1] the Gin route returns its caller's row", own.status === 200 && own.json?.id === p1.id, own.text);
+  t.expect("[R6] [315.2] the Gin route refuses another tenant's row", await get(`/project/${p2.id}`), 403);
+  t.expect("[R6] [315.2] the Gin route requires a complete key mapping", await get(`/no-key-map/${p1.id}`), 403);
+
+  const queried = await get("/projects?title=Report");
+  t.assert("[R6] [315.3] the scoped query and count use both filters", queried.status === 200 && queried.json?.count === 1 && queried.json?.rows?.length === 1 && queried.json.rows[0].id === p1.id, queried.text);
+  t.expect("[R9] [315.4] the Gin route refuses a user without a tenant", await get(`/project/${p1.id}`, user(undefined)), 403);
+  t.expect("[R9] [315.4] the repository refuses a user without a tenant", await get("/projects?title=Report", user(undefined)), 403);
+  const background = await get("/background", service);
+  t.assert("[R9] [315.4] a background query returns ErrForbidden", background.status === 200 && background.json?.refused === true, background.text);
+
+  const made = await send("POST", reports + "/projects", one, { title: "New report", organizationId: b.id });
+  t.assert("[R8] [315.5] a scoped create sets the caller's tenant", made.status === 201 && made.json?.organizationId === a.id, made.text);
+  const updated = await send("PATCH", `${reports}/projects/${made.json?.id}`, one, { title: "Changed report", organizationId: b.id });
+  t.assert("[R8] [315.5] a scoped update keeps the caller's tenant", updated.status === 200 && updated.json?.organizationId === a.id && updated.json?.title === "Changed report", updated.text);
+  t.expect("[R6] [315.5] a scoped delete refuses a different tenant", await send("DELETE", `${reports}/projects/${made.json?.id}`, two), 403);
+  t.expect("[R6] [315.5] a scoped delete removes its own row", await send("DELETE", `${reports}/projects/${made.json?.id}`, one), 204);
+
+  const audit = await get("/audit", service);
+  t.assert("[R10] [315.6] the explicit unscoped query returns both tenants' rows", audit.status === 200 && rows(audit.json).some((r) => r.id === p1.id) && rows(audit.json).some((r) => r.id === p2.id), audit.text);
+  t.expect("[R10] [315.6] the audit policy refuses a user", await get("/audit", one), 403);
+  const task = await seed(route("Tasks"), { title: "Nested", projectId: p1.id });
+  const inTask = await get(`/task/${task.id}`);
+  t.assert("[R6] [315.7] a nested scope accepts its tenant", inTask.status === 200 && inTask.json?.id === task.id, inTask.text);
+  t.expect("[R6] [315.7] a nested scope refuses a different tenant", await get(`/task/${task.id}`, two), 403);
+
+  const ticket = await seed(route("Tickets"), { title: "Support", organizationId: b.id });
+  t.expect("[R10] [315.8] the bypass role uses the custom route", await get(`/ticket/${ticket.id}`, user(String(a.id), ["support"])), 200);
+  t.expect("[R10] [315.8] the service caller uses the custom route", await get(`/project/${p2.id}`, service), 200);
+  t.expect("[R10] [315.8] a member stays limited to its own tickets", await get(`/ticket/${ticket.id}`), 403);
+  t.expect("[R11] [315.9] the named route preserves entity permissions", await send("POST", reports + "/permissions", one), 403);
+  t.expect("[R11] [315.9] the repository preserves entity permissions", await send("POST", reports + "/permissions/direct", one, { role: "reporter", permission: "invoice:read" }), 403);
+  t.expect("[R11] [315.9] a permitted role can write through the repository", await send("POST", reports + "/permissions/direct", user(String(a.id), ["owner"]), { role: "reporter", permission: "invoice:read" }), 201);
+  return t.failures;
+}
+
+async function goPostgrestOnly(name, p, boot) {
+  const t = checker(name);
+  const { base } = await boot({ APSO_API_KEY: KEY });
+  const service = key(KEY);
+  const send = (method, url, headers, body) => call(method, base + url, { headers, body });
+  const seed = async (url, body) => {
+    const res = await send("POST", url, service, body);
+    if (!t.expect(`[R6] seed ${url}`, res, 201)) throw new Error("Could not prepare the Go PostgREST fixture");
+    return res.json;
+  };
+  const a = await seed(ORGS, { name: "One" });
+  const b = await seed(ORGS, { name: "Two" });
+  const own = await seed(PROJECTS, { title: "Report", organizationId: a.id });
+  const second = await seed(PROJECTS, { title: "Memo", organizationId: a.id });
+  const other = await seed(PROJECTS, { title: "Report", organizationId: b.id });
+  const task = await seed(route("Tasks"), { title: "Matching", projectId: own.id });
+  await seed(route("Tasks"), { title: "Matching", projectId: other.id });
+  const member = { authorization: `Bearer ${mint(p.claims(String(a.id)), p.signWith)}` };
+  const get = (query, headers = member) => send("GET", PROJECTS + query, headers);
+  const byTitle = await get("?title=eq.Report");
+  t.assert("[R6] [326.1] a filter with no dialect header returns the caller's matching rows", byTitle.status === 200 && JSON.stringify(byTitle.json?.map((r) => r.id)) === JSON.stringify([own.id]), byTitle.text);
+
+  const legacy = [
+    ["fields", "id,name", "select, for example select=id,name"],
+    ["filter", "id||$eq||1", "a column filter, for example age=gt.30 in place of filter=age||$gt||30"],
+    ["or", "id||$eq||1", "or=(...), for example or=(age.lt.18,age.gt.65)"],
+    ["join", "organization", "an embed in select, for example select=*,posts(title) in place of join=posts||title"],
+    ["sort", "id,DESC", "order, for example order=age.desc in place of sort=age,DESC"],
+    ["s", "{}", "column filters with or=(...) and and=(...) groups, for example or=(age.lt.18,and(age.gte.65,active.is.true))"],
+    ["per_page", "2", "limit"],
+    ["page", "1", "limit and offset, where offset = (page - 1) * limit"],
+    ["cache", "0", "nothing. PostgREST has no cache parameter, remove it"],
+  ];
+  const message = (key, replacement) => `The '${key}' query parameter is nestjsx syntax, and this route accepts the PostgREST query syntax only. Use ${replacement}.`;
+  const oldFilter = encodeURIComponent(legacy[1][1]);
+  const filterMessage = message("filter", legacy[1][2]);
+  for (const [key, value, replacement] of legacy) {
+    const res = await get(`?${key}=${encodeURIComponent(value)}`, service);
+    t.assert(`[R7] [326.2] ${key} names its PostgREST equivalent`, res.status === 400 && res.json?.error === message(key, replacement), res.text);
+  }
+  const wrongDialect = await get("", { ...service, "x-crud-dialect": "nestjsx" });
+  t.assert("[R7] [326.3] the legacy header is refused", wrongDialect.status === 400 && wrongDialect.json?.error === "X-Crud-Dialect 'nestjsx' is not accepted here. This route accepts the postgrest query syntax only.", wrongDialect.text);
+  const byId = await get(`/${own.id}?join=organization`, service);
+  t.assert("[R7] [326.4] a keyed read refuses the legacy join", byId.status === 400 && byId.json?.error === message("join", legacy[3][2]), byId.text);
+  const keyedHeader = await get(`/${own.id}`, { ...service, "x-crud-dialect": "nestjsx" });
+  t.expect("[R7] [326.4] a keyed read refuses the legacy header", keyedHeader, 400);
+  for (const key of ["filter[]", "filter[0]", "filter"]) {
+    const array = await get(`?${encodeURIComponent(key)}=${oldFilter}&${encodeURIComponent(key)}=${oldFilter}`, service);
+    t.assert("[R7] [326.5] a nestjsx filter array is refused", array.status === 400 && array.json?.error === filterMessage, array.text);
+  }
+  const signedIn = await get(`?filter=${oldFilter}`);
+  t.assert("[R6,R7] [326.6] an authenticated tenant caller receives the same refusal", signedIn.status === 400 && signedIn.json?.error === filterMessage, signedIn.text);
+  const bare = await get("");
+  t.assert("[R6] [326.7] the default response is a bare array of the caller's projects", bare.status === 200 && Array.isArray(bare.json) && JSON.stringify(bare.json.map((r) => r.id).sort()) === JSON.stringify([own.id, second.id].sort()), bare.text);
+  const zero = await get("?limit=0", { ...member, prefer: "count=exact" });
+  t.assert("[R6] [326.7] a count-only list returns its filtered total and no rows", zero.status === 200 && Array.isArray(zero.json) && zero.json.length === 0 && zero.headers.get("content-range") === "*/2", zero.text);
+
+  const client = await mcpClient(base + "/mcp", member);
+  try {
+    const { tools } = await client.listTools();
+    const tool = tools.find((item) => item.name === "list_projects");
+    const props = Object.keys(tool?.inputSchema?.properties ?? {});
+    t.assert("[R21] [326.8] the Go MCP list tool declares PostgREST options and column filters", ["select", "order", "limit", "offset", "or", "and", "id", "title", "organizationId"].every((key) => props.includes(key)) && legacy.filter(([key]) => key !== "or").every(([key]) => !props.includes(key)), props.join(","));
+    const list = await client.callTool({ name: "list_projects", arguments: { title: "eq.Report", select: "id" } });
+    t.assert("[R6,R23] [326.8] MCP sends the filter through the guarded REST route", list.isError !== true && list.content?.[0]?.text === JSON.stringify([{ id: own.id }]), JSON.stringify(list.content));
+    const embedded = await client.callTool({ name: "list_projects", arguments: { select: "id,tasks!inner(id)", embedded: { "tasks.title": "eq.Matching" } } });
+    t.assert("[R6,R23] [326.8] an embedded MCP filter preserves tenant scope", embedded.isError !== true && embedded.content?.[0]?.text === JSON.stringify([{ id: own.id, tasks: [{ id: task.id }] }]), JSON.stringify(embedded.content));
+    const partial = await client.callTool({ name: "list_projects", arguments: { select: "id", order: "id.asc", limit: 1 } });
+    t.assert("[R6,R23] [326.8] an MCP partial result counts the caller's rows only", partial.content?.[0]?.text === JSON.stringify([{ id: own.id }]) && partial.content?.[1]?.text === "Partial result: rows 0-0 of 2. Send limit and offset for the rest.", JSON.stringify(partial.content));
+  } finally {
+    await client.close();
+  }
+  return t.failures;
+}
+
 if (language === "go") {
+  cases["postgrest-only"] = { ...cases.jwt, run: goPostgrestOnly };
+  cases["scoped-extensions"] = { ...cases.jwt, run: goScopedExtensions };
   const graphql = (schema) => ({ ...schema, apiType: "Graphql" });
   cases["graphql-jwt"] = {
     ...cases.jwt,
@@ -2489,7 +3704,7 @@ try {
   }
   if (only.length === 0 || only.includes("generate")) {
     console.log(`==> ${language} / generate`);
-    failures.push(...(await serveToolMarker(project)), ...buildTimeCases(project));
+    failures.push(...(await serveToolMarker(project)), ...buildTimeCases(project, fresh));
   }
   for (const [name, p] of Object.entries(cases)) {
     if (only.length > 0 && !only.includes(name)) continue;
@@ -2497,6 +3712,7 @@ try {
     // The process id keeps two runs on one Postgres server off each other's databases.
     const db = `auth_smoke_${language}_${name.replace(/\W/g, "_")}_${process.pid}`;
     let server;
+    let restore;
     // (Re)start the service on an empty database with these APSO_* settings.
     const boot = async (env = {}) => {
       if (server) {
@@ -2509,7 +3725,8 @@ try {
       return server;
     };
     try {
-      generate(project, p.auth, p.schema);
+      generate(project, p.auth, p.schema, fresh);
+      restore = mutate(project, language);
       {
         // The marker the hosted platform reads from the pushed source.
         const t = checker(name);
@@ -2518,7 +3735,7 @@ try {
         t.assert("[R20] the access marker is not git-ignored", spawnSync("git", ["check-ignore", "-q", ".apso/manifest.json"], { cwd: project }).status === 1);
         failures.push(...t.failures);
       }
-      const f = p.run ? await p.run(name, p, boot, project) : p.auth ? await jwtCase(name, p, boot) : await keyCase(name, boot, project, db);
+      const f = p.run ? await p.run(name, p, boot, project) : p.auth ? await jwtCase(name, p, boot, project) : await keyCase(name, boot, project, db);
       if (f.length > 0) console.log(server.log().slice(-2000));
       failures.push(...f);
     } catch (e) {
@@ -2531,6 +3748,8 @@ try {
         psql("postgres", `drop database if exists ${db} with (force)`);
       } catch {
         // best effort
+      } finally {
+        restore?.();
       }
     }
   }

@@ -1,0 +1,261 @@
+<%~ includeFile('../header.eta') %>
+
+import { BadRequestException, ConflictException, ForbiddenException, Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import {
+  DeepPartial, DeleteResult, FindManyOptions, FindOneOptions, FindOptionsWhere,
+  ObjectLiteral, QueryDeepPartialEntity, Repository, SelectQueryBuilder, UpdateResult,
+} from 'typeorm';
+import { RequestContext } from './request-context';
+import { ENTITY_SCOPES, ScopeConfig, scopeListIncludes, scopeValue } from './scope.guard';
+<% it.scopedEntities.forEach((entity) => { %>
+import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.entity';
+<% }) %>
+
+/**
+ * Access to one entity, limited to the tenant of the caller of the
+ * current request. It applies the entity's scopeBy rules as ScopeGuard does,
+ * for code in src/extensions that generated routes do not cover.
+ *
+ * An operation throws ForbiddenException when there is no request, or when the
+ * caller has no value for a scope field. A service caller (valid API key) and
+ * a role in scopeOptions.bypassRoles can access every tenant. @Public() and
+ * @SkipScopeCheck() change nothing here.
+ *
+ * The filter applies to the root entity only. Related rows loaded through
+ * `relations` get no tenant filter.
+ */
+export class ScopedRepository<T extends ObjectLiteral> {
+  #repository: Repository<T>;
+  #scope: ScopeConfig;
+
+  constructor(repository: Repository<T>, scope: ScopeConfig) {
+    this.#repository = repository;
+    this.#scope = scope;
+  }
+
+  async find(options?: FindManyOptions<T>): Promise<T[]> {
+    return this.#query(options).getMany();
+  }
+
+  async findOne(options: FindOneOptions<T>): Promise<T | null> {
+    if (!options?.where) {
+      throw new Error('findOne needs a where option');
+    }
+    return this.#query({ ...options, take: 1 }).getOne();
+  }
+
+  async count(options?: FindManyOptions<T>): Promise<number> {
+    return this.#query(options).getCount();
+  }
+
+  async save(row: DeepPartial<T>): Promise<T> {
+    const values = this.#callerScopes();
+    if (values.length === 0 && !this.#scope.appendOnly) return this.#repository.save(row);
+
+    // Check the saved row in the same transaction, including its nested scope paths.
+    const input = { ...row } as ObjectLiteral;
+    if (values.length > 0) {
+      this.#rejectRelationObjects(input);
+      this.#setTenantFields(input, values);
+    }
+    return this.#repository.manager.transaction('SERIALIZABLE', async (manager) => {
+      const repository = manager.getRepository<T>(this.#repository.metadata.target);
+      const id = repository.hasId(input as T)
+        ? repository.metadata.getEntityIdMap(input) as FindOptionsWhere<T>
+        : undefined;
+      if (id && await repository.exists({ where: id, withDeleted: true })) {
+        if (values.length && !await this.#query({ where: id, withDeleted: true }, repository, values).getExists()) {
+          throw new ForbiddenException('The row is outside the tenant scope');
+        }
+        if (this.#scope.appendOnly) throw new ConflictException('An append-only row already has this key');
+      }
+      const saved = await repository.save(input as DeepPartial<T>);
+      const savedId = repository.metadata.getEntityIdMap(saved) as FindOptionsWhere<T> | undefined;
+      if (values.length && (!savedId ||
+          !await this.#query({ where: savedId, withDeleted: true }, repository, values).getExists())) {
+        throw new ForbiddenException('The row is outside the tenant scope');
+      }
+      return saved;
+    });
+  }
+
+  async update(where: FindOptionsWhere<T>, changes: QueryDeepPartialEntity<T>): Promise<UpdateResult> {
+    const values = this.#callerScopes();
+    this.#requireMutable();
+    if (!values.length) return this.#repository.update(where, changes);
+
+    this.#rejectRelationObjects(changes);
+    const { primaryColumns } = this.#repository.metadata;
+    const protectedFields = [
+      ...primaryColumns.map((column) => column.propertyName),
+      ...this.#scope.scopes.map((scope) => scope.direct ? scope.field : scope.fkField),
+    ];
+    if (protectedFields.some((field) => field && Object.prototype.hasOwnProperty.call(changes, field))) {
+      throw new ForbiddenException('A scoped update cannot change row keys or tenant fields');
+    }
+    const { sql, parameters } = this.#writeFilter(where, values);
+    return this.#repository.createQueryBuilder()
+      .update().set(changes).where(sql, parameters).execute();
+  }
+
+  async delete(where: FindOptionsWhere<T>): Promise<DeleteResult> {
+    const values = this.#callerScopes();
+    this.#requireMutable();
+    if (!values.length) return this.#repository.delete(where);
+
+    const { sql, parameters } = this.#writeFilter(where, values);
+    return this.#repository.createQueryBuilder().delete().where(sql, parameters).execute();
+  }
+
+  #requireMutable(): void {
+    if (this.#scope.appendOnly) throw new ForbiddenException('The entity is append-only');
+  }
+
+  #rejectRelationObjects(row: ObjectLiteral): void {
+    if (this.#repository.metadata.relations.some((relation) => Object.prototype.hasOwnProperty.call(row, relation.propertyName))) {
+      throw new BadRequestException('Use foreign keys in scoped writes');
+    }
+  }
+
+  #setTenantFields(row: ObjectLiteral, values: (string | string[])[]): void {
+    this.#scope.scopes.forEach((scope, index) => {
+      if (!scope.direct || scope.generated) return;
+      const expected = values[index];
+      const current = row[scope.field];
+      if (Array.isArray(expected)) {
+        const selected = current === undefined && expected.length === 1 ? expected[0] : current;
+        if (!scopeListIncludes(expected, selected, scope.kind)) {
+          throw new ForbiddenException('The row is outside the tenant scope');
+        }
+        row[scope.field] = selected;
+      } else {
+        if (current !== undefined && String(current) !== String(expected)) {
+          throw new ForbiddenException('The row is outside the tenant scope');
+        }
+        row[scope.field] = expected;
+      }
+    });
+  }
+
+  /** Filter the write and select its keys in one statement. */
+  #writeFilter(where: FindOptionsWhere<T>, values: (string | string[])[]) {
+    if (!where || !Object.keys(where).length || Object.values(where).some((value) => value == null)) {
+      throw new BadRequestException('A scoped write needs defined criteria');
+    }
+    const query = this.#query({ where, withDeleted: true }, this.#repository, values);
+    const columns = this.#repository.metadata.primaryColumns;
+    query.select(columns.map((column) => `${query.alias}.${column.propertyPath}`));
+    const keys = columns.map((column) => query.escape(column.databaseName)).join(', ');
+    return { sql: `(${keys}) IN (${query.getQuery()})`, parameters: query.getParameters() };
+  }
+
+  /**
+   * The TypeORM repository itself, with no tenant filter. It gives access to
+   * the rows of all tenants and to writes, inside or outside a request. The
+   * code that calls unscoped() must authorize its use.
+   */
+  unscoped(): Repository<T> {
+    return this.#repository;
+  }
+
+  #callerScopes(): (string | string[])[] {
+    const request = RequestContext.current();
+    if (!request) throw new ForbiddenException('No request context');
+    return callerScopeValues(this.#scope, request);
+  }
+
+  #query(
+    options: FindManyOptions<T> = {},
+    repository = this.#repository,
+    values = this.#callerScopes(),
+  ): SelectQueryBuilder<T> {
+    // TypeORM finds a cached result by its id alone, so one tenant could be
+    // given the rows cached for another. Without an id the key is the query.
+    const cache = options.cache;
+    if (cache !== null && typeof cache === 'object' && 'id' in cache) {
+      throw new BadRequestException('A scoped read does not take a cache id');
+    }
+    const alias = options.join?.alias ?? repository.metadata.name;
+    const query = repository.createQueryBuilder(alias).setFindOptions(options);
+    // TypeORM puts the caller's whole filter in brackets, so each andWhere
+    // holds for every branch of an OR.
+    applyTenantScope(query, repository, this.#scope, values);
+    return query;
+  }
+}
+
+/** Check if the caller must stay in one tenant scope. */
+export function isTenantLimited(scope: ScopeConfig, request: any): boolean {
+  if (request.auth?.serviceId) return false;
+  const roles: string[] = request.auth?.roles ?? request.user?.roles ?? request.roles ?? [];
+  return !scope.bypassRoles.some((role) => roles.includes(role));
+}
+
+/** Get the caller's value for each scope rule. */
+export function callerScopeValues(scope: ScopeConfig | undefined, request: any): (string | string[])[] {
+  if (!scope || !isTenantLimited(scope, request)) return [];
+  return scope.scopes.map((rule) => {
+    const value = scopeValue(request, rule.contextKey, rule.kind);
+    if (value === undefined) throw new ForbiddenException('No tenant in the auth context');
+    if (Array.isArray(value) && !rule.direct) {
+      throw new ForbiddenException('You do not have access to this resource');
+    }
+    return value;
+  });
+}
+
+/** Apply the tenant predicates to the query that reads the root rows. */
+export function applyTenantScope<T extends ObjectLiteral>(
+  query: SelectQueryBuilder<T>, repository: Repository<T>, scope: ScopeConfig | undefined, values: (string | string[])[],
+): SelectQueryBuilder<T> {
+  if (!scope) return query;
+  const root = query.alias;
+  values.forEach((value, index) => {
+    const rule = scope.scopes[index];
+    const name = `__apso_tenant_${index}`;
+    if (Array.isArray(value)) {
+      if (value.length > 0) {
+        query.andWhere(`${root}.${rule.field} IN (:...${name})`, { [name]: value });
+      } else {
+        query.andWhere('1 = 0');
+      }
+      return;
+    }
+    if (rule.direct) {
+      query.andWhere(`${root}.${rule.field} = :${name}`, { [name]: value });
+      return;
+    }
+
+    // A nested path (task.project.workspaceId) is followed in a subquery, so
+    // it cannot change the joins, columns or pages the caller asked for.
+    const { target, primaryColumns } = repository.metadata;
+    const hops = rule.path!.split('.');
+    const field = hops.pop()!;
+    const row = query.subQuery().select('1').from(target, name);
+    let parent = name;
+    hops.forEach((hop, depth) => {
+      const next = `${name}_${depth}`;
+      row.innerJoin(`${parent}.${hop}`, next);
+      parent = next;
+    });
+    row.where(`${parent}.${field} = :${name}`, { [name]: value });
+    for (const { databaseName } of primaryColumns) {
+      const column = query.escape(databaseName);
+      row.andWhere(`${query.escape(name)}.${column} = ${query.escape(root)}.${column}`);
+    }
+    // Only the parents must exist: the outer query decides on a deleted root.
+    row.withDeleted();
+    query.andWhere(`EXISTS ${row.getQuery()}`);
+  });
+  return query;
+}
+
+<% it.scopedEntities.forEach((entity) => { %>
+@Injectable()
+export class <%= entity.name %>ScopedRepository extends ScopedRepository<<%= entity.name %>> {
+  constructor(@InjectRepository(<%= entity.name %>) repository: Repository<<%= entity.name %>>) {
+    super(repository, ENTITY_SCOPES['<%= entity.routeName %>']);
+  }
+}
+<% }) %>

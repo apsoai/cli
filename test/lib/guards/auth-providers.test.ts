@@ -105,6 +105,7 @@ describe("generated auth for JWT providers", () => {
         expect(code).toContain("https://issuer.example.com/.well-known/jwks.json");
         expect(code).toContain("AUTH_JWKS_URI");
         expect(code).toContain("RS256");
+        expect(code.includes("CLERK_SECRET_KEY")).toBe(provider === "clerk");
       });
     }
   }
@@ -240,10 +241,10 @@ describe("generated wiring", () => {
 const scopeValueOf = async (auth?: AuthConfig) => {
   const files = await generators.typescript.generateGuards(entities, auth);
   const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
-  const start = guard.indexOf("export function scopeValue(");
-  const end = guard.indexOf("\n}\n", start) + 3;
+  const start = guard.indexOf("function scopeListText(");
+  const end = guard.indexOf("\n}\n", guard.indexOf("export function scopeValue(")) + 3;
   const ts = require("typescript");
-  const js = ts.transpileModule(guard.slice(start, end).replace("export ", ""), { compilerOptions: { target: "es2020" } }).outputText;
+  const js = ts.transpileModule(guard.slice(start, end).replace(/^export /gm, ""), { compilerOptions: { target: "es2020" } }).outputText;
   // eslint-disable-next-line no-new-func
   return new Function(`${js}; return scopeValue;`)() as (request: any, key: string) => string | string[] | undefined;
 };
@@ -274,10 +275,10 @@ describe("a scopeBy value that is a list (apsoai/cli#293)", () => {
     const guard = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
     const listCheck = guard.indexOf("this.checkListScopes(request, entityType, scopeConfig, method, path);");
     expect(listCheck).toBeGreaterThan(-1);
-    expect(listCheck).toBeLessThan(guard.indexOf("await this.checkBody(request, entityType, scopeConfig);"));
+    expect(listCheck).toBeLessThan(guard.indexOf("await this.checkBody(request, entityType, scopeConfig, operation, scoped?.key);"));
     expect(guard).not.toContain("getScopeValue");
     expect(guard).toContain("if (method === 'PATCH') continue;");
-    expect(guard).toContain("if (column == null || !expectedValue.includes(String(column))) {");
+    expect(guard).toContain("if (column == null || !scopeListIncludes(expectedValue, column, scope.kind)) {");
     expect(guard).toMatch(/if \(Array\.isArray\(value\)\) {\s*throw new ForbiddenException\('You do not have access to this resource'\);/);
   });
 
@@ -324,10 +325,11 @@ const compiledGuard = async (guardEntities = listEntities) => {
   }).outputText;
   class Forbidden extends Error {}
   const stubs: Record<string, any> = {
-    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator },
+    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator, createParamDecorator: decorator },
     "@nestjs/core": { Reflector: class {} },
     "@nestjs/typeorm": { InjectRepository: decorator },
     typeorm: { DataSource: class {}, Repository: class {} },
+    "./request": runGenerated(files.find((f) => f.path === "guards/request.ts")!.content, {}),
   };
   const mod = { exports: {} as any };
   // eslint-disable-next-line no-new-func
@@ -618,7 +620,7 @@ const scenarioRelations: any = {
 };
 
 /** Runs generated TypeScript with its imports stubbed; any unknown import is a no-op decorator. */
-const runGenerated = (source: string, modules: Record<string, any>) => {
+const runGenerated = (source: string, modules: Record<string, any>, globals: Record<string, unknown> = {}) => {
   const ts = require("typescript");
   const js = ts.transpileModule(source, {
     compilerOptions: { target: "es2020", module: ts.ModuleKind.CommonJS, experimentalDecorators: true, emitDecoratorMetadata: false },
@@ -630,9 +632,96 @@ const runGenerated = (source: string, modules: Record<string, any>) => {
   });
   const mod = { exports: {} as any };
   // eslint-disable-next-line no-new-func
-  new Function("require", "module", "exports", js)((name: string) => modules[name] ?? anything, mod, mod.exports);
+  new Function("require", "module", "exports", ...Object.keys(globals), js)(
+    (name: string) => modules[name] ?? anything, mod, mod.exports, ...Object.values(globals)
+  );
   return mod.exports;
 };
+
+describe("Clerk membership permissions", () => {
+  const issuer = "https://issuer.example.com/";
+  const membership = {
+    organization: { id: "org_1" },
+    public_user_data: { user_id: "user_1" }, // eslint-disable-line camelcase
+    role: "org:admin",
+  };
+  const sessionClaims = { o: membership.organization };
+  const resource = "https://api.example.test/mcp";
+  const check = async (data?: unknown[], key = "mock", claims: Record<string, unknown> = sessionClaims, mcp = false) => {
+    const config = mcp ? { provider: "clerk" as const, jwt: { issuer } } : jwt("clerk");
+    const files = await generators.typescript.generateGuards(
+      [{ ...entities[2], mcp, permissions: { delete: ["admin"] } }], config
+    );
+    const source = (name: string) => files.find((f) => f.path === "guards/" + name + ".guard.ts")!.content;
+    const calls: string[] = [];
+    const modules = {
+      "@nestjs/common": { Injectable: decorator },
+      jose: {
+        createRemoteJWKSet: () => ({}),
+        decodeJwt: () => ({ iss: issuer }),
+        jwtVerify: async (_token: string, _keys: unknown, options: { audience: string[]; requiredClaims: string[] }) => {
+          if (!mcp) expect(options.audience).toContain("api");
+          expect(options.requiredClaims).toContain("exp");
+          return {
+            protectedHeader: { typ: claims.org_id ? "at+jwt" : "JWT" },
+            payload: { iss: issuer, sub: "user_1", aud: "api", ...claims },
+          };
+        },
+      },
+    };
+    const { AuthGuard } = runGenerated(source("auth"), modules, {
+      process: { env: { CLERK_SECRET_KEY: key, MCP_RESOURCE_URL: resource } },
+      fetch: async (url: URL, options: RequestInit) => {
+        calls.push(url.href);
+        if (new Headers(options.headers).get("Authorization") !== "Bearer mock") throw new Error("Unexpected membership authorization");
+        return { ok: data !== undefined, json: async () => ({ data }) };
+      },
+    });
+    const { PermissionGuard, ENTITY_PERMISSIONS } = runGenerated(source("permission"), modules);
+    const request = { headers: { authorization: "Bearer fixture" } };
+    const auth = await new AuthGuard().authenticate(request);
+    const allowed = await new PermissionGuard().allowed(request, ENTITY_PERMISSIONS.projects.delete);
+    return { auth, calls, allowed };
+  };
+
+  test.each([
+    { org_id: "org_1" }, // eslint-disable-line camelcase
+    { org_id: "org_1", granted_orgs: [{ id: "org_2" }, { id: "org_1" }], aud: ["api"] }, // eslint-disable-line camelcase
+  ])("verified Clerk OAuth membership satisfies admin without bypassing scope (%j)", async (claims) => {
+    const result = await check([membership], "mock", claims);
+    expect(result.calls).toEqual(["https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1"]);
+    expect(result.auth).toMatchObject({ organizationId: "org_1", workspaceId: "org_1", roles: [], membershipRole: "admin" });
+    expect(result.allowed).toBe(true);
+  });
+
+  test("uses the exact MCP audience when Clerk session tokens have no audience", async () => {
+    const result = await check([membership], "mock", { org_id: "org_1", aud: resource }, true); // eslint-disable-line camelcase
+    expect(result.auth).toMatchObject({ mcp: true, organizationId: "org_1", membershipRole: "admin" });
+    expect(result.calls).toHaveLength(1);
+  });
+
+  test("an exact membership grants the operation while leaving scope roles alone", async () => {
+    const result = await check([membership]);
+    expect(result.calls).toEqual(["https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1"]);
+    expect(result.auth).toMatchObject({ organizationId: "org_1", workspaceId: "org_1", roles: [] });
+    expect(result.allowed).toBe(true);
+  });
+
+  test("unavailable membership supplies no elevated permissions", async () => {
+    await expect(check()).resolves.toMatchObject({ allowed: false });
+    await expect(check([])).resolves.toMatchObject({ allowed: false });
+    await expect(check([{ ...membership, public_user_data: null }])).resolves.toMatchObject({ allowed: false }); // eslint-disable-line camelcase
+    await expect(check([{ ...membership, organization: { id: "org_2" } }])).resolves.toMatchObject({ allowed: false });
+  });
+
+  test("no lookup without a key, without an organization, or with an explicit role", async () => {
+    expect(await check([membership], "")).toMatchObject({ calls: [], allowed: false });
+    expect(await check([membership], "mock", {})).toMatchObject({ calls: [], allowed: false });
+    expect(await check([membership], "mock", { o: { id: "org_1", rol: "member" } })).toMatchObject({
+      calls: [], allowed: false, auth: { roles: ["member"] },
+    });
+  });
+});
 
 // A column as TypeORM describes it, for the in-memory metadata.
 const column = (propertyName: string, extra: any = {}) => ({ propertyName, type: "text", isGenerated: false, ...extra });
@@ -643,12 +732,14 @@ const scenarioWorld = async (list: string[] = ["f1", "f2"]) => {
   const generator = generators.typescript;
   const files = await generator.generateGuards(scenarioEntities, jwt("jwt"), scenarioRelations);
   const guardSource = files.find((f) => f.path === "guards/scope.guard.ts")!.content;
+  const requestExports = runGenerated(files.find((f) => f.path === "guards/request.ts")!.content, {});
   class Forbidden extends Error {}
   const guardExports = runGenerated(guardSource, {
-    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator },
+    "@nestjs/common": { BadRequestException: Error, ConflictException: Error, ForbiddenException: Forbidden, Injectable: decorator, createParamDecorator: decorator },
     "@nestjs/core": { Reflector: class {} },
     "@nestjs/typeorm": { InjectRepository: decorator },
     typeorm: { DataSource: class {}, Repository: class {} },
+    "./request": requestExports,
   });
   const interceptorSource = files.find((f) => f.path === "guards/relations.interceptor.ts")!.content;
   const interceptorExports = runGenerated(interceptorSource, {
@@ -656,6 +747,7 @@ const scenarioWorld = async (list: string[] = ["f1", "f2"]) => {
     "@nestjs/core": { Reflector: class {} },
     "@apso/crud": { PARSED_CRUD_REQUEST_KEY: "parsedCrud" },
     "./scope.guard": guardExports,
+    "./request": requestExports,
   });
   // The @CrudAuth options of a generated controller.
   const crudAuthOf = async (name: string) => {
@@ -934,11 +1026,24 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
 
   test("an integer column drops each element that is not a canonical integer; a decimal column fails closed", async () => {
     const { scopeValue } = await scenarioWorld();
-    expect(scopeValue({ siteId: ["1", "01", 2, "2.0", " 3", "-4"] }, "siteId", "integer")).toEqual(["1", "2", "-4"]);
+    expect(scopeValue({ siteId: ["1", "01", 2, "2.0", " 3", "-4", "-0", "0"] }, "siteId", "integer")).toEqual(["1", "2", "-4", "0"]);
     expect(scopeValue({ siteId: ["1.5", 2] }, "siteId", "decimal")).toEqual([]);
     expect(scopeValue({ siteId: ["01"] }, "siteId", "text")).toEqual(["01"]);
     // One value is not a list: its type handling is unchanged.
     expect(scopeValue({ siteId: "01" }, "siteId", "integer")).toBe("01");
+  });
+
+  test("a UUID scope list uses the database's canonical spelling", async () => {
+    const { scopeValue } = await scenarioWorld();
+    const id = "aec766d9-d2ed-406c-8f22-e2ee6bd41992";
+    const grants = [
+      id.toUpperCase(),
+      "{aec7-66d9-d2ed-406c-8f22-e2ee-6bd4-1992}",
+      "aec766d9d2ed406c8f22e2ee6bd41992",
+      "aec-766d9-d2ed-406c-8f22-e2ee6bd41992",
+    ];
+    expect(scopeValue({ siteId: grants }, "siteId", "uuid")).toEqual([id, id, id]);
+    expect(scopeValue({ siteId: grants }, "siteId", "text")).toEqual(grants);
   });
 
 
@@ -948,9 +1053,11 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
     expect(decimal.ctrl).toContain("rate: scopeFilter(req, 'rate', 'decimal'),");
     const integer = await typed({ name: "siteNo", type: "integer" });
     expect(integer.ctrl).toContain("siteNo: scopeFilter(req, 'siteNo', 'integer'),");
-    // A serial id is an integer; a uuid id is text.
+    // A serial id has the integer column kind.
     const byId = await typed({ name: "label", type: "text" }, { scopeBy: ["organizationId", "id"] });
     expect(byId.guard).toMatch(/field: 'id',\s*contextKey: 'id',\s*direct: true,\s*kind: 'integer',\s*generated: true,/);
+    const byUuid = await typed({ name: "label", type: "text" }, { scopeBy: ["organizationId", "id"], primaryKeyType: "uuid" });
+    expect(byUuid.ctrl).toContain("id: scopeFilter(req, 'id', 'uuid'),");
   });
 
   test("a generated list-scoped column refuses every write, and still reads with $in", async () => {
@@ -979,12 +1086,19 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
     const exported = await compiledGuard([{ name: "Site", primaryKeyType: "uuid", primaryKeyDefault: null, scopeBy: ["id"], fields: [{ name: "name", type: "text" }] }]);
     const scope = exported.ENTITY_SCOPES.sites;
     expect(scope.scopes.find((s: any) => s.field === "id").generated).toBeFalsy();
+    expect(scope.scopes.find((s: any) => s.field === "id").kind).toBe("uuid");
     const g = Object.create(exported.ScopeGuard.prototype);
     g.dataSource = { getMetadata: () => ({ relations: [], findColumnWithPropertyName: () => ({ isGenerated: false }) }) };
-    const allowed = "11111111-1111-4111-8111-111111111111";
+    const allowed = "aec766d9-d2ed-406c-8f22-e2ee6bd41992";
+    g.siteRepository = {
+      metadata: { findColumnWithPropertyName: () => ({ type: "uuid" }) },
+      findOne: async () => ({ id: allowed }),
+    };
+    expect(await g.verifyResourceAccess("sites", { id: allowed }, { id: [allowed.toUpperCase()] }, scope)).toBe(true);
     for (const method of ["POST", "PUT", "PATCH"]) {
-      const check = (id: string) => () => g.checkListScopes({ method, body: { id }, id: [allowed] }, "sites", scope, method, "/sites");
+      const check = (id: string) => () => g.checkListScopes({ method, body: { id }, id: [allowed.toUpperCase()] }, "sites", scope, method, "/sites");
       expect(check(allowed)).not.toThrow();
+      expect(check(allowed.toUpperCase())).not.toThrow();
       expect(check("22222222-2222-4222-8222-222222222222")).toThrow(exported.Forbidden);
     }
     // A uuid key the database generates stays refused.
@@ -1116,12 +1230,6 @@ describe("better-auth is a JWT preset; the session providers are gone", () => {
     expect(() => authProviders({ provider: "custom-db-session" } as any)).toThrow(/"custom-db-session" was removed.*Use "jwt".*or "better-auth" with auth.url/);
   });
 
-  test("can be listed with other providers, but not with one that uses its origin as issuer", () => {
-    const staff: AuthConfig = { provider: "jwt", jwt: { issuer: "https://staff.example.com" } };
-    expect(authProviders([betterAuth, staff])).toHaveLength(2);
-    expect(() => authProviders([betterAuth, { provider: "jwt", jwt: { issuer: "https://app.example.com" } }])).toThrow(/issuer "https:\/\/app.example.com" twice/);
-  });
-
   test("every language verifies it as a JWT: both issuers, EdDSA, azp on at+jwt, no session lookup", async () => {
     for (const language of ["typescript", "python", "go"] as TargetLanguage[]) {
       const guard = await guardFile(language, betterAuth);
@@ -1249,7 +1357,7 @@ describe("guard regeneration (cli#129)", () => {
   });
 });
 
-describe("a list of providers", () => {
+describe("single-provider service configuration", () => {
   const a: AuthConfig = { provider: "jwt", jwt: { issuer: "https://staff.example.com" }, claims: { workspaceId: "org" } };
   const b: AuthConfig = { provider: "auth0", jwt: { issuer: "https://customers.example.com/", audience: "api" }, claims: { workspaceId: "tenant.id" } };
 
@@ -1259,25 +1367,22 @@ describe("a list of providers", () => {
     expect(authProviders()).toEqual([]);
   });
 
-  test("lists that cannot be generated fail with the reason", () => {
+  test("refuses an empty list or more than one provider", () => {
     expect(() => authProviders([])).toThrow(/empty list/);
-    expect(() => authProviders([a, a])).toThrow(/issuer "https:\/\/staff.example.com" twice/);
-    expect(() => authProviders([a, { provider: "api-key" } as any])).toThrow(/was removed/);
-    expect(() => authProviders([a, { ...b, jwt: { issuer: "" } }])).toThrow(/issuer is required/);
+    expect(() => authProviders([a, b])).toThrow(/only one sign-in provider/);
   });
 
-  test("every language checks each issuer with its own settings", async () => {
-    for (const language of ["typescript", "python", "go"] as TargetLanguage[]) {
-      const files = await generators[language].generateGuards(entities, [a, b]);
-      const guard = files.find((f) => /auth\.(guard\.ts|py|go)$/.test(f.path))!.content;
-      for (const text of ["https://staff.example.com", "https://customers.example.com/", "tenant.id", "AUTH_JWT_ISSUER"])
-        expect(guard).toContain(text);
+  test.each(["typescript", "python", "go"] as const)(
+    "%s accepts one provider and rejects two",
+    async (language) => {
+      expect(await generators[language].generateGuards(entities, [a])).toEqual(
+        await generators[language].generateGuards(entities, a)
+      );
+      await expect(
+        generators[language].generateGuards(entities, [a, b])
+      ).rejects.toThrow(/only one sign-in provider/);
     }
-    const files = await generators.typescript.generateGuards([{ ...entities[2], mcp: true }], [a, b]);
-    expect(files.find((f) => f.path === "guards/auth.guard.ts")!.content).toContain(
-      "authorizationServers: PROVIDERS.map((p) => p.issuer)"
-    );
-  });
+  );
 });
 
 describe("tenant-scoped entities and a provider with no tenant claim", () => {
@@ -1295,13 +1400,10 @@ describe("tenant-scoped entities and a provider with no tenant claim", () => {
       scopeOptions: { bypassRoles: ["support"] },
       fields: [],
     }));
-    const [warning, ...rest] = tenantClaimWarnings(many, [
-      plain,
-      { provider: "auth0", jwt: { issuer: "https://b.example.com/" }, claims: { workspaceId: "org" } },
-    ]);
+    const [warning, ...rest] = tenantClaimWarnings(many, [plain]);
     expect(rest).toEqual([]);
     expect(warning).toContain("but Invoice, Customer and 3 more are tenant-scoped");
-    expect(warning).toContain("Set claims.organizationId on that provider");
+    expect(warning).toContain("Set auth.claims.organizationId");
   });
 
   test("does not warn when a claim is set, by the config or by the provider's defaults", () => {

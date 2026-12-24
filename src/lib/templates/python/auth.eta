@@ -1,7 +1,11 @@
 <%~ includeFile('./header.eta', it) %>
 
 """
-Authentication for every route on the generated /api router.
+Authentication for every route on the generated /api router, and the tenant
+scope for hand-written code: scoped("<Entity>") is a dependency that gives a
+custom route the tenant check a generated route gets, and ScopedQuery reads
+and writes an entity under its scopeBy rules, with .unscoped() as the one way
+around them. See docs/access-rules.md.
 
 The API key check is built into every Apso service and is not configurable in
 .apsorc. The key source is chosen once, when the service starts, first match
@@ -34,15 +38,19 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, List, NoReturn, Optional
 from urllib.parse import urlsplit
 
 import jwt
-from fastapi import HTTPException, Request, Response, status
+from fastapi import Depends, HTTPException, Request, Response, status
 from jwt import PyJWKClient
-from sqlalchemy import String, cast, func, select
+from pydantic import TypeAdapter, ValidationError
+from sqlalchemy import String, cast, delete, func, inspect, select, update
 from sqlalchemy.orm import aliased
 from starlette.concurrency import run_in_threadpool
 
@@ -63,6 +71,10 @@ class AuthContext:
     # Permission strings from the token ("invoice:delete"), read by permissions.py.
     permissions: List[str] = field(default_factory=list)
     claims: dict = field(default_factory=dict)
+<% if (it.clerk) { %>
+    # Only permission checks consume this role. Scope checks use token roles.
+    membership_role: Optional[str] = None
+<% } -%>
 
 
 def get_auth_context(request: Request) -> Optional[AuthContext]:
@@ -147,6 +159,36 @@ def _roles(value: Any) -> List[str]:
     return [value] if isinstance(value, str) and value else []
 
 
+<% if (it.clerk) { %>
+def _clerk_membership_role(user_id: str, organization_id: str, key: str) -> Optional[str]:
+    from http.client import HTTPSConnection, HTTPException as HTTPError
+    from urllib.parse import quote, urlencode
+
+    conn = HTTPSConnection("api.clerk.com", timeout=3)
+    try:
+        path = "/v1/organizations/" + quote(organization_id, safe="") + "/memberships"
+        conn.request("GET", path + "?" + urlencode({"user_id": user_id}),
+                     headers={"Authorization": "Bearer " + key})
+        response = conn.getresponse()
+        if response.status != 200:
+            return None
+        data = json.load(response).get("data")
+        if not isinstance(data, list) or len(data) != 1:
+            return None
+        membership = data[0]
+        role = membership.get("role")
+        if (membership.get("organization", {}).get("id") == organization_id
+                and membership.get("public_user_data", {}).get("user_id") == user_id
+                and isinstance(role, str) and role.strip()):
+            return role.removeprefix("org:") or None
+    except (HTTPError, OSError, ValueError, AttributeError, RecursionError):
+        return None
+    finally:
+        conn.close()
+    return None
+
+
+<% } -%>
 async def _require_user(request: Request) -> AuthContext:
     """Verify the bearer token and return the signed-in user's AuthContext."""
     header = request.headers.get("authorization", "")
@@ -214,6 +256,21 @@ async def _require_user(request: Request) -> AuthContext:
     tenant = _str(_claim(payload, CLAIMS.get("workspaceId"))) or _str(
         _claim(payload, CLAIMS.get("organizationId"))
     )
+<% if (it.clerk) { %>
+    access_token = jwt.get_unverified_header(token).get("typ") == "at+jwt"
+    can_lookup = not access_token and "org_id" not in payload and "granted_orgs" not in payload
+    org = payload.get("org_id")
+    grants = payload.get("granted_orgs")
+    aud = payload.get("aud")
+    audiences = aud if isinstance(aud, list) else [aud]
+    if (access_token and any(expected and expected in audiences for expected in (AUDIENCE, MCP_RESOURCE))
+            and isinstance(org, str) and org.strip()
+            and ("granted_orgs" not in payload or isinstance(grants, list) and any(
+                isinstance(g, dict) and g.get("id") == org for g in grants))):
+        if not tenant and CLAIMS.get("workspaceId") == "o.id" and not CLAIMS.get("organizationId"):
+            tenant = org
+        can_lookup = tenant == org
+<% } -%>
     ctx = AuthContext(
         user_id=user_id,
         email=_str(_claim(payload, CLAIMS.get("email"))),
@@ -225,6 +282,11 @@ async def _require_user(request: Request) -> AuthContext:
         permissions=_roles(_claim(payload, CLAIMS.get("permissions"))),
         claims=payload,
     )
+<% if (it.clerk) { %>
+    key = os.getenv("CLERK_SECRET_KEY")
+    if key and can_lookup and tenant and not ctx.roles and user_id == payload.get("sub"):
+        ctx.membership_role = await run_in_threadpool(_clerk_membership_role, user_id, tenant, key)
+<% } -%>
     return ctx
 <% } %>
 
@@ -276,7 +338,7 @@ else:
 def _refuse(request: Request, reason: str) -> NoReturn:
     """401. The reason goes to the log, and to the caller only on a developer's machine."""
     request_id = request.state.request_id
-    print(f"[apso] 401 {request.method} {request.url.path} request={request_id}: {reason}", flush=True)
+    request.state.apso_denied = reason
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail={"message": reason if LOCAL else "Unauthorized", "requestId": request_id},
@@ -364,7 +426,9 @@ async def require_auth(request: Request, response: Response) -> AuthContext:
 <% if (it.authRoutes.length > 0) { %>
         # Auth entities are for service callers only.
         if request.url.path.split("/")[2:3] and request.url.path.split("/")[2].lower() in AUTH_ENTITY_ROUTES:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This route is for service callers only")
+            request.state.auth = ctx
+            request.state.apso_denied = "This route is for service callers only"
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=request.state.apso_denied)
 <% } %>
 <% } else { %>
         _refuse(request, NO_CREDENTIAL if _KEYS or _SERVICE_JWKS else NO_SOURCE)
@@ -432,22 +496,19 @@ def _skips_scope(auth: Optional[AuthContext], entity: str) -> bool:
     return bool(auth.service_id) or bool(set(auth.roles) & set(bypass))
 
 
-def _parents_in_tenant(nested: dict, index: int, value: Any) -> Any:
-    """
-    The ids of the parent at `index` of a scopeBy path that are in the caller's
-    tenant: the tenant column on the last parent, reached through each parent's
-    foreign key to the next. Each parent is aliased, so a path through the same
-    table twice does not correlate with the query around it.
-    """
-    from . import models
-
-    parents = nested["parents"]
-    parent = aliased(getattr(models, parents[index]["entity"]))
-    if index == len(parents) - 1:
-        condition = cast(getattr(parent, nested["tenantField"]), String) == str(value)
-    else:
-        condition = getattr(parent, parents[index]["field"]).in_(_parents_in_tenant(nested, index + 1, value))
-    return select(parent.id).where(condition)
+def _parents_in_tenant(nested: dict, value: Any, ids: Optional[set] = None) -> Any:
+    """Select parent keys for this tenant. Lock the matched path for a write."""
+    hops = nested["parents"]
+    parents = [aliased(_model(hop["entity"])) for hop in hops]
+    keys = [_referenced_column(hop["entity"], model) for hop, model in zip(hops, parents)]
+    statement = select(keys[0]).select_from(parents[0])
+    for index in range(1, len(parents)):
+        field = getattr(parents[index - 1], hops[index - 1]["field"])
+        statement = statement.join(parents[index], field == keys[index])
+    statement = statement.where(cast(getattr(parents[-1], nested["tenantField"]), String) == str(value))
+    if ids is not None:
+        statement = statement.where(keys[0].in_(ids)).with_for_update(read=True, of=parents)
+    return statement
 
 
 def nested_conditions(auth: Optional[AuthContext], entity: str, model: Any) -> list:
@@ -466,19 +527,19 @@ def nested_conditions(auth: Optional[AuthContext], entity: str, model: Any) -> l
         value = _caller_value(auth, n["source"])
         if value in (None, ""):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tenant in the auth context")
-        conditions.append(getattr(model, n["field"]).in_(_parents_in_tenant(n, 0, value)))
+        conditions.append(getattr(model, n["field"]).in_(_parents_in_tenant(n, value)))
     return conditions
 
 
-async def check_parents(auth: Optional[AuthContext], db: Any, entity: str, rows: List[dict]) -> None:
+async def check_parents(
+    auth: Optional[AuthContext], db: Any, entity: str, rows: List[dict], *, lock: bool = False,
+) -> None:
     """
     On a write to `entity`, each foreign key its scopeBy runs through
     (task.workspaceId) must name a parent in the caller's tenant; otherwise
     403. A key that is absent or null is not checked, and a service caller or a
     role that skips the entity's scope is not limited.
     """
-    from . import models
-
     nested = NESTED_SCOPES.get(entity) or []
     if not nested or _skips_scope(auth, entity):
         return
@@ -487,15 +548,14 @@ async def check_parents(auth: Optional[AuthContext], db: Any, entity: str, rows:
         if not ids:
             continue
         value = _caller_value(auth, n["source"])
-        parent = getattr(models, n["parents"][0]["entity"])
-        found = None
+        found = set()
         if value not in (None, ""):
-            found = await db.execute(
-                select(func.count())
-                .select_from(parent)
-                .where(parent.id.in_(ids), parent.id.in_(_parents_in_tenant(n, 0, value)))
-            )
-        if found is None or found.scalar() != len(ids):
+            statement = _parents_in_tenant(n, value, ids if lock else None)
+            if not lock:
+                key = statement.selected_columns[0]
+                statement = statement.where(key.in_(ids))
+            found = set((await db.execute(statement)).scalars().all())
+        if len(found) != len(ids):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You do not have access to a row this request references",
@@ -544,7 +604,9 @@ def relation_conditions(auth: Optional[AuthContext], root: str, name: str, targe
     return _tenant_conditions(target, values) + nested_conditions(auth, hop[0], target)
 
 
-async def check_references(auth: Optional[AuthContext], db: Any, references: dict) -> None:
+async def check_references(
+    auth: Optional[AuthContext], db: Any, references: dict, *, lock: bool = False,
+) -> None:
     """
     The one place that checks the foreign keys of a write (R8). `references`
     maps a tenant-scoped entity to the ids a body names in foreign keys to it.
@@ -560,16 +622,26 @@ async def check_references(auth: Optional[AuthContext], db: Any, references: dic
         if not ids or values is None:
             continue
         model = getattr(models, entity)
-        found = await db.execute(
-            select(func.count())
-            .select_from(model)
-            .where(model.id.in_(ids), *_tenant_conditions(model, values), *nested_conditions(auth, entity, model))
-        )
-        if found.scalar() != len(ids):
+        key = _referenced_column(entity, model)
+        conditions = [key.in_(ids), *_tenant_conditions(model, values), *nested_conditions(auth, entity, model)]
+        if lock:
+            statement = select(model).where(*conditions).with_for_update(read=True)
+            rows = (await db.execute(statement)).scalars().all()
+            fields = {n["field"] for n in NESTED_SCOPES.get(entity) or []}
+            if fields:
+                await check_parents(auth, db, entity, [{f: getattr(row, f) for f in fields} for row in rows], lock=True)
+            count = len(rows)
+        else:
+            count = (await db.execute(select(func.count()).select_from(model).where(*conditions))).scalar()
+        if count != len(ids):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You do not have access to a row this request references",
             )
+
+
+def _referenced_column(entity: str, model: Any) -> Any:
+    return getattr(model, REFERENCED_COLUMNS[entity])
 
 
 def check_relation(auth: Optional[AuthContext], root: str, path: str) -> None:
@@ -580,3 +652,292 @@ def check_relation(auth: Optional[AuthContext], root: str, path: str) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f'The relation "{refused}" cannot be loaded from {root}: its rows are tenant-scoped',
         )
+
+
+# For scoped() and ScopedQuery below: entity -> its key columns, each
+# {"name", "type": the Python type a path value converts to, and for "int"
+# "range": [lowest, highest] the column holds, as strings}.
+SCOPED_KEYS: dict = json.loads(<%~ JSON.stringify(JSON.stringify(it.scopedKeys)) %>)
+# entity -> the foreign keys onto tenant-scoped entities a write must check,
+# each {"field", "target"}, as the entity's generated service checks them.
+SCOPED_REFERENCES: dict = json.loads(<%~ JSON.stringify(JSON.stringify(it.scopedReferences)) %>)
+REFERENCED_COLUMNS: dict = json.loads(<%~ JSON.stringify(JSON.stringify(it.referencedColumns)) %>)
+APPEND_ONLY_ENTITIES = frozenset(json.loads(<%~ JSON.stringify(JSON.stringify(it.appendOnlyEntities)) %>))
+
+_KEY_TYPES = {
+    "int": int, "UUID": uuid.UUID, "str": str, "bool": bool,
+    "date": date, "datetime": datetime, "Decimal": Decimal, "float": float,
+}
+_INT_RANGE = ["-2147483648", "2147483647"]
+_INTEGER = re.compile(r"-?[0-9]+")
+NO_TENANT = "No tenant in the auth context"
+
+
+def _require_scoped(entity: str) -> None:
+    """Refuse, when the module that names it is imported, an entity with no tenant scope."""
+    if (RELATION_SCOPES.get(entity) or {}).get("bypassRoles") is None:
+        raise RuntimeError(f'[apso] scoped("{entity}"): {entity} has no scopeBy')
+
+
+def _model(entity: str) -> Any:
+    from . import models
+
+    return getattr(models, entity)
+
+
+def _where(statement: Any, conditions: list) -> Any:
+    return statement.where(*conditions) if conditions else statement
+
+
+def _key_conditions(entity: str, model: Any, id: Any) -> list:
+    """The row named by `id`: its key value, or a dict of key column to value for a key of several columns."""
+    keys = [k["name"] for k in SCOPED_KEYS.get(entity) or []] or ["id"]
+    if isinstance(id, dict):
+        missing = [k for k in keys if k not in id]
+        if missing:
+            raise TypeError(f"{entity} key is missing {', '.join(missing)}")
+        return [getattr(model, k) == id[k] for k in keys]
+    if len(keys) > 1:
+        raise TypeError(f"{entity} has a key of several columns: pass a dict of {', '.join(keys)}")
+    return [getattr(model, keys[0]) == id]
+
+
+def _payload(data: Any) -> dict:
+    """A write's fields as a new dict: a dict is copied, a Pydantic model gives the fields it was sent."""
+    if isinstance(data, dict):
+        return dict(data)
+    return data.model_dump(exclude_unset=True)
+
+
+class UnscopedQuery:
+    """
+    Every tenant's rows of one entity, for trusted extension code such as a
+    background job. Made only by ScopedQuery.unscoped(), the one way around the
+    tenant filter, so a reviewer can find each use by searching for ".unscoped(".
+    """
+
+    def __init__(self, db: Any, entity: str):
+        self.db = db
+        self.entity = entity
+        self.model = _model(entity)
+
+    def select(self) -> Any:
+        return select(self.model)
+
+    async def all(self, *where: Any) -> list:
+        return list((await self.db.execute(_where(self.select(), list(where)))).scalars().all())
+
+    async def get(self, id: Any) -> Any:
+        statement = _where(self.select(), _key_conditions(self.entity, self.model, id))
+        return (await self.db.execute(statement)).scalars().first()
+
+    async def count(self, *where: Any) -> int:
+        subquery = _where(self.select(), list(where)).subquery()
+        return (await self.db.execute(select(func.count()).select_from(subquery))).scalar()
+
+
+class ScopedQuery:
+    """
+    Reads and writes of one tenant-scoped entity under its scopeBy rules, for
+    extension code: reads see only the caller's tenant, a create takes the
+    tenant from the caller, and an update or delete reaches only a row in it.
+    A service caller (valid API key) or a role in the entity's bypassRoles is
+    not limited. A caller with no tenant gets 403. Nothing here commits: after
+    a write, call `await query.db.commit()` before the route returns, as the
+    generated services do. get_db commits only after the handler returns, which
+    on newer FastAPI versions is after the response is sent, so a client could
+    read the old row and a failed commit would not change the answer it got.
+    See docs/access-rules.md.
+    """
+
+    def __init__(self, db: Any, auth: Optional[AuthContext], entity: str):
+        _require_scoped(entity)
+        self.db = db
+        self.auth = auth
+        self.entity = entity
+        self.model = _model(entity)
+
+    def _caller_scope(self) -> Optional[dict]:
+        """
+        The caller's value for each direct scopeBy field, or None when the
+        caller is not limited. 403 when it has no value for a direct field or
+        a path through a parent, before any parent or reference is checked.
+        """
+        if _skips_scope(self.auth, self.entity):
+            return None
+        if self.auth is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=NO_TENANT)
+        values = tenant_values(self.auth, self.entity) or {}
+        if any(v in (None, "") for v in values.values()):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=NO_TENANT)
+        for nested in NESTED_SCOPES.get(self.entity) or []:
+            if _caller_value(self.auth, nested["source"]) in (None, ""):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=NO_TENANT)
+        return values
+
+    def _conditions(self) -> list:
+        values = self._caller_scope()
+        if values is None:
+            return []
+        return _tenant_conditions(self.model, values) + nested_conditions(self.auth, self.entity, self.model)
+
+    def _write_values(self, data: Any, *, updating: bool = False) -> dict:
+        values = _payload(data)
+        mapper = inspect(self.model)
+        allowed = set(mapper.column_attrs.keys())
+        if updating:
+            allowed.difference_update(mapper.get_property_by_column(key).key for key in mapper.primary_key)
+        invalid = values.keys() - allowed
+        if invalid:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Fields cannot be written: {', '.join(sorted(invalid))}",
+            )
+        return values
+
+    def _require_mutable(self) -> None:
+        if self.entity in APPEND_ONLY_ENTITIES:
+            raise HTTPException(status_code=status.HTTP_405_METHOD_NOT_ALLOWED, detail="This entity is append-only")
+
+    async def _lock_current_parents(self, item: Any) -> None:
+        fields = {n["field"] for n in NESTED_SCOPES.get(self.entity) or []}
+        if fields:
+            await check_parents(self.auth, self.db, self.entity, [{f: getattr(item, f) for f in fields}], lock=True)
+
+    async def _check_writes(self, payload: dict) -> None:
+        """A parent the scope runs through, and every foreign key onto a scoped entity, must be in the caller's tenant."""
+        await check_parents(self.auth, self.db, self.entity, [payload], lock=True)
+        references: dict = {}
+        for r in SCOPED_REFERENCES.get(self.entity) or []:
+            references.setdefault(r["target"], []).append(payload.get(r["field"]))
+        await check_references(self.auth, self.db, references, lock=True)
+
+    def select(self) -> Any:
+        """select(<Model>) limited to the caller's tenant; add .where(...) to it."""
+        return _where(select(self.model), self._conditions())
+
+    async def all(self, *where: Any) -> list:
+        return list((await self.db.execute(_where(self.select(), list(where)))).scalars().all())
+
+    async def get(self, id: Any) -> Any:
+        """The row with this key in the caller's tenant, or None (whether or not it exists elsewhere)."""
+        statement = _where(self.select(), _key_conditions(self.entity, self.model, id))
+        return (await self.db.execute(statement)).scalars().first()
+
+    async def count(self, *where: Any) -> int:
+        subquery = _where(self.select(), list(where)).subquery()
+        return (await self.db.execute(select(func.count()).select_from(subquery))).scalar()
+
+    async def add(self, data: Any) -> Any:
+        """Create a row. Each scopeBy field is set to the caller's value, whatever `data` says."""
+        values = self._caller_scope()
+        payload = self._write_values(data)
+        for field, value in (values or {}).items():
+            try:
+                value = getattr(self.model, field).type.python_type(value)
+            except (NotImplementedError, TypeError, ValueError):
+                pass
+            payload[field] = value
+        await self._check_writes(payload)
+        item = self.model(**payload)
+        self.db.add(item)
+        await self.db.flush()
+        await self.db.refresh(item)
+        return item
+
+    async def update(self, id: Any, data: Any) -> Any:
+        """Change a row in the caller's tenant; None when there is none. It cannot move to another tenant."""
+        self._require_mutable()
+        item = await self.get(id)
+        if item is None:
+            return None
+        changes = self._write_values(data, updating=True)
+        for field in self._caller_scope() or {}:
+            changes.pop(field, None)
+        await self._check_writes(changes)
+        if not changes:
+            return item
+        await self._lock_current_parents(item)
+        # The tenant may change after get(): check it in the write itself.
+        statement = (
+            update(self.model)
+            .where(*_key_conditions(self.entity, self.model, id), *self._conditions())
+            .values(**changes)
+            .returning(self.model)
+            .execution_options(synchronize_session="fetch", populate_existing=True)
+        )
+        item = (await self.db.execute(statement)).scalars().first()
+        await self.db.flush()
+        return item
+
+    async def delete(self, id: Any) -> bool:
+        """Delete a row in the caller's tenant; False when there is none."""
+        self._require_mutable()
+        item = await self.get(id)
+        if item is None:
+            return False
+        await self._lock_current_parents(item)
+        statement = (
+            delete(self.model)
+            .where(*_key_conditions(self.entity, self.model, id), *self._conditions())
+            .returning(self.model)
+            .execution_options(synchronize_session="fetch")
+        )
+        deleted = (await self.db.execute(statement)).first() is not None
+        await self.db.flush()
+        return deleted
+
+    def unscoped(self) -> UnscopedQuery:
+        """Every tenant's rows, whoever the caller is: the one way around the tenant filter."""
+        return UnscopedQuery(self.db, self.entity)
+
+
+def scoped(entity: str, id_param: str = "id"):
+    """
+    A dependency for a hand-written route that gives it the tenant check a
+    generated route gets: `query: ScopedQuery = Depends(scoped("Project"))`.
+    It authenticates the request (401 with no credential, on any router) and
+    answers 403 to a caller with no tenant, whether or not the path names a
+    row. When the route's path holds `id_param`, the row with that key must be
+    in the caller's tenant, else 403 (whether or not it exists elsewhere). It returns
+    the ScopedQuery. It checks rows only: name a permission with
+    require_permission where the route needs one. An entity with no scopeBy
+    stops the service when the module that names it is imported.
+    """
+    _require_scoped(entity)
+    keys = SCOPED_KEYS.get(entity) or [{"name": "id", "type": "int"}]
+    if len(keys) > 1:
+        raise RuntimeError(f"[apso] use ScopedQuery for {entity}: its key is more than one column")
+    key_type = _KEY_TYPES.get(keys[0]["type"], str)
+    adapter = TypeAdapter(key_type)
+    low, high = (int(v) for v in keys[0].get("range") or _INT_RANGE)
+    from app.database import get_db
+
+    async def dependency(
+        request: Request,
+        auth: AuthContext = Depends(require_auth),
+        db: Any = Depends(get_db),
+    ) -> ScopedQuery:
+        query = ScopedQuery(db, auth, entity)
+        values = query._caller_scope()
+        raw = request.path_params.get(id_param)
+        if raw is None:
+            return query
+        if not isinstance(raw, str):
+            # A typed path converter ({id:int}, {id:uuid}) has already
+            # converted the value: check its text as any other path segment.
+            raw = str(raw)
+        try:
+            if key_type is int and not (_INTEGER.fullmatch(raw) and low <= int(raw) <= high):
+                raise ValueError(raw)
+            value = adapter.validate_python(raw)
+        except (ValidationError, ValueError):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{id_param} is not a valid {entity} key",
+            )
+        if values is not None and await query.get(value) is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this row")
+        return query
+
+    return dependency

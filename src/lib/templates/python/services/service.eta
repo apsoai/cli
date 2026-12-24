@@ -16,8 +16,11 @@ from ..auth import check_references
 from ..auth import check_parents, nested_conditions
 <% } %>
 from ..models.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>
-from ..schemas.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>Create, <%= it.entityName %>Replace, <%= it.entityName %>Update
-from ..utils.query import QueryBuilder, QueryOptions, PaginatedResult
+from ..schemas.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>Create<% if (!it.appendOnly) { %>, <%= it.entityName %>Replace, <%= it.entityName %>Update<% } %>
+<% it.nestedImports.forEach((name) => { -%>
+from .<%= name.toLowerCase() %> import <%= name %>Service
+<% }) -%>
+from ..utils.query import QueryBuilder, QueryOptions
 
 
 class <%= it.entityName %>Service:
@@ -90,6 +93,23 @@ class <%= it.entityName %>Service:
                 pass
             payload[field] = value
         return payload
+
+    def _require_tenant(self, rows: List[dict], *, create: bool = False) -> None:
+        """Require tenant values on create and refuse to clear them on update."""
+        for row in rows:
+            for field in <%~ JSON.stringify([...new Set([...it.scope.fields.map((f) => f.field), ...it.scope.nested.map((n) => n.field)])]) %>:
+                value = row.get(field)
+<% if (it.grantTenantField) { -%>
+                # A null tenant on this grant applies to every tenant.
+                if field == <%~ JSON.stringify(it.grantTenantField) %> and value is None:
+                    if <%= it.entityName %>.<%= it.grantTenantField %>.property.columns[0].nullable:
+                        continue
+<% } -%>
+                if (create or field in row) and value in (None, ""):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{field} is required",
+                    )
 <% } else { %>
 
     def _qb(self, op: str) -> QueryBuilder:
@@ -106,13 +126,6 @@ class <%= it.entityName %>Service:
         })
 
 <% } %>
-    async def get_many(self, options: QueryOptions) -> PaginatedResult:
-        """
-        Retrieve a paginated list of <%= it.pluralEntityName %> with filtering, sorting, and joins.
-        (nestjsx dialect — {data,count,total,page,pageCount} envelope.)
-        """
-        return await self._qb("find").get_many(options)
-
     async def get_many_list(self, options: QueryOptions) -> List[Any]:
         """
         Retrieve <%= it.pluralEntityName %> as a bare list (PostgREST dialect).
@@ -139,13 +152,23 @@ class <%= it.entityName %>Service:
         """
         return await self._qb(op).get_one(id, joins=joins)
 
+    async def get_one_projected(self, id: Any, options: QueryOptions) -> Optional[Any]:
+        """Read a PostgREST projection with the same whole-key and tenant scope."""
+        return await self._qb("get").get_one(id, options=options)
+
+<% if (it.buildsNestedRow) { -%>
+    async def _new_row(self, data: <%= it.entityName %>Create) -> <%= it.entityName %>:
+        """Prepare a new row for the caller's transaction."""
+<% } else { -%>
     async def create_one(self, data: <%= it.entityName %>Create) -> <%= it.entityName %>:
         """
         Create a new <%= it.entityName %>.
         """
-        payload = data.model_dump(exclude_unset=True)
+<% } -%>
+        payload = data.model_dump(exclude_unset=True<% if (it.nestedParents.length) { %>, exclude={<%~ it.nestedParents.map((r) => JSON.stringify(r.relationshipName)).join(", ") %>}<% } %>)
 <% if (it.scope) { %>
         payload = self._with_tenant(payload)
+        self._require_tenant([payload], create=True)
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, [payload])
 <% } %>
@@ -154,6 +177,16 @@ class <%= it.entityName %>Service:
         await self._check_references([payload])
 <% } %>
         item = <%= it.entityName %>(**payload)
+<% it.nestedParents.forEach((parent) => { -%>
+        if data.<%= parent.relationshipName %> is not None:
+            item.<%= parent.relationshipName %> = await <%= parent.name %>Service(self.db, self.auth)._new_row(data.<%= parent.relationshipName %>)
+<% }) -%>
+<% if (it.buildsNestedRow) { -%>
+        return item
+
+    async def create_one(self, data: <%= it.entityName %>Create) -> <%= it.entityName %>:
+        item = await self._new_row(data)
+<% } -%>
         self.db.add(item)
         await self._commit()
         await self.db.refresh(item)
@@ -163,9 +196,13 @@ class <%= it.entityName %>Service:
         """
         Create multiple <%= it.pluralEntityName %>.
         """
+<% if (it.nestedParents.length) { -%>
+        items = [await self._new_row(item) for item in data]
+<% } else { -%>
         payloads = [item.model_dump(exclude_unset=True) for item in data]
 <% if (it.scope) { %>
         payloads = [self._with_tenant(payload) for payload in payloads]
+        self._require_tenant(payloads, create=True)
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, payloads)
 <% } %>
@@ -174,12 +211,14 @@ class <%= it.entityName %>Service:
         await self._check_references(payloads)
 <% } %>
         items = [<%= it.entityName %>(**payload) for payload in payloads]
+<% } -%>
         self.db.add_all(items)
         await self._commit()
         for item in items:
             await self.db.refresh(item)
         return items
 
+<% if (!it.appendOnly) { -%>
     async def update_one(
         self,
         id: Any,
@@ -202,6 +241,7 @@ class <%= it.entityName %>Service:
         # A scoped row cannot move to another tenant.
         for field in self._scope_values("update"):
             update_data.pop(field, None)
+        self._require_tenant([update_data])
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, [update_data])
 <% } %>
@@ -237,6 +277,7 @@ class <%= it.entityName %>Service:
 <% if (it.scope) { %>
         for field in self._scope_values("update"):
             replace_data.pop(field, None)
+        self._require_tenant([replace_data])
 <% if (it.scope.nested.length) { %>
         await check_parents(self.auth, self.db, <%~ JSON.stringify(it.entityName) %>, [replace_data])
 <% } %>
@@ -262,3 +303,4 @@ class <%= it.entityName %>Service:
         await self.db.delete(item)
         await self.db.commit()
         return True
+<% } -%>

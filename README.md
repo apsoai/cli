@@ -99,8 +99,8 @@ apso init --name my-app --language typescript
 
 # Edit .apsorc to define your schema
 
-# Generate code from schema
-apso generate
+# Generate code from the schema and create the lock
+apso generate --adopt
 
 # Start Postgres and run the API
 apso dev
@@ -108,9 +108,11 @@ apso dev
 
 Your API is live at `http://localhost:3000` with Swagger docs at `/api`. The generated code lives in `src/autogen/` and is standard NestJS with TypeORM -- no Apso runtime dependency.
 
+For TypeScript services, set `ALLOWED_ORIGINS` to a comma-separated list of full origins, such as `http://localhost:3000` and `https://app.example.com`.
+
 ## Querying a generated API
 
-A TypeScript service reads with the [PostgREST query syntax](https://docs.postgrest.org/en/v16/references/api/tables_views.html) and no other.
+TypeScript, Python and Go services accept only [PostgREST queries](https://docs.postgrest.org/en/v16/references/api/tables_views.html).
 
 ```bash
 # Filter, choose columns, embed a related row, sort and page
@@ -128,12 +130,12 @@ curl -i -H "x-api-key: $APSO_API_KEY" -H "Prefer: count=exact" "http://localhost
 
 - A filter is `column=operator.value`. Operators: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like` and `ilike` (`*` is the wildcard), `in.(a,b)`, `is.null`, `is.not_null`, `is.true`, `is.false`. Put `not.` in front to negate.
 - A list is a JSON array. The `Content-Range` response header gives the rows returned, and the total when the request sends `Prefer: count=exact`.
-- With no `limit` a list returns 25 rows, the same default as Python and Go services. When more exist the status is 206 and `Content-Range` has the total. The largest `limit` is 100.
+- The default page holds up to 25 rows. If you request an exact count and more rows exist, a partial page returns 206. The maximum `limit` is 100 in TypeScript and 200 in Python and Go.
 - A filter on a related row needs the relation in `select`: `select=id,tasks!inner(title)&tasks.title=eq.Ship`.
-- The older nestjsx parameters (`filter`, `or` in its `field||$op||value` form, `join`, `sort`, `s`, `fields`, `page`, `per_page`, `cache`) get a 400 that names the PostgREST equivalent.
-- MCP list tools take the same arguments: one per column, plus `select`, `order`, `limit`, `offset`, `or`, `and`, and `embedded` for filters on related rows.
+- PostgREST-only routes return 400 for nestjsx parameters (`filter`, legacy `or`, `join`, `sort`, `s`, `fields`, `page`, `per_page`, `cache`). The error names the PostgREST equivalent.
+- MCP list tools accept one filter per column plus `select`, `order`, `limit`, `offset`, `or` and `and`. TypeScript and Go also accept `embedded` for filters on related rows.
 
-The full list of what is supported and what is refused is in the `@apso/crud` package, in `docs/DIALECTS.md`. Python and Go services accept this syntax and, for now, the nestjsx syntax as well.
+Python and Go accept PostgREST only. TypeScript uses PostgREST by default. An existing TypeScript project can set `query.dialects` in `.apsorc` to accept nestjsx during migration. PostgREST-only routes return 400 for the `X-Crud-Dialect: nestjsx` header. See `docs/DIALECTS.md` in `@apso/crud` for supported query features.
 
 ## MCP tools on a generated API
 
@@ -155,6 +157,17 @@ claude mcp add --transport http my-api http://localhost:3000/mcp/internal --head
 
 Set `MCP_RESOURCE_URL` to the public URL of `/mcp` when the service runs behind a proxy. Details are in [docs/access-rules.md](docs/access-rules.md#mcp-addresses).
 
+## Append-only entities
+
+Set `"appendOnly": true` on an entity such as an audit log. Its generated
+TypeScript, Python, or Go API lets callers list, read, and add rows. The API
+omits PATCH, PUT, and DELETE routes. A duplicate key on insert returns 409.
+The `"mcp": true` setting gives read and create tools only.
+
+`apso generate` rejects update and delete permissions or MCP tools for an
+append-only entity. It also rejects `CASCADE`, `SET NULL`, and `SET DEFAULT` on
+its foreign key `ON DELETE` or `ON UPDATE` actions.
+
 ## Commands
 
 | Command | Subcommands | Description |
@@ -165,7 +178,7 @@ Set `MCP_RESOURCE_URL` to the public URL of `/mcp` when the service runs behind 
 | [migrate](#apso-migrate) | | Test schema migrations locally with PGlite |
 | [deploy](#apso-deploy) | | Deploy to Apso platform |
 | [login](#apso-login) | | Authenticate with Apso |
-| [logout](#apso-logout) | | Clear stored credentials |
+| [logout](#apso-logout) | | Revoke the platform session and clear stored credentials |
 | [whoami](#apso-whoami) | | Show current user |
 | [link](#apso-link) | | Link project to a platform service |
 | [unlink](#apso-unlink) | | Remove platform link |
@@ -206,14 +219,19 @@ Generate backend code from the `.apsorc` schema file.
 apso generate
 apso generate --language python
 apso generate --skip-format
+apso generate --force
 ```
 
 | Option | Description | Default |
 |--------|-------------|---------|
 | `-l, --language` | Target language (`typescript`, `python`, `go`) | _(from .apsorc or prompted)_ |
 | `--skip-format` | Skip Biome formatting after generation (TypeScript only) | `false` |
+| `--force` | Write the generated code over files in `autogen/` that were changed by hand, or over a lock that is not valid, and list each discarded change | `false` |
+| `--adopt` | On a project with no `.apso/autogen.lock`, write the generated code over files that differ and create the lock | `false` |
 
 Generated files are placed in `src/autogen/`. These files are overwritten on each run. Place custom code in `src/extensions/` to avoid losing changes.
+
+`apso generate` records the sha256 of each generated file in `.apso/autogen.lock`. Commit this file. If a file in `autogen/` was changed, added or deleted by hand since the last run, the command stops before it writes anything and shows each file with a short diff. Put schema changes in `.apsorc` and behavior in `src/extensions/` (`app/extensions/` for Python, `extensions/` for Go), or run with `--force` to discard the changes. On a project that has no lock yet, the first run writes it when every generated file matches; otherwise run with `--adopt`.
 
 For TypeScript, the CLI formats `src/autogen` with its bundled Biome config (double quotes, line width 100, 2-space indent). Running another formatter over that directory rewrites every file on each regeneration. If your project uses Prettier, add `src/autogen` to `.prettierignore`:
 
@@ -287,11 +305,13 @@ apso login --token <api-token>
 
 ### `apso logout`
 
-Clear stored credentials.
+Revoke the platform session and clear the stored credentials.
 
 ```bash
 apso logout
 ```
+
+If the platform does not revoke the session, the command prints a warning and still clears the stored credentials. The command does not revoke `APSO_TOKEN`.
 
 ### `apso whoami`
 

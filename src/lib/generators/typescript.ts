@@ -1,3 +1,4 @@
+import { encryptionErrors, blindColumns, encryptionManifest } from "../field-encryption";
 import * as path from "path";
 import * as Eta from "eta";
 import { BaseGenerator } from "./base";
@@ -22,6 +23,28 @@ import {
   timestampTypeOf,
 } from "../types/entity";
 
+// Properties the request DTOs leave out (the database or the server fills them).
+const DTO_EXCLUDED = new Set(["id", "createdAt", "updatedAt"]);
+
+/**
+ * The request DTO fields that carry field shorthand rules (apsoai/cli#296):
+ * not left out of the DTOs, not generated, not an enum. When an entity has
+ * one, its controller checks the create, update and replace bodies with a
+ * ValidationPipe, since a service scaffolded before the template's global
+ * pipe (template commit 502a436) has none.
+ *
+ * @param {Entity} entity - An .apsorc entity.
+ * @returns {Field[]} The fields with request rules.
+ */
+const requestRuleFields = (entity: Entity): Field[] =>
+  getFieldForTemplate(entity.fields ?? [], entity.name).filter(
+    (f) =>
+      !DTO_EXCLUDED.has(f.name) &&
+      !f.generated &&
+      f.type !== "enum" &&
+      shorthandValidators(f).length > 0
+  ) as Field[];
+
 // The options of @CreateDateColumn / @UpdateDateColumn: empty for the default
 // (timestamp, NOT NULL), so entities generated before these settings are unchanged.
 const timestampArgs = (entity: Entity, column: TimestampColumn): string => {
@@ -40,6 +63,7 @@ import {
   schemaModel,
   sqlIndexStatements,
 } from "../ddl";
+import { fieldShorthandChecks, shorthandValidators } from "../field-shorthands";
 // Utilities available for future use: createFile from "../utils/file-system"
 import {
   getFieldForTemplate,
@@ -49,6 +73,7 @@ import {
   typeormDefault,
 } from "../utils/field";
 import {
+  cascadeInsertErrors,
   getRelationshipForTemplate,
   getRelationshipsForImport,
 } from "../utils/relationships";
@@ -67,11 +92,21 @@ import {
   scopeColumnOf,
   toRouteName,
   mcpOperations,
+  mcpScopeConfig,
   accessSummary,
   entityRoleRules,
   roleRuleText,
+  appendOnlyErrors,
+  isAppendOnly,
 } from "../guards";
 import { getEventEmittingEntities } from "../events";
+import {
+  graphqlColumnType,
+  graphqlEnumMembers,
+  graphqlNames,
+  graphqlOperations,
+  graphqlSchemaErrors,
+} from "./typescript-graphql";
 import { keyFieldsOf, oneRowParams } from "../verify/crud-plan";
 import {
   authProviders,
@@ -83,6 +118,22 @@ import {
  * TypeScript/NestJS generator that wraps the existing generation functions.
  * This generator produces TypeORM entities, NestJS controllers, services, and DTOs.
  */
+/**
+ * The auth entities, for the cascadeInsert check. authEntityNames throws on an
+ * auth entity with "mcp"; the guard generation reports that error.
+ *
+ * @param {Entity[]} entities - The .apsorc entities.
+ * @param {AuthConfig} auth - The .apsorc auth block.
+ * @returns {string[]} The auth entity names, or none when the call throws.
+ */
+const authEntitiesOf = (entities: Entity[], auth?: AuthConfig): string[] => {
+  try {
+    return authEntityNames(entities, auth);
+  } catch {
+    return [];
+  }
+};
+
 export class TypeScriptGenerator extends BaseGenerator {
   constructor(config: GeneratorConfig) {
     super(config);
@@ -92,6 +143,9 @@ export class TypeScriptGenerator extends BaseGenerator {
     Eta.configure({
       views: this.templateBasePath,
       cache: false,
+      // Eta's default. The Python and Go generators turn trimming off in the
+      // same global config, and the TypeScript templates are written for it.
+      autoTrim: [false, "nl"],
     });
   }
 
@@ -111,7 +165,17 @@ export class TypeScriptGenerator extends BaseGenerator {
     if (!config.entities || config.entities.length === 0) {
       errors.push("No entities defined in configuration");
     }
+    errors.push(...encryptionErrors(config.entities ?? [], this.getLanguage()));
+    if (errors.length === 0) {
+      try {
+        encryptionManifest(config.entities, config.relationshipMap ?? {});
+      } catch (error) {
+        errors.push((error as Error).message);
+      }
+    }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
+    // appendOnly settings that would leave a way to change or remove rows.
+    errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
 
     // Validate each entity
     for (const entity of config.entities) {
@@ -150,12 +214,31 @@ export class TypeScriptGenerator extends BaseGenerator {
       );
     }
 
-    // The GraphQL templates are incomplete, and no access guard runs on
-    // GraphQL resolvers, so a GraphQL service would answer without credentials.
-    if (config.apiType === "graphql") {
-      errors.push(
-        'apiType "Graphql" cannot be generated for TypeScript: the built-in API key and sign-in checks cover REST routes only, so a GraphQL service would answer requests with no credentials. Set "apiType": "Rest" in .apsorc.'
-      );
+    errors.push(
+      ...cascadeInsertErrors(
+        config.entities ?? [],
+        config.relationshipMap,
+        config.apiType,
+        config.http,
+        authEntitiesOf(config.entities ?? [], config.auth)
+      )
+    );
+
+    // GraphQL refuses an empty Query type, and auth entities are not in it.
+    if (config.apiType === "graphql" && config.entities?.length) {
+      try {
+        const served = this.graphqlEntities(config.entities, config.auth);
+        if (served.some((entity) => entity.appendOnly === true)) {
+          errors.push("TypeScript GraphQL does not support append-only entities. Set apiType to rest to enforce append-only writes.");
+        }
+        if (served.length === 0)
+          errors.push(
+            "apiType graphql needs at least one entity that is not an auth entity"
+          );
+        errors.push(...graphqlSchemaErrors(served, config.relationshipMap));
+      } catch (error) {
+        errors.push((error as Error).message);
+      }
     }
 
     return this.createValidationResult(errors, warnings);
@@ -167,11 +250,16 @@ export class TypeScriptGenerator extends BaseGenerator {
     const { entity, relationships, allEntities, apiType } = options;
     const { name, fields = [], indexes, uniques } = entity;
 
-    const columns = getFieldForTemplate(fields, name).map((c) =>
-      c.defaultSql === undefined
-        ? c
-        : { ...c, defaultSql: typeormDefault(c.defaultSql) }
-    );
+    const columns = getFieldForTemplate(fields, name).map((column) => {
+      const field = column.defaultSql === undefined
+        ? column
+        : { ...column, defaultSql: typeormDefault(column.defaultSql) };
+      if (apiType === "graphql" && field.type === "enum" && field.default !== null) {
+        const member = graphqlEnumMembers(field.values ?? []).find((value) => value.value === field.default);
+        return { ...field, enumDefaultMember: member?.name };
+      }
+      return field;
+    });
     const createdAt = entity.created_at;
     const updatedAt = entity.updated_at;
     const primaryKeyType = entity.primaryKeyType || "serial";
@@ -240,7 +328,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       foreignKeys,
       indexes: toProperties(indexes),
       uniques: toProperties(uniques),
-      checks: entity.checks ?? [],
+      // A field's shorthands (values, min, max, minLength, maxLength) are one more @Check.
+      checks: [...(entity.checks ?? []), ...fieldShorthandChecks(entity)],
       sqlIndexes: entity.sqlIndexes ?? [],
       createPrimaryKey,
       primaryKeyType,
@@ -270,7 +359,19 @@ export class TypeScriptGenerator extends BaseGenerator {
         );
         return {
           ...r,
-          keyRules: keyRuleOptions(onDeleteOf(r), r),
+          // One options object: the key's rules, then "cascadeInsert", which
+          // inserts a new parent sent with a create. Never "update": a nested
+          // object never changes a stored parent.
+          keyRules: [
+            keyRuleOptions(onDeleteOf(r), r),
+            r.type === "ManyToOne" && r.cascadeInsert ? 'cascade: ["insert"]' : "",
+          ]
+            .filter(Boolean)
+            .join(", "),
+          // An appendOnly target gets no cascade and no persistence through
+          // this side, so a save of this entity cannot change its rows.
+          targetAppendOnly:
+            allEntities.find((e) => e.name === r.name)?.appendOnly === true,
           // The entity spells a default the way TypeORM reads it back.
           fkColumnOptions:
             key.options +
@@ -289,12 +390,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       apiType,
     };
 
-    const templatePath =
-      apiType === "graphql"
-        ? "./graphql/gql-entity-graphql"
-        : "./entities/entity";
-
-    const content = await this.renderTemplate(templatePath, data);
+    // Both API types use the same TypeORM entity template.
+    const content = await this.renderTemplate("./entities/entity", data);
 
     return [
       {
@@ -309,6 +406,8 @@ export class TypeScriptGenerator extends BaseGenerator {
   ): Promise<GeneratedFile[]> {
     const { entity, relationships, relationshipMap, auth } = options;
     const { name: entityName } = entity;
+    // A GraphQL service serves resolvers (the module), not REST controllers.
+    if (options.apiType === "graphql") return [];
 
     // Auth entities are for service callers only, so no other entity's
     // controller joins onto them.
@@ -346,6 +445,8 @@ export class TypeScriptGenerator extends BaseGenerator {
     };
 
     const mcp = mcpOperations(entity);
+    // List, get and create only: no update, replace or delete route.
+    const appendOnly = isAppendOnly(entity);
 
     // The route parameters that address one row map to the entity's own key:
     // a primary field, or the id property of a foreign key that is the
@@ -357,8 +458,9 @@ export class TypeScriptGenerator extends BaseGenerator {
     const handlers: Record<string, string[]> = {
       read: ["getMany", "get"],
       create: ["create", "createMany"],
-      update: ["update", "replace", "recoverOneBase"],
-      delete: ["delete"],
+      ...(appendOnly
+        ? {}
+        : { update: ["update", "replace", "recoverOneBase"], delete: ["delete"] }),
     };
     const roleDocs: Record<string, string> = {};
     if (auth)
@@ -366,7 +468,9 @@ export class TypeScriptGenerator extends BaseGenerator {
         for (const handler of handlers[op] ?? [])
           roleDocs[handler] = roleRuleText(rule!, auth);
 
+    const hidden = blindColumns(entity.fields);
     const data = {
+      appendOnly,
       hasAuth: Boolean(auth),
       roleDocs,
       svcName,
@@ -374,9 +478,13 @@ export class TypeScriptGenerator extends BaseGenerator {
       entityName,
       pluralEntityName,
       primaryKeyType,
-      generatedFields: (entity.fields ?? [])
-        .filter((f) => f.generated)
-        .map((f) => f.name),
+      blindColumns: hidden,
+      generatedFields: [
+        ...(entity.fields ?? []).filter((f) => f.generated).map((f) => f.name),
+        ...hidden,
+      ],
+      // The body pipe of the field shorthand rules, when a field has one.
+      shorthandRules: requestRuleFields(entity).length > 0,
       // One row is /:id for a single key, and one segment per key column in
       // key order for a composite key: /:bucket/:window_start (apsoai/cli#250).
       keyParams: oneRowParams(keyFields),
@@ -384,6 +492,10 @@ export class TypeScriptGenerator extends BaseGenerator {
       keyText:
         keyFields.length > 1 ? `its key (${keyFields.join(", ")})` : "id",
       associations: [...new Set(relationshipsForTemplate)],
+      // Relations a create may carry as a new parent ("cascadeInsert").
+      nestedParents: getRelationshipForTemplate(entityName, relationships)
+        .filter((r) => r.type === "ManyToOne" && r.cascadeInsert)
+        .map((r) => r.relationshipName),
       nestedJoins,
       // scopeBy fields @CrudAuth adds to every query once a caller is
       // authenticated. Direct fields match the caller's tenant; nested paths
@@ -437,6 +549,8 @@ export class TypeScriptGenerator extends BaseGenerator {
   ): Promise<GeneratedFile[]> {
     const { entity, relationshipMap } = options;
     const { name: entityName } = entity;
+    // nestjs-query's TypeORM query service is the GraphQL module's service.
+    if (options.apiType === "graphql") return [];
 
     const svcName = `${entityName}Service`;
     const repoName = `${entityName}Repository`;
@@ -466,6 +580,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       repoName,
       entityName,
       allRelatedEntities,
+      postgrestOnly: options.postgrestOnly,
     };
 
     const serviceContent = await this.renderTemplate(
@@ -491,36 +606,13 @@ export class TypeScriptGenerator extends BaseGenerator {
 
   async generateDto(options: DtoGenerationOptions): Promise<GeneratedFile[]> {
     const { entity, relationships, allEntities, apiType, auth } = options;
-    const { name: entityName, fields = [] } = entity;
+    const { name: entityName } = entity;
 
-    const columns = getFieldForTemplate(fields, entityName);
     const relationshipsTemplate = getRelationshipForTemplate(
       entityName,
       relationships
     );
-
-    // Add foreign key columns for ManyToOne relationships
-    relationshipsTemplate.forEach((rel) => {
-      if (rel.type === "ManyToOne") {
-        const fkName = camelCase(rel.referenceName || rel.name) + "Id";
-        const referencedEntity = allEntities?.find((e) => e.name === rel.name);
-        const fkDataType = keyColumn(referencedEntity, {
-          entities: allEntities ?? [],
-          relationshipMap: this.config.relationshipMap ?? {},
-        }).ts;
-        const fkType = fkDataType === "string" ? "text" : "integer";
-
-        if (!columns.some((col) => col.name === fkName)) {
-          columns.push({
-            name: fkName,
-            dataType: fkDataType,
-            type: fkType,
-            ...(rel.primary && { primary: true }),
-            nullable: rel.nullable,
-          });
-        }
-      }
-    });
+    const columns = this.dtoColumns(entity, relationships, allEntities);
 
     const primaryKeyColumns = columns.filter(
       (column: any) => column.primary === true
@@ -540,7 +632,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       : [];
 
     const dtoColumns = columns
-      .filter((col: any) => !["id", "createdAt", "updatedAt"].includes(col.name))
+      .filter((col: any) => col.generated || !DTO_EXCLUDED.has(col.name))
       .map((col: any) => ({
         ...col,
         // A create must send it: NOT NULL with no default the database fills in.
@@ -553,24 +645,81 @@ export class TypeScriptGenerator extends BaseGenerator {
         serverSet: scopeFields.includes(col.name),
       }));
 
+    // ManyToOne relationships with "cascadeInsert": the create DTO takes a new
+    // parent as a nested object in place of its foreign key.
+    const nestedParents = relationshipsTemplate
+      .filter((r) => r.type === "ManyToOne" && r.cascadeInsert)
+      .map((r) => ({
+        property: r.relationshipName,
+        parent: r.name,
+        parentCreate: `${r.name}Create`,
+        foreignKey: camelCase(r.referenceName || r.name) + "Id",
+        nullable: Boolean(r.nullable),
+      }));
+    const nestedByKey = new Map(
+      nestedParents.map((p) => [p.foreignKey, p.property])
+    );
+    for (const column of dtoColumns)
+      if (nestedByKey.has(column.name))
+        column.nestedBy = nestedByKey.get(column.name);
+
+    // The DTO file declares a class named like the entity, so a rule of the
+    // same name (an entity called Length, Min, Max, IsIn...) is imported as <Name>Rule.
+    const ruleName = (name: string) =>
+      name === entityName ? `${name}Rule` : name;
+    // Request validators from the field shorthands; an enum field keeps @IsEnum only.
+    const validatedColumns = dtoColumns.map((col: any) => ({
+      ...col,
+      shorthandValidators:
+        col.type === "enum"
+          ? []
+          : shorthandValidators(col).map((d) => {
+              const name = d.slice(1, d.indexOf("("));
+              return `@${ruleName(name)}${d.slice(d.indexOf("("))}`;
+            }),
+    }));
+    // The class-validator names those decorators use, imported only when used.
+    const shorthandImports = [
+      ...new Set(
+        dtoColumns.flatMap((col: any) =>
+          col.type === "enum"
+            ? []
+            : shorthandValidators(col).map((d) => d.slice(1, d.indexOf("(")))
+        )
+      ),
+    ].map((name) =>
+      ruleName(name) === name ? name : `${name} as ${ruleName(name)}`
+    );
+
     const createDtoName = `Create${pascalCase(entityName)}Dto`;
     const updateDtoName = `Update${pascalCase(entityName)}Dto`;
 
     const data = {
+      appendOnly: isAppendOnly(entity),
       entityName,
       addDefaultPKProperty,
       primaryKeyType,
       createdAt,
       updatedAt,
-      columns: dtoColumns,
+      columns: validatedColumns,
+      shorthandImports,
       associations: relationshipsTemplate,
       createDtoName,
       updateDtoName,
       apiType: apiType ?? "rest",
       importEnums: typeExistsInEntity(entity, "enum") !== -1,
+      nestedParents,
+      // One import for each parent entity, however many relationships name it.
+      nestedImports: [...new Set(nestedParents.map((p) => p.parent))],
     };
 
-    const dtoContent = await this.renderTemplate("./rest/dto-rest", data);
+    const dtoContent =
+      apiType === "graphql"
+        ? await this.renderTemplate(
+            "./graphql/gql-dto-graphql",
+            this.graphqlDtoData(entity, columns, allEntities ?? [], scopeFields)
+          )
+        : await this.renderTemplate("./rest/dto-rest", data);
 
     return [
       {
@@ -598,12 +747,21 @@ export class TypeScriptGenerator extends BaseGenerator {
       resolverName,
       entityName,
       includeController,
+      names: graphqlNames(entityName),
+      // Which inputs the GraphQL DTO defines (none for a mutation with nothing to write).
+      ...(apiType === "graphql" &&
+        (({ hasCreate, hasUpdate }) => ({ hasCreate, hasUpdate }))(
+          this.graphqlDtoData(
+            entity,
+            this.dtoColumns(entity, options.relationships, options.allEntities),
+            options.allEntities ?? [],
+            []
+          ) as { hasCreate: boolean; hasUpdate: boolean }
+        )),
     };
 
     const templatePath =
-      apiType === "graphql"
-        ? "./graphql/gql-module-graphql"
-        : "./rest/module-rest";
+      apiType === "graphql" ? "./graphql/module-graphql" : "./rest/module-rest";
 
     const content = await this.renderTemplate(templatePath, data);
 
@@ -635,7 +793,11 @@ export class TypeScriptGenerator extends BaseGenerator {
       .flatMap((entity) =>
         (entity.fields || []).map((field: Field) => {
           if (field.type === "enum") {
-            return { ...field, name: fieldToEnumType(field.name, entity.name) };
+            return {
+              ...field,
+              name: fieldToEnumType(field.name, entity.name),
+              ...(apiType === "graphql" && { members: graphqlEnumMembers(field.values ?? []) }),
+            };
           }
           return null;
         })
@@ -666,12 +828,18 @@ export class TypeScriptGenerator extends BaseGenerator {
     // Listing GuardsModule is what turns the global guards on; every service
     // has at least the API key check. `.apsorc` "guards": false leaves it out.
     // "sqlIndexes" are created by a generated module, after TypeORM's sync.
+    const manifest = encryptionManifest(entities, this.config.relationshipMap ?? {});
     const statements = entities.flatMap((e) => sqlIndexStatements(e));
     const schemaExtras = apiType === "rest" && statements.length > 0;
     const content = await this.renderTemplate(
       `./${apiType}/index-module-${apiType}`,
       {
-        entities,
+        // A GraphQL service mounts no auth entity: only a service caller may
+        // reach those rows, and GraphQL has no route the key guard could refuse.
+        entities:
+          apiType === "graphql"
+            ? this.graphqlEntities(entities, opts?.auth)
+            : entities,
         schemaExtras,
         guards: opts?.guards !== false,
         apiDescription: accessSummary(entities, opts?.auth),
@@ -683,6 +851,10 @@ export class TypeScriptGenerator extends BaseGenerator {
         path: "index.ts",
         content,
       },
+      ...(Object.keys(manifest).length > 0 ? [{
+        path: "encryption/field-encryption.manifest.ts",
+        content: await this.renderTemplate("./encryption/field-encryption.manifest.eta", { manifest }),
+      }] : []),
       ...(schemaExtras
         ? [
             {
@@ -744,9 +916,9 @@ export class TypeScriptGenerator extends BaseGenerator {
     // a permissions block that is silently not enforced is worse than an error.
     const permissions = getPermissionConfig(entities, relationshipMap, auth);
     if (permissions && !hasAuth) {
-      throw new Error(
+      throw Object.assign(new Error(
         "permissions in .apsorc need an auth block: roles come from the signed-in caller"
-      );
+      ), { userError: true });
     }
 
     const scopedEntities = getScopedEntities(entities, relationshipMap).map(
@@ -757,6 +929,7 @@ export class TypeScriptGenerator extends BaseGenerator {
         scopes: scoped.scopes.map((s) =>
           s.direct ? { ...s, ...scopeColumnOf(scoped.name, s.field, entities, relationshipMap) } : s
         ),
+        appendOnly: isAppendOnly(entities.find((e) => e.name === scoped.name)!),
         // The guard finds the row a route names by the same key the controller uses.
         keyParams: oneRowParams(
           keyFieldsOf(
@@ -768,8 +941,13 @@ export class TypeScriptGenerator extends BaseGenerator {
     );
     const files: GeneratedFile[] = [];
     const mcp = entities.some((e) => mcpOperations(e).length > 0);
+    const providers = authProviders(auth);
+    const scopes = mcp && providers.some((provider) => provider.scopes) ? mcpScopeConfig(entities) : undefined;
+    // A GraphQL service's guards also check resolvers, by the operation map.
+    const graphql = this.config.apiType === "graphql";
 
     const templateData = {
+      graphql,
       scopedEntities,
       // Every entity by route: the scope guard checks relations in write bodies.
       routeEntities: entities.map((e) => ({ route: toRouteName(e.name), name: e.name })),
@@ -777,16 +955,36 @@ export class TypeScriptGenerator extends BaseGenerator {
       hasNestedFk:
         hasAuth && scopedEntities.some((e) => e.scopes.some((s) => s.fkField)),
       hasAuth,
-      authProvider: authProviders(auth).map((a) => a.provider).join(", "),
+      authProvider: providers.map((a) => a.provider).join(", "),
       // Routes only a service caller reaches (sessions, accounts, ...).
       authRoutes: authEntityRoutes(entities, auth),
       jwt,
+      clerk: jwtProviders[0]?.provider === "clerk",
       permissions,
       // MCP tools are served at /mcp/internal for service callers, and at /mcp
       // for signed-in users when there is sign-in: tokens come from the listed issuers.
       mcp,
       mcpAuth: hasAuth && mcp,
+      mcpScopes: scopes?.byRoute,
+      scopesSupported: scopes?.supported,
+      // The permission guard also keeps an agent (a token for /mcp) to the
+      // routes marked as MCP tools, so it is generated with MCP sign-in too.
+      permissionGuard: Boolean(permissions) || (hasAuth && mcp),
     };
+
+    // How every guard reads the request, from a route or a resolver.
+    files.push({
+      path: "guards/request.ts",
+      content: await this.renderTemplate("./guards/request.eta", templateData),
+    });
+    if (graphql)
+      files.push({
+        path: "guards/graphql-operations.ts",
+        content: await this.renderTemplate("./guards/graphql-operations.eta", {
+          // Auth entities too: the key guard refuses a signed-in user on them if one is mounted.
+          operations: graphqlOperations(entities),
+        }),
+      });
 
     // The API key check is part of every service.
     files.push({
@@ -818,7 +1016,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       });
     }
 
-    if (permissions) {
+    if (templateData.permissionGuard) {
       files.push({
         path: "guards/permission.guard.ts",
         content: await this.renderTemplate(
@@ -828,8 +1026,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       });
     }
 
-    // Generate scope.guard.ts if there are scoped entities
-    if (hasScopes) {
+    // GraphQL uses the transaction service even when the scope map is empty.
+    if (hasScopes || graphql) {
       const scopeGuardContent = await this.renderTemplate(
         "./guards/scope.guard.eta",
         templateData
@@ -838,6 +1036,34 @@ export class TypeScriptGenerator extends BaseGenerator {
         path: "guards/scope.guard.ts",
         content: scopeGuardContent,
       });
+      // Tenant-scoped reads for extensions, bound to the current request.
+      files.push(
+        {
+          path: "guards/request-context.ts",
+          content: await this.renderTemplate(
+            "./guards/request-context.eta",
+            templateData
+          ),
+        },
+        {
+          path: "guards/scoped-repository.ts",
+          content: await this.renderTemplate(
+            "./guards/scoped-repository.eta",
+            templateData
+          ),
+        }
+      );
+      if (graphql) {
+        files.push({
+          path: "guards/graphql-scoped-service.ts",
+          content: await this.renderTemplate("./guards/graphql-scoped-service.eta", {
+            served: this.graphqlEntities(entities, auth).map((entity) => ({
+              name: entity.name,
+              route: toRouteName(entity.name),
+            })),
+          }),
+        });
+      }
     }
 
     // Generate guards.module.ts
@@ -909,6 +1135,120 @@ export class TypeScriptGenerator extends BaseGenerator {
         content,
       },
     ];
+  }
+
+  /**
+   * The DTO columns of an entity: its fields, and the foreign key column of
+   * each ManyToOne it does not declare as a field.
+   */
+  private dtoColumns(
+    entity: Entity,
+    relationships: DtoGenerationOptions["relationships"],
+    allEntities?: Entity[]
+  ): any[] {
+    const columns = getFieldForTemplate(entity.fields ?? [], entity.name);
+    const relationshipsTemplate = getRelationshipForTemplate(
+      entity.name,
+      relationships
+    );
+    relationshipsTemplate.forEach((rel) => {
+      if (rel.type === "ManyToOne") {
+        const fkName = camelCase(rel.referenceName || rel.name) + "Id";
+        const referencedEntity = allEntities?.find((e) => e.name === rel.name);
+        const fkDataType = keyColumn(referencedEntity, {
+          entities: allEntities ?? [],
+          relationshipMap: this.config.relationshipMap ?? {},
+        }).ts;
+        const fkType = fkDataType === "string" ? "text" : "integer";
+
+        if (!columns.some((col) => col.name === fkName)) {
+          columns.push({
+            name: fkName,
+            dataType: fkDataType,
+            type: fkType,
+            ...(rel.primary && { primary: true }),
+            nullable: rel.nullable,
+          });
+        }
+      }
+    });
+    return columns;
+  }
+
+  /** The entities a GraphQL service serves: every entity but the auth entities. */
+  private graphqlEntities(entities: Entity[], auth?: AuthConfig): Entity[] {
+    const authNames = new Set(authEntityNames(entities, auth));
+    return entities.filter((e) => !authNames.has(e.name));
+  }
+
+  /**
+   * What gql-dto-graphql renders: the object type's id and columns, with the
+   * foreign key of each ManyToOne as a column, and the create and update
+   * inputs. No relation is a field.
+   */
+  private graphqlDtoData(
+    entity: Entity,
+    columns: any[],
+    allEntities: Entity[],
+    scopeFields: string[]
+  ): Record<string, unknown> {
+    const fields = columns
+      .filter((col) => !["createdAt", "updatedAt", "created_at", "updated_at"].includes(col.name))
+      .map((col) => ({
+        name: col.name,
+        ...graphqlColumnType(col),
+        nullable: Boolean(col.nullable),
+        primary: col.primary === true,
+        // A create must send it: NOT NULL with no default the database fills
+        // in, and not set by the server from the caller's tenant.
+        required:
+          !col.nullable &&
+          !col.auto &&
+          !col.generated &&
+          (col.default === null || col.default === undefined) &&
+          col.defaultSql === undefined &&
+          !scopeFields.includes(col.name),
+        // Computed by Postgres: never written.
+        writable: !col.generated,
+      }));
+    const primary = fields.find((f) => f.primary);
+    // The entity's own key: a primary field, else the generated id column,
+    // typed as the TypeORM entity types it (serial is a number, uuid and text
+    // keys are strings).
+    const key = keyColumn(entity, {
+      entities: allEntities,
+      relationshipMap: this.config.relationshipMap ?? {},
+    });
+    const idTs = primary ? primary.ts : key.ts;
+    const id = {
+      name: primary ? primary.name : "id",
+      graphql: idTs === "number" ? "Int" : "ID",
+      ts: idTs === "number" ? "number" : "string",
+      // A serial id, or a uuid id with a default, is the database's. A text
+      // key, or a uuid with "primaryKeyDefault": null, is the caller's.
+      writable: primary
+        ? primary.writable
+        : !["serial", "uuid"].includes(entity.primaryKeyType || "serial") ||
+          (entity.primaryKeyType === "uuid" && entity.primaryKeyDefault === null),
+      // The database has no value for a uuid with no default: a create sends it.
+      required:
+        !primary &&
+        entity.primaryKeyType === "uuid" &&
+        entity.primaryKeyDefault === null,
+    };
+    const writable = fields.filter((f) => !f.primary && f.writable);
+    return {
+      name: entity.name,
+      id,
+      // GraphQL refuses an input type with no fields, so an entity with
+      // nothing to write gets no input and no mutation that takes one.
+      hasCreate: id.writable || writable.length > 0,
+      hasUpdate: writable.length > 0,
+      createdAt: entity.created_at,
+      updatedAt: entity.updated_at,
+      fields: fields.filter((f) => !f.primary),
+      importEnums: typeExistsInEntity(entity, "enum") !== -1,
+    };
   }
 
   /** True when requests can load a relation that is tenant-scoped or limited by role. */

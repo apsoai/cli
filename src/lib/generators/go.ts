@@ -1,3 +1,5 @@
+import { encryptionErrors } from "../field-encryption";
+import { validShorthands } from "../field-shorthands";
 import * as path from "path";
 import * as Eta from "eta";
 import { BaseGenerator } from "./base";
@@ -20,6 +22,7 @@ import { timestampNullableOf, timestampTypeOf } from "../types/entity";
 import { onDeleteOf } from "../types/relationship";
 import {
   authEntityNames,
+  appendOnlyErrors,
   hidesRelation,
   entityScope,
   getPermissionConfig,
@@ -29,6 +32,7 @@ import {
   NestedScopeData,
   relationScopes,
   removedScopeOptionErrors,
+  isAppendOnly,
   scopedReferences,
 } from "../guards";
 import {
@@ -39,6 +43,8 @@ import {
 } from "../utils/field";
 import {
   getRelationshipForTemplate,
+  cascadeInsertErrors,
+  getRelationshipIdField,
   joinColumnErrors,
 } from "../utils/relationships";
 import { snakeCase, camelCase, pascalCase, kebabCase } from "../utils/casing";
@@ -100,6 +106,33 @@ const goFieldTypes: Record<string, [string, string]> = {
   array: ["", "array"],
 };
 
+/* Gin validates non-nil pointers, including zero and empty strings. */
+function shorthandBinding(field: Field, entity: string) {
+  const rules = validShorthands(field);
+  if (!rules) return;
+  const tags: string[] = [];
+  let custom;
+  if (rules.values) {
+    // oneof splits on whitespace and strips apostrophes. Some labels cannot
+    // round-trip through its grammar or the validator's delimiter escapes.
+    if (rules.values.some((v) => /[',|]|0x2C|0x7C/.test(v))) {
+      const name = `apsoValues_${entity.length}_${entity}_${field.name}`;
+      custom = { name, values: [...new Set(rules.values)] };
+      tags.push(name);
+    } else {
+      const values = rules.values.map((v) => /\s/.test(v) ? `'${v}'` : v);
+      tags.push(`oneof=${values.join(" ")}`);
+    }
+  }
+  if (rules.min !== undefined) tags.push(`gte=${rules.min}`);
+  if (rules.max !== undefined) tags.push(`lte=${rules.max}`);
+  if (rules.minLength !== undefined) tags.push(`min=${rules.minLength}`);
+  if (rules.maxLength !== undefined) tags.push(`max=${rules.maxLength}`);
+  const tag = (optional: boolean) =>
+    JSON.stringify([...(optional ? ["omitempty"] : []), ...tags].join(",")).replace(/`/g, "\\x60");
+  return { tag, custom };
+}
+
 /**
  * A gorm struct tag value from its settings. gorm splits on ";" (a "\;"
  * stays literal), and the tag is a Go string literal, so quotes and
@@ -122,6 +155,9 @@ const jsonType = (goType: string): Record<string, unknown> => {
   if (goType.startsWith("[]") || goType.endsWith("Array")) return { type: "array" };
   return {};
 };
+
+const goToolSchema = (properties: Record<string, unknown>, required: string[]): string =>
+  JSON.stringify({ type: "object", properties, required });
 
 /**
  * A scopeBy path through parents as SQL names: the entity's foreign key column,
@@ -197,18 +233,18 @@ const graphqlNumeric = (columns: any[]): string[] =>
  * @returns {object} The query, mutation and type names
  */
 export function graphqlNames(name: string, shape?: GraphqlShape) {
-  const { create, update } = shape ?? { create: true, update: true };
+  const { create, update, appendOnly = false } = shape ?? { create: true, update: true };
   const one = camelCase(name);
   const plural = camelCase(pluralize(name));
   return {
     queries: [plural === one ? `${one}List` : plural, one],
-    mutations: [`create${name}`, ...(update ? [`update${name}`] : []), `delete${name}`],
+    mutations: [`create${name}`, ...(update ? [`update${name}`] : []), ...(appendOnly ? [] : [`delete${name}`])],
     types: [name, ...(create ? [`${name}CreateInput`] : []), ...(update ? [`${name}UpdateInput`] : [])],
   };
 }
 
 /** Whether an entity's GraphQL schema has a create input and an update mutation. */
-export type GraphqlShape = { create: boolean; update: boolean };
+export type GraphqlShape = { create: boolean; update: boolean; appendOnly?: boolean };
 
 /**
  * Errors for a GraphQL schema that could not be built: two entities that give
@@ -247,8 +283,38 @@ export function graphqlNameErrors(
       if (f.name && !/^[A-Z_a-z]\w*$/.test(f.name))
         errors.push(`${e.name}.${f.name}: a GraphQL field name has only letters, digits and "_". Rename the field.`);
       // The update mutation has one argument per key column and one named "input".
-      if (f.primary && f.name === "input")
+      if (f.primary && f.name === "input" && shapeOf?.(e).update !== false)
         errors.push(`${e.name}.input: the update mutation uses the argument name "input" itself. Rename the primary key column.`);
+    }
+  }
+  return errors;
+}
+
+/** Check the shared cascade rules and foreign keys that carry tenant scope. */
+export function goCascadeInsertErrors(
+  entities: Entity[],
+  relationshipMap: RelationshipMap,
+  apiType?: string,
+  http?: boolean,
+  auth?: AuthConfig
+): string[] {
+  if (!Object.values(relationshipMap).some((rs) => rs.some((r) => r.cascadeInsert))) return [];
+  let authEntities: string[];
+  try {
+    authEntities = authEntityNames(entities, auth);
+  } catch (error) {
+    return [(error as Error).message];
+  }
+  const errors = cascadeInsertErrors(entities, relationshipMap, apiType, http, authEntities);
+  for (const entity of entities) {
+    const nested = (relationshipMap[entity.name] ?? []).filter((r) => r.type === "ManyToOne" && r.cascadeInsert);
+    if (nested.length === 0) continue;
+    const scope = entityScope(entity, Boolean(auth), relationshipMap);
+    const scopeKeys = new Set([...(scope?.fields ?? []), ...(scope?.nested ?? [])].map((s) => s.field));
+    for (const parent of nested) {
+      const key = getRelationshipIdField(parent);
+      if (scopeKeys.has(key))
+        errors.push(`${entity.name} ManyToOne ${parent.name} sets "cascadeInsert", but "${key}" carries scopeBy. Use an existing scoped parent.`);
     }
   }
   return errors;
@@ -285,8 +351,11 @@ export class GoGenerator extends BaseGenerator {
     if (!config.entities || config.entities.length === 0) {
       errors.push("No entities defined in configuration");
     }
+    errors.push(...encryptionErrors(config.entities ?? [], this.getLanguage()));
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
+    errors.push(...goCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
+    errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
     for (const e of config.entities ?? [])
       for (const f of e.fields ?? [])
         if (f.generated)
@@ -649,6 +718,7 @@ export class GoGenerator extends BaseGenerator {
       primaryKeySwaggerType: this.getPrimaryKeySwaggerType(primaryKeyType),
       ...this.goKey(entity, relationships, options.allEntities),
       associations: [...new Set(relationshipsForTemplate)],
+      appendOnly: isAppendOnly(entity),
       scope: entityScope(entity, Boolean(options.auth), this.config.relationshipMap ?? {}),
       // A write that names a row the caller cannot read is answered like a scope error.
       references:
@@ -682,6 +752,11 @@ export class GoGenerator extends BaseGenerator {
       relationships,
       allEntities
     );
+    const nestedParents = goRelationships.filter((r) => r.type === "ManyToOne" && r.cascadeInsert);
+    const relationshipMap = options.relationshipMap ?? this.config.relationshipMap ?? {};
+    const insertsNestedRow = nestedParents.length > 0 || Object.values(relationshipMap).some((rs) =>
+      rs.some((r) => r.type === "ManyToOne" && r.cascadeInsert && r.name === entityName)
+    );
 
     const pluralEntityName = pluralize(entityName);
     const primaryKeyType = entity.primaryKeyType || "serial";
@@ -691,16 +766,21 @@ export class GoGenerator extends BaseGenerator {
     const data = {
       entityName,
       pluralName: pascalCase(pluralEntityName),
+      route: kebabCase(pluralEntityName),
       primaryKeyType,
       ...this.goKey(entity, relationships, allEntities),
       createdAt,
       updatedAt,
       columns,
+      appendOnly: isAppendOnly(entity),
+      nestedParents,
+      insertsNestedRow,
       // Auth entities are for service callers only, so no other entity's
       // response carries one.
       associations: goRelationships.map((r: any) => ({
         ...r,
         hidden: hidesRelation(entityName, r.name, allEntities, options.auth),
+        readRoute: options.auth ? kebabCase(pluralize(r.name)) : "",
       })),
       scope: this.goScope(entity, Boolean(options.auth), allEntities),
       references: this.goReferences(entity, goRelationships, allEntities, options.auth),
@@ -723,7 +803,10 @@ export class GoGenerator extends BaseGenerator {
       entityScope(entity, Boolean(options.auth))?.fields.map((f) => f.field)
     );
 
-    const columns = this.getGoFieldsForTemplate(fields, entity);
+    const columns = this.getGoFieldsForTemplate(fields, entity).map((column) => ({
+      ...column,
+      binding: shorthandBinding(column, entityName),
+    }));
     const goRelationships = this.goAssociations(
       entity,
       relationships,
@@ -748,6 +831,7 @@ export class GoGenerator extends BaseGenerator {
       createdAt,
       updatedAt,
       columns,
+      appendOnly: isAppendOnly(entity),
       associations: goRelationships,
       apiType: apiType ?? "rest",
       importTime:
@@ -951,7 +1035,7 @@ ${modelRefs}
   private graphqlShape(entity: Entity, config: GeneratorConfig): GraphqlShape {
     try {
       const e = this.graphqlEntity(entity, config.entities, config.auth, config.relationshipMap);
-      return { create: e.createFields.length > 0, update: e.updateFields.length > 0 };
+      return { create: e.createFields.length > 0, update: e.updateFields.length > 0, appendOnly: e.appendOnly };
     } catch {
       return { create: true, update: true };
     }
@@ -975,6 +1059,7 @@ ${modelRefs}
     relationshipMap = this.config.relationshipMap
   ) {
     const relationships = (relationshipMap ?? {})[entity.name] || [];
+    const appendOnly = isAppendOnly(entity);
     const columns = this.getGoFieldsForTemplate(entity.fields ?? [], entity);
     const owned = this.goAssociations(entity, relationships, allEntities).filter((a) => a.owns);
     const { ownKey, key, hasId, suppliesId } = this.goKey(entity, relationships, allEntities);
@@ -1022,7 +1107,8 @@ ${modelRefs}
       createScoped: createColumns
         .filter((c: any) => c.mustSend && scoped.has(c.name))
         .map((c: any) => c.pascalName),
-      updateFields: [
+      appendOnly,
+      updateFields: appendOnly ? [] : [
         ...updateColumns.map((c: any) => ({ name: c.name, type: graphqlColumnType(c) })),
         ...updateKeys.map((a) => ({ name: `${a.camelReferenceName}Id`, type: graphqlKeyType(a) })),
       ],
@@ -1171,18 +1257,17 @@ ${modelRefs}
     auth: AuthConfig | undefined,
     relationshipMap: RelationshipMap
   ) {
-    return entities.flatMap((entity) => {
-      const { mcp, mcpName, mcpPluralName } = mcpToolNames(entity, auth);
-      if (mcp.length === 0) return [];
+    const body = (entity: Entity, create: boolean): Record<string, unknown> => {
       const scoped = new Set(entityScope(entity, true)?.fields.map((f) => f.field));
       const properties: Record<string, unknown> = {};
       const required: string[] = [];
+      const allOf: Record<string, unknown>[] = [];
       for (const c of this.getGoFieldsForTemplate(entity.fields ?? [], entity) as any[]) {
         properties[c.name] =
           c.type === "enum" && Array.isArray(c.values)
             ? { type: "string", enum: c.values }
             : jsonType(c.goType);
-        if (c.mustSend) required.push(c.name);
+        if (create && c.mustSend) required.push(c.name);
       }
       for (const a of this.goAssociations(entity, relationshipMap[entity.name] || [], entities)) {
         if (!a.owns) continue;
@@ -1190,23 +1275,31 @@ ${modelRefs}
         properties[name] = a.bigInt
           ? { type: "string", pattern: "^[0-9]+$" }
           : jsonType(a.fkGoType.replace(/^\*/, ""));
-        if (!a.fkNullable && !scoped.has(name)) required.push(name);
+        if (create && a.cascadeInsert) {
+          const parent = entities.find((e) => e.name === a.name)!;
+          properties[a.jsonName] = body(parent, true);
+          const choices = [{ required: [name] }, { required: [a.jsonName] }];
+          allOf.push({ oneOf: a.fkNullable ? [...choices, { not: { anyOf: choices } }] : choices });
+        } else if (create && !a.fkNullable && !scoped.has(name)) required.push(name);
       }
-      const { key, keyPath, byKey, suppliesId } = this.goKey(
+      const { suppliesId } = this.goKey(
         entity,
         relationshipMap[entity.name] || [],
         entities
       );
       if (suppliesId) {
         properties.id = { type: "string", format: "uuid" };
-        required.push("id");
+        if (create) required.push("id");
       }
+      return { type: "object", properties, required, ...(allOf.length > 0 && { allOf }) };
+    };
+    return entities.flatMap((entity) => {
+      const { mcp, mcpName, mcpPluralName } = mcpToolNames(entity, auth);
+      if (mcp.length === 0) return [];
+      const { key, keyPath, byKey } = this.goKey(entity, relationshipMap[entity.name] || [], entities);
       // One argument per key column, named as the path segment is.
       const keyProps = Object.fromEntries(key.map((k) => [k.name, k.json]));
       const keyNames = key.map((k) => k.name);
-      const schema = (props: Record<string, unknown>, req: string[]) =>
-        JSON.stringify({ type: "object", properties: props, required: req });
-      const body = (req: string[]) => ({ type: "object", properties, required: req });
       const plural = pluralize(entity.name);
       const path = `/${kebabCase(plural)}`;
       const one = `${path}${keyPath}`;
@@ -1216,17 +1309,39 @@ ${modelRefs}
         method: string,
         toolPath: string,
         description: string,
-        toolSchema?: string
+        toolSchema: string,
+        query?: string[]
       ) =>
         mcp.includes(op as any)
-          ? [{ name, method, path: toolPath, description, schema: toolSchema, list: !toolSchema }]
+          ? [{ name, method, path: toolPath, description, schema: toolSchema, query }]
           : [];
+      const columns = [
+        ...keyNames,
+        ...(entity.fields ?? []).map((field) => field.name),
+        ...this.goAssociations(entity, relationshipMap[entity.name] ?? [], entities)
+          .filter((assoc) => assoc.owns).map((assoc) => assoc.fkColumn),
+        ...(entity.created_at ? ["created_at"] : []),
+        ...(entity.updated_at ? ["updated_at"] : []),
+      ];
+      const postgrestOptions = {
+        select: { type: "string", description: "Columns or embeds, such as id,posts(title)" },
+        order: { type: "string", description: "Column order, such as id.desc" },
+        limit: { type: "integer", description: "Row limit, at most 200" },
+        offset: { type: "integer", description: "Rows to skip" },
+        or: { type: "string", description: "OR group, such as (id.eq.1,id.eq.2)" },
+        and: { type: "string", description: "AND group, such as (id.gt.1,id.lt.5)" },
+        embedded: { type: "object", additionalProperties: { type: "string" }, description: "Filters on embeds, such as posts.title=eq.News" },
+      };
+      const listProperties = {
+        ...Object.fromEntries(columns.map((column) => [column, { type: "string", description: "PostgREST filter (op.value)" }])),
+        ...postgrestOptions,
+      };
       return [
-        ...tool("read", `list_${mcpPluralName}`, "GET", path, `List ${plural}. Supports filter, sort, join, limit and page.`),
-        ...tool("read", `get_${mcpName}`, "GET", one, `Get one ${entity.name} by ${byKey}.`, schema(keyProps, keyNames)),
-        ...tool("create", `create_${mcpName}`, "POST", path, `Create a ${entity.name}.`, schema({ body: body(required) }, ["body"])),
-        ...tool("update", `update_${mcpName}`, "PATCH", one, `Update fields of one ${entity.name} by ${byKey}.`, schema({ ...keyProps, body: body([]) }, [...keyNames, "body"])),
-        ...tool("delete", `delete_${mcpName}`, "DELETE", one, `Delete one ${entity.name} by ${byKey}. This cannot be undone.`, schema(keyProps, keyNames)),
+        ...tool("read", `list_${mcpPluralName}`, "GET", path, `List ${plural} with PostgREST column filters (op.value), select, order, limit, offset, and or/and groups.`, goToolSchema(listProperties, []), Object.keys(listProperties)),
+        ...tool("read", `get_${mcpName}`, "GET", one, `Get one ${entity.name} by ${byKey}.`, goToolSchema(keyProps, keyNames)),
+        ...tool("create", `create_${mcpName}`, "POST", path, `Create a ${entity.name}.`, goToolSchema({ body: body(entity, true) }, ["body"])),
+        ...tool("update", `update_${mcpName}`, "PATCH", one, `Update fields of one ${entity.name} by ${byKey}.`, goToolSchema({ ...keyProps, body: body(entity, false) }, [...keyNames, "body"])),
+        ...tool("delete", `delete_${mcpName}`, "DELETE", one, `Delete one ${entity.name} by ${byKey}. This cannot be undone.`, goToolSchema(keyProps, keyNames)),
       ];
     });
   }
@@ -1240,14 +1355,15 @@ ${modelRefs}
     // Fails on a grants entity that would be an escalation path.
     const permissions = getPermissionConfig(entities, relationshipMap, auth);
     if (permissions && !auth)
-      throw new Error(
+      throw Object.assign(new Error(
         "permissions in .apsorc need an auth block: roles come from the signed-in caller"
-      );
+      ), { userError: true });
     // The API key check is part of every service; auth adds user sign-in.
     // One entry per trusted issuer; undefined when there is no sign-in.
-    const jwt = resolveJwtProviders(auth);
+    const jwt = resolveJwtProviders(auth, "go");
     const data = {
       jwt: jwt.length > 0 ? jwt : undefined,
+      clerk: jwt[0]?.provider === "clerk",
       mcp: tools.length > 0,
       // Routes only a service caller reaches (sessions, accounts, ...).
       authRoutes: authEntityNames(entities, auth).map((name) =>
@@ -1264,7 +1380,19 @@ ${modelRefs}
       ),
     };
     const content = await this.renderTemplate("./middleware/auth", data);
-    const files: GeneratedFile[] = [{ path: "middleware/auth.go", content }];
+    const files: GeneratedFile[] = [
+      { path: "middleware/auth.go", content },
+      {
+        path: "middleware/request_log.go",
+        content: await this.renderTemplate("./middleware/request-log", {}),
+      },
+    ];
+    if (Object.values(relationshipMap).some((rs) => rs.some((r) => r.cascadeInsert))) {
+      files.push({
+        path: "services/cascade.go",
+        content: await this.renderTemplate("./services/cascade", {}),
+      });
+    }
     if (permissions) {
       // Go routes are kebab-case (/role-permissions); the rules are the same.
       const rulesOf = (name: string) =>
@@ -1276,6 +1404,7 @@ ${modelRefs}
       files.push({
         path: "middleware/permission.go",
         content: await this.renderTemplate("./middleware/permission", {
+          clerk: data.clerk,
           routes: entities
             .filter((e) => e.permissions)
             .map((e) => ({
@@ -1302,8 +1431,13 @@ ${modelRefs}
           })),
         }),
       });
-    // Shared helpers for services and handlers of entities with a direct scopeBy.
-    if (auth && entities.some((e) => entityScope(e, true, relationshipMap))) {
+    const scopedEntities = auth ? entities
+      .filter((entity) => entityScope(entity, true, relationshipMap))
+      .map((entity) => ({
+        name: entity.name,
+        keys: this.goKey(entity, relationshipMap[entity.name] ?? [], entities).key.map((key) => key.name),
+      })) : [];
+    if (scopedEntities.length > 0) {
       files.push(
         {
           path: "services/scope.go",
@@ -1311,7 +1445,7 @@ ${modelRefs}
         },
         {
           path: "handlers/scope.go",
-          content: await this.renderTemplate("./handlers/scope", {}),
+          content: await this.renderTemplate("./handlers/scope", { scopedEntities }),
         }
       );
     }

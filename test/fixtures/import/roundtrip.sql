@@ -51,6 +51,9 @@ CREATE TABLE enrollments (
   facility_id integer REFERENCES facilities(id) ON DELETE SET NULL,
   status varchar(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'revoked')),
   minutes integer NOT NULL DEFAULT 0,
+  note varchar(80) CONSTRAINT note_size CHECK (char_length(note) BETWEEN 2 AND 80),
+  channel text CHECK (channel IN ('phone', 'in person', 'other''s')),
+  score numeric(10,2) CHECK (score >= -1.5 AND score <= 10),
   performance_year integer NOT NULL,
   start_date date NOT NULL,
   end_date date,
@@ -83,9 +86,16 @@ CREATE TABLE legacy_events (
   created_at timestamp NOT NULL DEFAULT now(),
   updated_at timestamp NOT NULL DEFAULT now()
 );
+-- A stored timestamp expression is a field even when its name is an automatic timestamp name.
+CREATE TABLE timestamp_projections (
+  id serial PRIMARY KEY,
+  recorded_at timestamp NOT NULL,
+  created_at timestamp GENERATED ALWAYS AS (recorded_at) STORED,
+  updated_at timestamptz GENERATED ALWAYS AS (recorded_at AT TIME ZONE 'UTC') STORED
+);
 -- A check added NOT VALID, and an updated_at that has no default: migrations
 -- must keep both as they are.
-ALTER TABLE enrollments ADD CONSTRAINT enrollments_minutes_cap CHECK (minutes < 100000) NOT VALID;
+ALTER TABLE enrollments ADD CONSTRAINT enrollments_minutes_cap CHECK (minutes <= 100000) NOT VALID;
 CREATE TABLE review_marks (
   id serial PRIMARY KEY,
   label text NOT NULL,

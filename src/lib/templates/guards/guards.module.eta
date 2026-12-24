@@ -1,17 +1,21 @@
 <%~ includeFile('../header.eta') %>
 
-import { Module, Global } from '@nestjs/common';
+import { MiddlewareConsumer, NestModule, RequestMethod, Module, Global } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { APP_GUARD } from '@nestjs/core';
 
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>
 import { ScopeGuard } from './scope.guard';
+import { <%~ it.scopedEntities.map(e => e.name + 'ScopedRepository').join(', ') %> } from './scoped-repository';
+<% } %>
+<% if (it.graphql || it.scopedEntities?.length > 0) { %>
+import { RequestContextMiddleware } from './request-context';
 <% } %>
 import { ApiKeyGuard<% if (it.mcp) { %>, McpInternalAuthProvider<% } %><% if (it.mcpAuth) { %>, McpAuthProvider<% } %> } from './key.guard';
 <% if (it.hasAuth) { %>
 import { AuthGuard } from './auth.guard';
 <% } %>
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
 import { PermissionGuard } from './permission.guard';
 <% } %>
 
@@ -47,12 +51,22 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
  * - POST requests auto-inject scope fields from request.auth
  * - GET requests auto-filter by scope fields
  * - GET/PUT/PATCH/DELETE by ID verify resource ownership
+<% if (it.hasAuth) { %>
+ * - An optional ScopeContextResolver provider in an app module can narrow the caller's scope.
+<% } %>
+ *
+ * <Entity>ScopedRepository (one per scoped entity):
+ * - Tenant-scoped reads to inject into your own providers and controllers
+ * - RequestContextMiddleware gives it the current request on every route
  *
 <% } %>
  * Decorators:
  * - @Public() - Skip all guards for a route
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>
  * - @SkipScopeCheck() - Skip only scope checking
+ * - @Scoped('<Entity>') - Give a hand-written route the tenant scope of a
+ *   generated entity (the tenant scope only, not permissions)
+ * - @ScopeWhere() - The caller's tenant as a where clause, on a @Scoped route
 <% } %>
  */
 @Global()
@@ -79,11 +93,14 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
 <% if (it.mcpAuth) { %>
     McpAuthProvider,
 <% } %>
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
     PermissionGuard,
 <% } %>
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>
     ScopeGuard,
+<% it.scopedEntities.forEach((entity) => { %>
+    <%= entity.name %>ScopedRepository,
+<% }) %>
 <% } %>
     // Global guards, in the order they run. ApiKeyGuard checks an API key and
     // hands a request without one to AuthGuard when sign-in is configured.
@@ -91,7 +108,7 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
       provide: APP_GUARD,
       useExisting: ApiKeyGuard,
     },
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
     // Global guards run in this order: roles are checked after the caller is
     // known and before the scope guard loads any rows.
     {
@@ -111,12 +128,19 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
 <% if (it.hasAuth) { %>
     AuthGuard,
 <% } %>
-<% if (it.permissions) { %>
+<% if (it.permissionGuard) { %>
     PermissionGuard,
 <% } %>
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>
     ScopeGuard,
+<% it.scopedEntities.forEach((entity) => { %>
+    <%= entity.name %>ScopedRepository,
+<% }) %>
 <% } %>
   ],
 })
-export class GuardsModule {}
+export class GuardsModule<% if (it.graphql || it.scopedEntities?.length > 0) { %> implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply(RequestContextMiddleware).forRoutes({ path: '*', method: RequestMethod.ALL });
+  }
+}<% } else { %> {}<% } %>

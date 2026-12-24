@@ -43,6 +43,7 @@ describe("the removed apso init offline flag", () => {
     for (const file of [
       "scripts/scaffold-smoke.sh",
       "scripts/auth-smoke.mjs",
+      "scripts/postgrest-smoke.mjs",
       "test/commands/dev.go-e2e.test.ts",
     ]) {
       const text = fs.readFileSync(path.join(root, file), "utf8");

@@ -416,14 +416,14 @@ export async function executeCopy(
   };
 }
 
-/** Build the target lookup used by planCopy from an introspected target: each table's columns and their types. */
+/** Build the target lookup used by planCopy from an introspected target: each table's writable columns and their types. */
 export function targetColumnsFromSchema(
   target: IntrospectedSchema
 ): Map<string, Map<string, string>> {
   return new Map(
     target.tables.map((t) => [
       t.name,
-      new Map(t.columns.map((c) => [c.name, c.udtName])),
+      new Map(t.columns.filter((c) => !c.generated).map((c) => [c.name, c.udtName])),
     ])
   );
 }

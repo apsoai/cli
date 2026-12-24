@@ -12,7 +12,8 @@ export interface ApsorcIdentity {
  * Write the registered service's name and ids into .apsorc so the generated
  * service can report who it is at startup. Returns false, and leaves the file
  * unchanged, when there is no .apsorc or it is not plain JSON (a JSONC file
- * with comments, for example). The caller decides whether that matters.
+ * with comments, for example). Also returns false if writing fails. A failed
+ * write may modify the file. The caller decides whether that matters.
  *
  * @param {string} projectDir - The folder that holds .apsorc.
  * @param {ApsorcIdentity} identity - The registered service's name and ids.
@@ -47,8 +48,12 @@ export function writeApsorcIdentity(
     "version" in rest
       ? { version: rest.version, ...ids, ...rest }
       : { ...ids, ...rest };
-  fs.writeFileSync(file, JSON.stringify(next, null, indent) + "\n");
-  return true;
+  try {
+    fs.writeFileSync(file, JSON.stringify(next, null, indent) + "\n");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -78,8 +83,8 @@ export function apsorcIdentityWarning(identity: ApsorcIdentity): string {
     .slice(1, -1)
     .join("\n");
   return (
-    "Could not write the service identity into .apsorc (the file is missing or is not plain JSON). " +
-    "The service is registered and linked. Add these keys to .apsorc by hand:\n" +
+    "Could not write the service identity into .apsorc (the file is missing, is not plain JSON, or could not be written). " +
+    "The service is registered and linked. Check file write access and available disk space, then check that .apsorc is complete and restore any damaged contents before adding these keys to .apsorc by hand.\n" +
     keys
   );
 }

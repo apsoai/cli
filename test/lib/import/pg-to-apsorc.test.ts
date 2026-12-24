@@ -47,6 +47,7 @@ function table(
     primaryKeyName: overrides.primaryKeyName,
     foreignKeys: overrides.foreignKeys ?? [],
     uniqueConstraints: overrides.uniqueConstraints ?? [],
+    checks: overrides.checks,
     indexes: overrides.indexes ?? [],
   };
 }
@@ -911,5 +912,52 @@ describe("key types and enum names an import keeps", () => {
 
   test("an enum column with no default gets none, not its first value", () => {
     expect(findField(findEntity(out, "events"), "prior_state")).toMatchObject({ enumName: "review_state", nullable: true, default: null });
+  });
+});
+
+function imported(checks: IntrospectedTable["checks"]) {
+  const out = pgToApsorc(schema([table("items", {
+    columns: [col("status", "varchar"), col("label", "text"), col("qty", "int4"), col("price", "numeric")],
+    checks,
+  })]));
+  return { entity: findEntity(out, "items"), warnings: out.report.warnings };
+}
+
+describe("import CHECK constraints", () => {
+  test("preserves each shorthand's source name and SQL string contents", () => {
+    const { entity } = imported([
+      { name: "states", expression: "(status IN ('a,b', 'it''s'))" },
+      { name: "sizes", expression: "((char_length(label) >= 1) AND (char_length(label) <= 20))" },
+      { name: "stock", expression: "(qty >= 0)" },
+      { name: "cost", expression: "((price >= '-1.5'::numeric) AND (price <= (10)::numeric))" },
+    ]);
+    expect(findField(entity, "status")).toMatchObject({ values: ["a,b", "it's"], checkName: "states" });
+    expect(findField(entity, "label")).toMatchObject({ minLength: 1, maxLength: 20, checkName: "sizes" });
+    expect(findField(entity, "qty")).toMatchObject({ min: 0, checkName: "stock" });
+    expect(findField(entity, "price")).toMatchObject({ min: -1.5, max: 10, checkName: "cost" });
+    expect(entity.checks).toBeUndefined();
+  });
+
+  test.each([
+    "(qty >= price)", "((qty >= 1) AND (price <= 10))", "(qty > 0)",
+    "(qty >= 1.5)", "(price <= 0.1234567890123456789)", "(label IN ('', 'abc'))",
+    "(label >= 1)", "(id >= 0)", "((qty >= 3) AND (qty <= 1))",
+  ])("retains unrepresentable %s", (expression) => {
+    const checks = [{ name: "raw", expression }];
+    expect(imported(checks).entity.checks).toEqual(checks);
+  });
+
+  test("keeps separate names and validation states on the same column", () => {
+    const { entity, warnings } = imported([
+      { name: "pending", expression: "(qty <= 10)", notValid: true },
+      { name: "floor", expression: "(qty >= 1)" },
+      { name: "cap", expression: "(qty <= 20)" },
+    ]);
+    expect(findField(entity, "qty")).toMatchObject({ min: 1, checkName: "floor" });
+    expect(entity.checks).toEqual([
+      { name: "pending", expression: "(qty <= 10)", validate: false },
+      { name: "cap", expression: "(qty <= 20)" },
+    ]);
+    expect(warnings.checksNotValid).toEqual(["items.pending"]);
   });
 });

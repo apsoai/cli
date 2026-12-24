@@ -17,7 +17,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -247,6 +246,10 @@ func unsent(values map[string]interface{}) []string {
 func asNumber(v interface{}) interface{} {
 	switch t := v.(type) {
 	case string:
+		// Keep empty strings for the DTO to reject. JSON encodes an empty json.Number as zero.
+		if t == "" {
+			return t
+		}
 		return json.Number(t)
 	case []interface{}:
 		out := make([]interface{}, len(t))
@@ -275,14 +278,14 @@ var listArgs = graphql.FieldConfigArgument{
 }
 
 func listOptions(args map[string]interface{}) utils.QueryOptions {
-	q := url.Values{}
-	if v, ok := args["limit"].(int); ok {
-		q.Set("limit", strconv.Itoa(v))
+	opts := utils.DefaultQueryOptions()
+	if limit, ok := args["limit"].(int); ok && limit > 0 {
+		opts.Limit = min(limit, utils.MaxLimit)
 	}
-	if v, ok := args["page"].(int); ok {
-		q.Set("page", strconv.Itoa(v))
+	if page, ok := args["page"].(int); ok && page > 0 {
+		opts.Offset = (page - 1) * opts.Limit
 	}
-	return utils.ParseQueryParams(q)
+	return opts
 }
 
 // newSchema builds the schema once, with one service per entity.
@@ -376,7 +379,7 @@ func newSchema(db *gorm.DB) (graphql.Schema, error) {
 				if err != nil {
 					return nil, serviceError(<%~ JSON.stringify(e.name) %>, err)
 				}
-				return toGraphQL(result.Data)
+				return toGraphQL(result)
 			},
 		}
 		query[<%~ JSON.stringify(e.one) %>] = &graphql.Field{
@@ -458,6 +461,7 @@ func newSchema(db *gorm.DB) (graphql.Schema, error) {
 			},
 		}
 <% } -%>
+<% if (!e.appendOnly) { -%>
 		// A refused delete gives null here and leaves the rest of data.
 		mutation[<%~ JSON.stringify('delete' + e.name) %>] = &graphql.Field{
 			Type: graphql.Boolean,
@@ -476,6 +480,7 @@ func newSchema(db *gorm.DB) (graphql.Schema, error) {
 				return true, nil
 			},
 		}
+<% } -%>
 	}
 <% }) -%>
 

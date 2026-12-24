@@ -19,7 +19,7 @@ import {
   ModelConstraint,
   addConstraintSql,
   createIndexSql,
-  createTableSql,
+  createTableStatements,
   createTypeSql,
   literal,
   q,
@@ -29,10 +29,12 @@ import {
 
 const answered = (plan: Plan, kind: Question["kind"]) =>
   plan.questions.filter((x) => x.kind === kind && x.answer);
-/** "field:Contact.phone" -> ["Contact", "phone"]; "enum:Contact.status:archived" -> [..., "archived"]. */
+/**
+ * "field:Contact.phone" -> ["Contact", "phone"]; "enum:Contact.status:archived"
+ * -> [..., "archived"]. The value is everything after the ":" that follows the
+ * field name, so "pending.approval" and "a:b" stay whole.
+ */
 const subject = (id: string) => {
-  // Entity and field names hold no "." or ":", but an enum label can, so the
-  // value is everything after the field.
   const body = id.slice(id.indexOf(":") + 1);
   const dot = body.indexOf(".");
   const entity = dot < 0 ? body : body.slice(0, dot);
@@ -41,6 +43,12 @@ const subject = (id: string) => {
   const field = colon < 0 ? rest : rest.slice(0, colon);
   const value = colon < 0 ? undefined : rest.slice(colon + 1);
   return { entity, field, value };
+};
+
+/** The length of a varchar(n) or char(n) type; undefined for no limit. */
+const lengthOf = (type: string) => {
+  const m = /^(?:character varying|varchar|char|character)\((\d+)\)$/i.exec(type.trim());
+  return m ? Number(m[1]) : undefined;
 };
 
 /** The deployed .apsorc with every answered rename applied. */
@@ -175,10 +183,61 @@ export function changeDdl(
 
   const rTables = new Map(R.tables.map((t) => [t.name, t]));
   const aTables = new Map(A.tables.map((t) => [t.name, t]));
+  // On PostgreSQL 15 we must rebuild computed columns to change expressions.
+  // Drop dependent keys first (including incoming FKs), then recreate them
+  // and their indexes through the normal constraint ordering below.
+  const rebuilt = new Map<string, Set<string>>();
+  for (const t of A.tables) {
+    const old = rTables.get(t.name);
+    if (old && JSON.stringify(old.partitionBy) !== JSON.stringify(t.partitionBy)) {
+      throw new Error(`${t.name}: change an existing partition layout with an explicit SQL migration.`);
+    }
+    if (!old) continue;
+    const columns = new Set<string>();
+    for (const c of t.columns) {
+      if (!c.generated) continue;
+      const o = old.columns.find((x) => x.name === c.name);
+      if (o && (o.generated !== c.generated || o.type !== c.type))
+        columns.add(c.name);
+    }
+    if (columns.size > 0) rebuilt.set(t.name, columns);
+  }
+  const dependsOnRebuild = (table: string, columns: string[], sql = "") => {
+    const names = rebuilt.get(table);
+    if (!names) return false;
+    if (columns.some((name) => names.has(name))) return true;
+    // Checks, expression indexes and partial index predicates carry raw SQL.
+    const tokens = sql.match(/'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Z_a-z][\w$]*/g);
+    return (tokens ?? []).some((token) => {
+      if (token.startsWith("'")) return false;
+      const name = token.startsWith('"')
+        ? token.slice(1, -1).replace(/""/g, '"')
+        : token.toLowerCase();
+      return names.has(name);
+    });
+  };
   const rCons = new Map(R.constraints.map((c) => [c.key, c]));
   const aCons = new Map(A.constraints.map((c) => [c.key, c]));
   const rIdx = new Map(R.indexes.map((i) => [i.key, i]));
   const aIdx = new Map(A.indexes.map((i) => [i.key, i]));
+  if (rebuilt.size > 0) {
+    const rebuiltKeys = new Set(R.constraints
+      .filter((c) => c.kind === "pk" && dependsOnRebuild(c.table, c.columns))
+      .map((c) => c.table));
+    for (const c of R.constraints) {
+      if (dependsOnRebuild(c.table, c.columns, c.expression) ||
+          (c.references && rebuiltKeys.has(c.references))) {
+        aCons.delete(c.key);
+        rCons.delete(c.key);
+      }
+    }
+    for (const i of R.indexes) {
+      if (dependsOnRebuild(i.table, i.columns, [i.columnsSql, i.where].join(" "))) {
+        aIdx.delete(i.key);
+        rIdx.delete(i.key);
+      }
+    }
+  }
   // Drop keys and indexes that go away or change. Foreign keys first.
   for (const c of [...R.constraints].sort(
     (a, b) => (a.kind === "fk" ? -1 : 0) - (b.kind === "fk" ? -1 : 0)
@@ -212,7 +271,7 @@ export function changeDdl(
   const createdInline = new Set<string>();
   for (const t of A.tables)
     if (!rTables.has(t.name)) {
-      up.push(createTableSql(t, A.constraints));
+      up.push(...createTableStatements(t, A.constraints));
       for (const c of A.constraints)
         if (c.table === t.name && c.kind !== "fk" && !c.late)
           createdInline.add(c.key);
@@ -248,11 +307,7 @@ export function changeDdl(
         if (needsData) setNotNull.push(`${at} SET NOT NULL`);
         continue;
       }
-      if (c.generated && (o.generated !== c.generated || o.type !== c.type)) {
-        // Postgres 15 cannot change a generated column's expression in
-        // place, and the values are derived, so the column is rebuilt.
-        // ponytail: an index or constraint on the column goes with it and is
-        // not rebuilt here; the check after the migration reports it.
+      if (rebuilt.get(t.name)?.has(c.name)) {
         up.push(
           `ALTER TABLE ${q(t.name)} DROP COLUMN ${q(c.name)}`,
           `ALTER TABLE ${q(t.name)} ADD ${c.sql}`
@@ -263,6 +318,24 @@ export function changeDdl(
       if (o.generated && !c.generated) up.push(`${at} DROP EXPRESSION`);
       const enumName = typeOf(c.type);
       const retype = o.type !== c.type || (enumName && swapped.has(enumName));
+      // A text column with "values" has a CHECK, not an enum type: rows move
+      // to the answered value after the old CHECK is dropped (above) and
+      // before the new CHECK is added (at the end). A shorter column would
+      // cut the old value, so the move runs before the TYPE change; with a
+      // longer column the new value may need the room, so it runs after.
+      const valueMap = enumName ? undefined : enumMap.get(`${t.name}.${c.name}`);
+      const moveValues = valueMap?.size
+        ? `UPDATE ${q(t.name)} SET ${q(c.name)} = CASE ${q(c.name)} ${[...valueMap]
+            .map(([v, to]) => `WHEN ${literal(v)} THEN ${literal(to)}`)
+            .join(" ")} END WHERE ${q(c.name)} IN (${[...valueMap.keys()]
+            .map((v) => literal(v))
+            .join(", ")})`
+        : undefined;
+      const oldLength = lengthOf(o.type);
+      const newLength = lengthOf(c.type);
+      const shorter =
+        retype && newLength !== undefined && (oldLength === undefined || newLength < oldLength);
+      if (moveValues && shorter) up.push(moveValues);
       if (retype) {
         let using = `${q(c.name)}::${c.type}`;
         const map = enumMap.get(`${t.name}.${c.name}`);
@@ -295,6 +368,7 @@ export function changeDdl(
             : `${at} SET DEFAULT ${c.default}`
         );
       }
+      if (moveValues && !shorter) up.push(moveValues);
       if (!o.notNull && c.notNull) setNotNull.push(`${at} SET NOT NULL`);
       if (o.notNull && !c.notNull) up.push(`${at} DROP NOT NULL`);
     }

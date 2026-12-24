@@ -27,11 +27,14 @@ export default class TestAccess extends BaseCommand {
 
   async run(): Promise<void> {
     const { flags } = await this.parse(TestAccess);
-    const { entities, relationshipMap, auth, language } = parseApsorc();
+    const { entities, relationshipMap, auth, language, rootFolder, apiType } =
+      parseApsorc();
     const result = await accessTest(process.cwd(), entities, relationshipMap, {
       skipBuild: flags["skip-build"],
       language,
       auth,
+      rootFolder,
+      apiType,
       log: flags.verbose && !flags.json ? (line) => this.log(line) : undefined,
     });
     if (flags.json) {

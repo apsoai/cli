@@ -19,6 +19,8 @@ export interface Field {
   type: FieldType;
   values?: string[];
   nullable?: boolean;
+  encrypted?: boolean;
+  blindIndex?: boolean;
   index?: boolean;
   primary?: boolean;
   unique?: boolean;
@@ -48,6 +50,18 @@ export interface Field {
   enumName?: string;
   /* eslint-disable-next-line  camelcase */
   is_email?: boolean;
+  /**
+   * Field shorthands (apsoai/cli#296). On a text, varchar or string field,
+   * "values" lists the allowed strings. min and max bound a number field;
+   * minLength and maxLength bound a text field. Each field with one gets one
+   * CHECK constraint and TypeScript request validation.
+   */
+  min?: number;
+  max?: number;
+  minLength?: number;
+  maxLength?: number;
+  /** The name of the shorthands' CHECK constraint; TypeORM's CHK_ name when unset. */
+  checkName?: string;
 }
 
 export interface ComputedField extends Omit<Field, "default"> {

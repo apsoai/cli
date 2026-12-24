@@ -6,7 +6,7 @@ import {
   jest,
   test,
 } from "@jest/globals";
-import * as fs from "fs";
+import fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import Link from "../../src/commands/link";
@@ -40,9 +40,12 @@ const service = (over: Partial<Service>): Service => ({
 const savedEnv = { ...process.env };
 const cwd = process.cwd();
 let work: string;
+let originalExitCode: typeof process.exitCode;
 let output: string[];
 
 beforeEach(() => {
+  originalExitCode = process.exitCode;
+  process.exitCode = undefined;
   work = fs.mkdtempSync(path.join(os.tmpdir(), "apso-link-"));
   const configDir = path.join(work, "config");
   fs.mkdirSync(configDir);
@@ -83,6 +86,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  process.exitCode = originalExitCode;
   jest.restoreAllMocks();
   process.chdir(cwd);
   for (const key of Object.keys(process.env))
@@ -130,5 +134,69 @@ describe("apso link writes service identity", () => {
     expect(text).toContain("my-api");
     expect(text).toContain('"serviceId": "42"');
     expect(fs.readFileSync(".apsorc").equals(bytes)).toBe(true);
+  });
+});
+
+describe("identity write recovery", () => {
+  test("[385.3] completes linking and warns when the identity write is denied", async () => {
+    process.env.APSO_TOKEN = "tok-261";
+    fs.writeFileSync(".apsorc", JSON.stringify({ version: 2, entities: [] }));
+    const create = jest
+      .spyOn(servicesApi, "create")
+      .mockResolvedValue(
+        service({ id: "99", slug: "new-api", name: "New API" })
+      );
+    const write = fs.writeFileSync;
+    let failures = 0;
+    jest
+      .spyOn(fs, "writeFileSync")
+      .mockImplementation((file, data, options) => {
+        if (
+          path.resolve(String(file)) === path.resolve(".apsorc") &&
+          String(data).includes('"serviceName"') &&
+          String(data).includes('"serviceId"') &&
+          String(data).includes('"workspaceId"')
+        ) {
+          failures++;
+          throw Object.assign(new Error("permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return write(file, data, options);
+      });
+
+    await Link.run(["--workspace", "my-team", "--create", "New API"], root);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(failures).toBe(1);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith("7", { name: "New API" });
+    expect(
+      JSON.parse(fs.readFileSync(path.join(".apso", "link.json")).toString())
+        .serviceId
+    ).toBe("99");
+    const warning = jest
+      .mocked(Link.prototype.warn)
+      .mock.calls.flat()
+      .map(String)
+      .join("\n");
+    for (const value of [
+      "serviceName",
+      "new-api",
+      "serviceId",
+      "99",
+      "workspaceId",
+      "7",
+      ".apsorc",
+      "write access",
+      "disk space",
+      "complete",
+      "restore",
+      "registered and linked",
+      "could not be written",
+      "by hand",
+    ])
+      expect(warning).toContain(value);
+    expect(output.join("\n")).toContain("Linked to workspace");
   });
 });

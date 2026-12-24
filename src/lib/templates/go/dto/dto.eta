@@ -2,8 +2,13 @@
 
 package dto
 
-<% if (it.importTime || it.importEnums || it.importModels) { %>
+<% const custom = it.columns.map(c => c.binding?.custom).filter(Boolean); -%>
+<% if (custom.length || it.importTime || it.importEnums || it.importModels) { %>
 import (
+<% if (custom.length) { -%>
+	"github.com/gin-gonic/gin/binding"
+	"github.com/go-playground/validator/v10"
+<% } -%>
 <% if (it.importTime) { %>
 	"time"
 <% } %>
@@ -16,6 +21,24 @@ import (
 )
 <% } %>
 
+<% if (custom.length) { -%>
+// Match labels that cannot be represented by a oneof tag.
+func init() {
+	v := binding.Validator.Engine().(*validator.Validate)
+<% custom.forEach(rule => { -%>
+	if err := v.RegisterValidation(<%~ JSON.stringify(rule.name) %>, func(fl validator.FieldLevel) bool {
+		switch fl.Field().String() {
+		case <%~ rule.values.map(value => JSON.stringify(value)).join(", ") %>:
+			return true
+		}
+		return false
+	}); err != nil {
+		panic(err)
+	}
+<% }); -%>
+}
+
+<% } -%>
 // <%= it.entityName %>Response represents the response DTO for <%= it.entityName %>
 type <%= it.entityName %>Response struct {
 <% if (it.addDefaultPKProperty) { -%>
@@ -48,6 +71,37 @@ type <%= it.entityName %>Response struct {
 <% }) -%>
 }
 
+// <%= it.entityName %>Columns exposes scalar DTO values by database name, including selected nulls.
+func <%= it.entityName %>Columns(row <%= it.entityName %>Response) map[string]interface{} {
+	values := map[string]interface{}{
+<% if (it.addDefaultPKProperty) { -%>
+		"id": row.ID,
+<% } -%>
+<% it.columns.forEach((column) => { -%>
+		"<%= column.name %>": row.<%= column.pascalName %>,
+<% }); -%>
+<% if (it.createdAt) { -%>
+		"created_at": row.CreatedAt,
+<% } -%>
+<% if (it.updatedAt) { -%>
+		"updated_at": row.UpdatedAt,
+<% } -%>
+<% it.associations.filter(a => a.owns).forEach((assoc) => { -%>
+		"<%= assoc.fkColumn %>": row.<%= assoc.fkField %>,
+<% }) -%>
+	}
+<% it.columns.filter(c => c.type === 'date').forEach((column) => { -%>
+<% if (!column.required) { -%>
+	if row.<%= column.pascalName %> != nil {
+		values["<%= column.name %>"] = row.<%= column.pascalName %>.Format("2006-01-02")
+	}
+<% } else { -%>
+	values["<%= column.name %>"] = row.<%= column.pascalName %>.Format("2006-01-02")
+<% } -%>
+<% }); -%>
+	return values
+}
+
 // <%= it.entityName %>Create represents the create DTO for <%= it.entityName %>
 type <%= it.entityName %>Create struct {
 <% if (it.suppliesId) { -%>
@@ -55,19 +109,25 @@ type <%= it.entityName %>Create struct {
 	ID string `json:"id" validate:"required,uuid"`
 <% } -%>
 <% it.columns.forEach((column) => { -%>
-<%~ includeFile('./dto-col-' + column.dtoTemplate + '.eta', { column, mode: 'create' }) %>
+<%~ includeFile('./dto-col-' + (column.binding ? 'shorthand' : column.dtoTemplate) + '.eta', { column, mode: 'create' }) %>
 <% }); -%>
 <% it.associations.forEach((assoc) => { -%>
 <% if (assoc.owns) { -%>
+<% if (assoc.cascadeInsert) { -%>
+	<%= assoc.fkField %> <%= assoc.dtoFkGoType %> `json:"<%= assoc.camelReferenceName %>Id,omitempty" validate:"<% if (!assoc.fkNullable) { %>required_without=<%= assoc.fieldName %>,<% } %>excluded_with=<%= assoc.fieldName %>"`
+	<%= assoc.fieldName %> *<%= assoc.name %>Create `json:"<%= assoc.jsonName %>,omitempty"`
+<% } else { -%>
 	<%= assoc.fkField %> <%= assoc.dtoFkGoType %> `json:"<%= assoc.camelReferenceName %>Id<% if (assoc.fkNullable) { %>,omitempty<% } %>"<% if (!assoc.scoped && !assoc.fkNullable) { %> validate:"required"<% } %>`
+<% } -%>
 <% } -%>
 <% }) -%>
 }
 
+<% if (!it.appendOnly) { -%>
 // <%= it.entityName %>Update represents the update DTO for <%= it.entityName %>
 type <%= it.entityName %>Update struct {
 <% it.columns.forEach((column) => { -%>
-<%~ includeFile('./dto-col-' + column.dtoTemplate + '.eta', { column, mode: 'update' }) %>
+<%~ includeFile('./dto-col-' + (column.binding ? 'shorthand' : column.dtoTemplate) + '.eta', { column, mode: 'update' }) %>
 <% }); -%>
 <% it.associations.forEach((assoc) => { -%>
 <% if (assoc.owns) { -%>
@@ -76,11 +136,4 @@ type <%= it.entityName %>Update struct {
 <% }) -%>
 }
 
-// <%= it.entityName %>PaginatedResponse wraps paginated results for <%= it.entityName %>
-type <%= it.entityName %>PaginatedResponse struct {
-	Data      []<%= it.entityName %>Response `json:"data"`
-	Count     int                   `json:"count"`
-	Total     int64                 `json:"total"`
-	Page      int                   `json:"page"`
-	PageCount int                   `json:"pageCount"`
-}
+<% } -%>

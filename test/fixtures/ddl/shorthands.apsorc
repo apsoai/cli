@@ -1,0 +1,75 @@
+{
+  "version": 2,
+  "rootFolder": "src",
+  "apiType": "Rest",
+  "entities": [
+    {
+      "name": "Ticket",
+      "created_at": true,
+      "updated_at": true,
+      "fields": [
+        {
+          "name": "status",
+          "type": "varchar",
+          "length": 20,
+          "nullable": true,
+          "values": [
+            "open",
+            "closed"
+          ],
+          "checkName": "ticket_status_ck"
+        },
+        {
+          "name": "quantity",
+          "type": "integer",
+          "min": 0
+        },
+        {
+          "name": "score",
+          "type": "decimal",
+          "precision": 6,
+          "scale": 2,
+          "nullable": true,
+          "min": -10.5,
+          "max": 99.5
+        },
+        {
+          "name": "title",
+          "type": "varchar",
+          "length": 120,
+          "nullable": true,
+          "minLength": 3,
+          "maxLength": 80
+        },
+        {
+          "name": "resolution",
+          "type": "varchar",
+          "nullable": true,
+          "values": [
+            "won't fix",
+            "done"
+          ]
+        },
+        {
+          "name": "code",
+          "type": "string",
+          "nullable": true,
+          "values": [
+            "a",
+            "bb"
+          ],
+          "maxLength": 2
+        },
+        {
+          "name": "priority",
+          "type": "enum",
+          "values": [
+            "low",
+            "high"
+          ]
+        }
+      ]
+    }
+  ],
+  "relationships": []
+}

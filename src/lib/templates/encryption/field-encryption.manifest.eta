@@ -1,0 +1,5 @@
+<%~ includeFile('../header.eta') %>
+
+// Register with FieldEncryptionModule.forRoot({ manifest: FIELD_ENCRYPTION_MANIFEST })
+// from @apso/field-encryption/nestjs. Generation alone does not encrypt data.
+export const FIELD_ENCRYPTION_MANIFEST = <%~ JSON.stringify(it.manifest, null, 2) %> as const;

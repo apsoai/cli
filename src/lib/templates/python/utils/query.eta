@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, TypeVar, Union
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, Numeric, and_, asc, desc, func, not_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 from sqlalchemy.sql import Select, select
 
 from ..auth import check_relation, relation_conditions
@@ -18,7 +18,6 @@ T = TypeVar("T")
 
 MAX_LIMIT = 200
 DEFAULT_LIMIT = 25
-DEFAULT_PAGE = 1
 
 
 class QueryParseError(Exception):
@@ -48,12 +47,7 @@ class ParsedSort:
     field: str
     direction: str  # "ASC" or "DESC"
     nulls: Optional[str] = None  # "NULLS FIRST" | "NULLS LAST" | None
-
-
-@dataclass
-class ParsedJoin:
-    relation: str
-    fields: Optional[List[str]] = None
+    relation: Optional[str] = None
 
 
 @dataclass
@@ -71,32 +65,20 @@ QueryNode = Any  # ParsedFilter | QueryGroup
 @dataclass
 class QueryOptions:
     filters: List[ParsedFilter] = field(default_factory=list)
-    or_filters: List[ParsedFilter] = field(default_factory=list)
     sorts: List[ParsedSort] = field(default_factory=list)
     fields: Optional[List[str]] = None
-    joins: List[ParsedJoin] = field(default_factory=list)
     limit: int = DEFAULT_LIMIT
-    page: int = DEFAULT_PAGE
-    # PostgREST additions. `dialect` selects the response shape and pagination
-    # semantics; nestjsx is the incumbent default and is byte-identical to
-    # before this field existed.
-    dialect: str = "nestjsx"  # "nestjsx" | "postgrest"
+    dialect: str = "postgrest"
     offset: Optional[int] = None
     groups: List[QueryGroup] = field(default_factory=list)
+    embeds: Dict[str, "QueryOptions"] = field(default_factory=dict)
+    inner: bool = False
+    wildcard: bool = False
     field_aliases: Dict[str, str] = field(default_factory=dict)
     # True when the raw query asked for pagination windowing (limit/offset).
     # Used by the postgrest path to window the bare array.
     limit_present: bool = False
     offset_present: bool = False
-
-
-@dataclass
-class PaginatedResult:
-    data: List[Any]
-    count: int
-    total: int
-    page: int
-    page_count: int
 
 
 # ---------------------------------------------------------------------------
@@ -111,14 +93,13 @@ def _parse_datetime(value: str, aware: bool) -> datetime:
     value for a `timestamp` column.
     """
     text = value.strip()
-    # A value longer than a date needs a time part (T, t or a space) at index
-    # 10, so a date-only 2024-01-01Z or 2024-01-01+05:00 is refused instead of
-    # passing as a naive time.
-    if len(text) > 10 and text[10] not in ("T", "t", " "):
-        raise ValueError(f"expected a time part in {value!r}")
-    if text[-1:] in ("Z", "z"):
-        text = text[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(text)
+    if any(separator in text for separator in ("T", "t", " ")):
+        if text[-1:] in ("Z", "z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+    else:
+        # A date without a time cannot have a UTC designator or offset.
+        parsed = datetime.combine(date.fromisoformat(text), datetime.min.time())
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc) if aware else parsed
     # Normalize to UTC here for both column kinds, so a value that overflows
@@ -157,8 +138,8 @@ def _coerce_value(col: Any, value: str) -> Any:
             return value
     if isinstance(col_type, (Float, Numeric)):
         try:
-            return float(value)
-        except (ValueError, TypeError):
+            return float(value) if isinstance(col_type, Float) else Decimal(value)
+        except (InvalidOperation, ValueError, TypeError):
             return value
     return value
 
@@ -173,20 +154,14 @@ def _apply_operator(model: Any, field_name: str, op: str, value: Union[str, List
 
     The value is coerced to the column's type only inside an operator that
     compares it, so $isnull/$notnull (empty value) never parse a date. A list
-    value (PostgREST in.()) is used as it is and coerced item by item; a string
-    list value (nestjsx) is split on commas first.
+    value in PostgREST in.() is coerced item by item.
     """
     col = getattr(model, field_name, None)
     if col is None:
         return None
 
-    lower_col = func.lower(col)
-
     def typed() -> Any:
         return _coerce_value(col, value)
-
-    def items() -> List[str]:
-        return list(value) if isinstance(value, list) else _split_value(value)
 
     operators: Dict[str, Any] = {
         "$eq": lambda: col == typed(),
@@ -195,25 +170,14 @@ def _apply_operator(model: Any, field_name: str, op: str, value: Union[str, List
         "$gte": lambda: col >= typed(),
         "$lt": lambda: col < typed(),
         "$lte": lambda: col <= typed(),
-        "$starts": lambda: col.like(f"{value}%"),
-        "$ends": lambda: col.like(f"%{value}"),
-        "$cont": lambda: col.like(f"%{value}%"),
-        "$excl": lambda: ~col.like(f"%{value}%"),
         "$like": lambda: col.like(value),
         "$ilike": lambda: col.ilike(value),
-        "$in": lambda: col.in_(_coerce_list(col, items())),
-        "$notin": lambda: ~col.in_(_coerce_list(col, items())),
+        "$notlike": lambda: col.not_like(value),
+        "$notilike": lambda: col.not_ilike(value),
+        "$in": lambda: col.in_(_coerce_list(col, value)),
+        "$notin": lambda: ~col.in_(_coerce_list(col, value)),
         "$isnull": lambda: col.is_(None),
         "$notnull": lambda: col.isnot(None),
-        "$between": lambda: col.between(*_coerce_list(col, items()[:2])),
-        "$eqL": lambda: lower_col == value.lower(),
-        "$neL": lambda: lower_col != value.lower(),
-        "$startsL": lambda: lower_col.like(f"{value.lower()}%"),
-        "$endsL": lambda: lower_col.like(f"%{value.lower()}"),
-        "$contL": lambda: lower_col.like(f"%{value.lower()}%"),
-        "$exclL": lambda: ~lower_col.like(f"%{value.lower()}%"),
-        "$inL": lambda: lower_col.in_([v.lower() for v in items()]),
-        "$notinL": lambda: ~lower_col.in_([v.lower() for v in items()]),
     }
 
     fn = operators.get(op)
@@ -222,114 +186,18 @@ def _apply_operator(model: Any, field_name: str, op: str, value: Union[str, List
     return fn()
 
 
-def _split_value(value: str) -> List[str]:
-    """Split a comma-separated value string."""
-    return [v.strip() for v in value.split(",")]
-
-
-# ---------------------------------------------------------------------------
-# nestjsx parser (incumbent — unchanged behavior)
-# ---------------------------------------------------------------------------
-
-def _parse_filter_param(raw: str) -> Optional[ParsedFilter]:
-    """Parse 'field||$operator||value' into a ParsedFilter."""
-    parts = raw.split("||")
-    if len(parts) < 2:
-        return None
-    field_name = parts[0]
-    operator = parts[1]
-    value = parts[2] if len(parts) > 2 else ""
-    return ParsedFilter(field=field_name, operator=operator, value=value)
-
-
-def _parse_sort_param(raw: str) -> Optional[ParsedSort]:
-    """Parse 'field,ASC' or 'field,DESC' into a ParsedSort."""
-    parts = raw.split(",")
-    if not parts:
-        return None
-    field_name = parts[0]
-    direction = parts[1].upper() if len(parts) > 1 else "ASC"
-    if direction not in ("ASC", "DESC"):
-        direction = "ASC"
-    return ParsedSort(field=field_name, direction=direction)
-
-
-def _parse_join_param(raw: str) -> ParsedJoin:
-    """Parse 'relation' or 'relation||field1,field2' into a ParsedJoin."""
-    parts = raw.split("||")
-    relation = parts[0]
-    fields = None
-    if len(parts) > 1 and parts[1]:
-        fields = [f.strip() for f in parts[1].split(",")]
-    return ParsedJoin(relation=relation, fields=fields)
-
-
-def parse_nestjsx_params(params: Any) -> QueryOptions:
-    """
-    Parse Starlette/FastAPI QueryParams into QueryOptions (nestjsx dialect).
-    Supports repeated keys via getlist().
-    """
-    opts = QueryOptions(dialect="nestjsx")
-
-    # Filters
-    for raw in params.getlist("filter"):
-        parsed = _parse_filter_param(raw)
-        if parsed:
-            opts.filters.append(parsed)
-
-    # OR filters
-    for raw in params.getlist("or"):
-        parsed = _parse_filter_param(raw)
-        if parsed:
-            opts.or_filters.append(parsed)
-
-    # Sorts
-    for raw in params.getlist("sort"):
-        parsed = _parse_sort_param(raw)
-        if parsed:
-            opts.sorts.append(parsed)
-
-    # Fields
-    fields_raw = params.get("fields")
-    if fields_raw:
-        opts.fields = [f.strip() for f in fields_raw.split(",")]
-
-    # Joins
-    for raw in params.getlist("join"):
-        opts.joins.append(_parse_join_param(raw))
-
-    # Pagination
-    limit_raw = params.get("limit")
-    if limit_raw is not None:
-        try:
-            opts.limit = min(int(limit_raw), MAX_LIMIT)
-        except (ValueError, TypeError):
-            pass
-        if opts.limit < 0:
-            raise QueryParseError("limit must not be negative")
-
-    page_raw = params.get("page")
-    if page_raw is not None:
-        try:
-            opts.page = max(int(page_raw), 1)
-        except (ValueError, TypeError):
-            pass
-
-    return opts
-
-
-# ---------------------------------------------------------------------------
-# Dialect detection (mirrors @apso/crud dialect.ts)
-# ---------------------------------------------------------------------------
-
-# Query keys that only the nestjsx dialect uses.
-_NESTJSX_KEYS = frozenset(["fields", "filter", "or", "join", "sort", "s", "per_page"])
-
-# Query keys that only the PostgREST dialect uses.
-_POSTGREST_KEYS = frozenset(["select", "order"])
-
-# Keys shared by both dialects — never a signal either way.
-_NEUTRAL_KEYS = frozenset(["limit", "offset", "page", "cache"])
+# Legacy parameter names and their PostgREST equivalents from @apso/crud.
+_POSTGREST_EQUIVALENT = {
+    "fields": "select, for example select=id,name",
+    "filter": "a column filter, for example age=gt.30 in place of filter=age||$gt||30",
+    "or": "or=(...), for example or=(age.lt.18,age.gt.65)",
+    "join": "an embed in select, for example select=*,posts(title) in place of join=posts||title",
+    "sort": "order, for example order=age.desc in place of sort=age,DESC",
+    "s": "column filters with or=(...) and and=(...) groups, for example or=(age.lt.18,and(age.gte.65,active.is.true))",
+    "per_page": "limit",
+    "page": "limit and offset, where offset = (page - 1) * limit",
+    "cache": "nothing. PostgREST has no cache parameter, remove it",
+}
 
 # Keys the PostgREST parser reserves (not column filters).
 _POSTGREST_RESERVED = frozenset(["select", "order", "limit", "offset", "and", "or"])
@@ -356,59 +224,6 @@ def _looks_like_postgrest_value(val: str) -> bool:
     return head[:dot].lower() in _POSTGREST_OPS
 
 
-def detect_dialect(query_keys_and_values: Any, dialect_header: Optional[str]) -> str:
-    """
-    Decide which dialect parses this request.
-
-    Precedence (matches @apso/crud dialect.ts):
-      1. X-Crud-Dialect header (postgrest|nestjsx) always wins; any other
-         value is a 400.
-      2. Param-shape: nestjsx-only keys vs PostgREST-only keys / bare
-         col=op.value; neutral keys (limit/offset/page/cache) signal neither.
-      3. Both families present => 400 (refuse to guess).
-      4. Only PostgREST signals => postgrest.
-      5. Otherwise (nestjsx signals, neutral-only, or empty) => nestjsx.
-
-    `query_keys_and_values` is any Starlette QueryParams-like object exposing
-    .keys() and .get()/getlist().
-    """
-    # 1. Explicit header override.
-    if dialect_header is not None and str(dialect_header).strip() != "":
-        h = str(dialect_header).strip().lower()
-        if h in ("postgrest", "nestjsx"):
-            return h
-        raise QueryParseError(
-            f"Invalid X-Crud-Dialect header '{dialect_header}' "
-            "(expected 'postgrest' or 'nestjsx')."
-        )
-
-    # 2. Param-shape signals.
-    nestjsx = False
-    postgrest = False
-    for key in _iter_keys(query_keys_and_values):
-        if key in _NESTJSX_KEYS:
-            nestjsx = True
-        elif key in _POSTGREST_KEYS:
-            postgrest = True
-        elif key in _NEUTRAL_KEYS:
-            continue
-        else:
-            val = _first_value(query_keys_and_values, key)
-            if _looks_like_postgrest_value(val):
-                postgrest = True
-
-    # 3. Genuine collision — refuse to guess.
-    if nestjsx and postgrest:
-        raise QueryParseError(
-            "Ambiguous query: it mixes nestjsx params (fields/filter/join/sort/s/or) "
-            "with PostgREST params (select/order or col=op.value). Send a single "
-            "dialect, or set the 'X-Crud-Dialect' header to force one."
-        )
-
-    # 4/5. One family, or neutral-only/empty (default to nestjsx).
-    return "postgrest" if postgrest else "nestjsx"
-
-
 def _iter_keys(params: Any) -> List[str]:
     try:
         return list(dict.fromkeys(params.keys()))
@@ -419,7 +234,8 @@ def _iter_keys(params: Any) -> List[str]:
 def _first_value(params: Any, key: str) -> Any:
     getter = getattr(params, "get", None)
     if callable(getter):
-        return params.get(key)
+        value = params.get(key)
+        return next(iter(value), None) if isinstance(value, list) else value
     try:
         return params[key]
     except (KeyError, TypeError):
@@ -444,14 +260,13 @@ _PG_OP_MAP: Dict[str, str] = {
     "in": "$in",
 }
 
-# not.<op> -> the negated operator, where a direct negation exists. Same map
-# as NOT_MAP in @apso/postgrest-request.
+# Use the negated SQL operator with the original PostgREST pattern.
 _PG_NOT_MAP: Dict[str, str] = {
     "eq": "$ne",
     "neq": "$eq",
     "in": "$notin",
-    "like": "$excl",
-    "ilike": "$exclL",
+    "like": "$notlike",
+    "ilike": "$notilike",
     # NOT (a > b) and a <= b agree on every row, NULLs included (both drop them).
     "gt": "$lte",
     "gte": "$lt",
@@ -498,28 +313,45 @@ def _split_top_level(s: str) -> List[str]:
     return out
 
 
-def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions) -> None:
+def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions, depth: int = 0) -> None:
     """
     ?select=col1,alias:col2,rel(col,...)
 
     Plain columns become opts.fields; `alias:col` records an output-key rename
-    (#57); embeds `rel(...)` become ParsedJoin eager loads. `col::type` casts
-    and `!inner`/`!left` join-type hints are stripped (the allowlist governs
-    access). `*` selects everything (no explicit field list).
+    (#57); embeds `rel(...)` form a tree of selections. `col::type` casts
+    are refused, as are JSON paths and aggregates. `!inner`/`!left`
+    control whether a child filter also restricts the parent. `*` selects all columns.
     """
     if not isinstance(select_raw, str) or select_raw.strip() == "":
         return
+    if depth > 100:
+        raise QueryParseError("Embed nesting is too deep")
     fields: List[str] = []
     for raw in _split_top_level(select_raw):
         tok = raw.strip()
         if tok == "":
             continue
+        if tok.startswith("..."):
+            raise QueryParseError("Embed spread is not supported")
+        if "::" in tok:
+            raise QueryParseError("Projection casts are not supported")
+        if "->" in tok:
+            raise QueryParseError("JSON projection paths are not supported")
+        scalar = tok.split(":")[-1].strip()
+        if scalar == "count()" or any(
+            scalar.endswith("." + aggregate + "()")
+            for aggregate in ("sum", "avg", "min", "max", "count")
+        ):
+            raise QueryParseError("Projection aggregates are not supported")
         open_i = tok.find("(")
         if open_i == -1:
             no_cast = tok.split("::")[0]
             parts = no_cast.split(":")
             col = parts[-1].strip()
-            if col in ("*", ""):
+            if col == "*":
+                opts.wildcard = True
+                continue
+            if not col:
                 continue
             fields.append(col)
             if len(parts) > 1:
@@ -528,15 +360,16 @@ def _parse_pg_select(select_raw: Optional[str], opts: QueryOptions) -> None:
                     opts.field_aliases[col] = alias
         else:
             head = tok[:open_i]
-            rel_part = head.split(":")[-1] if ":" in head else head
-            rel = rel_part.split("!")[0].strip()
-            if not rel:
+            if ":" in head:
+                raise QueryParseError("Embed aliases are not supported")
+            rel = head.split("!")[0].strip()
+            if not rel or not tok.endswith(")"):
                 raise QueryParseError(f"Invalid embed in select: {tok}")
-            # Embedded resources map to eager-loaded relations (selectinload).
-            # Embedded column projection / embedded filters are deferred; the
-            # embed simply loads the full relation, matching a nestjsx join
-            # with no column list.
-            opts.joins.append(ParsedJoin(relation=rel, fields=None))
+            child = QueryOptions(dialect="postgrest", inner="inner" in head.strip().split("!")[1:])
+            _parse_pg_select(tok[open_i + 1:-1], child, depth + 1)
+            if not (child.fields or child.embeds or child.wildcard):
+                raise QueryParseError(f"Empty embed '{rel}' is not supported")
+            opts.embeds[rel] = child
     if fields:
         opts.fields = fields
 
@@ -549,12 +382,14 @@ def _parse_pg_order(order_raw: Optional[str], opts: QueryOptions) -> None:
         t = raw.strip()
         if not t:
             continue
-        if "(" in t:
-            raise QueryParseError(
-                f"Embedded order '{t}' is not supported (embeds are deferred)."
-            )
         parts = t.split(".")
         field_name = parts[0]
+        relation = None
+        if "(" in field_name or ")" in field_name:
+            relation, _, column = field_name.partition("(")
+            if not relation or not column.endswith(")") or not column[:-1].isidentifier():
+                raise QueryParseError(f"Invalid related order '{t}'")
+            field_name = column[:-1]
         if not field_name:
             continue
         direction = "ASC"
@@ -571,7 +406,7 @@ def _parse_pg_order(order_raw: Optional[str], opts: QueryOptions) -> None:
                 nulls = "NULLS LAST"
             else:
                 raise QueryParseError(f"Invalid order modifier: {mod}")
-        opts.sorts.append(ParsedSort(field=field_name, direction=direction, nulls=nulls))
+        opts.sorts.append(ParsedSort(field=field_name, direction=direction, nulls=nulls, relation=relation))
 
 
 def _parse_in_list(rest: str) -> List[str]:
@@ -758,16 +593,15 @@ def parse_postgrest_params(params: Any) -> QueryOptions:
                 "Negate each condition instead, for example or=(a.not.eq.1,b.not.eq.2)."
             )
         for v in _values_for_key(params, key):
-            # Embedded filters (`rel.col=op.value`) are deferred: the Python
-            # join path uses selectinload (separate SELECT) and cannot push a
-            # predicate into a JOIN ON clause. Reject dotted filter columns
-            # rather than silently ignoring them.
-            if "." in key:
-                raise QueryParseError(
-                    f"Embedded filter '{key}' is not supported yet "
-                    "(embedded resource filtering is deferred)."
-                )
-            opts.filters.append(_parse_pg_condition(key, str(v)))
+            target = opts
+            *path, column = key.split(".")
+            if path and column in ("order", "limit", "offset"):
+                raise QueryParseError(f"Embedded {column} is not supported")
+            for name in path:
+                if name not in target.embeds:
+                    raise QueryParseError(f"Embedded filter '{key}' requires selecting '{name}'")
+                target = target.embeds[name]
+            target.filters.append(_parse_pg_condition(column, str(v)))
 
     # Pagination: limit / offset. PostgREST has no `page`.
     limit_raw = _first_value(params, "limit")
@@ -794,8 +628,10 @@ def _values_for_key(params: Any, key: str) -> List[Any]:
     getlist = getattr(params, "getlist", None)
     if callable(getlist):
         return list(params.getlist(key))
-    val = _first_value(params, key)
-    return [] if val is None else [val]
+    value = params.get(key)
+    if isinstance(value, list):
+        return value
+    return [] if value is None else [value]
 
 
 # ---------------------------------------------------------------------------
@@ -842,17 +678,33 @@ def postgrest_list_headers(
 # ---------------------------------------------------------------------------
 
 def parse_query_params(params: Any, dialect_header: Optional[str] = None) -> QueryOptions:
-    """
-    Parse query params under the detected dialect.
+    """Read PostgREST parameters and reject legacy syntax on every value."""
+    dialect = (dialect_header or "").strip().lower()
+    if dialect == "nestjsx":
+        raise QueryParseError(
+            "X-Crud-Dialect 'nestjsx' is not accepted here. This route accepts the postgrest query syntax only."
+        )
+    if dialect and dialect != "postgrest":
+        raise QueryParseError(
+            f"Invalid X-Crud-Dialect header '{dialect_header}' (expected 'postgrest' or 'nestjsx')."
+        )
 
-    Back-compatible: called with just `params` (no header) and a nestjsx-shaped
-    query, it behaves exactly as before. Pass the `X-Crud-Dialect` header to
-    force a dialect; otherwise the dialect is detected from the param shape.
-    """
-    dialect = detect_dialect(params, dialect_header)
-    if dialect == "postgrest":
-        return parse_postgrest_params(params)
-    return parse_nestjsx_params(params)
+    for key in _iter_keys(params):
+        name = key.removesuffix("[]")
+        equivalent = _POSTGREST_EQUIVALENT.get(name)
+        if equivalent is None:
+            continue
+        values = _values_for_key(params, key)
+        if name == "or":
+            valid = all(isinstance(value, str) and value.strip().startswith("(") and value.strip().endswith(")") for value in values)
+        else:
+            valid = all(_looks_like_postgrest_value(value) for value in values)
+        if key != name or not valid:
+            raise QueryParseError(
+                f"The '{name}' query parameter is nestjsx syntax, and this route accepts the "
+                f"PostgREST query syntax only. Use {equivalent}."
+            )
+    return parse_postgrest_params(params)
 
 
 # ---------------------------------------------------------------------------
@@ -873,18 +725,12 @@ class QueryBuilder:
     # -- shared predicate builders ----------------------------------------
 
     def _filter_expr(self, f: ParsedFilter) -> Any:
-        col = getattr(self.model, f.field, None)
-        if col is None and self._is_postgrest_unknown(f.field):
-            # PostgREST answers an unknown column with a 400, not a silent drop
-            # (apsoai #60). nestjsx keeps its historical drop-on-unknown.
+        if f.field in self.model.__mapper__.relationships:
+            feature = "null filter" if f.operator in ("$isnull", "$notnull") else "filter"
+            raise QueryParseError(f"Embed {feature} on '{f.field}' is not supported")
+        if f.field not in self.model.__mapper__.column_attrs:
             raise QueryParseError(f"Unknown column '{f.field}' in query")
         return _apply_operator(self.model, f.field, f.operator, f.value)
-
-    # Set per get_many call so _filter_expr can decide drop-vs-400.
-    _postgrest_mode = False
-
-    def _is_postgrest_unknown(self, field_name: str) -> bool:
-        return self._postgrest_mode and getattr(self.model, field_name, None) is None
 
     def _group_expr(self, group: QueryGroup) -> Any:
         exprs = []
@@ -905,13 +751,6 @@ class QueryBuilder:
             expr = self._filter_expr(f)
             if expr is not None:
                 clauses.append(expr)
-        if options.or_filters:
-            or_exprs = [
-                e for e in (self._filter_expr(f) for f in options.or_filters)
-                if e is not None
-            ]
-            if or_exprs:
-                clauses.append(or_(*or_exprs))
         for group in options.groups:
             expr = self._group_expr(group)
             if expr is not None:
@@ -920,12 +759,29 @@ class QueryBuilder:
 
     def _apply_sorts(self, query: Select, options: QueryOptions) -> Select:
         applied = False
+        joined = {}
         for s in options.sorts:
-            col = getattr(self.model, s.field, None)
-            if col is None:
-                if self._postgrest_mode:
+            if s.relation:
+                name = s.relation
+                relation = self.model.__mapper__.relationships.get(name)
+                if relation is not None and relation.info.get("apso_hidden"):
+                    continue
+                if name not in joined:
+                    if relation is None or relation.uselist:
+                        raise QueryParseError(f"Related order requires a to-one relation: '{name}'")
+                    check_relation(self.auth, self.model.__name__, name)
+                    target = aliased(relation.mapper.class_)
+                    conditions = relation_conditions(self.auth, self.model.__name__, name, target)
+                    attr = getattr(self.model, name).of_type(target)
+                    query = query.outerjoin(attr.and_(*conditions) if conditions else attr)
+                    joined[name] = target
+                if s.field not in self.model.__mapper__.relationships[name].mapper.column_attrs:
+                    raise QueryParseError(f"Unknown column '{s.field}' in related order")
+                col = getattr(joined[name], s.field)
+            else:
+                col = getattr(self.model, s.field, None)
+                if s.field not in self.model.__mapper__.column_attrs:
                     raise QueryParseError(f"Unknown column '{s.field}' in query")
-                continue
             order_col = desc(col) if s.direction == "DESC" else asc(col)
             if s.nulls == "NULLS FIRST":
                 order_col = order_col.nulls_first()
@@ -941,27 +797,65 @@ class QueryBuilder:
         """The model's primary key attributes, in key order: one "id", or each column of a composite key."""
         return [getattr(self.model, c.name) for c in self.model.__table__.primary_key.columns]
 
-    def _projection(self, options: QueryOptions) -> List[Any]:
-        """
-        The columns a fields=/select= list names. Empty means whole rows.
-        A column list cannot be combined with a relation: a relation loads
-        onto a whole row.
-        """
-        cols: List[Any] = []
+    def _embed_loaders(self, model: Any, options: QueryOptions) -> Tuple[List[Any], List[Any]]:
+        """Validate the entire selection before execution, even for empty results."""
         for name in options.fields or []:
-            col = getattr(self.model, name, None)
-            if col is None and self._postgrest_mode:
+            if name not in model.__mapper__.column_attrs:
                 raise QueryParseError(f"Unknown column '{name}' in query")
-            if col is not None and name in self.model.__table__.columns:
-                cols.append(col)
-        if not cols:
-            return []
-        if options.joins:
-            raise QueryParseError("A column list cannot be combined with a relation; leave out the column list")
-        # nestjsx always returns the key with the chosen fields.
-        if not self._postgrest_mode:
-            cols = [c for c in self._key_columns() if c.key not in (options.fields or [])] + cols
-        return cols
+        loaders = []
+        predicates = []
+        for name, child in options.embeds.items():
+            relation = model.__mapper__.relationships.get(name)
+            if relation is None or relation.info.get("apso_hidden"):
+                names = ", ".join(sorted(
+                    r.key for r in model.__mapper__.relationships if not r.info.get("apso_hidden")
+                )) or "(none)"
+                raise QueryParseError(f"'{name}' cannot be embedded here. Embeddable relations: {names}")
+            check_relation(self.auth, model.__name__, name)
+            target = relation.mapper.class_
+            conditions = relation_conditions(self.auth, model.__name__, name, target)
+            if child.inner and not child.filters:
+                raise QueryParseError(f"!inner on '{name}' without a column filter is not supported")
+            for f in child.filters:
+                if f.field not in target.__mapper__.column_attrs:
+                    raise QueryParseError(f"Unknown column '{name}.{f.field}' in query")
+                conditions.append(_apply_operator(target, f.field, f.operator, f.value))
+            nested, required = self._embed_loaders(target, child)
+            conditions.extend(required)
+            attr = getattr(model, name)
+            # The same scoped child must satisfy every filter, including for counts.
+            if child.inner:
+                match = and_(*conditions)
+                predicates.append(attr.any(match) if relation.uselist else attr.has(match))
+            loader = selectinload(attr.and_(*conditions) if conditions else attr)
+            loaders.append(loader.options(*nested))
+        return loaders, predicates
+
+    def _project_row(self, row: Any, options: QueryOptions) -> Dict[str, Any]:
+        """Only emit requested attributes, never implicit ORM keys or backrefs."""
+        mapper = row.__mapper__
+        result = {name: getattr(row, name) for name in mapper.column_attrs.keys()} if options.wildcard else {}
+        for name in options.fields or []:
+            result[options.field_aliases.get(name, name)] = getattr(row, name)
+        for name, child in options.embeds.items():
+            relation = mapper.relationships[name]
+            if relation.info.get("apso_hidden"):
+                continue
+            value = getattr(row, name)
+            if relation.uselist:
+                result[name] = [self._project_row(item, child) for item in value]
+            else:
+                result[name] = self._project_row(value, child) if value is not None else None
+        return result
+
+    def _projection(self, options: QueryOptions) -> List[Any]:
+        """Return the selected columns, or an empty list for whole rows."""
+        cols = []
+        for name in options.fields or []:
+            if name not in self.model.__mapper__.column_attrs:
+                raise QueryParseError(f"Unknown column '{name}' in query")
+            cols.append(getattr(self.model, name))
+        return [] if options.wildcard else cols
 
     def _rows(self, result: Any, options: QueryOptions) -> List[Any]:
         """Whole rows as ORM objects; a column list as one dict per row."""
@@ -971,7 +865,7 @@ class QueryBuilder:
 
     def _base_query(self, options: QueryOptions) -> Select:
         # Field selection replaces the column list; otherwise select the model.
-        cols = self._projection(options)
+        cols = [] if options.embeds else self._projection(options)
         query: Select = select(*cols).select_from(self.model) if cols else select(self.model)
 
         for clause in self._where_clauses(options):
@@ -979,11 +873,17 @@ class QueryBuilder:
 
         query = self._apply_sorts(query, options)
 
-        return self._load(query, [j.relation for j in options.joins])
+        if options.embeds:
+            loaders, predicates = self._embed_loaders(self.model, options)
+            return query.where(*predicates).options(*loaders)
+        return query
 
     def _load(self, query: Select, relations: Sequence[str]) -> Select:
         """Load the relations a request names (join or select embed), each checked for the caller."""
         for name in relations:
+            relation = self.model.__mapper__.relationships.get(name)
+            if relation is not None and relation.info.get("apso_hidden"):
+                continue
             check_relation(self.auth, self.model.__name__, name)
             rel = getattr(self.model, name, None)
             if rel is not None:
@@ -996,73 +896,27 @@ class QueryBuilder:
         count_query: Select = select(func.count()).select_from(self.model)
         for clause in self._where_clauses(options):
             count_query = count_query.where(clause)
+        if options.embeds:
+            _, predicates = self._embed_loaders(self.model, options)
+            count_query = count_query.where(*predicates)
         return count_query
 
     # -- public API --------------------------------------------------------
 
-    async def get_many(self, options: QueryOptions) -> PaginatedResult:
-        """
-        nestjsx dialect: paginated {data,count,total,page,pageCount} envelope.
-        Unchanged from the pre-dialect behavior.
-        """
-        self._postgrest_mode = False
-        query = self._base_query(options)
-
-        count_query = self._count_query(options)
-        total_result = await self.db.execute(count_query)
-        total = total_result.scalar() or 0
-
-        offset = (options.page - 1) * options.limit
-        query = query.offset(offset).limit(options.limit)
-
-        result = await self.db.execute(query)
-        items = self._rows(result, options)
-
-        page_count = math.ceil(total / options.limit) if options.limit > 0 else 1
-
-        return PaginatedResult(
-            data=items,
-            count=len(items),
-            total=total,
-            page=options.page,
-            page_count=page_count,
-        )
-
     async def get_many_list(self, options: QueryOptions) -> List[Any]:
-        """
-        PostgREST dialect: return a BARE JSON array (no envelope), even when
-        limit/offset are present — limit/offset just window the array (#58).
-        An unknown filter/select/order column raises QueryParseError -> 400
-        (#60), instead of a silent drop or a 500.
-        """
-        self._postgrest_mode = True
-        try:
-            query = self._base_query(options)
-
-            if options.offset is not None:
-                query = query.offset(options.offset)
-            if options.limit_present:
-                query = query.limit(options.limit)
-
-            result = await self.db.execute(query)
-            items = self._rows(result, options)
-            return self._apply_field_aliases(items, options)
-        finally:
-            self._postgrest_mode = False
+        """Return the requested page under the caller's tenant scope."""
+        query = self._base_query(options).limit(options.limit)
+        if options.offset is not None:
+            query = query.offset(options.offset)
+        result = await self.db.execute(query)
+        if options.wildcard or options.embeds:
+            return [self._project_row(row, options) for row in result.scalars()]
+        return self._apply_field_aliases(self._rows(result, options), options)
 
     async def count_many_list(self, options: QueryOptions) -> int:
-        """
-        PostgREST dialect: the number of rows a list request matches, for
-        `Prefer: count=exact`. It uses the rows' where clauses (the tenant
-        scope, the column filters and the groups) and ignores limit/offset.
-        An unknown column is a QueryParseError -> 400, as for the rows.
-        """
-        self._postgrest_mode = True
-        try:
-            result = await self.db.execute(self._count_query(options))
-            return result.scalar() or 0
-        finally:
-            self._postgrest_mode = False
+        """Count the rows that match the filters under the same tenant scope."""
+        result = await self.db.execute(self._count_query(options))
+        return result.scalar() or 0
 
     def _apply_field_aliases(self, items: List[Any], options: QueryOptions) -> List[Any]:
         """
@@ -1094,16 +948,31 @@ class QueryBuilder:
         self,
         id: Any,
         joins: Optional[List[str]] = None,
+        options: Optional[QueryOptions] = None,
     ) -> Optional[Any]:
         # A dict names every key column (a composite key, or one that is not
         # "id"). The row is matched on the whole key and the scope together.
         key = id if isinstance(id, dict) else {"id": id}
-        query = select(self.model).where(
+        # Only HTTP reads opt into projection; mutation and GraphQL callers
+        # retain ORM instances. The full key and scope are independent of select.
+        if options is not None:
+            self._where_clauses(options)  # Validate filters on reads by ID.
+        cols = self._projection(options) if options is not None and not options.embeds else []
+        query = (select(*cols).select_from(self.model) if cols else select(self.model)).where(
             *(getattr(self.model, name) == value for name, value in key.items()),
             *self.scope,
         )
 
+        if options is not None and options.embeds:
+            loaders, predicates = self._embed_loaders(self.model, options)
+            query = query.where(*predicates).options(*loaders)
+            row = (await self.db.execute(query)).scalar_one_or_none()
+            return self._project_row(row, options) if row is not None else None
         query = self._load(query, joins or [])
 
         result = await self.db.execute(query)
-        return result.scalar_one_or_none()
+        if cols:
+            rows = self._apply_field_aliases(self._rows(result, options), options)
+            return rows[0] if rows else None
+        row = result.scalar_one_or_none()
+        return self._project_row(row, options) if row is not None and options is not None and options.wildcard else row

@@ -1,3 +1,5 @@
+import type { TargetLanguage } from "./generator";
+
 /**
  * Supported authentication provider types. The auth block is for user sign-in
  * only: the API key check is built into every generated service and is set
@@ -25,6 +27,9 @@ export interface BaseAuthConfig {
    * exists in .apsorc. Default: "RolePermission"
    */
   permissionEntity?: string;
+
+  /** Require OAuth scopes for agent requests. Off by default. */
+  scopes?: boolean;
 }
 
 /**
@@ -174,10 +179,7 @@ export type DbSessionAuthConfig = BetterAuthConfig;
 export type AuthProviderConfig = BetterAuthConfig | JwtAuthConfig;
 
 /**
- * The .apsorc auth block: one provider, or a list of providers when the
- * service trusts more than one issuer. A token is matched to its provider by
- * its `iss` claim and checked against that provider's keys, audience and
- * claim mapping only.
+ * A service selects one sign-in provider. Preserve the one-item list form.
  */
 export type AuthConfig = AuthProviderConfig | AuthProviderConfig[];
 
@@ -296,17 +298,25 @@ const ALLOWED_ALGORITHMS = new Set([
  * JWKS, so there is no shared secret to configure or leak.
  */
 export function resolveJwtAuth(auth: AuthProviderConfig): ResolvedJwtAuth {
+  if (auth.scopes !== undefined) {
+    if (typeof auth.scopes !== "boolean") {
+      throw Object.assign(new Error("auth.scopes must be true or false"), { userError: true });
+    }
+    if (!["better-auth", "auth0", "clerk", "cognito", "jwt"].includes(auth.provider)) {
+      throw Object.assign(new Error("auth.scopes needs a JWT sign-in provider"), { userError: true });
+    }
+  }
   const betterAuth = auth.provider === "better-auth";
   const url = betterAuth ? auth.url?.trim().replace(/\/+$/, "") : undefined;
   if (betterAuth && !/^https?:\/\/[^/]/.test(url ?? ""))
-    throw new Error(
+    throw Object.assign(new Error(
       'auth.url is required for the "better-auth" provider: Better Auth\'s base URL starting with http:// or https://, for example "https://app.example.com/api/auth". The service no longer looks sessions up in its database. It verifies the JWTs Better Auth issues, so turn on Better Auth\'s JWT plugin and send its token in the Authorization: Bearer header.'
-    );
+    ), { userError: true });
   const issuer = auth.jwt?.issuer?.trim() || url;
   if (!issuer)
-    throw new Error(
+    throw Object.assign(new Error(
       `auth.jwt.issuer is required for the "${auth.provider}" provider`
-    );
+    ), { userError: true });
   const configured = auth.jwt?.algorithms ?? [];
   // EdDSA is Better Auth's default key type, so it is always accepted there.
   const algorithms = betterAuth
@@ -344,9 +354,9 @@ export function resolveJwtAuth(auth: AuthProviderConfig): ResolvedJwtAuth {
  */
 export function assertSignInProvider(auth?: { provider?: string }): void {
   if (auth?.provider === "api-key")
-    throw new Error(
+    throw Object.assign(new Error(
       'auth.provider "api-key" was removed. The API key check is now built into every generated service: remove the auth block (or set it to your user sign-in provider), set APSO_API_KEY in the service\'s environment, and send the key in the x-api-key header. The ApiKey entity is no longer read.'
-    );
+    ), { userError: true });
   if (auth?.provider === "custom-db-session")
     throw new Error(
       'auth.provider "custom-db-session" was removed. Generated services no longer look sessions up in the database; they verify JWTs. Use "jwt" with the issuer that signs your users\' tokens (auth.jwt.issuer, and auth.jwt.jwksUri for its public keys), or "better-auth" with auth.url if the sessions come from Better Auth.'
@@ -354,34 +364,24 @@ export function assertSignInProvider(auth?: { provider?: string }): void {
 }
 
 /**
- * The auth block as a list of providers, rejecting lists that cannot be
- * generated. Every provider is checked as a JWT: a token names its issuer, so
- * the guard can pick one provider before checking anything.
+ * Validate the configured provider and return it in the generator's list form.
  */
 export function authProviders(auth?: AuthConfig): AuthProviderConfig[] {
   if (!auth) return [];
   const list = Array.isArray(auth) ? auth : [auth];
   if (list.length === 0)
     throw new Error(
-      "auth is an empty list. List at least one provider, or remove the auth block."
+      "auth is an empty list. Select one provider, or remove the auth block."
     );
-  for (const provider of list) assertSignInProvider(provider);
-  const seen = new Set<string>();
-  for (const provider of list) {
-    const { issuer } = resolveJwtAuth(provider);
-    // Better Auth's JWT plugin signs with the origin of its URL.
-    const issuers =
-      provider.provider === "better-auth"
-        ? new Set([issuer, new URL(issuer).origin])
-        : [issuer];
-    for (const name of issuers) {
-      if (seen.has(name))
-        throw new Error(
-          `auth lists the issuer "${name}" twice. Each provider needs its own issuer: the token's iss claim is what picks the provider.`
-        );
-      seen.add(name);
-    }
-  }
+  if (list.length > 1)
+    throw Object.assign(new Error(
+      "A service supports only one sign-in provider. Select one provider in the auth block."
+    ), { userError: true });
+  const [provider] = list;
+  assertSignInProvider(provider);
+  const { issuer } = resolveJwtAuth(provider);
+  if (provider.provider === "better-auth" && !["http:", "https:"].includes(new URL(issuer).protocol))
+    throw Object.assign(new Error("The Better Auth issuer must use HTTP or HTTPS."), { userError: true });
   return list;
 }
 
@@ -389,6 +389,10 @@ export function authProviders(auth?: AuthConfig): AuthProviderConfig[] {
  * The providers of the auth block with defaults filled in. Empty for no auth
  * block.
  */
-export function resolveJwtProviders(auth?: AuthConfig): ResolvedJwtAuth[] {
-  return authProviders(auth).map((provider) => resolveJwtAuth(provider));
+export function resolveJwtProviders(auth?: AuthConfig, language?: TargetLanguage): ResolvedJwtAuth[] {
+  const providers = authProviders(auth);
+  if ((language === "python" || language === "go") && providers.some((provider) => provider.scopes)) {
+    throw Object.assign(new Error("auth.scopes is supported for TypeScript services only"), { userError: true });
+  }
+  return providers.map((provider) => resolveJwtAuth(provider));
 }

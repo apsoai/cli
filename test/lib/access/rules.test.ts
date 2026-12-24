@@ -1,13 +1,19 @@
 import { describe, expect, it } from "@jest/globals";
 import * as fs from "fs";
 import * as path from "path";
-import { buildModel } from "../../../src/lib/access/cases";
+import ts from "typescript";
+import { buildModel, widenAttempts } from "../../../src/lib/access/cases";
 import { LANGUAGES, RULES, createReport, ruleIdsOf } from "../../../src/lib/access/report";
 import { setClaim } from "../../../src/lib/access/tokens";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 
 const root = path.join(__dirname, "..", "..", "..");
 const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8");
+const code = (source: string) =>
+  source
+    .split("\n")
+    .filter((line) => !/^\s*(?:\/\/|\/\*|\*)/.test(line))
+    .join("\n");
 // Where cases are written.
 const SUITE = ["scripts/auth-smoke.mjs", "src/lib/access/cases.ts"];
 const tagged = SUITE.flatMap((file) =>
@@ -57,6 +63,118 @@ describe("the access rule list (rules.json)", () => {
       (rule) => rule.status.typescript === "enforced" && !removed.includes(rule.id) && !reasons.includes(rule.id)
     ).map((rule) => rule.id);
     expect(bare).toEqual([]);
+  });
+});
+
+describe("PostgREST query forms", () => {
+  const forbidden = [
+    "filter=",
+    "join=",
+    "s=",
+    "sort=",
+    "fields=",
+    "page=",
+    "per_page=",
+    "cache=",
+    "||$",
+    "%7C%7C",
+  ];
+
+  it("[327.4] keeps nestjsx requests inside the refusal checks", () => {
+    for (const file of SUITE) {
+      const source = read(file);
+      expect(code(source)).not.toMatch(
+        /postgrestOnly|nestjsx: true|nx\(|NESTJSX/
+      );
+      const tree = ts.createSourceFile(
+        file,
+        source,
+        ts.ScriptTarget.Latest,
+        true
+      );
+      const refusalChecks =
+        file === "src/lib/access/cases.ts"
+          ? new Set(["nestjsxRefused"])
+          : new Set(["pythonPostgrestOnlyCase", "goPostgrestOnly"]);
+      const outside = tree.statements
+        .filter((node) => !ts.isFunctionDeclaration(node) || !refusalChecks.has(node.name?.text ?? ""))
+        .map((node) => node.getFullText(tree))
+        .join("");
+      for (const form of forbidden) expect(code(outside)).not.toContain(form);
+    }
+    expect(read("src/lib/access/cases.ts")).toContain(
+      "await nestjsxRefused(ctx);"
+    );
+  });
+
+  it("[327.4] sends MCP nestjsx arguments only in the deliberate legacy-argument check", () => {
+    const source = read("scripts/auth-smoke.mjs");
+    const tree = ts.createSourceFile(
+      "auth-smoke.mjs",
+      source,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.JS
+    );
+    const legacyCalls: string[] = [];
+    const visit = (node: ts.Node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "callTool"
+      ) {
+        for (const input of node.arguments) {
+          if (!ts.isObjectLiteralExpression(input)) continue;
+          const args = input.properties.find(
+            (p) =>
+              ts.isPropertyAssignment(p) && p.name.getText(tree) === "arguments"
+          );
+          if (
+            !args ||
+            !ts.isPropertyAssignment(args) ||
+            !ts.isObjectLiteralExpression(args.initializer)
+          )
+            continue;
+          if (
+            args.initializer.properties.some(
+              (p) => p.name && ["filter", "join"].includes(p.name.getText(tree))
+            )
+          ) {
+            const declaration = node.parent.parent;
+            legacyCalls.push(
+              ts.isVariableDeclaration(declaration)
+                ? declaration.name.getText(tree)
+                : "unexpected call"
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(tree);
+    expect(legacyCalls).toEqual(["legacy"]);
+    expect(source).toContain(
+      't.assert("[R7,R23] mcp list given nestjsx arguments returns the caller\'s rows only", same(idsOf(legacy), own), text(legacy));'
+    );
+  });
+
+  it("[327.6] documents PostgREST only and the refusal in all languages", () => {
+    for (const file of ["README.md", "docs/access-rules.md"]) {
+      const source = read(file);
+      expect(source).not.toMatch(
+        /[&?](?:filter|join|s|sort)=|field\|\|\$op\|\|value|nx\(|nestjsx: true/
+      );
+      expect(source).toContain("TypeScript, Python and Go services");
+      expect(source).toContain("refuse every nestjsx parameter");
+      expect(source).toContain("`X-Crud-Dialect: nestjsx` header with a 400");
+      expect(source).toContain("Generated services have no setting to enable nestjsx.");
+    }
+    expect(read("docs/access-rules.md")).toContain(
+      "A `select` embed is the only way to load a relation in every language."
+    );
+    expect(read("README.md")).toContain(
+      "Regenerate older projects with this CLI version before you run `apso test access`."
+    );
   });
 });
 
@@ -120,6 +238,20 @@ describe("the schema as the cases see it", () => {
     ],
   } as any);
 
+  it("R33 keeps agent read roles separate from ordinary read permissions", () => {
+    const model = buildModel([{
+      name: "Invoice",
+      fields: [{ name: "total", type: "integer" }],
+      permissions: { read: ["owner", "admin"] },
+      mcp: { read: ["owner"], create: true },
+    }], {}, "typescript", {});
+    expect(model.entities[0]).toMatchObject({
+      permissions: { read: ["owner", "admin"] },
+      agentReaders: ["owner"],
+      tools: { list: "list_invoices", get: "get_invoice", create: "create_invoice" },
+    });
+  });
+
   it("finds the tenant, each entity's scope column, its joins and its tools", () => {
     const model = buildModel(entities, relationshipMap, "typescript", {});
     expect(model.tenantRoot).toBe("Organization");
@@ -130,6 +262,36 @@ describe("the schema as the cases see it", () => {
     expect(by("Project").tools).toEqual({ list: "list_projects", get: "get_project" });
     expect(by("Project").route).toBe("/Projects");
   });
+
+  it.each(LANGUAGES)(
+    "[327.2] keeps PostgREST widening attempts for %s",
+    (language) => {
+      const model = buildModel(entities, relationshipMap, language, {});
+      const project = model.entities.find((e) => e.name === "Project")!;
+      project.relations = project.relations.slice(0, 1);
+      const attempts = widenAttempts(model, project, "1", "2", "3");
+      const queries = attempts.map((attempt) =>
+        decodeURIComponent(attempt.query)
+      );
+      expect(queries).toContain("organizationId=eq.2");
+      expect(queries.some((query) => query.startsWith("or=("))).toBe(true);
+      expect(queries.some((query) => query.startsWith("and=("))).toBe(true);
+      expect(queries.some((query) => query.startsWith("order="))).toBe(true);
+      const relation = project.relations[0].property;
+      expect(queries).toContain(`select=*,${relation}(*)`);
+      expect(queries).toContain(
+        `select=*,${relation}!inner(*)&${relation}.id=not.is.null`
+      );
+      expect(
+        attempts.some((attempt) => attempt.headers?.prefer === "count=exact")
+      ).toBe(true);
+      expect(queries).toContain("filter.organizationId=$eq:2");
+      for (const { query } of attempts)
+        expect(query).not.toMatch(
+          /^(?:filter|join|s|sort|fields|page|per_page|cache)=/
+        );
+    }
+  );
 
   it("has no tenant scope without sign-in, and a path scope in every language", () => {
     expect(buildModel(entities, relationshipMap, "typescript").entities.every((e) => !e.scope)).toBe(true);

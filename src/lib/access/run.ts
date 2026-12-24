@@ -10,12 +10,17 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 // eslint-disable-next-line node/no-missing-import
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { AuthConfig, authProviders, resolveJwtAuth } from "../types/auth";
+import { mcpScopeConfig } from "../guards";
 import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
 import { SMOKE_KEY, Step, smokeTest } from "../verify";
 import { McpClient, buildModel, runAccessCases } from "./cases";
 import { CaseResult, Language, RULES, createReport } from "./report";
+import {
+  accessRequestLogChecks,
+  hasGeneratedRequestLogging,
+} from "./request-logs";
 import { Issuer, startIssuer } from "./tokens";
 
 /** An MCP client for the cases, over the service's /mcp endpoint. */
@@ -51,7 +56,7 @@ export interface AccessLine {
 
 export interface AccessResult {
   ok: boolean;
-  /** Build and start steps; a failure here means no case ran. */
+  /** Build, start, and local request log checks. */
   steps: Step[];
   lines: AccessLine[];
   failures: CaseResult[];
@@ -62,6 +67,8 @@ export interface AccessOptions {
   skipBuild?: boolean;
   language?: TargetLanguage;
   auth?: AuthConfig;
+  rootFolder?: string;
+  apiType?: string;
   log?: (line: string) => void;
 }
 
@@ -71,7 +78,7 @@ export async function accessTest(
   projectDir: string,
   entities: Entity[],
   relationships: RelationshipMap,
-  { skipBuild = false, language = "typescript", auth, log }: AccessOptions = {}
+  { skipBuild = false, language = "typescript", auth, rootFolder, apiType, log }: AccessOptions = {}
 ): Promise<AccessResult> {
   const lang = language as Language;
   const report = createReport(lang, log ?? (() => null));
@@ -80,7 +87,12 @@ export async function accessTest(
   // Every provider is a JWT provider. AUTH_JWT_ISSUER and AUTH_JWKS_URI point
   // the first listed one at the local issuer, so test users sign in through it.
   const providers = authProviders(auth);
-  if (providers.length > 0) issuer = await startIssuer(resolveJwtAuth(providers[0]));
+  if (providers.length > 0) {
+    const scope = language === "typescript" && providers.some((provider) => provider.scopes)
+      ? mcpScopeConfig(entities).supported.join(" ")
+      : undefined;
+    issuer = await startIssuer(resolveJwtAuth(providers[0]), scope);
+  }
   else notes.push("This project has no auth block, so there are no user callers. Only the rules for API keys ran.");
   if (providers.length > 1)
     notes.push(`auth lists ${providers.length} providers. Test users sign in through the first ("${providers[0].provider}").`);
@@ -93,13 +105,23 @@ export async function accessTest(
       skipBuild,
       language,
       env: issuer?.env,
-      check: async (base) => {
+      check: async (base, done, readStdout) => {
+        if (
+          rootFolder && apiType?.toLowerCase() === "rest" &&
+          hasGeneratedRequestLogging(projectDir, rootFolder, language)
+        ) {
+          const steps = await accessRequestLogChecks(base, model.entities, key, readStdout);
+          for (const step of steps) done(step);
+        }
         await runAccessCases({
           base,
           model,
           t: report.checker(language),
           key,
           user: issuer?.user,
+          // A token for the MCP address smokeTest starts the service with
+          // (MCP_RESOURCE_URL), or for the one the env passed below sets.
+          agent: issuer ? (caller) => issuer!.agent(issuer!.env.MCP_RESOURCE_URL ?? `${base}/mcp`, caller) : undefined,
           roles: issuer?.roles,
           badTokens: issuer?.badTokens(),
           mcp: (headers) => connectMcp(base, headers),
@@ -111,7 +133,7 @@ export async function accessTest(
   } finally {
     issuer?.close();
   }
-  const ran = result.steps[0]?.name !== "skipped" && result.steps.every((s) => s.ok);
+  const ran = result.steps.some((s) => s.name === "start" && s.ok);
   if (!ran) return { ok: result.ok && result.steps[0]?.name === "skipped", steps: result.steps, lines: [], failures: [], notes };
 
   const lines = report.rows().map((row): AccessLine => {
@@ -128,5 +150,5 @@ export async function accessTest(
     return { id: row.id, rule: row.rule, result: outcome, cases, detail };
   });
   const failures = report.results.filter((c) => !c.pass);
-  return { ok: failures.length === 0, steps: result.steps, lines, failures, notes };
+  return { ok: result.ok && failures.length === 0, steps: result.steps, lines, failures, notes };
 }

@@ -15,6 +15,8 @@
 # Exit non-zero on the first failure so CI surfaces a broken scaffold.
 # Run locally: bash scripts/scaffold-smoke.sh [typescript|python|go]
 # Optional: APSORC_FIXTURE=test/fixtures/<file>.apsorc to generate from a fixture.
+#   test/fixtures/cascade-insert.apsorc also runs test/scripts/cascade-insert-http.ts,
+#   which proves each "cascadeInsert" scenario over HTTP (apsoai/cli#309).
 # Optional (go): SMOKE_DATABASE_URL=<empty Postgres> to also run `apso test smoke`.
 set -euo pipefail
 
@@ -55,7 +57,7 @@ if [ -n "${APSORC_FIXTURE:-}" ]; then
   # the one-entity seed below.
   echo "==> Using fixture schema $APSORC_FIXTURE"
   cp "$CLI_ROOT/$APSORC_FIXTURE" .apsorc
-  "$CLI_ROOT/bin/run" generate --language "$LANGUAGE" || {
+  "$CLI_ROOT/bin/run" generate --language "$LANGUAGE" --adopt || {
     echo "FAIL: apso generate errored on $APSORC_FIXTURE"
     exit 1
   }
@@ -80,7 +82,7 @@ elif [ -f .apsorc ]; then
   '
 
   echo "==> Generating code from .apsorc"
-  "$CLI_ROOT/bin/run" generate || {
+  "$CLI_ROOT/bin/run" generate --adopt || {
     echo "FAIL: apso generate errored on a fresh scaffold"
     exit 1
   }
@@ -95,8 +97,18 @@ case "$LANGUAGE" in
     # setting rootDir to src, which trips TS6059 under a bare tsc run. rootDir
     # only shapes emit layout and this is --noEmit, so widening it is safe.
     npx tsc --noEmit --rootDir .
-    echo "==> Smoke testing the endpoints on PGlite"
-    "$CLI_ROOT/bin/run" test smoke
+    # apso test smoke calls the REST routes; a GraphQL service serves POST
+    # /graphql instead, and scripts/auth-smoke.mjs (typescript graphql) runs it.
+    if node -e 'process.exit(/^graphql$/i.test(JSON.parse(require("fs").readFileSync(".apsorc", "utf8")).apiType || "") ? 0 : 1)'; then
+      echo "==> Skipping apso test smoke: .apsorc sets apiType graphql"
+    else
+      echo "==> Smoke testing the endpoints on PGlite"
+      "$CLI_ROOT/bin/run" test smoke
+      if [ "${APSORC_FIXTURE:-}" = "test/fixtures/cascade-insert.apsorc" ]; then
+        echo "==> Proving the cascadeInsert scenarios over HTTP"
+        "$CLI_ROOT/node_modules/.bin/ts-node" "$CLI_ROOT/test/scripts/cascade-insert-http.ts" "$PWD"
+      fi
+    fi
     echo "==> Generating and verifying a migration for an added field"
     cp .apsorc "$WORKDIR/deployed.apsorc"
     node -e '

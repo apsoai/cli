@@ -34,7 +34,8 @@ let python: string | undefined;
 const DRIVER = String.raw`
 import asyncio, json, sys
 from datetime import date, datetime
-from sqlalchemy import Boolean, Column, Date, DateTime, Integer, JSON, Text
+from decimal import Decimal
+from sqlalchemy import Boolean, Column, Date, DateTime, Float, Integer, JSON, Numeric, Text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import declarative_base
 from starlette.datastructures import QueryParams
@@ -50,6 +51,9 @@ class Gadget(Base):
     name = Column(Text)
     sku = Column(Text, nullable=True)
     qty = Column(Integer)
+    precise = Column(Numeric(38, 18))
+    measurement = Column(Float)
+    page = Column(Integer)
     active = Column(Boolean)
     released = Column(Date, nullable=True)
     meta = Column(JSON, nullable=True)
@@ -59,6 +63,8 @@ class Gadget(Base):
 def plain(v):
     if isinstance(v, (date, datetime)):
         return {"type": type(v).__name__, "iso": v.isoformat()}
+    if isinstance(v, Decimal):
+        return {"type": "Decimal", "value": str(v)}
     if isinstance(v, (list, tuple)):
         return [plain(x) for x in v]
     return v
@@ -84,7 +90,6 @@ def main():
         if cmd["kind"] == "where":
             opts = parse_query_params(QueryParams(cmd["qs"]), "postgrest")
             qb = QueryBuilder(Gadget, None, scope=[Gadget.orgId == 42])
-            qb._postgrest_mode = True
             out = sql(qb._base_query(opts))
             out["filters"] = [{"field": f.field, "operator": f.operator, "value": f.value} for f in opts.filters]
         elif cmd["kind"] == "count":
@@ -94,8 +99,11 @@ def main():
             total = asyncio.run(qb.count_many_list(opts))
             out = sql(db.statements[0])
             out["total"] = total
-            qb._postgrest_mode = True
             out["rows"] = sql(qb._base_query(opts))
+        elif cmd["kind"] == "parse":
+            opts = parse_query_params(QueryParams(cmd["qs"]), cmd.get("header"))
+            out = {"filters": [[item.field, item.operator, item.value] for item in opts.filters],
+                   "groups": len(opts.groups)}
         elif cmd["kind"] == "headers":
             counted = prefers_exact_count(cmd["prefer"])
             status, headers = postgrest_list_headers(cmd["offset"], cmd["rows"], cmd["total"] if counted else None, counted)
@@ -204,6 +212,21 @@ describe("Content-Range and Prefer: count=exact", () => {
 });
 
 describe("filters", () => {
+  behavior("binds decimal filters exactly and keeps floating-point filters as floats", () => {
+    const precise = "9007199254740993.123456789012345678";
+    const upper = "9007199254740993.123456789012345679";
+    const range = where(`precise=gte.${precise}&precise=lt.${upper}&measurement=eq.1.25`);
+    expect(range.params.precise_1).toEqual({ type: "Decimal", value: precise });
+    expect(range.params.precise_2).toEqual({ type: "Decimal", value: upper });
+    expect(range.params.measurement_1).toBe(1.25);
+
+    const list = where(`precise=in.(${precise},${upper})`);
+    expect(list.params.precise_1).toEqual([
+      { type: "Decimal", value: precise },
+      { type: "Decimal", value: upper },
+    ]);
+  });
+
   test("[301.4] in.() keeps a quoted value that holds a comma as one value", () => {
     expect(query).toContain("def _parse_in_list(rest: str) -> List[str]:");
     if (!python) return;
@@ -280,7 +303,7 @@ describe("filters", () => {
 
   behavior("[301.9] a negated condition inside an and group", () => {
     const r = where("and=" + encodeURIComponent("(qty.not.gte.5,active.is.true)"));
-    expect(r.sql).toMatch(/gadget\.qty < %\(qty_1\)s AND gadget\.active = /);
+    expect(r.sql).toMatch(/gadget\.qty < %\(qty_1\)s(?:::INTEGER)? AND gadget\.active = /);
     expect(r.params.qty_1).toBe(5);
   });
 
@@ -289,7 +312,7 @@ describe("filters", () => {
     if (!python) return;
     const r = where("or=" + encodeURIComponent('(name.eq."Delta, comma",qty.eq.1)'));
     expect(r.error).toBeUndefined();
-    expect(r.sql).toMatch(/gadget\.name = %\(name_1\)s OR gadget\.qty = %\(qty_1\)s/);
+    expect(r.sql).toMatch(/gadget\.name = %\(name_1\)s(?:::VARCHAR)? OR gadget\.qty = %\(qty_1\)s/);
     expect(r.params.name_1).toBe("Delta, comma");
     expect(r.params.qty_1).toBe(1);
   });
@@ -423,6 +446,14 @@ describe("bad timestamps and operator modifiers (#323)", () => {
     expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2024-01-01T00:00:00+00:00" });
   });
 
+  behavior("[337.1] a basic ISO timestamp on a DateTime column is accepted on Python 3.11 and later", () => {
+    const version = spawnSync("python3", ["-c", "import sys; sys.exit(sys.version_info < (3, 11))"]);
+    if (version.status !== 0) return;
+    const r = where("createdAt=lt.20240101T050000%2B0500");
+    expect(r.error).toBeUndefined();
+    expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2024-01-01T00:00:00+00:00" });
+  });
+
   test("[323.5] an offset timestamp inside the supported range on a column with no time zone is accepted", () => {
     if (!python) return;
     const r = where("updatedAt=lt.2024-01-01T05:00:00%2B05:00");
@@ -435,5 +466,54 @@ describe("bad timestamps and operator modifiers (#323)", () => {
     const r = where("createdAt=lt.2024-01-01T05:00:00%2B05:00");
     expect(r.error).toBeUndefined();
     expect(r.params.createdAt_1).toEqual({ type: "datetime", iso: "2024-01-01T00:00:00+00:00" });
+  });
+});
+
+
+const parse = (qs: string, header?: string) => run({ kind: "parse", qs, header });
+
+describe("PostgREST-only input", () => {
+  const legacy = [
+    ["fields", "id", "select, for example select=id,name"],
+    ["filter", "name||$eq||Alpha", "a column filter, for example age=gt.30 in place of filter=age||$gt||30"],
+    ["or", "name||$eq||Alpha", "or=(...), for example or=(age.lt.18,age.gt.65)"],
+    ["join", "organization", "an embed in select, for example select=*,posts(title) in place of join=posts||title"],
+    ["sort", "id,DESC", "order, for example order=age.desc in place of sort=age,DESC"],
+    ["s", "{}", "column filters with or=(...) and and=(...) groups, for example or=(age.lt.18,and(age.gte.65,active.is.true))"],
+    ["per_page", "1000", "limit"],
+    ["page", "1", "limit and offset, where offset = (page - 1) * limit"],
+    ["cache", "0", "nothing. PostgREST has no cache parameter, remove it"],
+  ];
+  behavior("[325.2] name each legacy parameter and give its PostgREST equivalent", () => {
+    for (const [key, value, equivalent] of legacy) {
+      const qs = new URLSearchParams({ [key]: value }).toString();
+      expect(parse(qs).error).toBe(
+        `The '${key}' query parameter is nestjsx syntax, and this route accepts the PostgREST query syntax only. Use ${equivalent}.`
+      );
+    }
+  });
+  behavior("[325.3] refuse the nestjsx header before the query", () => {
+    expect(parse("page=eq.1", " NestJSX ").error).toBe(
+      "X-Crud-Dialect 'nestjsx' is not accepted here. This route accepts the postgrest query syntax only."
+    );
+    expect(parse("", "other").error).toContain("Invalid X-Crud-Dialect header");
+  });
+  behavior("[325.5] refuse legacy array syntax and repeated keys in either order", () => {
+    const queries = [
+      ["filter[]=name||$eq||Alpha", "filter"],
+      ["filter[]=eq.Alpha", "filter"],
+      ["filter=eq.Alpha&filter=name||$eq||Alpha", "filter"],
+      ["or=(name.eq.Alpha)&or=name||$eq||Alpha", "or"],
+      ["or=name||$eq||Alpha&or=(name.eq.Alpha)", "or"],
+    ];
+    for (const [qs, key] of queries) {
+      expect(parse(qs).error).toContain(`The '${key}' query parameter is nestjsx syntax`);
+    }
+  });
+  behavior("[325.10] accept a column named page and PostgREST logical groups", () => {
+    const qs = "page=eq.1&or=(name.eq.Alpha,name.eq.Beta)";
+    expect(parse(qs)).toEqual({ filters: [["page", "$eq", "1"]], groups: 1 });
+    expect(parse(qs, " PostgREST ")).toEqual(parse(qs));
+    expect(where("page=eq.1").params).toHaveProperty("page_1", 1);
   });
 });

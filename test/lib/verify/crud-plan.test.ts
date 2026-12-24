@@ -1,5 +1,5 @@
 import { expect, describe, test } from "@jest/globals";
-import { keyFieldsOf, oneRowParams, planCrud, sampleValue } from "../../../src/lib/verify/crud-plan";
+import { keyFieldsOf, oneRowParams, planCrud, planNestedInserts, sampleValue } from "../../../src/lib/verify/crud-plan";
 import { entityRoute, readDotEnv } from "../../../src/lib/verify";
 import { getRelationshipForTemplate, parseRelationships } from "../../../src/lib/utils/relationships";
 import { Entity } from "../../../src/lib/types";
@@ -19,6 +19,32 @@ describe("sampleValue", () => {
     expect(sampleValue({ name: "a", type: "enum", values: ["gold", "silver"] })).toBe("gold");
     expect(sampleValue({ name: "a", type: "json" })).toEqual({});
     expect(sampleValue({ name: "a", type: "uuid" as never })).toMatch(/^[\da-f-]{36}$/);
+  });
+
+  // apsoai/cli#296: the smoke row passes the field shorthands' check constraints.
+  test.each([
+    [{ name: "status", type: "varchar", values: ["open", "closed"] }, "open"],
+    [{ name: "quantity", type: "integer", min: 5, max: 10 }, 5],
+    [{ name: "quantity", type: "integer", min: -10, max: -2 }, -2],
+    [{ name: "ratio", type: "float", min: 2, max: 3 }, 2],
+    [{ name: "code", type: "varchar", minLength: 8 }, "smokexxx"],
+    [{ name: "code", type: "varchar", maxLength: 2 }, "sm"],
+  ])("[296.20] a required field %j gets the sample %j", (field, value) => {
+    expect(sampleValue(field as never)).toBe(value);
+  });
+
+  test("[387.3] an email sample uses the allowed values and obeys its length constraints", () => {
+    expect(sampleValue({
+      name: "email", type: "text", is_email: true, values: ["allowed@example.com"],
+    })).toBe("allowed@example.com");
+    const field = { name: "email", type: "text" as const, is_email: true };
+    const short = sampleValue({ ...field, maxLength: 5 });
+    expect(short).toMatch(/^.{1,3}@.{1,3}$/);
+    expect(short).toHaveLength(5);
+    const long = sampleValue({ ...field, minLength: 140 });
+    expect(long).toHaveLength(140);
+    expect(long).toMatch(/^[a-z]{1,64}@[a-z]{1,63}(?:\.[a-z]{1,63})+$/);
+    expect(sampleValue({ ...field, maxLength: 2 })).toBeUndefined();
   });
 
   test("returns undefined for a type it can't fill", () => {
@@ -82,6 +108,56 @@ describe("planCrud", () => {
     expect(plan.skipped.map((s) => s.name).sort()).toEqual(["A", "B", "Note", "Tagged"]);
     expect(plan.skipped.find((s) => s.name === "Tagged")?.reason).toContain('"array"');
     expect(plan.skipped.find((s) => s.name === "Note")?.reason).toContain("Tagged");
+  });
+});
+
+describe("planNestedInserts", () => {
+  const author: Entity = {
+    name: "Author",
+    fields: [
+      { name: "slug", type: "text", primary: true },
+      { name: "published", type: "timestamptz", unique: true },
+      { name: "active", type: "boolean", unique: true },
+      { name: "name", type: "text" },
+    ],
+  };
+  const book: Entity = { name: "Book", fields: [{ name: "title", type: "text" }] };
+  const relationships = parseRelationships([
+    { from: "Book", to: "Author", type: "ManyToOne", cascadeInsert: true },
+  ]);
+  const plan = planCrud([author, book], relationships);
+  const planned = plan.order[0].payload;
+  const nested = planNestedInserts([author, book], relationships, plan)[0].payload
+    .author as Record<string, unknown>;
+
+  test("[342.1] uses a different field primary key for the nested row", () => {
+    expect(nested.slug).not.toBe(planned.slug);
+  });
+
+  test("[342.2] uses a different timestamp for a unique field", () => {
+    expect(nested.published).toBe("2024-01-02T00:00:00.000Z");
+  });
+
+  test("[342.3] uses the other boolean for a unique field", () => {
+    expect(nested.active).toBe(!planned.active);
+  });
+
+  test("[387.4] a unique nested email uses a second allowed value", () => {
+    const emailAuthor: Entity = {
+      name: "Author",
+      fields: [{
+        name: "email", type: "text", is_email: true, unique: true, values: ["one@test", "two@test"],
+      }],
+    };
+    const entities = [emailAuthor, book];
+    const emailPlan = planCrud(entities, relationships);
+    expect(emailPlan.order[0].payload.email).toBe("one@test");
+    expect(planNestedInserts(entities, relationships, emailPlan)[0].payload.author)
+      .toEqual({ email: "two@test" });
+  });
+
+  test("[342.4] keeps the value of an ordinary field", () => {
+    expect(nested.name).toBe(planned.name);
   });
 });
 
