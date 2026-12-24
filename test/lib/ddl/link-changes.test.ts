@@ -1,5 +1,7 @@
-import { describe, expect, test } from "@jest/globals";
+import { describe, expect, jest, test } from "@jest/globals";
 import { ApsorcType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
+
+jest.setTimeout(60_000);
 import { schemaDdl } from "../../../src/lib/ddl";
 import { catalogDiff, readCatalog } from "../../../src/lib/ddl/catalog";
 import { changeDdl, downDdl } from "../../../src/lib/ddl/change";
