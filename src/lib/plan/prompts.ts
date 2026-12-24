@@ -30,7 +30,7 @@ export function optionLabel(q: Question, o: string): string {
       label = o === "sql" ? "Use a SQL expression to convert" : "Convert each value as it is (fails on values that don't convert)";
       break;
     case "relation":
-      label = o === "copy-links" ? "Copy each existing link into the new join table" : "Start with no links (deletes them)";
+      label = o.startsWith("rename:") ? `Renamed to ${after(o, "rename:")} (keeps the links)` : o === "drop-links" && q.id.split(":").length > 2 ? "Dropped (deletes its links)" : o === "copy-links" ? "Copy each existing link into the new join table" : "Start with no links (deletes them)";
       break;
     default:
       break;

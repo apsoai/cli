@@ -31,6 +31,7 @@ import {
   nestedScopes,
   NestedScopeData,
   relationScopes,
+  idScopeErrors,
   removedScopeOptionErrors,
   isAppendOnly,
   scopedReferences,
@@ -60,7 +61,7 @@ import {
 } from "../ddl";
 import { legacyColumn, LegacyName, syncStatements } from "../ddl/sync";
 import { Relationship, RelationshipMap } from "../types";
-import { hasOwnKey, keyColumns } from "./key";
+import { hasOwnKey, keyColumns, parentLinks, suppliesOwnId } from "./key";
 import pluralize from "pluralize";
 
 // Postgres array element type -> lib/pq array type and its Go element type.
@@ -353,6 +354,7 @@ export class GoGenerator extends BaseGenerator {
     }
     errors.push(...encryptionErrors(config.entities ?? [], this.getLanguage()));
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
+    errors.push(...idScopeErrors(config.entities ?? [], Boolean(config.auth)));
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
     errors.push(...goCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
     errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
@@ -433,7 +435,7 @@ export class GoGenerator extends BaseGenerator {
   private getPrimaryKeyGoType(primaryKeyType: string): string {
     // models.BigInt: a bigint in the database, a JSON string in the API.
     if (primaryKeyType === "bigserial") return "BigInt";
-    return primaryKeyType === "uuid" ? "string" : "uint";
+    return ["uuid", "text"].includes(primaryKeyType) ? "string" : "uint";
   }
 
   /**
@@ -441,7 +443,7 @@ export class GoGenerator extends BaseGenerator {
    */
   private getPrimaryKeySwaggerType(primaryKeyType: string): string {
     // A bigint id is a JSON string on the wire.
-    return ["uuid", "bigserial"].includes(primaryKeyType) ? "string" : "integer";
+    return ["uuid", "text", "bigserial"].includes(primaryKeyType) ? "string" : "integer";
   }
 
   /**
@@ -498,17 +500,17 @@ export class GoGenerator extends BaseGenerator {
       key,
       // The entity has the generated "id" column.
       hasId: !ownKey && !(entity.fields ?? []).some((f) => f.primary),
-      // A uuid id with no database default: the caller sends it on create.
+      // An id with no database default (a text id, or a uuid id that says so):
+      // the caller sends it on create.
       suppliesId:
         !ownKey &&
         !(entity.fields ?? []).some((f) => f.primary) &&
-        primaryKeyType === "uuid" &&
-        entity.primaryKeyDefault === null,
+        suppliesOwnId(entity),
       keyPath: key.map((k) => `/:${k.name}`).join(""),
       byKey: ownKey ? `its key (${key.map((k) => k.name).join(", ")})` : "id",
       importStrconv: ownKey
         ? key.some((k) => k.parse?.startsWith("strconv."))
-        : primaryKeyType !== "uuid",
+        : !["uuid", "text"].includes(primaryKeyType),
     };
   }
 
@@ -782,6 +784,7 @@ export class GoGenerator extends BaseGenerator {
         hidden: hidesRelation(entityName, r.name, allEntities, options.auth),
         readRoute: options.auth ? kebabCase(pluralize(r.name)) : "",
       })),
+      parents: parentLinks(entity, relationships, allEntities, this.config.relationshipMap),
       scope: this.goScope(entity, Boolean(options.auth), allEntities),
       references: this.goReferences(entity, goRelationships, allEntities, options.auth),
     };
@@ -827,6 +830,8 @@ export class GoGenerator extends BaseGenerator {
       entityName,
       addDefaultPKProperty: hasId,
       suppliesId,
+      // The service sets a scopeBy id from the caller on create.
+      idScoped: scopeFields.has("id"),
       primaryKeyType,
       createdAt,
       updatedAt,
@@ -1083,7 +1088,7 @@ ${modelRefs}
       key: ownKey
         ? key.map((k: any) => ({ name: k.name, parse: k.parse, parseArgs: k.parseArgs }))
         : [{ name: "id" }],
-      idBits: primaryKeyType === "uuid" ? 0 : primaryKeyType === "bigserial" ? 63 : 32,
+      idBits: ["uuid", "text"].includes(primaryKeyType) ? 0 : primaryKeyType === "bigserial" ? 63 : 32,
       fields: [
         ...(hasId ? [{ name: "id", type: "graphql.NewNonNull(graphql.ID)" }] : []),
         ...columns.map((c: any) => ({ name: c.name, type: graphqlColumnType(c) })),
@@ -1092,7 +1097,7 @@ ${modelRefs}
         ...owned.map((a) => ({ name: `${a.camelReferenceName}Id`, type: graphqlKeyType(a) })),
       ],
       createFields: [
-        ...(suppliesId ? [{ name: "id", type: "graphql.NewNonNull(graphql.String)" }] : []),
+        ...(suppliesId ? [{ name: "id", type: graphqlNonNull("graphql.String", !scoped.has("id")) }] : []),
         ...createColumns.map((c: any) => ({
           name: c.name,
           type: graphqlNonNull(graphqlColumnType(c), Boolean(c.mustSend) && !scoped.has(c.name)),
@@ -1212,10 +1217,12 @@ ${modelRefs}
     const scope = entityScope(entity, hasAuth, this.config.relationshipMap ?? {});
     if (!scope) return;
     const declared = new Set((entity.fields ?? []).map((f) => f.name));
-    const goField = (field: string) =>
-      declared.has(field) || !field.endsWith("Id")
+    const goField = (field: string) => {
+      if (field === "id" && !declared.has(field)) return "ID"; // the generated id
+      return declared.has(field) || !field.endsWith("Id")
         ? pascalCase(field)
         : `${pascalCase(field.slice(0, -2))}ID`;
+    };
     return {
       ...scope,
       fields: scope.fields.map((f) => ({ ...f, goField: goField(f.field), column: f.field })),
@@ -1288,8 +1295,9 @@ ${modelRefs}
         entities
       );
       if (suppliesId) {
-        properties.id = { type: "string", format: "uuid" };
-        if (create) required.push("id");
+        properties.id = entity.primaryKeyType === "text" ? { type: "string" } : { type: "string", format: "uuid" };
+        // A scopeBy id is set from the caller.
+        if (create && !scoped.has("id")) required.push("id");
       }
       return { type: "object", properties, required, ...(allOf.length > 0 && { allOf }) };
     };

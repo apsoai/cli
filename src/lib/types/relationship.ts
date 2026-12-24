@@ -163,7 +163,7 @@ export interface RelationshipForTemplate extends Relationship {
   joinTable: boolean;
   biDirectional: boolean;
   inversePropertyName?: string;
-  referencedEntityPrimaryKeyType?: "serial" | "uuid";
+  referencedEntityPrimaryKeyType?: "serial" | "bigserial" | "uuid" | "text";
 }
 
 export type RelationshipMap = { [key: string]: Relationship[] };

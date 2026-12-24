@@ -1,4 +1,5 @@
 <%~ includeFile('../header.eta') %>
+<% const idScopes = it.scopedEntities.some((e) => e.scopes.some((s) => s.contextKey.startsWith('id:'))); %>
 
 import {
   BadRequestException,
@@ -189,6 +190,17 @@ export function scopeListIncludes(allowed: string[], value: unknown, kind?: Scop
 function authorizedScopeValue(request: any, contextKey: string, kind?: ScopeKind): string | string[] | undefined {
 <% } else { %>
 export function scopeValue(request: any, contextKey: string, kind?: ScopeKind): string | string[] | undefined {
+<% } %>
+<% if (idScopes) { %>
+  // A scope on an id (.apsorc scopeOptions.idIs): the caller's user id or
+  // tenant id, or a list of ids set on the request (apsoai/cli#293). A single
+  // request.id or request.user.id does not say whose id it is, so it is not read.
+  if (contextKey === 'id:user' || contextKey === 'id:tenant') {
+    const list = [request?.id, request?.user?.id, request?.scope?.id, request?.context?.id].find((v) => Array.isArray(v));
+    const own = contextKey === 'id:user' ? request?.auth?.userId : request?.auth?.workspaceId;
+    if (!list) return own === null || own === '' || typeof own === 'object' ? undefined : own;
+    return scopeValue({ list }, 'list', kind);
+  }
 <% } %>
   const candidates = [
     request?.[contextKey],
@@ -581,6 +593,12 @@ export class ScopeGuard implements CanActivate<% if (it.hasAuth) { %>, OnModuleI
     // They are written before the nested check below, so that check sees the
     // foreign key the handler stores, a direct scope value included.
     if (operation === 'create') {
+<% if (idScopes) { %>
+      // The database gives this row its id, so it cannot be the caller's ID.
+      if (scopeConfig.scopes.some((scope) => scope.direct && scope.generated && scope.contextKey.startsWith('id:'))) {
+        throw new ForbiddenException('The database sets the id of this row, so only a service caller can create it');
+      }
+<% } %>
       this.injectScopeValues(request, scopeConfig);
     }
 <% if (it.hasAuth) { %>

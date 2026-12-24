@@ -1492,8 +1492,8 @@ const authSmokeSchema = {
 const restBaseline: Record<string, string> = {
   "dto/organization.go": "1635dd589e04c4b8c1957c2cdc2754bcfe0a4851158769e64d84033681667090",
   "dto/project.go": "e194083e54e69e1fd19e7a39a5229eed1220706cce8d6cd5ea1e24903afee25b",
-  "handlers/organization.go": "65c98a16f5faf5f20e13b9d08f69728662e84ba69af4e6742f3f54e778d103a1",
-  "handlers/project.go": "521bdb60b33a3bef0bd606af06134086d144a308cf0ae557789a15d37a818a1f",
+  "handlers/organization.go": "a310637b57c59577fe648c9e8584e2519fd2fc5d78a4036f62b9f4c2c35c775c",
+  "handlers/project.go": "aadae31d2862e5e180d4e81772c21be2cc68c914c0e865e2032de00c5868d1e3",
   "handlers/scope.go": "4729bef1e01a69cc44d52d9b8820e1a2d4e44cbbe92287fa97f372c478dcba65",
   "models/bigint.go": "d9c1867b6641f1dd52586edc0fe389fc02fdfb81d220cb40715fdef471267cc2",
   "models/organization.go": "43e634644a82a5223c95387cc3c0164e2b28864b00d0f0adbd6675619cfc2484",
@@ -1503,10 +1503,10 @@ const restBaseline: Record<string, string> = {
   "middleware/request_log.go": "2993adf8135cbc6b7228f8d3652d03e7a15237194b1cbda56213108f06818775",
   "routes/routes.go": "f6c5b1203056e421e6cee403bf633551c31f33fcf02214dcf057171b852a6881",
   "services/organization.go": "be9d70904feccd77b6ce7542834ae88565807a5c06c53eea781671e769cdc43f",
-  "services/project.go": "742b3ccac0100a623a07cc948ba5267811903a24513c61b51c3376061ff5e4de",
+  "services/project.go": "4d370723bb9d539a62cfa2cb5c1262942a3e44a5a8e8e2c07880fd328be35c9e",
   "services/scope.go": "e06d81da7440a2441c545fb9a79e3a0842a88e4a15ed969dadbd110be82afb87",
   "utils/query.go": "550043bd4d34862e19f538276dea1d1ab1d30bd9e2e89acab4a27d636b3f58c5",
-  "utils/types.go": "198e3c0a4f9417f1228c3abe9fa361bdb71ff908fda55e0a1e88f517a1880cc8"
+  "utils/types.go": "0626e981d57bf6ac770d88db0e9e9312adfcd9ac836a09c915c74937531174db"
 };
 
 const graphqlNoAuth = (apsorc: any) => generateAllFrom("go", apsorc, { apiType: "graphql" });

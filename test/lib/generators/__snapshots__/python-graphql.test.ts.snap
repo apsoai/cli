@@ -66,23 +66,23 @@ exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is 
 
 exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: schemas/workspace.py 1`] = `"d933bafacaed27410f60f28453b37aab874aa1d47a82875404af9d81b2ec6c69"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/code.py 1`] = `"2056c632fdd7569096bc8fc9232ac5eb20183abc9e7f36aae9bc2126a6d97fa0"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/code.py 1`] = `"59497a9a927b6bf5fb185e04399f32ca3b33d1cf1a96dd58ed3151ba334921e5"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/entry.py 1`] = `"d3b3925867290120e09261cc0fc856cec97da638d5733521b6d9f3f5fb0676b5"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/entry.py 1`] = `"5f2617acd0e6e88dd2ce835e3e65c37465fdc3442897684ef49c108a3aa9b506"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/favorite.py 1`] = `"724570a9be4c1ae8208d2254d8e1af8402351cc35c18cf58fd37966dd6f4df92"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/favorite.py 1`] = `"278f085265a5595cb9863066c05d17109e9e920edfdac71fc7c3d4d058435e88"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/ledger.py 1`] = `"1211888377c49b1f0e5e619b16e068268b20b32a3df4d79717af2a711071257a"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/ledger.py 1`] = `"839f48573c0d0fa822e098c11c397b8792bdada4f58b04ddca7d7e9fc2ca6a4b"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/membership.py 1`] = `"f2fbda8cd95e769eef3e8cb56ae22b521e9c7b437f9fdcc946333973cb5007f4"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/membership.py 1`] = `"99f20fa790c236756ad19487d72d5bac9ca65ad06f562bd90dfe465eaa09a4b7"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/profile.py 1`] = `"a84e1be8c1b7db637b04482dbfa71f498802958ef7e5a378e36036143f0f91aa"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/profile.py 1`] = `"f7c1792b28fc9e8fd057e5dc9390b2bc7b7a24bbdf59b682f47e1f4293643fa5"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/ratelimit.py 1`] = `"2271845110b2be35a5a55751e13559f18bf8d0021e8c7a3a740a67350640fd5e"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/ratelimit.py 1`] = `"ff4b14f7668d44a5af2111a754ef0286704149bf66a015ddc02d4a647325cfa3"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/setting.py 1`] = `"ca5ceaa9988a4dc14e55cb9a1e87ec7c8faee715c58b8a9c7ce72db73d77427b"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/setting.py 1`] = `"d7e14c0d091c15b304c40732978880c6a1f1af61a7b97f145642d570fae51739"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/workspace.py 1`] = `"1cfa9f11f205c3d44cbbda9bced3fa12605cd8b2b7b066e911fc71c9355f5dab"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: services/workspace.py 1`] = `"0eff44270186a1d1caed269a3dc3292843a5d39883ac2ff86c01cb60c8c7f54e"`;
 
 exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-keys.apsorc: utils/__init__.py 1`] = `"e4bec744dbcc65acfb525cd7d387418df38b63c94454eea50fc9eb560525122c"`;
 
@@ -136,17 +136,17 @@ exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is 
 
 exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: schemas/tag.py 1`] = `"6da9fe9886b97d4e3123991af78671fc1c27c2cac244b5556f2f518e6e22c4ec"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/account.py 1`] = `"dd6fa69439272c4793f546692f9ad14f8fe3f70476dd4b8c542ac0d072cd9331"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/account.py 1`] = `"3ca43dbad4f20081dbf5357cd98c751e170e75b9e077be97ffdbb45a418ded0b"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/comment.py 1`] = `"bfc446365f6ab55c96e3a0bb3db07e872c2ff2bfc3c55ff196935e92931bbe34"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/comment.py 1`] = `"15b7ff3f23787b04d9ceace0877ecee83f31d779f90218e64178d677a56d775c"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/document.py 1`] = `"0cf3f2556fc491b849ad2cf74c6661a30feba14f3f57118ebcec8b335820b9eb"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/document.py 1`] = `"9bd25b5b5ac6ab8751de61111337fe280dd4247712df8e71fbc60bdf3bf87a56"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/post.py 1`] = `"a9315f2cd4e40f751c3b80b83d363ea1bd6a58c45f0f770a575ff4492f8284bf"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/post.py 1`] = `"7c6303bcc232e91a6151b026380fc5ed1b6fdee9c4272ad1ebc31ba43d84d588"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/profile.py 1`] = `"565dddaf92aabc5b87a715cf97fef63cc354d2bf8fecad9361a3ba1908c6d656"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/profile.py 1`] = `"aacb4c75f2c3bdc5e8068695323bb85765a4a43c2d105e900e71825f0f70b53e"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/tag.py 1`] = `"6c5c52156a9c5482d7adfdd12753ec609ae04dd022cc31712e9dc99c91631dba"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: services/tag.py 1`] = `"837847d2ca4c188f484770db54d0fb1a8c2b520afc8b43c4987327d739f3fbb7"`;
 
 exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged pygo-parity.apsorc: utils/__init__.py 1`] = `"e4bec744dbcc65acfb525cd7d387418df38b63c94454eea50fc9eb560525122c"`;
 
@@ -192,12 +192,12 @@ exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is 
 
 exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: schemas/task.py 1`] = `"1c44326244c1774b28d7f57b663dca528c8b3fec47b7cce37711846ac3728cac"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/invoice.py 1`] = `"8a238b2c244982248cd6093ddf9684bfcb7a0d27c44cbdcbb0a084b574886822"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/invoice.py 1`] = `"489fc4a0bd83fd609f17b108b667902c93049e8a9e1e73271a226f42e6f29548"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/organization.py 1`] = `"82ab31cb54278b7b2760a5b96b6dcf549d1d0b31e699ad495cddb716174d764e"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/organization.py 1`] = `"f177117c52955d078f22aa48cd65145d781cb6a25dd53c03b174475cec0210c4"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/project.py 1`] = `"9f78bc6c09d0de0f193e820b1a8653b5b81e7470165339b202a0d24aeccd33c3"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/project.py 1`] = `"ac8796cdd3edeacc4cdcd39cad8c878841f4df8aa6215d13560354ba8dfaae82"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/rolepermission.py 1`] = `"64152b71e3883b0320f747cee5e168c8958f967df8a5b0bb77546351cb200cae"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/rolepermission.py 1`] = `"b4ce98616a32673536920bb0c4390b4fe3a111105c50583f2ff9c27b20de4490"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/task.py 1`] = `"79212fb8dbbfb9e8fa8283d1a42113b18d2644d9a23f9499c30b3e33b50676e1"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: services/task.py 1`] = `"c105148d068d0d936fee4af2f36b4fe9a3ca24d4264f2b4a25581c75a191d707"`;

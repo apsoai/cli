@@ -773,7 +773,7 @@ export const getRelationshipForTemplate = (
 
     // Look up the referenced entity's primary key type
     const referencedEntity = entityMap.get(relationship.name);
-    const referencedEntityPrimaryKeyType: "serial" | "uuid" | undefined =
+    const referencedEntityPrimaryKeyType: Entity["primaryKeyType"] =
       referencedEntity?.primaryKeyType || "serial"; // Default to 'serial' if not specified
 
     return {

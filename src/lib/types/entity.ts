@@ -16,6 +16,12 @@ export interface ScopeOptions {
    * Roles allowed to bypass scope enforcement (e.g., 'system_admin').
    */
   bypassRoles?: string[];
+
+  /**
+   * Which ID a scopeBy "id", or a path that ends in ".id", means: the caller's
+   * user ID or the caller's tenant ID. Required with sign-in, in every language.
+   */
+  idIs?: "user" | "tenant";
 }
 
 /** Operations a role list can guard (read covers list and get by id). */
@@ -91,6 +97,12 @@ export interface Entity {
    * (e.g. an entity `Order` deriving to the reserved word `order`).
    */
   table?: string;
+  /**
+   * The deployed name of this entity, when it was renamed. `apso migrate` then
+   * suggests the rename, so the rows stay, also when its fields changed.
+   * Code generation ignores it.
+   */
+  renamedFrom?: string;
   /** Existing date or timestamp range partitions for PostgreSQL migrations. */
   partitionBy?: RangePartitioning;
   /* eslint-disable-next-line  camelcase */

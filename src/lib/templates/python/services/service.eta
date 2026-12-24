@@ -21,6 +21,15 @@ from ..schemas.<%= it.entityName.toLowerCase() %> import <%= it.entityName %>Cre
 from .<%= name.toLowerCase() %> import <%= name %>Service
 <% }) -%>
 from ..utils.query import QueryBuilder, QueryOptions
+<% if (it.parents.length) { -%>
+
+# The entity each foreign key points to, by the constraint name in a database error.
+_PARENTS = {
+<% it.parents.forEach(([name, target]) => { -%>
+    <%~ JSON.stringify(name) %>: <%~ JSON.stringify(target) %>,
+<% }) -%>
+}
+<% } -%>
 
 
 class <%= it.entityName %>Service:
@@ -34,7 +43,10 @@ class <%= it.entityName %>Service:
         self.auth = auth
 
     async def _commit(self) -> None:
-        """Commit a write; a key or unique value that exists answers 409, not 500."""
+        """
+        Commit a create or an update. A key or unique value that exists answers
+        409, and a link to a row that does not exist answers 422, not 500.
+        """
         try:
             await self.db.commit()
         except IntegrityError as e:
@@ -45,6 +57,15 @@ class <%= it.entityName %>Service:
                     status_code=status.HTTP_409_CONFLICT,
                     detail="A <%= it.entityName %> with this key already exists",
                 ) from None
+<% if (it.parents.length) { -%>
+            if code == "23503":
+                parent = next((entity for name, entity in _PARENTS.items() if f'"{name}"' in str(e.orig)), None)
+                row = f"The {parent} of this row" if parent else "A row that this row links to"
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "PARENT_NOT_FOUND", "message": f"{row} does not exist. Create it first."},
+                ) from None
+<% } -%>
             raise
 <% if (it.scope) { %>
 
@@ -92,6 +113,11 @@ class <%= it.entityName %>Service:
             except (NotImplementedError, TypeError, ValueError):
                 pass
             payload[field] = value
+<% if (it.suppliesId && it.scope.fields.some((f) => f.field === 'id')) { -%>
+        # A caller with no tenant scope (an API key, a bypass role) names the id.
+        if not payload.get("id"):
+            raise HTTPException(status_code=422, detail="id is required")
+<% } -%>
         return payload
 
     def _require_tenant(self, rows: List[dict], *, create: bool = False) -> None:

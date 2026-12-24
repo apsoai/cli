@@ -1082,6 +1082,31 @@ describe("the list value for each column type (apsoai/cli#293)", () => {
     expect(check({ id: "s2" })).toThrow(exported.Forbidden);
   });
 
+  test("[414.4] a tenant table is scoped by the caller's tenant, and a user table by the caller's own id", async () => {
+    const name = [{ name: "name", type: "text" as const }];
+    const exported = await compiledGuard([
+      { name: "Clinic", primaryKeyType: "text", scopeBy: "id", scopeOptions: { idIs: "tenant" }, fields: name },
+      { name: "User", primaryKeyType: "text", scopeBy: "id", scopeOptions: { idIs: "user" }, fields: name },
+    ]);
+    // As AuthGuard leaves the request.
+    const auth = { userId: "user_1", workspaceId: "org_a", organizationId: "org_a" };
+    const request = (extra: any = {}) => ({ user: { id: "user_1", ...auth }, auth, organizationId: "org_a", workspaceId: "org_a", ...extra });
+    const rows = [{ id: "org_a" }, { id: "org_b" }, { id: "user_1" }, { id: "user_2" }];
+    const guard = Object.create(exported.ScopeGuard.prototype);
+    Object.assign(guard, { clinicRepository: memoryRepo(rows), userRepository: memoryRepo(rows) });
+    for (const [route, own] of [["clinics", "org_a"], ["users", "user_1"]]) {
+      const scope = exported.ENTITY_SCOPES[route];
+      for (const { id } of rows)
+        expect([route, id, await guard.verifyResourceAccess(route, { id }, request(), scope)]).toEqual([route, id, id === own]);
+      const create = request({ body: { id: "org_b", name: "North" } });
+      guard.injectScopeValues(create, scope);
+      expect((create as any).body.id).toBe(own);
+    }
+    // A request id is not the tenant.
+    const { contextKey } = exported.ENTITY_SCOPES.clinics.scopes[0];
+    expect(exported.scopeValue(request({ id: "org_b" }), contextKey, "text")).toBe("org_a");
+  });
+
   test("a uuid primary key with primaryKeyDefault null is chosen by the client, so a list-scoped write is checked, not refused", async () => {
     const exported = await compiledGuard([{ name: "Site", primaryKeyType: "uuid", primaryKeyDefault: null, scopeBy: ["id"], fields: [{ name: "name", type: "text" }] }]);
     const scope = exported.ENTITY_SCOPES.sites;

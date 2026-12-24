@@ -61,7 +61,9 @@ class <%= it.entityName %>Base(BaseModel):
 class <%= it.entityName %><%= it.nestedParents.length ? 'CreateFields' : 'Create' %>(BaseModel):
     """Schema for creating a new <%= it.entityName %>"""
 <% if (it.suppliesId) { -%>
-    id: UUID
+<% const idType = it.primaryKeyType === 'text' ? 'str' : 'UUID'; -%>
+<% /* No URL can reach a row with an empty key. The service checks or sets a scoped id. */ -%>
+    id: <%~ it.idScoped ? `Optional[${idType}] = None` : idType === 'str' ? 'Annotated[str, Field(min_length=1)]' : idType %>
 <% } -%>
 <% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).forEach((field) => { -%>
 <% if (field.requestAnnotation) { -%>
@@ -148,7 +150,7 @@ class <%= it.entityName %>(BaseModel):
 <% if (it.addDefaultPKProperty) { -%>
 <% if (it.primaryKeyType === 'uuid') { -%>
     id: UUID
-<% } else if (it.primaryKeyType === 'bigserial') { -%>
+<% } else if (it.primaryKeyType === 'bigserial' || it.primaryKeyType === 'text') { -%>
     id: str
 <% } else { -%>
     id: int

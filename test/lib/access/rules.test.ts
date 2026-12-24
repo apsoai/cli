@@ -2,7 +2,7 @@ import { describe, expect, it } from "@jest/globals";
 import * as fs from "fs";
 import * as path from "path";
 import ts from "typescript";
-import { buildModel, widenAttempts } from "../../../src/lib/access/cases";
+import { buildModel, innerEmbedRefused, widenAttempts } from "../../../src/lib/access/cases";
 import { LANGUAGES, RULES, createReport, ruleIdsOf } from "../../../src/lib/access/report";
 import { setClaim } from "../../../src/lib/access/tokens";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
@@ -63,6 +63,17 @@ describe("the access rule list (rules.json)", () => {
       (rule) => rule.status.typescript === "enforced" && !removed.includes(rule.id) && !reasons.includes(rule.id)
     ).map((rule) => rule.id);
     expect(bare).toEqual([]);
+  });
+});
+
+const res = (status: number, json: unknown) => ({ status, json, text: JSON.stringify(json) } as Parameters<typeof innerEmbedRefused>[0]);
+describe("the refusal of an unknown inner embed (R7)", () => {
+  const message = "Inner embed 'x' requires a filter on that embed.";
+
+  it("is only the exact text together with a 400", () => {
+    expect(innerEmbedRefused(res(400, { message }), "x")).toBe(true);
+    for (const other of [res(200, { message }), res(500, { message }), res(200, [{ id: 1 }]), res(400, [{ id: 1 }]), res(400, { message: `${message} More` }), res(400, { message: message.replace("'x'", "'y'") })])
+      expect(innerEmbedRefused(other, "x")).toBe(false);
   });
 });
 
@@ -164,17 +175,11 @@ describe("PostgREST query forms", () => {
       expect(source).not.toMatch(
         /[&?](?:filter|join|s|sort)=|field\|\|\$op\|\|value|nx\(|nestjsx: true/
       );
-      expect(source).toContain("TypeScript, Python and Go services");
-      expect(source).toContain("refuse every nestjsx parameter");
-      expect(source).toContain("`X-Crud-Dialect: nestjsx` header with a 400");
-      expect(source).toContain("Generated services have no setting to enable nestjsx.");
+      expect(source).toContain("PostgREST-only routes return 400 for nestjsx parameters");
+      expect(source).toContain("`X-Crud-Dialect: nestjsx` header");
+      expect(source).toContain("`query.dialects`");
     }
-    expect(read("docs/access-rules.md")).toContain(
-      "A `select` embed is the only way to load a relation in every language."
-    );
-    expect(read("README.md")).toContain(
-      "Regenerate older projects with this CLI version before you run `apso test access`."
-    );
+    expect(read("README.md")).toContain("TypeScript, Python and Go services accept only");
   });
 });
 

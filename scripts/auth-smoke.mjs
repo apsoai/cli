@@ -359,7 +359,28 @@ const LIST_SCOPED_RELATIONSHIPS = [
   { from: "Visit", to: "VisitNote", type: "OneToMany" },
   { from: "Visit", to: "VisitComment", type: "OneToMany" },
 ];
-const LIST_SCOPED_NAMES = new Set(LIST_SCOPED.map((e) => e.name));
+/**
+ * A tenant table keyed by the organization ID of the sign-in (apsoai/cli#414):
+ * a text id, scoped by that id, and a scoped entity linked to it. textTenant
+ * checks it with text IDs, so the schema-driven cases (integer tenants) skip it.
+ */
+const TEXT_TENANT = [
+  { name: "Clinic", created_at: true, updated_at: true, primaryKeyType: "text", scopeBy: "id", scopeOptions: { idIs: "tenant" }, fields: [{ name: "name", type: "text" }] },
+  { name: "Patient", created_at: true, updated_at: true, scopeBy: "clinicId", fields: [{ name: "name", type: "text" }] },
+];
+/**
+ * Entities scoped by an id (scopeOptions.idIs): Person by the caller's user ID,
+ * Office by its tenant ID, and one entity scoped through each. idScope checks
+ * them with a user ID and a tenant ID that both exist as rows. A TypeScript
+ * create cannot choose a serial id, so there the client chooses a uuid.
+ */
+const [ID_1, ID_2] = language === "typescript" ? ["5f0c0a52-0000-4000-8000-000000009001", "5f0c0a52-0000-4000-8000-000000009002"] : ["9001", "9002"];
+const ID_KEY = language === "typescript" ? { primaryKeyType: "uuid", primaryKeyDefault: null } : {};
+const ID_SCOPED = [["Person", "user"], ["Office", "tenant"]].flatMap(([name, idIs]) => [
+  { name, created_at: true, updated_at: true, ...ID_KEY, scopeBy: "id", scopeOptions: { idIs }, fields: [{ name: "name", type: "text" }] },
+  { name: `${name}Note`, created_at: true, updated_at: true, scopeBy: `${name.toLowerCase()}.id`, scopeOptions: { idIs }, fields: [{ name: "name", type: "text" }] },
+]);
+const OWN_CASES = new Set([...LIST_SCOPED, ...ID_SCOPED, ...TEXT_TENANT].map((e) => e.name));
 
 // Permissions need sign-in. MCP tools do not where the service has an internal address.
 const entities = (auth) => {
@@ -390,6 +411,8 @@ const entities = (auth) => {
     },
     // A direct scopeBy field whose caller value is a list (R30): TypeScript only.
     ...(language === "typescript" ? LIST_SCOPED : []),
+    ...TEXT_TENANT,
+    ...ID_SCOPED,
     // Runtime grants: an owner gives a role a permission in its own tenant.
     ...(full
       ? [{
@@ -405,6 +428,9 @@ const entities = (auth) => {
 };
 const relationships = (auth) => [
   ...(language === "typescript" ? LIST_SCOPED_RELATIONSHIPS : []),
+  { from: "Clinic", to: "Patient", type: "OneToMany" },
+  { from: "Person", to: "PersonNote", type: "OneToMany" },
+  { from: "Office", to: "OfficeNote", type: "OneToMany" },
   { from: "Organization", to: "Project", type: "OneToMany" },
   { from: "Project", to: "Task", type: "OneToMany" },
   { from: "Task", to: "Step", type: "OneToMany" },
@@ -949,6 +975,115 @@ async function crudAndScope(base, t, auth, auth2, noTenant, support) {
   t.expect("[R6] delete project", await call("DELETE", `${base}${PROJECTS}/${pid}`, { headers: as1 }), 200, 204);
 }
 
+/**
+ * A tenant table whose id is the organization ID of the sign-in, which is text
+ * (apsoai/cli#414). Both callers are the same user (one sub), so a scope that
+ * reads the user instead of the tenant fails here.
+ */
+async function textTenant(base, t, as1, as2, noTenant, service) {
+  const CLINICS = base + route("Clinics");
+  const PATIENTS = base + route("Patients");
+  const [id1, id2] = ["org_2NNEqL2nrIRd", "org_9ybsU1dN2dKf"];
+  const shown = (res) => `${res.status} ${res.text.slice(0, 200)}`;
+  const ids = (res) => JSON.stringify(rows(res.json).map((r) => r.id));
+
+  const mine = await call("POST", CLINICS, { headers: as1, body: { name: "North", id: id2 } });
+  t.assert("[R8] a create of the tenant table takes its id from the caller, not the body", mine.status === 201 && mine.json?.id === id1, shown(mine));
+  const theirs = await call("POST", CLINICS, { headers: as2, body: { name: "South" } });
+  t.assert("[R8] a create of the tenant table needs no id in the body", theirs.status === 201 && theirs.json?.id === id2, shown(theirs));
+  t.expect("[R8] a second row for the same tenant is refused", await call("POST", CLINICS, { headers: as1, body: { name: "Again" } }), 409);
+  // A create never replaces a row, for a service caller too (apsoai/cli#417).
+  // TypeScript joins when the project gets the @apso/crud-typeorm release with
+  // apsoai/apso-packages#184; up to 1.5.3 it answers 201 and replaces the row.
+  if (service && language !== "typescript") {
+    const again = { id: id2, name: "Replaced" };
+    t.expect("[R8] a key caller cannot create a row whose id exists", await call("POST", CLINICS, { headers: service, body: again }), 409);
+    if (language === "python") t.expect("[R8] a key caller cannot do it in bulk", await call("POST", `${CLINICS}/bulk`, { headers: service, body: [{ id: "org_new", name: "New" }, again] }), 409);
+    const all = await call("GET", CLINICS, { headers: service });
+    const names = rows(all.json).map((r) => r.name).sort();
+    t.assert("[R8] a refused create changes and adds no row", all.status === 200 && JSON.stringify(names) === '["North","South"]', shown(all));
+  }
+  const list = await call("GET", CLINICS, { headers: as1 });
+  t.assert("[R6] the tenant table lists only the caller's row", list.status === 200 && ids(list) === JSON.stringify([id1]), shown(list));
+  t.expect("[R6] the caller reads its tenant row by a text id", await call("GET", `${CLINICS}/${id1}`, { headers: as1 }), 200);
+  t.expect("[R6] the caller updates its tenant row", await call("PATCH", `${CLINICS}/${id1}`, { headers: as1, body: { name: "North 2" } }), 200);
+  t.expect("[R6] another tenant's row cannot be read", await call("GET", `${CLINICS}/${id2}`, { headers: as1 }), 403, 404);
+  t.expect("[R6] another tenant's row cannot be updated", await call("PATCH", `${CLINICS}/${id2}`, { headers: as1, body: { name: "Taken" } }), 403, 404);
+  t.expect("[R6] another tenant's row cannot be deleted", await call("DELETE", `${CLINICS}/${id2}`, { headers: as1 }), 403, 404);
+  const kept = await call("GET", `${CLINICS}/${id2}`, { headers: as2 });
+  t.assert("[R6] the other tenant's row did not change", kept.status === 200 && kept.json?.name === "South", shown(kept));
+  t.expect("[R9] a caller with no tenant cannot list the tenant table", await call("GET", CLINICS, { headers: noTenant }), 403);
+
+  const patient = await call("POST", PATIENTS, { headers: as1, body: { name: "Ana", clinicId: id2 } });
+  t.assert("[R8] a create through a text link stores the caller's tenant", patient.status === 201 && patient.json?.clinicId === id1, shown(patient));
+  const one = `${PATIENTS}/${patient.json?.id}`;
+  const patients = await call("GET", PATIENTS, { headers: as1 });
+  t.assert("[R6] a list through a text link returns the caller's rows", patients.status === 200 && ids(patients) === JSON.stringify([patient.json?.id]), shown(patients));
+  const none = await call("GET", PATIENTS, { headers: as2 });
+  t.assert("[R6] a list through a text link hides them from another tenant", none.status === 200 && ids(none) === "[]", shown(none));
+  t.expect("[R6] another tenant cannot read a row through a text link", await call("GET", one, { headers: as2 }), 403, 404);
+  t.expect("[R6] the caller reads a row through a text link", await call("GET", one, { headers: as1 }), 200);
+  const moved = await call("PATCH", one, { headers: as1, body: { name: "Ana 2", clinicId: id2 } });
+  t.assert("[R8] an update cannot move a row to another text tenant", moved.status === 200 && moved.json?.name === "Ana 2" && moved.json?.clinicId === id1, shown(moved));
+  // TypeScript joins when the project gets the @apso/crud-typeorm release that
+  // answers this way; 1.5.3 answers 422 with the database's text.
+  if (service && language !== "typescript") {
+    // A link to a row that does not exist: its own code, and no database text.
+    const missing = (label, res) =>
+      t.assert(`[R8] ${label} that links to a missing row answers 422 and names the entity`, res.status === 422 && res.text.includes("PARENT_NOT_FOUND") && res.text.includes("The Clinic of this row does not exist. Create it first."), shown(res));
+    const orphan = { name: "Bo", clinicId: "org_none" };
+    missing("a create", await call("POST", PATIENTS, { headers: service, body: orphan }));
+    missing("an update", await call(language === "go" ? "PUT" : "PATCH", one, { headers: service, body: orphan }));
+    if (language !== "go") missing("a bulk create", await call("POST", `${PATIENTS}/bulk`, { headers: service, body: [orphan] }));
+  }
+  t.expect("[R6] the caller deletes a row through a text link", await call("DELETE", one, { headers: as1 }), 200, 204);
+  t.expect("[R6] the caller deletes its tenant row", await call("DELETE", `${CLINICS}/${id1}`, { headers: as1 }), 200, 204);
+}
+
+/**
+ * A scope on an id (scopeOptions.idIs). The first caller is user ID_1 of
+ * tenant ID_2 and the second is user ID_2 of tenant ID_1, so each ID exists as
+ * a row in every table and only the right one may match.
+ */
+async function idScope(base, t, as1, as2, noTenant) {
+  const shown = (res) => `${res.status} ${res.text.slice(0, 200)}`;
+  const listed = (res) => JSON.stringify(rows(res.json).map((r) => String(r.id)));
+  for (const [table, note, fk, own, other] of [["People", "PersonNotes", "personId", ID_1, ID_2], ["Offices", "OfficeNotes", "officeId", ID_2, ID_1]]) {
+    const TABLE = base + route(table);
+    const NOTES = base + route(note);
+    const key = (id) => (language === "typescript" ? id : Number(id));
+    // A uuid the client chooses is a required field of the create DTO; the server replaces it.
+    const sent = language === "typescript" ? { id: other } : {};
+    const mine = await call("POST", TABLE, { headers: as1, body: { name: "mine", id: key(other) } });
+    t.assert(`[R8] ${table}: a create takes the id from the caller, not the body`, mine.status === 201 && String(mine.json?.id) === own, shown(mine));
+    const theirs = await call("POST", TABLE, { headers: as2, body: { name: "theirs", ...sent } });
+    t.assert(`[R8] ${table}: the other caller gets the other id`, theirs.status === 201 && String(theirs.json?.id) === other, shown(theirs));
+    t.expect(`[R8] ${table}: a second create for the same id is refused`, await call("POST", TABLE, { headers: as1, body: { name: "again", ...sent } }), 409);
+    const myNote = await call("POST", NOTES, { headers: as1, body: { name: "mine", [fk]: key(own) } });
+    t.assert(`[R8] ${note}: a create under the caller's row is accepted`, myNote.status === 201, shown(myNote));
+    const theirNote = await call("POST", NOTES, { headers: as2, body: { name: "theirs", [fk]: key(other) } });
+    t.assert(`[R8] ${note}: a create under the other caller's own row is accepted`, theirNote.status === 201, shown(theirNote));
+    t.expect(`[R8] ${note}: a create under a row of another caller is refused`, await call("POST", NOTES, { headers: as1, body: { name: "x", [fk]: key(other) } }), 403);
+
+    for (const [what, url, my, their] of [[table, TABLE, own, other], [note, NOTES, myNote.json?.id, theirNote.json?.id]]) {
+      const list = await call("GET", url, { headers: as1 });
+      t.assert(`[R6] ${what}: a list has only the caller's row`, list.status === 200 && listed(list) === JSON.stringify([String(my)]), shown(list));
+      t.expect(`[R6] ${what}: the caller reads its row`, await call("GET", `${url}/${my}`, { headers: as1 }), 200);
+      t.expect(`[R6] ${what}: the caller updates its row`, await call("PATCH", `${url}/${my}`, { headers: as1, body: { name: "mine 2" } }), 200);
+      t.expect(`[R6] ${what}: the other row cannot be read`, await call("GET", `${url}/${their}`, { headers: as1 }), 403, 404);
+      t.expect(`[R6] ${what}: the other row cannot be updated`, await call("PATCH", `${url}/${their}`, { headers: as1, body: { name: "changed" } }), 403, 404);
+      t.expect(`[R6] ${what}: the other row cannot be deleted`, await call("DELETE", `${url}/${their}`, { headers: as1 }), 403, 404);
+      const kept = await call("GET", `${url}/${their}`, { headers: as2 });
+      t.assert(`[R6] ${what}: the other row did not change`, kept.status === 200 && kept.json?.name === "theirs", shown(kept));
+    }
+    if (table === "Offices") t.expect("[R9] Offices: a caller with no tenant is refused", await call("GET", TABLE, { headers: noTenant }), 403);
+    t.expect(`[R6] ${note}: the caller deletes its row`, await call("DELETE", `${NOTES}/${myNote.json?.id}`, { headers: as1 }), 200, 204);
+    t.expect(`[R6] ${note}: the other caller deletes the other row`, await call("DELETE", `${NOTES}/${theirNote.json?.id}`, { headers: as2 }), 200, 204);
+    t.expect(`[R6] ${table}: the caller deletes its row`, await call("DELETE", `${TABLE}/${own}`, { headers: as1 }), 200, 204);
+    t.expect(`[R6] ${table}: the other caller deletes the other row`, await call("DELETE", `${TABLE}/${other}`, { headers: as2 }), 200, 204);
+  }
+}
+
 /** scopeOptions.bypassRoles: a support caller sees other tenants' tickets; a member does not. */
 async function bypassScope(base, t, as1, as2, asSupport) {
   const TICKETS = route("Tickets");
@@ -1402,6 +1537,9 @@ async function jwtCase(name, p, boot, project) {
   // Only the Supabase-shaped case maps a roles array we can set per token.
   const support = name === "jwt" ? (org) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles: ["support"] } })) : undefined;
   await crudAndScope(base, t, valid, valid, bearer(sign(p.claims(undefined))), support);
+  await textTenant(base, t, valid("org_2NNEqL2nrIRd"), valid("org_9ybsU1dN2dKf"), bearer(sign(p.claims(undefined))), name === "jwt" ? key(KEY) : undefined);
+  const asUser = (sub, tenant) => bearer(sign({ ...p.claims(tenant), sub }));
+  await idScope(base, t, asUser(ID_1, ID_2), asUser(ID_2, ID_1), bearer(sign({ ...p.claims(undefined), sub: ID_1 })));
   if (name === "jwt" && language === "typescript") await listScope(base, t, valid, support, key(KEY));
   if (name === "jwt") {
     const as = (roles, org = "1", extra = {}) => bearer(sign({ ...p.claims(org), app_metadata: { org_id: org, roles }, ...extra }));
@@ -1462,8 +1600,8 @@ async function schemaCases(p, boot, t, sign) {
   const { entities: parsed, relationshipMap } = parser.parseApsorcV2({
     version: 2,
     rootFolder: "src",
-    entities: entities(p.auth).filter((e) => !LIST_SCOPED_NAMES.has(e.name)),
-    relationships: relationships(p.auth).filter((r) => !LIST_SCOPED_NAMES.has(r.from)),
+    entities: entities(p.auth).filter((e) => !OWN_CASES.has(e.name)),
+    relationships: relationships(p.auth).filter((r) => !OWN_CASES.has(r.from)),
   });
   await access.runAccessCases({
     base,
@@ -1734,6 +1872,8 @@ function buildTimeCases(project, fresh) {
   refuses("[R6,R8] generate refuses scopeOptions.enforceOn", { auth: jwtAuth, entities: [org, doc({ scopeBy: "organizationId", scopeOptions: { enforceOn: ["find", "get"] } })], relationships: [{ from: "Organization", to: "Doc", type: "OneToMany" }] }, /enforceOn is no longer an option.*on[\s›]+every[\s›]+operation.*service[\s›]+caller/);
   for (const value of [false, true])
     refuses(`[R8] generate refuses scopeOptions.injectOnCreate (${value})`, { auth: jwtAuth, entities: [org, doc({ scopeBy: "organizationId", scopeOptions: { injectOnCreate: value } })], relationships: [{ from: "Organization", to: "Doc", type: "OneToMany" }] }, /injectOnCreate is no longer an option.*always[\s›]+comes[\s›]+from[\s›]+the[\s›]+caller.*can[\s›]+set[\s›]+any[\s›]+tenant/);
+  // A scope on an id does not say whose id it is, so the schema must.
+  refuses("[R27] generate refuses a scope on id with no idIs", { auth: jwtAuth, entities: [doc({ scopeBy: "id" })] }, /Doc\.scopeBy "id" must say which ID it means.*"idIs":"user".*"idIs":"tenant"/);
   if (language !== "typescript") {
     // What this language cannot build it refuses, so a schema is never half applied.
     refuses("[R26] generate refuses a field type this language cannot build", { entities: [doc({ fields: [{ name: "title", type: "text" }, { name: "address", type: "inet" }] })] }, /does[\s›]+not[\s›]+support[\s›]+field[\s›]+type[\s›]+"inet"/);

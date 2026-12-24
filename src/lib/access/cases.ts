@@ -585,6 +585,10 @@ const notEmbeddable = (res: Res, name: string) => {
   return res.status === 400 && message !== undefined && message.includes(`'${name}' cannot be embedded`) && message.includes("Embeddable relations:");
 };
 
+/** True for the 400 an unknown inner embed with no filter gets before its name is checked (@apso/postgrest-request 1.2). The text must match in full. */
+export const innerEmbedRefused = (res: Res, name: string): boolean =>
+  res.status === 400 && res.json?.message === `Inner embed '${name}' requires a filter on that embed.`;
+
 /** The message of a JSON error body (message in TypeScript, detail in Python, error in Go), or the text itself. */
 const messageOf = (text: string | undefined): string => {
   try {

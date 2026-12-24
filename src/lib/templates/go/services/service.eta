@@ -6,9 +6,10 @@
 // row is matched on the whole key, on top of the caller's tenant scope.
 const embeds = it.associations.filter(a => !a.hidden && (a.type !== 'ManyToMany' || a.join));
 const keyArg = it.ownKey ? 'key map[string]interface{}' : 'id string';
+const stringId = it.primaryKeyType === 'uuid' || it.primaryKeyType === 'text';
 const first = (q) => it.ownKey
   ? `${q}.Where(key).First(&item)`
-  : it.primaryKeyType === 'uuid' || it.scope ? `${q}.Where("id = ?", id).First(&item)` : `${q}.First(&item, id)`;
+  : stringId || it.scope ? `${q}.Where("id = ?", id).First(&item)` : `${q}.First(&item, id)`;
 %>
 package services
 
@@ -54,6 +55,15 @@ var AllowedFields<%= it.entityName %> = map[string]bool{
 <% }) %>
 }
 
+<% if (it.parents.length) { -%>
+// parents<%= it.entityName %> has the entity each foreign key of <%= it.entityName %> points to, by constraint name.
+var parents<%= it.entityName %> = map[string]string{
+<% it.parents.forEach(([name, target]) => { -%>
+	<%~ JSON.stringify(name) %>: <%~ JSON.stringify(target) %>,
+<% }) -%>
+}
+
+<% } -%>
 func resolve<%= it.entityName %>Relation(name string) utils.Relation {
 	switch name {
 <% embeds.forEach((a) => { -%>
@@ -286,6 +296,12 @@ func (s *<%= it.entityName %>Service) insert(ctx context.Context, input *dto.<%=
 		}
 	}
 <% }) %>
+<% if (it.suppliesId && it.scope.fields.some((f) => f.column === 'id')) { -%>
+	// A caller with no tenant scope (an API key, a bypass role) names the id.
+	if item.ID == "" {
+		return nil, &utils.QueryError{Msg: "id is required"}
+	}
+<% } -%>
 <% if (it.scope.nested.length > 0) { %>
 	// A parent this entity is scoped through must be in the caller's tenant.
 	if err := middleware.CheckParents(ctx, s.db, <%~ JSON.stringify(it.entityName) %>, map[string]interface{}{
@@ -328,7 +344,7 @@ func (s *<%= it.entityName %>Service) insert(ctx context.Context, input *dto.<%=
 	return &item, nil
 <% } else { -%>
 	if err := s.db.WithContext(ctx).Create(&item).Error; err != nil {
-		return nil, err
+		return nil, <%~ it.parents.length ? `utils.WriteError(err, parents${it.entityName})` : 'err' %>
 	}
 
 	response := s.toResponse(&item)
@@ -417,7 +433,7 @@ func (s *<%= it.entityName %>Service) Update(ctx context.Context, <%= keyArg %>,
 <% } -%>
 		result := writeQuery.Updates(updates)
 		if result.Error != nil {
-			return nil, result.Error
+			return nil, <%~ it.parents.length ? `utils.WriteError(result.Error, parents${it.entityName})` : 'result.Error' %>
 		}
 		if result.RowsAffected == 0 {
 			return nil, errors.New("<%= it.entityName %> not found")
@@ -429,7 +445,7 @@ func (s *<%= it.entityName %>Service) Update(ctx context.Context, <%= keyArg %>,
 		if err := s.db.WithContext(ctx).Model(&item).Updates(updates).Error; err != nil {
 <% } %>
 <% if (!it.scope) { -%>
-			return nil, err
+			return nil, <%~ it.parents.length ? `utils.WriteError(err, parents${it.entityName})` : 'err' %>
 		}
 <% } -%>
 	}
@@ -464,7 +480,7 @@ func (s *<%= it.entityName %>Service) Delete(ctx context.Context, <%= keyArg %>)
 <% } %>
 <% if (it.ownKey) { %>
 	result := deleteQuery.Where(key).Delete(&models.<%= it.entityName %>{})
-<% } else if (it.primaryKeyType === 'uuid' || it.scope) { %>
+<% } else if (stringId || it.scope) { %>
 	result := deleteQuery.Where("id = ?", id).Delete(&models.<%= it.entityName %>{})
 <% } else { %>
 	result := deleteQuery.Delete(&models.<%= it.entityName %>{}, id)

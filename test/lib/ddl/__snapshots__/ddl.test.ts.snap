@@ -201,6 +201,16 @@ exports[`schemaDdl rename-entity runs on Postgres and matches its snapshot 1`] =
 ]
 `;
 
+exports[`schemaDdl rename-entity-and-fields runs on Postgres and matches its snapshot 1`] = `
+[
+  "CREATE TYPE "public"."contact_status_enum" AS ENUM('lead', 'active', 'archived')",
+  "CREATE TABLE "contact" ("id" SERIAL NOT NULL, "created_at" TIMESTAMP NOT NULL DEFAULT now(), "updated_at" TIMESTAMP NOT NULL DEFAULT now(), "fullName" text NOT NULL, "phone" character varying(40), "status" "public"."contact_status_enum" NOT NULL DEFAULT 'lead', "score" text, "organizationId" integer NOT NULL, CONSTRAINT "PK_2cbbe00f59ab6b3bb5b8d19f989" PRIMARY KEY ("id"))",
+  "CREATE TABLE "organization" ("id" SERIAL NOT NULL, "created_at" TIMESTAMP NOT NULL DEFAULT now(), "updated_at" TIMESTAMP NOT NULL DEFAULT now(), "name" text NOT NULL, "website" text, "region" text NOT NULL, CONSTRAINT "PK_472c1f99a32def1b0abb219cd67" PRIMARY KEY ("id"))",
+  "CREATE INDEX "IDX_7719d73cd16a9f57ecc6ac24b3" ON "contact" ("organizationId")",
+  "ALTER TABLE "contact" ADD CONSTRAINT "FK_7719d73cd16a9f57ecc6ac24b3d" FOREIGN KEY ("organizationId") REFERENCES "organization"("id") ON DELETE NO ACTION ON UPDATE NO ACTION",
+]
+`;
+
 exports[`schemaDdl rename-field runs on Postgres and matches its snapshot 1`] = `
 [
   "CREATE TYPE "public"."contact_status_enum" AS ENUM('lead', 'active', 'archived')",
