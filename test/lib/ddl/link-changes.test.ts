@@ -146,12 +146,14 @@ const room = (more: object = {}) => m2o({ to: "Room", ...more });
 const keysOn = (a: string, b: string) => ({ indexes: [{ fields: ["body", a] }, { fields: [b] }], uniques: [{ fields: [a, b] }] });
 const bothLinks = (channel: string, other: string) => `SELECT "id", "${channel}" AS "channel", "${other}" AS "room" FROM "message" ORDER BY "id"`;
 
+const none = [{ id: 1, link: null }, { id: 2, link: null }];
+const without = (name: string, s: ApsorcType): ApsorcType => ({ ...s, entities: s.entities.filter((e) => e.name !== name) });
+
 describe("a link that points to another entity (#413)", () => {
   test("[413.6] a link that keeps its name is a question, and no id of the old entity stays in it", async () => {
     const index = { indexes: [{ fields: ["body", "ownerId"] }] };
     const [before, after] = [schema([m2o({ to_name: "owner" })], index), schema([room({ to_name: "owner" })], index)];
     expect(asked(before, after)).toEqual([["relation:Message.Channel", ["drop-links"], undefined]]);
-    const none = [{ id: 1, link: null }, { id: 2, link: null }];
     await roundTrip(before, after, ["relation:Message.Channel=drop-links"], messages("ownerId"), byColumn("ownerId"), byColumn("ownerId"), none, none);
   });
 
@@ -167,6 +169,28 @@ describe("a link that points to another entity (#413)", () => {
     const after = schema([m2o({ to_name: "b" }), room({ to_name: "a" })], keysOn("bId", "aId"));
     expect(asked(before, after)).toEqual([]);
     await roundTrip(before, after, [], `INSERT INTO "message" ("body", "aId", "bId") VALUES ('x', 2, 1), ('y', 1, NULL)`, bothLinks("aId", "bId"), bothLinks("bId", "aId"));
+  });
+
+  test.each([
+    ["an index", { indexes: [{ fields: ["body"], where: '"ownerId" IS NOT NULL' }] }],
+    ["a unique index", { indexes: [{ fields: ["body"], unique: true, where: '"ownerId" IS NOT NULL' }] }],
+    ["an index on the link", { indexes: [{ fields: ["ownerId"], where: '"ownerId" > 0' }] }],
+  ])("[413.6] %s with a condition on the link is made again", async (_name, index) => {
+    const [before, after] = [schema([m2o({ to_name: "owner" })], index), schema([room({ to_name: "owner" })], index)];
+    await roundTrip(before, after, ["relation:Message.Channel=drop-links"], messages("ownerId"), byColumn("ownerId"), byColumn("ownerId"), none, none);
+  });
+
+  test("[413.6] the old target is removed in the same change: its question is the only one, and no old id stays", async () => {
+    const [before, after] = [schema([m2o({ to_name: "owner" })]), without("Channel", schema([room({ to_name: "owner" })]))];
+    expect(asked(before, after)).toEqual([["entity:Channel", ["drop"], undefined]]);
+    await roundTrip(before, after, ["entity:Channel=drop"], messages("ownerId"), byColumn("ownerId"), byColumn("ownerId"), none, none);
+  });
+
+  test("[413.6] the same for a join table with fixed names", async () => {
+    const fixed = { joinTableName: "feeds", joinColumnName: "messageId", inverseJoinColumnName: "channelId" };
+    const [before, after] = [schema([m2m(fixed)]), without("Channel", schema([m2m({ ...fixed, to: "Room" })]))];
+    expect(asked(before, after)).toEqual([["entity:Channel", ["drop"], undefined]]);
+    await roundTrip(before, after, ["entity:Channel=drop"], joinSeed("feeds"), joinRows("feeds"), joinRows("feeds"), [], []);
   });
 
   test("[413.6] a join table with fixed names gets another target", async () => {
@@ -211,6 +235,20 @@ describe("a join table that changes (#413)", () => {
     expect(asked(schema([m2m()]), schema([m2o()]))).toEqual([["relation:Message.Channel:channels", ["drop-links"], undefined]]);
   });
 
+  test("copy-links puts each link in the join table, and down brings it back", async () => {
+    const copied = 'SELECT "messageId" AS "id", "channelId" AS "link" FROM "message_channels_channel" ORDER BY 1';
+    await roundTrip(schema([m2o()]), schema([m2m()]), ["relation:Message.Channel=copy-links"], messages("channelId"), byColumn("channelId"), copied);
+  });
+
+  test("copy-links does the same for a link from an entity to itself", async () => {
+    const self = { from: "Message", to: "Message", nullable: true };
+    const before = schema([{ ...self, type: "ManyToOne", to_name: "parent" }]);
+    const after = schema([{ ...self, type: "ManyToMany", to_name: "related", joinColumnName: "messageId", inverseJoinColumnName: "relatedId" }]);
+    const copied = 'SELECT "messageId" AS "id", "relatedId" AS "link" FROM "message_relateds_message" ORDER BY 1';
+    const seed = `INSERT INTO "message" ("body") VALUES ('x'), ('y'); UPDATE "message" SET "parentId" = 3 - "id"`;
+    await roundTrip(before, after, ["relation:Message.Message=copy-links"], seed, byColumn("parentId"), copied);
+  });
+
   test("copy-links is offered only when the many-to-many is new", () => {
     expect(asked(schema([m2o()]), schema([m2m()]))[0][1]).toEqual(["copy-links", "drop-links"]);
     expect(asked(schema([m2o({ to_name: "origin" }), m2m()]), schema([m2m()]))[0][1]).toEqual(["drop-links"]);
@@ -246,6 +284,9 @@ const trace = (from: string[], up: string[]) => {
   return at;
 };
 
+/** The entities that a set of links does not use, so they can be removed; "" is none. */
+const gone = (now: object[]) => ["", "Channel", "Room"].filter((name) => !name || !JSON.stringify(now).includes(`"${name}"`));
+
 test("[413.5] no change of links drops a column or a table without a drop-links or copy-links answer", async () => {
   const fixed = { joinTableName: "feeds", joinColumnName: "messageId", inverseJoinColumnName: "otherId" };
   const shapes: object[][] = [
@@ -261,26 +302,27 @@ test("[413.5] no change of links drops a column or a table without a drop-links 
     [m2m(fixed)], [m2m({ ...fixed, to: "Room" })], [m2m({ to: "Room" })],
   ];
   for (const was of shapes)
-    for (const now of shapes)
-      for (const pick of [0, -1]) {
-        const [before, after] = [schema(was), schema(now)];
-        let plan = planMigration(before, after);
-        let n = 0;
-        for (let open = openQuestions(plan); open.length > 0; open = openQuestions(plan)) {
-          open[0].answer = open[0].options.at(pick);
-          if (++n > 20) throw new Error(JSON.stringify({ was, now, open }));
-          plan = planMigration(before, after, plan);
-        }
-        const lost = plan.questions.filter((x) => x.answer === "drop-links" || x.answer === "copy-links").length;
-        const { up } = changeDdl(before, after, plan);
-        const drops = up.filter((x) => /DROP COLUMN|DROP TABLE/.test(x));
-        if (drops.length !== lost) throw new Error(JSON.stringify({ was, now, drops, questions: plan.questions }));
-        const back = downDdl(before, after, plan) as { down: string[] };
-        expect(back).not.toHaveProperty("irreversible");
-        const ddl = [before, after].map((s) => schemaDdl(parseApsorcV2(s)));
-        // Ids of one entity never end up in a link to another one.
-        for (const [from, to, sql] of [[ddl[0], ddl[1], up], [ddl[1], ddl[0], back.down]])
-          for (const [column, target] of trace(from, sql))
-            expect({ was, now, column, target: links(to).get(column) }).toEqual({ was, now, column, target });
+    for (const [now, removed, pick] of shapes.flatMap((x) => gone(x).flatMap((name) => [0, -1].map((i) => [x, name, i] as const)))) {
+      const [before, after] = [schema(was), without(removed, schema(now))];
+      let plan = planMigration(before, after);
+      let n = 0;
+      for (let open = openQuestions(plan); open.length > 0; open = openQuestions(plan)) {
+        open[0].answer = open[0].options.at(pick);
+        if (++n > 20) throw new Error(JSON.stringify({ was, now, open }));
+        plan = planMigration(before, after, plan);
       }
-});
+      const lost = plan.questions.filter((x) => x.answer === "drop-links" || x.answer === "copy-links").length;
+      const { up } = changeDdl(before, after, plan);
+      const drops = up.filter((x) => /DROP COLUMN|DROP TABLE/.test(x));
+      // A removed entity has its own question, and its links go with it.
+      if (removed) expect(plan.questions.map((x) => [x.id, x.answer])).toContainEqual([`entity:${removed}`, "drop"]);
+      else if (drops.length !== lost) throw new Error(JSON.stringify({ was, now, drops, questions: plan.questions }));
+      const back = downDdl(before, after, plan) as { down: string[] };
+      expect(back).not.toHaveProperty("irreversible");
+      const ddl = [before, after].map((s) => schemaDdl(parseApsorcV2(s)));
+      // Ids of one entity never end up in a link to another one.
+      for (const [from, to, sql] of [[ddl[0], ddl[1], up], [ddl[1], ddl[0], back.down]])
+        for (const [column, target] of trace(from, sql))
+          expect({ was, now, column, target: links(to).get(column) }).toEqual({ was, now, column, target });
+    }
+}, 60_000);

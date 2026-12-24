@@ -108,12 +108,13 @@ export function linkRenames(
   previous?: Question[]
 ): { links: Map<DbLink, DbLink>; cleared: DbLink[]; questions: Question[] } {
   const links = new Map<DbLink, DbLink>();
-  const cleared: DbLink[] = [];
   const questions: Question[] = [];
   const stays = new Set(after.entities.map((e) => e.name));
   // A link of a removed entity goes with it, and that entity has its own question.
-  const deployed = linksOf(before).filter((x) => stays.has(x.entity) && stays.has(x.target));
+  const all = linksOf(before);
+  const deployed = all.filter((x) => stays.has(x.entity) && stays.has(x.target));
   const next = linksOf(after);
+  const cleared = all.filter((x) => !deployed.includes(x) && next.some((y) => sameName(x, y)));
 
   for (const group of new Set(deployed.map((x) => pair(x)))) {
     const was = deployed.filter((x) => pair(x) === group);
