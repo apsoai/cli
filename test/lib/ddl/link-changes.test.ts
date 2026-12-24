@@ -180,6 +180,20 @@ describe("a link that points to another entity (#413)", () => {
     await roundTrip(before, after, ["relation:Message.Channel=drop-links"], messages("ownerId"), byColumn("ownerId"), byColumn("ownerId"), none, none);
   });
 
+  const fk = { joinColumnName: "owner_fk" };
+  test.each<[string, string, object, object]>([
+    ["a check", "ownerId", {}, { checks: [{ name: "c1", expression: '"ownerId" > 0' }] }],
+    ["a check with no name", "ownerId", {}, { checks: [{ expression: '"ownerId" > 0' }] }],
+    ["a check that is not validated", "ownerId", {}, { checks: [{ name: "c1", expression: '"ownerId" > 0', validate: false }] }],
+    ["a check on the link and a field", "ownerId", {}, { checks: [{ name: "c1", expression: `"ownerId" > 0 OR body <> 'ownerId'` }, { name: "c2", expression: "body <> ''" }] }],
+    ["a check with the name in capitals and no quotes", "owner_fk", fk, { checks: [{ name: "c1", expression: "OWNER_FK > 0" }] }],
+    ["an index with the name in capitals and no quotes", "owner_fk", fk, { indexes: [{ fields: ["body"], where: "OWNER_FK > 0" }] }],
+    ["an index in SQL", "ownerId", {}, { sqlIndexes: [{ name: "i1", columns: '"ownerId" DESC' }, { name: "i2", columns: "lower(body)", where: '"ownerId" > 0' }] }],
+  ])("[423] %s on a link with a new target is there after up and down", async (_name, column, link, more) => {
+    const [before, after] = [schema([m2o({ to_name: "owner", ...link })], more), schema([room({ to_name: "owner", ...link })], more)];
+    await roundTrip(before, after, ["relation:Message.Channel=drop-links"], messages(column), byColumn(column), byColumn(column), none, none);
+  });
+
   test("[413.6] the old target is removed in the same change: its question is the only one, and no old id stays", async () => {
     const [before, after] = [schema([m2o({ to_name: "owner" })]), without("Channel", schema([room({ to_name: "owner" })]))];
     expect(asked(before, after)).toEqual([["entity:Channel", ["drop"], undefined]]);

@@ -112,13 +112,16 @@ function applyRenames(
   }
   // Together, because two links can change names with each other.
   for (const [holder, names] of columns) renameColumns(holder, names);
-  // Postgres drops a partial index with a column its condition names, so the
-  // condition must differ from the new one for the index to be made again.
+  // Postgres drops an index or a check with a column that its SQL names, so the
+  // SQL must differ from the new one for it to be made again.
   for (const x of cleared) {
     const holder = copy.entities.find((y) => y.name === x.entity);
     if (!holder || x.type === "ManyToMany") continue;
-    const column = new RegExp(`(?<![\\w$])${x.at[0].replace(/\$/g, "\\$")}(?![\\w$])`, "g");
-    for (const i of holder.indexes ?? []) i.where = i.where?.replace(column, links.get(x)!.at[0]);
+    const column = new RegExp(`(?<![\\w$])${x.at[0].replace(/\$/g, "\\$")}(?![\\w$])`, "gi");
+    const aside = (sql: string) => sql.replace(column, links.get(x)!.at[0]);
+    for (const i of [...(holder.indexes ?? []), ...(holder.sqlIndexes ?? [])]) if (i.where) i.where = aside(i.where);
+    for (const i of holder.sqlIndexes ?? []) i.columns = aside(i.columns);
+    for (const c of holder.checks ?? []) c.expression = aside(c.expression);
   }
   nameMovedLinks(copy, links);
   for (const x of answered(plan, "removedField")) {
