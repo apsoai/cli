@@ -62,7 +62,7 @@ export const MUTATIONS = [
     id: "issuer-check",
     removes: "the refusal of a token whose issuer is not listed (it is checked against a listed provider's keys instead)",
     rules: ["R2", "R3"],
-    legs: ["jwt", "two-issuers"],
+    legs: ["jwt"],
     typescript: [[TS.auth, /provider = BY_ISSUER\.get\(iss\);/, "provider = BY_ISSUER.get(iss) ?? PROVIDERS[0];"]],
     python: [[PY.auth, /(p = PROVIDERS\.get\(iss\) if isinstance\(iss, str\) else None)\n/, "$1\n    p = p or _PROVIDERS[0]\n"]],
     go: [[GO.auth, /p, ok := providers\[iss\]\n/, "p, ok := providers[iss]\n\tif !ok {\n\t\tfor _, listed := range providers {\n\t\t\tp, ok = listed, true\n\t\t}\n\t}\n"]],

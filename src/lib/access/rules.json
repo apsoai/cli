@@ -28,7 +28,7 @@
     {
       "id": "R3",
       "group": "Who is calling",
-      "rule": "A token from an issuer that is not listed is refused. With several issuers, each token is checked only against its own issuer's keys, audience and claim names.",
+      "rule": "A token from an issuer that is not listed is refused. A service supports one sign-in provider.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" }
     },
     {
