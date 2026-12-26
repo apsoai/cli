@@ -700,12 +700,18 @@ export const getRelationshipForTemplate = (
     });
   }
 
-  // First pass: Group by name and referenceName (more specific)
+  // First pass: Group by target name and referenceName. ManyToMany gets its
+  // own namespace because its plural collection property (organizations) does
+  // not collide with a singular ManyToOne/OneToOne key (organization +
+  // organizationId).
   const processedRefs = new Map<string, Relationship>();
   relationships.forEach((relationship: Relationship) => {
     const name = relationship.name;
     const refName = relationship.referenceName || "default";
-    const key = `${name}:${refName}`;
+    const key =
+      relationship.type === "ManyToMany"
+        ? `ManyToMany:${name}:${refName}`
+        : `${name}:${refName}`;
     // Use the relationship with join=true if there are duplicates (this is the owning side)
     const seen = processedRefs.get(key);
     // A declared ManyToOne replaces an implied OneToMany inverse with the same

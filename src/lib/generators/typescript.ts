@@ -91,6 +91,7 @@ import {
   relationScopes,
   idScopeErrors,
   removedScopeOptionErrors,
+  scopeFieldErrors,
   scopeColumnOf,
   toRouteName,
   mcpOperations,
@@ -187,6 +188,7 @@ export class TypeScriptGenerator extends BaseGenerator {
     }
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...idScopeErrors(config.entities ?? [], Boolean(config.auth)));
+    errors.push(...scopeFieldErrors(config.entities ?? [], config.relationshipMap));
     // appendOnly settings that would leave a way to change or remove rows.
     errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
 
@@ -291,23 +293,15 @@ export class TypeScriptGenerator extends BaseGenerator {
       !columns.some((column: Field) => column.primary === true) &&
       !relationshipsForTemplate.some((r) => r.primary);
 
-    // A OneToOne's FK column has no property of its own on the entity, so
-    // @Index/@Unique name the relation property; TypeORM resolves it to the
-    // join column (workspaceId -> workspace).
-    const oneToOneColumns = new Map(
-      relationshipsForTemplate
-        .filter((r) => r.type === "OneToOne" && r.joinTable)
-        .flatMap((r) =>
-          [r.camelCasedId, r.joinColumnName]
-            .filter(Boolean)
-            .map((column) => [column as string, r.relationshipName])
-        )
-    );
-    // A ManyToOne's "joinColumnName" is a database name; @Index and @Unique
-    // take the property that maps to it (patient_id -> patientId).
+    // A ManyToOne's or owning OneToOne's "joinColumnName" is a database name;
+    // @Index and @Unique take the property that maps to it (patient_id -> patientId).
     const joinColumns = new Map(
       relationshipsForTemplate
-        .filter((r) => r.type === "ManyToOne" && r.joinColumnName)
+        .filter(
+          (r) =>
+            (r.type === "ManyToOne" || (r.type === "OneToOne" && r.joinTable)) &&
+            r.joinColumnName
+        )
         .map((r) => [r.joinColumnName as string, r.camelCasedId])
     );
     const fieldNames = new Set(columns.map((c: Field) => c.name));
@@ -315,7 +309,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       list.map((c) => ({
         ...c,
         fields: c.fields.map((f) =>
-          fieldNames.has(f) ? f : oneToOneColumns.get(f) ?? joinColumns.get(f) ?? f
+          fieldNames.has(f) ? f : joinColumns.get(f) ?? f
         ),
       }));
 
@@ -394,6 +388,7 @@ export class TypeScriptGenerator extends BaseGenerator {
                 )}`
               : ""),
           fkTsType: key.ts,
+          hasOwnFkColumn: fieldNames.has(r.camelCasedId),
         };
       }),
       entitiesToImport: [
@@ -1167,7 +1162,7 @@ export class TypeScriptGenerator extends BaseGenerator {
       relationships
     );
     relationshipsTemplate.forEach((rel) => {
-      if (rel.type === "ManyToOne") {
+      if (rel.type === "ManyToOne" || (rel.type === "OneToOne" && rel.joinTable)) {
         const fkName = camelCase(rel.referenceName || rel.name) + "Id";
         const referencedEntity = allEntities?.find((e) => e.name === rel.name);
         const fkDataType = keyColumn(referencedEntity, {
@@ -1182,7 +1177,7 @@ export class TypeScriptGenerator extends BaseGenerator {
             dataType: fkDataType,
             type: fkType,
             ...(rel.primary && { primary: true }),
-            nullable: rel.nullable,
+            nullable: rel.type === "OneToOne" ? !rel.primary : rel.nullable,
           });
         }
       }

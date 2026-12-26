@@ -16,6 +16,7 @@ import { snakeCase } from "./utils/casing";
 import { isUuidGenerator } from "./utils/field";
 import { OnDelete, onDeleteOf } from "./types/relationship";
 import {
+  getRelationshipForTemplate,
   getRelationshipIdField,
   getRelationshipName,
 } from "./utils/relationships/parse";
@@ -136,6 +137,99 @@ export function removedScopeOptionErrors(entities: Entity[]): string[] {
       .filter(([key]) => (entity.scopeOptions as Record<string, unknown> | undefined)?.[key] !== undefined)
       .map(([key, why]) => `${entity.name}.scopeOptions.${key} is no longer an option; remove it. ${why}`)
   );
+}
+
+/**
+ * Every valid direct scopeBy key on an entity: foreign keys of owning links
+ * (with to_name applied), the generated id (when no custom primary key exists),
+ * and declared fields.
+ */
+function entityScopeKeys(
+  entity: Entity,
+  entities: Entity[],
+  relationshipMap?: RelationshipMap
+): string[] {
+  const rels = getRelationshipForTemplate(
+    entity.name,
+    relationshipMap?.[entity.name] ?? [],
+    entities
+  );
+  const fkKeys = rels
+    .filter((r) => r.type === "ManyToOne" || (r.type === "OneToOne" && r.joinTable))
+    .map((r) => r.camelCasedId);
+  const hasCustomPk =
+    Boolean(entity.fields?.some((f) => f.primary)) ||
+    rels.some((r) => r.primary && (r.type === "ManyToOne" || (r.type === "OneToOne" && r.joinTable)));
+  const fieldNames = (entity.fields ?? []).map((f) => f.name);
+  return [...new Set([...fkKeys, ...(hasCustomPk ? [] : ["id"]), ...fieldNames])];
+}
+
+/**
+ * Refuse a scopeBy value that does not exist on the entity (or on the final
+ * parent for a dotted path). Covers direct keys, paths through parents, and
+ * lists in scopeBy.
+ */
+export function scopeFieldErrors(
+  entities: Entity[],
+  relationshipMap?: RelationshipMap
+): string[] {
+  const byName = new Map(entities.map((e) => [e.name, e]));
+  const errors: string[] = [];
+  for (const entity of entities) {
+    if (!entity.scopeBy) continue;
+    const scopes = Array.isArray(entity.scopeBy) ? entity.scopeBy : [entity.scopeBy];
+    for (const scope of scopes) {
+      if (!scope.includes(".")) {
+        const keys = entityScopeKeys(entity, entities, relationshipMap);
+        if (!keys.includes(scope)) {
+          errors.push(
+            `${entity.name}.scopeBy "${scope}" is not a field or foreign key on ${entity.name}. Available keys: ${keys.join(", ")}.`
+          );
+        }
+        continue;
+      }
+      const parts = scope.split(".");
+      let current: Entity | undefined = entity;
+      let broken = false;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i];
+        const rels = getRelationshipForTemplate(
+          current.name,
+          relationshipMap?.[current.name] ?? [],
+          entities
+        );
+        const rel = rels.find(
+          (r) => r.type === "ManyToOne" && r.relationshipName === seg
+        );
+        if (!rel) {
+          const links = rels
+            .filter((r) => r.type === "ManyToOne")
+            .map((r) => r.relationshipName);
+          errors.push(
+            `${entity.name}.scopeBy "${scope}": "${seg}" is not a ManyToOne relationship on ${current.name}.${
+              links.length > 0 ? ` Available links: ${links.join(", ")}.` : ""
+            }`
+          );
+          broken = true;
+          break;
+        }
+        current = byName.get(rel.name);
+        if (!current) {
+          broken = true;
+          break;
+        }
+      }
+      if (broken || !current) continue;
+      const last = parts[parts.length - 1];
+      const keys = entityScopeKeys(current, entities, relationshipMap);
+      if (!keys.includes(last)) {
+        errors.push(
+          `${entity.name}.scopeBy "${scope}": "${last}" is not a field or foreign key on ${current.name}. Available keys on ${current.name}: ${keys.join(", ")}.`
+        );
+      }
+    }
+  }
+  return errors;
 }
 
 /**

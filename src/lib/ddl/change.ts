@@ -16,7 +16,7 @@ import { Entity } from "../types";
 import { camelCase } from "../utils/casing";
 import pluralize from "pluralize";
 import { entityRenames, openQuestions, Plan, planMigration, Question } from "../plan";
-import { linkRenames, nameMovedLinks } from "../plan/links";
+import { linkRenames, linksOf, nameMovedLinks } from "../plan/links";
 import {
   Model,
   ModelColumn,
@@ -240,16 +240,47 @@ export interface ChangeDdl {
   up: string[];
 }
 
+/**
+ * Apply any backfill questions answered "nullable" to a copy of the target
+ * schema by setting nullable: true on the matching relationship declaration.
+ */
+export function applyNullableBackfills(
+  after: ApsorcType,
+  plan: Plan
+): { schema: ApsorcType; changed: boolean } {
+  const nullableAnswers = answered(plan, "backfill").filter(
+    (x) => x.answer === "nullable"
+  );
+  if (nullableAnswers.length === 0) return { schema: after, changed: false };
+  const copy: ApsorcType = JSON.parse(JSON.stringify(after));
+  const links = linksOf(copy);
+  let changed = false;
+  for (const x of nullableAnswers) {
+    const { entity, field } = subject(x.id);
+    for (const link of links) {
+      if (link.entity !== entity || link.type === "ManyToMany" || link.at[0] !== field) continue;
+      for (const i of link.declared) {
+        if (copy.relationships?.[i] && !copy.relationships[i].nullable) {
+          copy.relationships[i].nullable = true;
+          changed = true;
+        }
+      }
+    }
+  }
+  return { schema: copy, changed };
+}
+
 export function changeDdl(
   before: ApsorcType,
   after: ApsorcType,
   plan: Plan
 ): ChangeDdl {
-  const renamed = applyRenames(before, after, plan);
+  const { schema: effectiveAfter } = applyNullableBackfills(after, plan);
+  const renamed = applyRenames(before, effectiveAfter, plan);
   const was = schemaModel(parseApsorcV2(before));
   const R = schemaModel(parseApsorcV2(renamed));
-  const A = schemaModel(parseApsorcV2(after));
-  const table = (entity: string, schema: ApsorcType = after) => {
+  const A = schemaModel(parseApsorcV2(effectiveAfter));
+  const table = (entity: string, schema: ApsorcType = effectiveAfter) => {
     const e = schema.entities.find((x) => x.name === entity);
     if (!e) throw new Error(`No entity ${entity}`);
     return tableName(e);
@@ -511,6 +542,7 @@ export function changeDdl(
     );
   }
   for (const x of answered(plan, "backfill")) {
+    if (x.answer === "nullable") continue;
     const { entity, field } = subject(x.id);
     const value = x.answer === "sql" ? `(${x.sql})` : literal(x.answer!);
     up.push(
@@ -563,6 +595,7 @@ export function downDdl(
   after: ApsorcType,
   plan: Plan
 ): DownDdl {
+  const { schema: effectiveAfter } = applyNullableBackfills(after, plan);
   const fwd = new Map(
     plan.questions.filter((x) => x.answer).map((x) => [x.id, x])
   );
@@ -583,7 +616,7 @@ export function downDdl(
   const backTable = (entity: string) =>
     tableName(
       (before.entities.find((e) => e.name === backEntity(entity)) ??
-        after.entities.find((e) => e.name === entity))!
+        effectiveAfter.entities.find((e) => e.name === entity))!
     );
   const B = schemaModel(parseApsorcV2(before));
 
@@ -642,10 +675,10 @@ export function downDdl(
     return undefined;
   };
 
-  let rev = planMigration(after, before);
+  let rev = planMigration(effectiveAfter, before);
   for (let round = 0; round < 3; round++) {
     for (const x of rev.questions) if (!x.answer) Object.assign(x, answer(x));
-    rev = planMigration(after, before, rev);
+    rev = planMigration(effectiveAfter, before, rev);
   }
 
   // A reverse enum question no forward answer maps to is a value the forward
@@ -656,7 +689,7 @@ export function downDdl(
   const isAdded = (x: Question) => {
     if (x.kind !== "enumValue" || x.answer) return false;
     const { entity, field, value } = subject(x.id);
-    const e = after.entities.find((y) => y.name === forwardEntity(entity));
+    const e = effectiveAfter.entities.find((y) => y.name === forwardEntity(entity));
     const f = e?.fields?.find((y) => y.name === field);
     if (!e || f?.type !== "enum" || value === undefined) return false;
     const key = `${entity}.${field}`;
@@ -669,7 +702,7 @@ export function downDdl(
 
   // Data the forward migration moved out of a column comes back from where it
   // went. That runs after the renames, so names come from the renamed schema.
-  const A = schemaModel(parseApsorcV2(applyRenames(after, before, rev)));
+  const A = schemaModel(parseApsorcV2(applyRenames(effectiveAfter, before, rev)));
   const extra: Question[] = [];
   for (const x of answered(plan, "removedField")) {
     if (!x.answer!.startsWith("move:")) continue;
@@ -722,15 +755,27 @@ export function downDdl(
     });
   }
 
+  // If `extra` already supplies a backfill SQL for an open reverse backfill
+  // question (e.g. restoring a required FK from a ManyToMany join table),
+  // answer it in place so it is neither reported irreversible nor run twice.
+  const extraById = new Map(extra.map((x) => [x.id, x]));
+  const mergedQuestions = rev.questions.map((x) => {
+    const restored = extraById.get(x.id);
+    if (!restored) return x;
+    extraById.delete(x.id);
+    return { ...x, answer: restored.answer, sql: restored.sql };
+  });
+  rev = { ...rev, questions: mergedQuestions };
+
   const open = openQuestions(rev);
   if (open.length > 0)
     return { irreversible: open.map((x) => `${x.id}: ${x.subject}`) };
   return {
     down: [
       ...[...added.values()].map((x) => addedValueGuard(x.table, x.column, x.values)),
-      ...changeDdl(after, before, {
+      ...changeDdl(effectiveAfter, before, {
         ...rev,
-        questions: [...rev.questions, ...extra],
+        questions: [...rev.questions, ...extraById.values()],
       }).up,
     ],
   };

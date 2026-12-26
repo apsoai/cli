@@ -11,7 +11,7 @@ import { openQuestions, Plan, planMigration, Question } from "../plan";
 import { migrationExtension, migrationsDir } from "../plan/baseline";
 import { pascalCase, snakeCase } from "../utils/casing";
 import { reviewMigration, Finding } from "../verify/review";
-import { changeDdl, DownDdl, downDdl } from "./change";
+import { applyNullableBackfills, changeDdl, DownDdl, downDdl } from "./change";
 import { literal } from ".";
 
 const template = (sql: string) =>
@@ -206,6 +206,8 @@ export interface PlannedMigration {
   open?: Question[];
   file?: string;
   planFile?: string;
+  /** True when answering "nullable" updated .apsorc to mark a link nullable. */
+  schemaUpdated?: boolean;
   findings?: Finding[];
   steps: { name: string; ok: boolean; output?: string }[];
 }
@@ -248,11 +250,13 @@ export function writePlannedMigration(
       ],
     };
 
+  const { schema: effectiveAfter, changed: schemaUpdated } =
+    applyNullableBackfills(after, plan);
   let up: string[];
   let down: DownDdl;
   try {
-    up = changeDdl(before, after, plan).up;
-    down = downDdl(before, after, plan);
+    up = changeDdl(before, effectiveAfter, plan).up;
+    down = downDdl(before, effectiveAfter, plan);
   } catch (error) {
     const output = error instanceof Error ? error.message : String(error);
     return {
@@ -270,28 +274,35 @@ export function writePlannedMigration(
   if (up.length === 0)
     return { ok: true, needed: false, steps: [{ name: "render", ok: true }] };
 
+  if (schemaUpdated) {
+    fs.writeFileSync(
+      path.join(projectDir, ".apsorc"),
+      JSON.stringify(effectiveAfter, null, 2) + "\n"
+    );
+  }
+
   const className = `${pascalCase(name)}Migration${now}`;
-  const dir = migrationsDir(projectDir, after);
+  const dir = migrationsDir(projectDir, effectiveAfter);
   fs.mkdirSync(dir, { recursive: true });
   // goose orders by the number before "_", and its own files use
   // YYYYMMDDHHMMSS, so Python and Go use that too.
   const stamp = new Date(now).toISOString().replace(/\D/g, "").slice(0, 14);
   const base =
-    after.language === "python" || after.language === "go"
+    effectiveAfter.language === "python" || effectiveAfter.language === "go"
       ? `${stamp}_${snakeCase(name)}`
       : `${now}-${name}-migration`;
-  const file = base + migrationExtension(after);
+  const file = base + migrationExtension(effectiveAfter);
   const source =
-    after.language === "python"
+    effectiveAfter.language === "python"
       ? alembicMigration(stamp, alembicHead(dir), up, down)
-      : after.language === "go"
+      : effectiveAfter.language === "go"
       ? gooseMigration(up, down)
       : typeormMigration(className, up, down);
   fs.writeFileSync(path.join(dir, file), source);
   fs.writeFileSync(
     path.join(dir, `${base}.plan.json`),
     // The schemas let later runs find the baseline without being told.
-    JSON.stringify({ ...plan, before, after }, null, 2) + "\n"
+    JSON.stringify({ ...plan, before, after: effectiveAfter }, null, 2) + "\n"
   );
   // The answers now live beside the migration; the next change starts fresh.
   fs.rmSync(planPath, { force: true });
@@ -301,6 +312,7 @@ export function writePlannedMigration(
     needed: true,
     file: rel(file),
     planFile: rel(`${base}.plan.json`),
+    ...(schemaUpdated && { schemaUpdated: true }),
     // The review reads TypeORM's wrapper; the SQL is the same in all three.
     findings: reviewMigration(typeormMigration(className, up, down)),
     steps: [{ name: "render", ok: true }],

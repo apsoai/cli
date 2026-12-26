@@ -118,6 +118,8 @@ export interface AccessEntity {
    * path through a parent (project.organizationId) the foreign key to it.
    */
   scope?: { field: string; parent?: string; bypassRoles: string[] };
+  /** A direct scopeBy on the caller's userId (no tenant scope). */
+  userScope?: { field: string; bypassRoles: string[] };
   permissions?: EntityPermissions;
   agentReaders?: string[];
   /** MCP tool names by operation, for the operations the schema opts in. */
@@ -185,8 +187,12 @@ export function buildModel(
     const direct = config?.scopes.find(
       (s) => s.direct && s.contextKey !== "userId" && s.contextKey !== "email"
     );
+    const userDirect = config?.scopes.find(
+      (s) => s.direct && s.contextKey === "userId"
+    );
     const nested = config?.scopes.find((s) => s.fkField);
     let scope: AccessEntity["scope"];
+    let userScope: AccessEntity["userScope"];
     if (config && direct) {
       scope = { field: direct.field, bypassRoles: config.bypassRoles };
       const parent = (relationships[entity.name] ?? []).find(
@@ -195,6 +201,8 @@ export function buildModel(
       tenantRoot = tenantRoot ?? parent?.name;
     } else if (config && nested) {
       scope = { field: nested.fkField!, parent: nested.parentEntity, bypassRoles: config.bypassRoles };
+    } else if (config && userDirect) {
+      userScope = { field: userDirect.field, bypassRoles: config.bypassRoles };
     } else if (config) {
       skipped.push({ name: entity.name, reason: "its scopeBy is the caller's user id or email, which these cases do not cover" });
     }
@@ -211,6 +219,7 @@ export function buildModel(
       parents: planned.parents,
       relations,
       scope,
+      ...(userScope && { userScope }),
       permissions: auth ? entity.permissions : undefined,
       ...(Array.isArray(readers) && { agentReaders: readers }),
       ...(isAppendOnly(entity) && { appendOnly: true }),
@@ -1351,6 +1360,53 @@ async function appendOnlyCases(ctx: AccessContext, entity: AccessEntity, a: Tena
 }
 
 /**
+ * A user-scoped entity (scopeBy: userId): the user can create a row, see it in
+ * their own list, and read it by id; another user cannot read it.
+ */
+async function userScopeCases(
+  ctx: AccessContext,
+  entity: AccessEntity,
+  a: Tenant,
+  asA: Headers,
+  asB: Headers
+): Promise<void> {
+  const { base, t, key } = ctx;
+  const url = base + entity.route;
+  const n = entity.name;
+  const body: Row = { ...payloadFor(entity, 81), ...parentsOf(entity, a) };
+  const created = await call("POST", url, { headers: asA, body });
+  if (![200, 201].includes(created.status) || created.json?.id === undefined) return;
+  const id = created.json.id;
+  try {
+    const listed = await call("GET", url, { headers: asA });
+    const rows: Row[] = Array.isArray(listed.json)
+      ? listed.json
+      : Array.isArray(listed.json?.data)
+        ? listed.json.data
+        : [];
+    t.assert(
+      `[R6] ${n}: user lists their own created row (userId scope)`,
+      listed.status === 200 && rows.some((r) => String(r.id) === String(id)),
+      `${listed.status} ${listed.text.slice(0, 200)}`
+    );
+    const got = await call("GET", `${url}/${id}`, { headers: asA });
+    t.assert(
+      `[R6] ${n}: user reads their own created row by id (userId scope)`,
+      got.status === 200 && String(got.json?.id) === String(id),
+      `${got.status} ${got.text.slice(0, 200)}`
+    );
+    const other = await call("GET", `${url}/${id}`, { headers: asB });
+    t.assert(
+      `[R7] ${n}: another user cannot read a row owned by a different user (userId scope)`,
+      other.status === 403 || other.status === 404,
+      `${other.status} ${other.text.slice(0, 200)}`
+    );
+  } finally {
+    if (!entity.appendOnly) await call("DELETE", `${url}/${id}`, { headers: key });
+  }
+}
+
+/**
  * Run every case the schema calls for against the service at ctx.base.
  * The service must be running with the API key in ctx.key accepted.
  * @param {AccessContext} ctx - The service, its schema and how to call it
@@ -1371,6 +1427,7 @@ export async function runAccessCases(ctx: AccessContext): Promise<void> {
       const asB = ctx.user({ tenant: b.value, roles });
       for (const entity of model.entities) {
         if (entity.scope && a.rows[entity.name] && b.rows[entity.name]) await tenantScope(ctx, entity, a, b, asA);
+        else if (entity.userScope) await userScopeCases(ctx, entity, a, asA, asB);
         else if (!entity.scope) await joinsFromShared(ctx, entity, b, asA);
         if (a.rows[entity.name]) await relationWrites(ctx, entity, a, b, asA);
         if (a.rows[entity.name]) await foreignKeys(ctx, entity, a, b, asA, asB);

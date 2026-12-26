@@ -581,7 +581,7 @@ describe("guard regeneration (cli#129)", () => {
     expect(first.map((f) => f.path)).toContain("guards/auth.guard.ts");
     expect(second).toEqual(first);
   });
-  test("a OneToOne FK column in uniques/indexes names the relation property", async () => {
+  test("a OneToOne FK column has its own property and uniques/indexes reference it directly", async () => {
     const workspace: Entity = { name: "Workspace", fields: [{ name: "name", type: "text" }] };
     const setting: Entity = {
       name: "Setting",
@@ -596,9 +596,9 @@ describe("guard regeneration (cli#129)", () => {
       apiType: "rest",
     });
     const content = findFileContent(files, "Setting.entity");
-    // TypeORM has no "workspaceId" property here; "workspace" resolves to its join column.
-    expect(content).toContain('@Unique(["workspace", "tz"])');
-    expect(content).toContain('@Index(["workspace"])');
+    expect(content).toContain("workspaceId: number;");
+    expect(content).toContain('@Unique(["workspaceId", "tz"])');
+    expect(content).toContain('@Index(["workspaceId"])');
   });
 });
 

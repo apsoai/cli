@@ -33,6 +33,7 @@ import {
   relationScopes,
   idScopeErrors,
   removedScopeOptionErrors,
+  scopeFieldErrors,
   isAppendOnly,
   scopedReferences,
 } from "../guards";
@@ -355,6 +356,7 @@ export class GoGenerator extends BaseGenerator {
     errors.push(...encryptionErrors(config.entities ?? [], this.getLanguage()));
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...idScopeErrors(config.entities ?? [], Boolean(config.auth)));
+    errors.push(...scopeFieldErrors(config.entities ?? [], config.relationshipMap));
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
     errors.push(...goCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
     errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));

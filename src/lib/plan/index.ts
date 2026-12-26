@@ -10,7 +10,7 @@
  */
 import { createHash } from "crypto";
 import { normalizeFieldType } from "../utils/field";
-import { linkRenames } from "./links";
+import { linkRenames, linksOf, samePlace } from "./links";
 
 interface PlanField {
   name: string;
@@ -347,7 +347,8 @@ export function planMigration(
     }
   }
 
-  questions.push(...linkRenames(before, after, previous?.questions).questions);
+  const linkDiff = linkRenames(before, after, previous?.questions);
+  questions.push(...linkDiff.questions);
 
   // Carry answers over from the previous plan before deciding on backfills,
   // which depend on what the removed-field answers claimed.
@@ -362,6 +363,63 @@ export function planMigration(
     };
   };
   const answeredSoFar = questions.map((q) => carry(q));
+
+  // New required links, or existing nullable links (including OneToOne) that
+  // become required ManyToOne links, on existing tables need a value for
+  // existing rows or must be made nullable. Wait while an open entity or link
+  // rename question could still claim the target or link.
+  const deployedLinks = linksOf(before);
+  const afterLinks = linksOf(after);
+  const pendingEntityRenames = new Set(
+    answeredSoFar
+      .filter((q) => q.kind === "removedEntity" && !q.answer)
+      .flatMap((q) =>
+        q.options
+          .filter((o) => o.startsWith("rename:"))
+          .map((o) => o.slice("rename:".length))
+      )
+  );
+  const pendingLinkRenames = new Set(
+    answeredSoFar
+      .filter((q) => q.kind === "relation" && !q.answer)
+      .flatMap((q) => {
+        const body = q.id.slice("relation:".length);
+        const [ent, tgt] = body.split(/[.:]/);
+        return q.options
+          .filter((o) => o.startsWith("rename:"))
+          .map((o) => `${ent}:${tgt}:${o.slice("rename:".length)}`);
+      })
+  );
+  for (const y of afterLinks) {
+    if (y.type === "ManyToMany" || !y.required) continue;
+    const wasEntity = byName(before.entities, y.entity);
+    if (!wasEntity) continue;
+    if (pendingEntityRenames.has(y.target)) continue;
+    if (pendingLinkRenames.has(`${y.entity}:${y.target}:${y.name}`)) continue;
+    const prevLink =
+      [...linkDiff.links].find(([, to]) => samePlace(to, y))?.[0] ??
+      deployedLinks.find(
+        (x) => !linkDiff.cleared.some((c) => samePlace(c, x)) && samePlace(x, y)
+      );
+    if (prevLink?.required) continue;
+    if (!prevLink) {
+      const existingField = byName(fieldsOf(wasEntity), y.at[0]);
+      if (existingField && !existingField.nullable) continue;
+    }
+    const id = `backfill:${y.entity}.${y.at[0]}`;
+    if (answeredSoFar.some((q) => q.id === id)) continue;
+    const subject = prevLink
+      ? `Link ${y.entity}.${y.at[0]} (-> ${y.target}) becomes required; without a value for existing rows, the migration fails on a table with rows`
+      : `New required link ${y.entity}.${y.at[0]} (-> ${y.target}) needs a value for existing rows; without one, the migration fails on a table with rows`;
+    answeredSoFar.push(
+      carry({
+        id,
+        kind: "backfill",
+        subject,
+        options: ["sql", "nullable"],
+      })
+    );
+  }
 
   // New required fields on existing tables need a value for existing rows,
   // unless a rename, split or move fills them, or an open question still might.

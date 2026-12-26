@@ -80,7 +80,7 @@ describe("a scope on an id must be explicit", () => {
 
   test.each(languages)("%s: idIs is checked, and is only for a scope on an id", (language) => {
     const errorsOf = (entity: any, signIn: any = auth) => {
-      const parsed = parseApsorcV2({ version: 2, rootFolder: "src", entities: [{ name: "Doc", fields: name, ...entity }], relationships: [] } as any);
+      const parsed = parseApsorcV2({ version: 2, rootFolder: "src", entities: [{ name: "Doc", fields: [...name, { name: "workspaceId", type: "text" }], ...entity }], relationships: [] } as any);
       const config = { language, rootFolder: "src", apiType: "rest", entities: parsed.entities, relationshipMap: parsed.relationshipMap, auth: signIn } as any;
       return new classes[language](config).validateConfig(config).errors;
     };
