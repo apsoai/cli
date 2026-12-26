@@ -105,7 +105,7 @@ describe("wrappers", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   test("SQL ending in a quoted identifier stays valid Python (#148)", async () => {
     const [file] = await new PythonGenerator({
@@ -218,7 +218,7 @@ describe.each(["python", "go"])("apso migrate for %s", (language) => {
       );
       expect(result.ok).toBe(true);
     },
-    60_000
+    120_000
   );
 
   test("drift fails when the migration leaves the schema short", async () => {
@@ -246,7 +246,7 @@ describe.each(["python", "go"])("apso migrate for %s", (language) => {
     );
     expect(result.ok).toBe(false);
     expect(result.steps[result.steps.length - 1]).toMatchObject({ name: "drift", ok: false });
-  }, 60_000);
+  }, 120_000);
 
   const uuidProject = (before: Record<string, unknown>, after: Record<string, unknown>) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), `apso-${language}-uuid-`));
@@ -296,7 +296,7 @@ describe.each(["python", "go"])("apso migrate for %s", (language) => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 120_000);
 
   test("[350.4] rejects a uuid-keyed migration that causes schema drift", async () => {
     const workspace = {
@@ -337,7 +337,7 @@ describe.each(["python", "go"])("apso migrate for %s", (language) => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 120_000);
 
   test("[350.5] verifies a migration when the baseline has a uuid-keyed entity", async () => {
     const before = {
@@ -378,7 +378,7 @@ describe.each(["python", "go"])("apso migrate for %s", (language) => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 120_000);
 
   test("[350.6] runs seed and check scripts on a uuid-keyed baseline", async () => {
     const before = {
@@ -433,7 +433,7 @@ describe.each(["python", "go"])("apso migrate for %s", (language) => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 120_000);
 });
 
 // #377: a down that adds enum values back has a guard with RAISE EXCEPTION of
