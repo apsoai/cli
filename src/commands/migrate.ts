@@ -159,6 +159,15 @@ export default class Migrate extends BaseCommand {
     this.say(`Wrote ${written.file}`);
     for (const f of written.findings ?? []) this.say(`  warning ${f.code}: ${f.message}`);
 
+    if (written.schemaUpdated && !flags["skip-generate"]) {
+      const language = apsorc.language ?? "typescript";
+      if (language === "typescript") {
+        this.say("Regenerating code for updated .apsorc...");
+        const gen = await run(process.execPath, [cliBin, "generate", "--language", language], cwd);
+        if (!gen.ok) this.fail(`apso generate failed:\n${gen.output.trim().split("\n").slice(-15).join("\n")}`);
+      }
+    }
+
     let verified: boolean | "skipped" = "skipped";
     // Python and Go verify without the project's own database driver.
     const canVerify = (apsorc.language ?? "typescript") !== "typescript" || supportsPglite(cwd);

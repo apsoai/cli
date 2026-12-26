@@ -50,6 +50,7 @@ import {
   relationScopes,
   idScopeErrors,
   removedScopeOptionErrors,
+  scopeFieldErrors,
   isAppendOnly,
   scopedReferences,
   toRouteName,
@@ -422,6 +423,7 @@ export class PythonGenerator extends BaseGenerator {
     errors.push(...encryptionErrors(config.entities ?? [], this.getLanguage()));
     errors.push(...removedScopeOptionErrors(config.entities ?? []));
     errors.push(...idScopeErrors(config.entities ?? [], Boolean(config.auth)));
+    errors.push(...scopeFieldErrors(config.entities ?? [], config.relationshipMap));
     errors.push(...joinColumnErrors(config.relationshipMap, "Python"));
     errors.push(...pythonCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
     errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));

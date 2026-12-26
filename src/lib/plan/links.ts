@@ -26,6 +26,8 @@ export interface DbLink {
   at: string[];
   /** The positions in "relationships" of the declarations that make it. */
   declared: number[];
+  /** True when the foreign key column is NOT NULL with no default. */
+  required: boolean;
 }
 
 const quiet = () => null;
@@ -68,6 +70,7 @@ function readLinks(schema: PlanSchema): DbLink[] {
               (x) => x.type === r.type && x.name === r.name && getRelationshipName(x) === r.relationshipName
             )
           ),
+          required: r.type === "ManyToOne" && !r.nullable && !r.joinColumnDefault,
         },
       ];
     })
@@ -82,7 +85,7 @@ const pair = (x: DbLink) =>
 const sameName = (a: DbLink, b: DbLink) =>
   isTable(a) === isTable(b) && a.at[0] === b.at[0] && (isTable(a) || a.entity === b.entity);
 /** The same column or join table, with rows of the same entities in it. */
-const samePlace = (a: DbLink, b: DbLink) =>
+export const samePlace = (a: DbLink, b: DbLink) =>
   sameName(a, b) && pair(a) === pair(b) && [...a.at].sort().join(":") === [...b.at].sort().join(":");
 /** The same kind of link in the same direction, so only its name can differ. */
 const sameKind = (a: DbLink, b: DbLink) => a.type === b.type && a.entity === b.entity;
@@ -116,7 +119,13 @@ export function linkRenames(
   const next = linksOf(after);
   const cleared = all.filter((x) => !deployed.includes(x) && next.some((y) => sameName(x, y)));
 
-  for (const group of new Set(deployed.map((x) => pair(x)))) {
+  // Process join-table groups first so renamed join tables are already in
+  // `links` when foreign-key groups decide whether a new join table exists for
+  // copy-links.
+  const groups = [...new Set(deployed.map((x) => pair(x)))].sort(
+    (a, b) => Number(b.startsWith("table:")) - Number(a.startsWith("table:"))
+  );
+  for (const group of groups) {
     const was = deployed.filter((x) => pair(x) === group);
     const now = next.filter((x) => pair(x) === group);
     const lost = was.filter((x) => !next.some((y) => samePlace(x, y)) && !hasField(after, x));
@@ -139,7 +148,8 @@ export function linkRenames(
           (y) =>
             isTable(y) &&
             [y.entity, y.target].sort().join(":") === [x.entity, x.target].sort().join(":") &&
-            !deployed.some((z) => samePlace(y, z))
+            !deployed.some((z) => samePlace(y, z)) &&
+            ![...links.values()].some((z) => samePlace(y, z))
         );
       const id = `relation:${x.entity}.${x.target}${alone ? "" : `:${x.name}`}`;
       const options = [...free.map((y) => `rename:${y.name}`), ...(toMany ? ["copy-links"] : []), "drop-links"];

@@ -485,9 +485,12 @@ export function schemaModel(input: SchemaInput): Model {
     where?: string
   ) => {
     const unique = Boolean(isUnique);
+    const generated = constraintName.index(table, columns, where);
+    const resolvedName = name || generated;
+    const customName = resolvedName === generated ? "" : ` as ${resolvedName}`;
     const key = `index:${table}(${columns.join(",")})${
       where ? ` where ${where}` : ""
-    }${name ? ` as ${name}` : ""}`;
+    }${customName}`;
     const seen = model.indexes.find((i) => i.key === key);
     if (seen) {
       seen.unique ||= unique;
@@ -495,7 +498,7 @@ export function schemaModel(input: SchemaInput): Model {
     }
     model.indexes.push({
       key,
-      name: name || constraintName.index(table, columns, where),
+      name: resolvedName,
       table,
       columns,
       unique,

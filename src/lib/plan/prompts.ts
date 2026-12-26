@@ -24,7 +24,12 @@ export function optionLabel(q: Question, o: string): string {
       label = `Change those rows to '${o}'`;
       break;
     case "backfill":
-      label = o === "sql" ? "Use a SQL expression" : `Set existing rows to '${o}'`;
+      label =
+        o === "sql"
+          ? "Use a SQL expression"
+          : o === "nullable"
+          ? "Make the key nullable (existing rows keep null)"
+          : `Set existing rows to '${o}'`;
       break;
     case "cast":
       label = o === "sql" ? "Use a SQL expression to convert" : "Convert each value as it is (fails on values that don't convert)";
