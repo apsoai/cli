@@ -735,6 +735,7 @@ import asyncio
 import base64
 import http.client
 import importlib
+import importlib.abc
 import json
 import sys
 import time
@@ -897,6 +898,15 @@ def make_jwt_decoder(error_cls):
 def main():
     cfg = json.load(sys.stdin)
     optional = ("fastapi", "jwt", "sqlalchemy", "pydantic", "starlette")
+    if cfg["blockOptionalImports"]:
+        class BlockOptionalImports(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname.split(".")[0] in optional:
+                    raise ModuleNotFoundError(fullname)
+                return None
+
+        sys.meta_path.insert(0, BlockOptionalImports())
+
     missing = []
     for name in optional:
         try:
@@ -1030,6 +1040,7 @@ describe("Python Clerk membership permissions", () => {
     | { kind: "os_error"; message: string };
 
   interface ClerkCase {
+    blockOptionalImports?: boolean;
     mcp?: boolean;
     env?: Record<string, string>;
     claims: Record<string, unknown>;
@@ -1117,6 +1128,7 @@ describe("Python Clerk membership permissions", () => {
       Object.assign(env, options.env);
 
       const payload = {
+        blockOptionalImports: Boolean(options.blockOptionalImports),
         tmpdir,
         issuer,
         headerTyp: "at+jwt",
@@ -1185,6 +1197,30 @@ describe("Python Clerk membership permissions", () => {
       membershipRole: "admin",
     });
     expect(result.allowed).toBe(true);
+    expect(result.directRequests).toHaveLength(1);
+    expect(result.directRequests![0]).toMatchObject({ host: "api.clerk.com", closed: true });
+    expect(result.directRole).toBe("admin");
+  });
+
+  test("uses import shims when optional Python packages are absent", async () => {
+    const result = await runClerkCase({
+      blockOptionalImports: true,
+      env: { CLERK_SECRET_KEY: "mock" },
+      claims: {
+        sub: "user_1",
+        aud: "api",
+        org_id: "org_1", // eslint-disable-line camelcase
+      },
+      mockResponse: { kind: "json", status: 200, body: { data: [makeClerkMembership("org_1", "user_1", "org:admin")] } },
+      runDirect: true,
+    });
+
+    expect(result.mode).toBe("shim");
+    expect(result.missing).toEqual(["fastapi", "jwt", "sqlalchemy", "pydantic", "starlette"]);
+    expect(result.ctx).toMatchObject({ organizationId: "org_1", workspaceId: "org_1", roles: [], membershipRole: "admin" });
+    expect(result.allowed).toBe(true);
+    expect(result.requireRequests).toHaveLength(1);
+    expect(result.requireRequests[0]).toMatchObject({ host: "api.clerk.com", closed: true });
     expect(result.directRequests).toHaveLength(1);
     expect(result.directRequests![0]).toMatchObject({ host: "api.clerk.com", closed: true });
     expect(result.directRole).toBe("admin");
