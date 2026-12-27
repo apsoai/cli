@@ -26,7 +26,7 @@ export function checkPkStrategy(ctx: DiagnosticContext): DiagnosticFinding[] {
 
     // Look for the generated entity file
     const entityFileName = `${entity.name}.entity.ts`;
-    const entityDir = snakeCase(entity.name);
+    const entityDir = entity.name;
     const entityPath = path.join(
       ctx.projectRoot,
       ctx.rootFolder,

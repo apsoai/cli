@@ -29,6 +29,18 @@ function writeEntityFile(
   fs.writeFileSync(path.join(dir, `${entityName}.entity.ts`), content);
 }
 
+function writeGeneratorEntityFile(
+  tmpDir: string,
+  rootFolder: string,
+  entityName: string,
+  content: string
+): void {
+  // TypeScriptGenerator.generateEntity writes to <rootFolder>/autogen/<entityName>/<entityName>.entity.ts
+  const dir = path.join(tmpDir, rootFolder, "autogen", entityName);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${entityName}.entity.ts`), content);
+}
+
 function baseCtx(
   tmpDir: string,
   overrides?: Partial<DiagnosticContext>
@@ -55,7 +67,7 @@ describe("checkPkStrategy", () => {
   });
 
   test("serial entity passes (no findings)", () => {
-    writeEntityFile(
+    writeGeneratorEntityFile(
       tmpDir,
       "src",
       "User",
@@ -88,7 +100,7 @@ export class User {
   });
 
   test("uuid entity with @PrimaryGeneratedColumn('uuid') passes", () => {
-    writeEntityFile(
+    writeGeneratorEntityFile(
       tmpDir,
       "src",
       "Order",
@@ -121,7 +133,7 @@ export class Order {
   });
 
   test("uuid entity with @PrimaryColumn() errors", () => {
-    writeEntityFile(
+    writeGeneratorEntityFile(
       tmpDir,
       "src",
       "Order",
@@ -195,6 +207,156 @@ export class Order {
     const findings = checkPkStrategy(ctx);
     expect(findings).toHaveLength(1);
     expect(findings[0].severity).toBe("warning");
+    expect(findings[0].message).toContain("not found");
+  });
+
+  test("[435.1] pass when a camelCase UUID entity file exists at the generator path", () => {
+    writeGeneratorEntityFile(
+      tmpDir,
+      "src",
+      "oauthClient",
+      `
+import { Entity, PrimaryGeneratedColumn } from "typeorm";
+
+@Entity("oauth_client")
+export class OauthClient {
+  @PrimaryGeneratedColumn("uuid")
+  id: string;
+}
+`
+    );
+
+    const ctx = baseCtx(tmpDir, {
+      entities: [
+        {
+          name: "oauthClient",
+          primaryKeyType: "uuid",
+          fields: [],
+        },
+      ],
+    });
+
+    const findings = checkPkStrategy(ctx);
+    expect(findings).toHaveLength(0);
+  });
+
+  test("[435.2] warn when a camelCase UUID entity file is absent at the generator path", () => {
+    const ctx = baseCtx(tmpDir, {
+      entities: [
+        {
+          name: "oauthClient",
+          primaryKeyType: "uuid",
+          fields: [],
+        },
+      ],
+    });
+
+    const findings = checkPkStrategy(ctx);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].check).toBe("pk-strategy");
+    expect(findings[0].severity).toBe("warning");
+    expect(findings[0].entity).toBe("oauthClient");
+    expect(findings[0].file).toBe("src/autogen/oauthClient/oauthClient.entity.ts");
+    expect(findings[0].message).toContain("not found");
+  });
+
+  test("[435.3] report an error when a camelCase UUID entity file uses @PrimaryColumn()", () => {
+    writeGeneratorEntityFile(
+      tmpDir,
+      "src",
+      "oauthClient",
+      `
+import { Entity, PrimaryColumn } from "typeorm";
+
+@Entity("oauth_client")
+export class OauthClient {
+  @PrimaryColumn({ type: "uuid" })
+  id: string;
+}
+`
+    );
+
+    const ctx = baseCtx(tmpDir, {
+      entities: [
+        {
+          name: "oauthClient",
+          primaryKeyType: "uuid",
+          fields: [],
+        },
+      ],
+    });
+
+    const findings = checkPkStrategy(ctx);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].check).toBe("pk-strategy");
+    expect(findings[0].severity).toBe("error");
+    expect(findings[0].entity).toBe("oauthClient");
+    expect(findings[0].file).toBe("src/autogen/oauthClient/oauthClient.entity.ts");
+    expect(findings[0].message).toContain("@PrimaryColumn()");
+  });
+
+  test("[435.4] check a PascalCase UUID entity file at its exact-case generator directory", () => {
+    writeGeneratorEntityFile(
+      tmpDir,
+      "src",
+      "Order",
+      `
+import { Entity, PrimaryGeneratedColumn } from "typeorm";
+
+@Entity("order")
+export class Order {
+  @PrimaryGeneratedColumn("uuid")
+  id: string;
+}
+`
+    );
+
+    const ctx = baseCtx(tmpDir, {
+      entities: [
+        {
+          name: "Order",
+          primaryKeyType: "uuid",
+          fields: [],
+        },
+      ],
+    });
+
+    const findings = checkPkStrategy(ctx);
+    expect(findings).toHaveLength(0);
+  });
+
+  test("[435.5] ignore a camelCase UUID entity file placed only in the snake_case directory", () => {
+    writeEntityFile(
+      tmpDir,
+      "src",
+      "oauthClient",
+      `
+import { Entity, PrimaryGeneratedColumn } from "typeorm";
+
+@Entity("oauth_client")
+export class OauthClient {
+  @PrimaryGeneratedColumn("uuid")
+  id: string;
+}
+`
+    );
+
+    const ctx = baseCtx(tmpDir, {
+      entities: [
+        {
+          name: "oauthClient",
+          primaryKeyType: "uuid",
+          fields: [],
+        },
+      ],
+    });
+
+    const findings = checkPkStrategy(ctx);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].check).toBe("pk-strategy");
+    expect(findings[0].severity).toBe("warning");
+    expect(findings[0].entity).toBe("oauthClient");
+    expect(findings[0].file).toBe("src/autogen/oauthClient/oauthClient.entity.ts");
     expect(findings[0].message).toContain("not found");
   });
 });
