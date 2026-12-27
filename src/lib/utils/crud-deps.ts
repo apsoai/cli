@@ -9,7 +9,7 @@ import * as path from "path";
  * these minimums in older projects.
  */
 export const APSO_CRUD_DEPS: Record<string, string> = {
-  "@apso/crud": "^1.5.0",
+  "@apso/crud": "^1.7.1",
   "@apso/crud-core": "^1.3.2",
   "@apso/crud-typeorm": "^1.5.3",
   "@apso/postgrest-request": "^1.2.4",
