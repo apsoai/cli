@@ -2116,20 +2116,24 @@ let logSeq = 0;
 async function logged(s, method, url, opts = {}) {
   const id = `smoke-log-${(logSeq += 1)}`;
   const res = await call(method, s.base + url, { ...opts, headers: { ...opts.headers, "x-request-id": id } });
+  return { res, line: await requestLogLine(s.log, id) };
+}
+
+async function requestLogLine(log, id) {
   // The line is written when the response finishes, which can be just after the client has it.
   for (let i = 0; i < 20; i += 1) {
-    for (const text of s.log().split("\n")) {
+    for (const text of log().split("\n")) {
       if (!text.includes(`"requestId":"${id}"`)) continue;
       try {
         const line = JSON.parse(text);
-        if (line.type === "request") return { res, line };
+        if (line.type === "request" && line.requestId === id) return line;
       } catch {
         // not a JSON line
       }
     }
     await sleep(100);
   }
-  return { res, line: undefined };
+  return undefined;
 }
 
 /** The request line has this status, caller and refusal reason, and the id the response carries. */
@@ -2198,10 +2202,11 @@ const serviceToken = (claims = {}, opts = {}) => {
 };
 
 /** A 401 that explains nothing: the reason is in the service log under the request id. */
-function plain401(t, label, res, log) {
+async function plain401(t, label, res, log) {
   const id = bodyRequestId(res);
   t.assert(`${label}: plain 401 with a request id`, res.status === 401 && message(res) === "Unauthorized" && Boolean(id) && res.requestId === id, `${res.status} ${res.text.slice(0, 200)}`);
-  t.assert(`${label}: the log line carries the request id`, Boolean(id) && log().includes(`request=${id}`));
+  const line = id && await requestLogLine(log, id);
+  t.assert(`${label}: the log line carries the request id`, line?.status === 401 && Boolean(line.denied));
 }
 
 /** A service caller: any route, every tenant's rows, its own tenant on create. */
@@ -2239,7 +2244,7 @@ async function keyCase(name, boot, project, db) {
   t.expect("[R1] /health is public", await call("GET", `${s.base}/health`), 200);
   await everyRoute("[R0] nothing configured, no credential", {}, s.base);
   await everyRoute("[R0] nothing configured, a key is sent", key(KEY), s.base);
-  plain401(t, "[R0] no local flag", await call("GET", s.base + ORGS), s.log);
+  await plain401(t, "[R0] no local flag", await call("GET", s.base + ORGS), s.log);
   if (language === "typescript") requestLine(t, "nothing configured: refused by the key guard", await logged(s, "GET", ORGS), 401, ANONYMOUS, "no key source");
   const kept = await call("GET", s.base + ORGS, { headers: { "x-request-id": "req-from-caller-1" } });
   t.assert("[R24] a request id the caller sent is kept and echoed", kept.requestId === "req-from-caller-1" && bodyRequestId(kept) === "req-from-caller-1", `${kept.requestId} ${kept.text.slice(0, 200)}`);
@@ -2249,7 +2254,7 @@ async function keyCase(name, boot, project, db) {
   const noSource = await call("GET", s.base + ORGS);
   t.assert("[R0] local: the 401 says no key source is configured and names APSO_API_KEY", noSource.status === 401 && /no API key source/.test(message(noSource)) && message(noSource).includes("APSO_API_KEY") && Boolean(bodyRequestId(noSource)), noSource.text.slice(0, 300));
   s = await boot({ APSO_LOCAL: "1", AWS_LAMBDA_FUNCTION_NAME: "copied-env" });
-  plain401(t, "[R0] local flag on Lambda is ignored", await call("GET", s.base + ORGS), s.log);
+  await plain401(t, "[R0] local flag on Lambda is ignored", await call("GET", s.base + ORGS), s.log);
 
   // A key in the environment (self-hosted). Two keys, so one can be rotated out.
   // The platform's variables are set too: the first match wins and they are not used.
@@ -2270,7 +2275,7 @@ async function keyCase(name, boot, project, db) {
   await serviceCaller(s.base, t, key(KEY));
   if (language === "typescript") await keyRequestLog(project, db, t, s);
   s = await boot({ APSO_API_KEY: KEY });
-  plain401(t, "[R5] wrong key, no local flag", await call("GET", s.base + ORGS, { headers: key("sk_smoke_nope") }), s.log);
+  await plain401(t, "[R5] wrong key, no local flag", await call("GET", s.base + ORGS, { headers: key("sk_smoke_nope") }), s.log);
   t.expect("[R14] a key removed from APSO_API_KEY is refused after a restart", await call("GET", s.base + ORGS, { headers: key(OLD_KEY) }), 401);
   if (TWO_ADDRESSES) await internalOnly(s.base, t);
 

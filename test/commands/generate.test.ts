@@ -118,6 +118,8 @@ describe("apso generate with tenant-scoped entities and no tenant claim", () => 
     const warn = jest.spyOn(Generate.prototype, "warn").mockImplementation((w) => w);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
     process.chdir(dir);
+    const invoice = entity("Invoice");
+    invoice.fields.push({ name: "organizationId", type: "integer" });
     fs.writeFileSync(
       path.join(dir, ".apsorc"),
       JSON.stringify({
@@ -126,7 +128,7 @@ describe("apso generate with tenant-scoped entities and no tenant claim", () => 
         language: "typescript",
         apiType: "Rest",
         auth: { provider: "jwt", jwt: { issuer: "https://issuer.example.com/" } },
-        entities: [{ ...entity("Invoice"), scopeBy: "organizationId" }],
+        entities: [{ ...invoice, scopeBy: "organizationId" }],
         relationships: [],
       })
     );
