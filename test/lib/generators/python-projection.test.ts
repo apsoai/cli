@@ -1,5 +1,5 @@
 import { beforeAll, afterAll, expect, test } from "@jest/globals";
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -9,6 +9,9 @@ import gaps from "../../../scripts/postgrest-gaps.json";
 
 let pkg: string;
 const python = process.env.PYTHON || "python3";
+const hasPythonLibs =
+  spawnSync(python, ["-c", "import sqlalchemy, aiosqlite, fastapi, httpx"]).status === 0;
+const runtimeTest = hasPythonLibs ? test : test.skip;
 const driver = String.raw`
 import asyncio, json, os, sys
 from types import SimpleNamespace
@@ -63,7 +66,7 @@ asyncio.run(main())
 `;
 
 beforeAll(async () => {
-  execFileSync(python, ["-c", "import sqlalchemy, aiosqlite, fastapi, httpx"]);
+  if (!hasPythonLibs) return;
   pkg = fs.mkdtempSync(path.join(os.tmpdir(), "apso-projection-"));
   const generator = new PythonGenerator({ rootFolder: pkg, entities: [], relationshipMap: {}, apiType: "rest", language: "python" });
   const entity: Entity = { name: "Gadget", fields: [{ name: "name", type: "text" }, { name: "qty", type: "integer" }, { name: "orgId", type: "integer" }], scopeBy: "orgId" };
@@ -143,39 +146,41 @@ function requests(urls: string[], tenant = "10", roles = ["reader"], exact = fal
 function selected(urls: string[], body: object): void {
   for (const r of requests(urls)) expect(r).toEqual({ status: 200, body });
 }
-test("[400.1] list returns exactly selected columns in both header modes", () => {
+runtimeTest("[400.1] list returns exactly selected columns in both header modes", () => {
   selected(["/api/gadgets?select=name,qty&order=id.asc"], [{ name: "Alpha", qty: 3 }]);
 });
-test("[400.2] ID returns exactly selected columns in both header modes", () => {
+runtimeTest("[400.2] ID returns exactly selected columns in both header modes", () => {
   selected(["/api/gadgets/1?select=name,qty"], { name: "Alpha", qty: 3 });
 });
-test("[400.3] aliases rename list and ID fields", () => {
+runtimeTest("[400.3] aliases rename list and ID fields", () => {
   selected(["/api/gadgets?select=label:name,qty&order=id.asc"], [{ label: "Alpha", qty: 3 }]);
   selected(["/api/gadgets/1?select=label:name,qty"], { label: "Alpha", qty: 3 });
 });
-test.each([["qty::text", "cast"], ["meta->color", "JSON"], ["meta->>color", "JSON"], ["qty.sum()", "aggregate"], ["count()", "aggregate"], ["total:qty.sum()", "aggregate"]])("[400.4] reject %s with a named %s error", (select, feature) => {
+runtimeTest.each([["qty::text", "cast"], ["meta->color", "JSON"], ["meta->>color", "JSON"], ["qty.sum()", "aggregate"], ["count()", "aggregate"], ["total:qty.sum()", "aggregate"]])("[400.4] reject %s with a named %s error", (select, feature) => {
   for (const r of requests(["/api/gadgets?select=" + encodeURIComponent(select), "/api/gadgets/1?select=" + encodeURIComponent(select)])) {
     expect(r.status).toBe(400);
     expect(r.body.detail).toContain(feature);
   }
 });
-test("[400.5] unknown scalar columns return named errors", () => {
+runtimeTest("[400.5] unknown scalar columns return named errors", () => {
   for (const r of requests(["/api/gadgets?select=missing_column", "/api/gadgets/1?select=missing_column"])) {
     expect(r.status).toBe(400);
     expect(r.body.detail).toContain("missing_column");
   }
 });
-test("[400.6] missing projected records stay 404", () => {
+runtimeTest("[400.6] missing projected records stay 404", () => {
   for (const r of requests(["/api/gadgets/999999?select=label:name"])) expect(r.status).toBe(404);
 });
-test("[400.7] fixed scalar conformance cases pass and have no Python known gaps", () => {
+test("[400.7] fixed scalar conformance cases leave the Python known-gap list", () => {
   const fixed = new Set(["select-columns", "select-no-primary-key", "select-alias"]);
   expect(gaps.python.filter(({ id }: { id: string }) => fixed.has(id))).toEqual([]);
+});
+runtimeTest("[400.7] fixed scalar conformance cases pass", () => {
   selected(["/api/gadgets?select=id,name"], [{ id: 1, name: "Alpha" }]);
   selected(["/api/gadgets?select=name"], [{ name: "Alpha" }]);
   selected(["/api/gadgets?select=id,label:name"], [{ id: 1, label: "Alpha" }]);
 });
-test("[400.8] projected ID retains tenant scope", () => {
+runtimeTest("[400.8] projected ID retains tenant scope", () => {
   for (const r of requests(["/api/gadgets/1?select=label:name"], "20")) {
     expect(r.status).toBe(404);
     expect(JSON.stringify(r.body)).not.toContain("Alpha");
@@ -184,25 +189,25 @@ test("[400.8] projected ID retains tenant scope", () => {
 
 const reads = (query: string) => ["/api/gadgets?", "/api/gadgets/1?"].map(path => path + query);
 
-test("[401.1] project singular and collection relations without implicit keys", () => {
+runtimeTest("[401.1] project singular and collection relations without implicit keys", () => {
   selected(["/api/gadgets?select=name,category(name),notes(name),tags(name)"], [
     { name: "Alpha", category: { name: "Tools" }, notes: [{ name: "first" }], tags: [{ name: "Blue" }] },
   ]);
 });
-test("[401.2] nested list and ID projections apply child scope and aliases", () => {
+runtimeTest("[401.2] nested list and ID projections apply child scope and aliases", () => {
   const [list, one] = reads("select=name,notes(name,steps(label:name))");
   const row = { name: "Alpha", notes: [{ name: "first", steps: [{ label: "Open" }] }] };
   selected([list], [row]);
   selected([one], row);
   selected(["/api/gadgets/1?select=category(name)"], { category: { name: "Tools" } });
 });
-test("[401.3] unknown relations fail even without matching records", () => {
+runtimeTest("[401.3] unknown relations fail even without matching records", () => {
   for (const r of requests(reads("select=notes(missing(*))"), "20")) {
     expect(r.status).toBe(400);
     expect(r.body.detail).toBe("'missing' cannot be embedded here. Embeddable relations: steps");
   }
 });
-test("[401.4] name unsupported embed features on both routes", () => {
+runtimeTest("[401.4] name unsupported embed features on both routes", () => {
   const cases = [
     ["select=items:notes(name)", "alias"], ["select=...category(name)", "spread"],
     ["notes=is.null", "null"], ["notes=not.is.null", "null"], ["select=notes()", "empty"],
@@ -214,7 +219,7 @@ test("[401.4] name unsupported embed features on both routes", () => {
     expect(r.body.detail.toLowerCase()).toContain(cases[Math.floor(i / 4)][1]);
   });
 });
-test("[401.5] generated read rules apply at every level", () => {
+runtimeTest("[401.5] generated read rules apply at every level", () => {
   for (const r of requests([...reads("select=category(name)"), ...reads("select=notes(steps (name))")], "10", [])) {
     expect(r.status).toBe(403);
     expect(r.body.detail).toMatch(/(category|step):read/);
@@ -225,21 +230,21 @@ test("[401] fixed embed cases leave the Python known-gap list", () => {
   expect(gaps.python.filter(({ id }: { id: string }) => fixed.has(id))).toEqual([]);
 });
 
-test("[402] inner filters parents before pagination and trims matching children", () => {
+runtimeTest("[402] inner filters parents before pagination and trims matching children", () => {
   const query = "select=name,notes!inner(name)&notes.name=eq.first";
   for (const r of requests(["/api/gadgets?" + query + "&order=id&limit=1"], "30", ["reader"], true)) {
     expect(r).toEqual({ status: 200, range: "0-0/1", body: [{ name: "Gamma", notes: [{ name: "first" }] }] });
   }
   for (const r of requests(["/api/gadgets/2?" + query], "30")) expect(r.status).toBe(404);
 });
-test("[402] default embeds retain all parents and filter only children", () => {
+runtimeTest("[402] default embeds retain all parents and filter only children", () => {
   for (const r of requests(["/api/gadgets?select=name,notes(name)&notes.name=eq.first&order=id"], "30")) {
     expect(r).toEqual({ status: 200, body: [
       { name: "Beta", notes: [] }, { name: "Gamma", notes: [{ name: "first" }] }, { name: "Delta", notes: [] },
     ] });
   }
 });
-test("[402] order by a to-one column keeps parents without a relation", () => {
+runtimeTest("[402] order by a to-one column keeps parents without a relation", () => {
   for (const r of requests(["/api/gadgets?select=name,category(name)&order=category(name).asc.nullslast,name.asc"], "30")) {
     expect(r).toEqual({ status: 200, body: [
       { name: "Gamma", category: { name: "Ant" } }, { name: "Beta", category: { name: "Zinc" } },
@@ -247,7 +252,7 @@ test("[402] order by a to-one column keeps parents without a relation", () => {
     ] });
   }
 });
-test("[402] reject unfiltered inner, invalid columns and collection ordering", () => {
+runtimeTest("[402] reject unfiltered inner, invalid columns and collection ordering", () => {
   for (const r of requests(reads("select=name,notes!inner(name)&name=eq.Alpha"))) {
     expect(r.status).toBe(400);
     expect(r.body.detail).toMatch(/!inner.*filter/i);
@@ -256,7 +261,7 @@ test("[402] reject unfiltered inner, invalid columns and collection ordering", (
     expect(r.status).toBe(400);
   }
 });
-test("[402] relation reads require permission for inner filters and ordering", () => {
+runtimeTest("[402] relation reads require permission for inner filters and ordering", () => {
   for (const r of requests([...reads("select=category!inner(name)&category.name=eq.Tools"), "/api/gadgets?select=name&order=category(name)"], "10", [])) {
     expect(r.status).toBe(403);
     expect(r.body.detail).toContain("category:read");
@@ -267,7 +272,7 @@ test("[402] fixed relation cases leave the Python known-gap list", () => {
   expect(gaps.python.filter(({ id }: { id: string }) => fixed.has(id))).toEqual([]);
 });
 
-test("[402] nested inner matching observes the child tenant scope", () => {
+runtimeTest("[402] nested inner matching observes the child tenant scope", () => {
   selected(["/api/gadgets?select=name,notes(steps!inner(name))&notes.steps.name=eq.Other"], [
     { name: "Alpha", notes: [] },
   ]);

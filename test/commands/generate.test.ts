@@ -113,30 +113,74 @@ describe("apso generate removes stale autogen files", () => {
 });
 
 describe("apso generate with tenant-scoped entities and no tenant claim", () => {
-  test("warns and still succeeds", async () => {
+  test("[439.1] warns and still succeeds when Invoice declares organizationId", async () => {
     jest.spyOn(console, "log").mockReturnValue();
     const warn = jest.spyOn(Generate.prototype, "warn").mockImplementation((w) => w);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
-    process.chdir(dir);
-    fs.writeFileSync(
-      path.join(dir, ".apsorc"),
-      JSON.stringify({
-        version: 2,
-        rootFolder: "src",
-        language: "typescript",
-        apiType: "Rest",
-        auth: { provider: "jwt", jwt: { issuer: "https://issuer.example.com/" } },
-        entities: [{ ...entity("Invoice"), scopeBy: "organizationId" }],
-        relationships: [],
-      })
-    );
-    // Resolving is exit code 0; a failed generate rejects.
-    await Generate.run(["--skip-format"]);
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0][0]).toContain(
-      'auth provider "jwt" (https://issuer.example.com/) has no tenant claim, but Invoice is tenant-scoped'
-    );
-    expect(fs.existsSync(path.join(dir, "src", "autogen", "guards", "auth.guard.ts"))).toBe(true);
+    try {
+      process.chdir(dir);
+      const invoice = entity("Invoice");
+      fs.writeFileSync(
+        path.join(dir, ".apsorc"),
+        JSON.stringify({
+          version: 2,
+          rootFolder: "src",
+          language: "typescript",
+          apiType: "Rest",
+          auth: { provider: "jwt", jwt: { issuer: "https://issuer.example.com/" } },
+          entities: [
+            {
+              ...invoice,
+              fields: [...invoice.fields, { name: "organizationId", type: "integer" }],
+              scopeBy: "organizationId",
+            },
+          ],
+          relationships: [],
+        })
+      );
+      // Resolving is exit code 0; a failed generate rejects.
+      await Generate.run(["--skip-format"]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain(
+        'auth provider "jwt" (https://issuer.example.com/) has no tenant claim, but Invoice is tenant-scoped'
+      );
+      expect(fs.existsSync(path.join(dir, "src", "autogen", "guards", "auth.guard.ts"))).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("[439.2] rejects generate when Invoice sets scopeBy without that field", async () => {
+    jest.spyOn(console, "log").mockReturnValue();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-generate-"));
+    try {
+      process.chdir(dir);
+      fs.writeFileSync(
+        path.join(dir, ".apsorc"),
+        JSON.stringify({
+          version: 2,
+          rootFolder: "src",
+          language: "typescript",
+          apiType: "Rest",
+          auth: { provider: "jwt", jwt: { issuer: "https://issuer.example.com/" } },
+          entities: [{ ...entity("Invoice"), scopeBy: "organizationId" }],
+          relationships: [],
+        })
+      );
+      const error = (await Generate.run(["--skip-format"]).then(
+        () => null,
+        (error_: unknown) => error_
+      )) as (Error & { oclif?: { exit?: number } }) | null;
+      expect(error).not.toBeNull();
+      expect(error?.oclif?.exit).toBe(1);
+      expect(error?.message).toContain("Configuration validation failed:");
+      expect(error?.message).toContain(
+        'Invoice.scopeBy "organizationId" is not a field or foreign key on Invoice. Available keys: id, title.'
+      );
+      expect(fs.existsSync(path.join(dir, "src", "autogen", "guards", "auth.guard.ts"))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }, 30_000);
 });
 
