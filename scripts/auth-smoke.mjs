@@ -462,6 +462,12 @@ const FACILITY_FIXTURE = `  app.use((req: any, _res: any, next: () => void) => {
   });
 `;
 
+function writeTestControllers(project, guarded, reports) {
+  fs.writeFileSync(path.join(project, "src", "controllers", "invoice-actions.controller.ts"), guarded ? INVOICE_ACTIONS : NO_INVOICE_ACTIONS);
+  fs.mkdirSync(path.join(project, "src", "extensions"), { recursive: true });
+  fs.writeFileSync(path.join(project, "src", "extensions", "reports.controller.ts"), reports ? REPORTS : NO_REPORTS);
+}
+
 function scaffold(dir) {
   // Offline: `apso init` registers a service and needs a login (apsoai/cli#261).
   sh(process.execPath, [NEW_TEST_PROJECT, "--name", "authapp", "--language", language], { cwd: dir });
@@ -472,7 +478,7 @@ function scaffold(dir) {
     const configure = "  await configureNestApp(app);";
     if (!main.includes(configure)) throw new Error("main.ts: configureNestApp not found");
     fs.writeFileSync(mainPath, main.replace(configure, () => FACILITY_FIXTURE + configure));
-    // Register the hand-written controller that generate() writes for each leg.
+    writeTestControllers(project, false, false);
     const modulePath = path.join(project, "src", "app.module.rest.ts");
     const mod = fs.readFileSync(modulePath, "utf8");
     if (!mod.includes("controllers: [HealthCheckController]")) throw new Error("app.module.rest.ts: controllers list not found");
@@ -809,11 +815,9 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
   if (language === "typescript") {
     const guarded = schema.entities.some((e) => e.name === "Invoice" && e.permissions && e.mcp);
-    fs.writeFileSync(path.join(project, "src", "controllers", "invoice-actions.controller.ts"), guarded ? INVOICE_ACTIONS : NO_INVOICE_ACTIONS);
     // The @Scoped fixture needs sign-in and the scoped Project, Task and Ticket.
     const reports = Boolean(auth) && ["Project", "Task", "Ticket"].every((n) => schema.entities.some((e) => e.name === n && e.scopeBy));
-    fs.mkdirSync(path.join(project, "src", "extensions"), { recursive: true });
-    fs.writeFileSync(path.join(project, "src", "extensions", "reports.controller.ts"), reports ? REPORTS : NO_REPORTS);
+    writeTestControllers(project, guarded, reports);
   }
   if (language === "go") {
     // Clear the preceding leg's extensions before the CLI compile check.
@@ -3739,7 +3743,15 @@ try {
   }
   if (only.length === 0 || only.includes("generate")) {
     console.log(`==> ${language} / generate`);
-    failures.push(...(await serveToolMarker(project)), ...buildTimeCases(project, fresh));
+    // MCP writes files outside the CLI generation lock. Give it a separate project.
+    const mcpProject = fs.mkdtempSync(path.join(os.tmpdir(), "apso-mcp-marker-"));
+    try {
+      fs.copyFileSync(path.join(project, ".apsorc"), path.join(mcpProject, ".apsorc"));
+      failures.push(...(await serveToolMarker(mcpProject)));
+    } finally {
+      fs.rmSync(mcpProject, { recursive: true, force: true });
+    }
+    failures.push(...buildTimeCases(project, fresh));
   }
   for (const [name, p] of Object.entries(cases)) {
     if (only.length > 0 && !only.includes(name)) continue;
