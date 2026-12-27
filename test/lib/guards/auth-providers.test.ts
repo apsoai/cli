@@ -1,5 +1,6 @@
 /* eslint-disable no-await-in-loop -- each language is checked in turn */
 import { expect, describe, test } from "@jest/globals";
+import { spawnSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -720,6 +721,645 @@ describe("Clerk membership permissions", () => {
     expect(await check([membership], "mock", { o: { id: "org_1", rol: "member" } })).toMatchObject({
       calls: [], allowed: false, auth: { roles: ["member"] },
     });
+  });
+});
+
+const makeClerkMembership = (orgId: string, userId: string, role: string) => ({
+  organization: { id: orgId },
+  public_user_data: { user_id: userId }, // eslint-disable-line camelcase
+  role,
+});
+
+const pythonClerkHarness = String.raw`
+import asyncio
+import base64
+import http.client
+import importlib
+import json
+import sys
+import time
+import types
+from types import SimpleNamespace
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(json.dumps(data).encode("utf-8")).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(segment):
+    padded = segment + "=" * (-len(segment) % 4)
+    return json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+
+
+def make_unsigned_token(header, payload):
+    return f"{b64url(header)}.{b64url(payload)}.sig"
+
+
+def install_shims(missing):
+    if "fastapi" in missing:
+        fastapi_mod = types.ModuleType("fastapi")
+
+        class HTTPException(Exception):
+            def __init__(self, status_code, detail=None, headers=None):
+                super().__init__(str(detail))
+                self.status_code = status_code
+                self.detail = detail
+                self.headers = headers
+
+        fastapi_mod.HTTPException = HTTPException
+        fastapi_mod.Depends = lambda dep=None: dep
+        fastapi_mod.Request = object
+        fastapi_mod.Response = object
+        fastapi_mod.status = SimpleNamespace(
+            HTTP_401_UNAUTHORIZED=401,
+            HTTP_403_FORBIDDEN=403,
+            HTTP_405_METHOD_NOT_ALLOWED=405,
+            HTTP_503_SERVICE_UNAVAILABLE=503,
+        )
+        sys.modules["fastapi"] = fastapi_mod
+
+    if "pydantic" in missing:
+        pydantic_mod = types.ModuleType("pydantic")
+        pydantic_mod.TypeAdapter = lambda *_args, **_kwargs: None
+        pydantic_mod.ValidationError = type("ValidationError", (Exception,), {})
+        sys.modules["pydantic"] = pydantic_mod
+
+    if "sqlalchemy" in missing:
+        sa_mod = types.ModuleType("sqlalchemy")
+        sa_mod.__path__ = []
+        for name in ("String", "cast", "delete", "func", "inspect", "select", "update"):
+            setattr(sa_mod, name, None)
+        orm_mod = types.ModuleType("sqlalchemy.orm")
+        orm_mod.aliased = None
+        sys.modules["sqlalchemy"] = sa_mod
+        sys.modules["sqlalchemy.orm"] = orm_mod
+
+    if "starlette" in missing:
+        starlette_mod = types.ModuleType("starlette")
+        starlette_mod.__path__ = []
+        concurrency_mod = types.ModuleType("starlette.concurrency")
+
+        async def run_in_threadpool(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        concurrency_mod.run_in_threadpool = run_in_threadpool
+        sys.modules["starlette"] = starlette_mod
+        sys.modules["starlette.concurrency"] = concurrency_mod
+
+    if "jwt" in missing:
+        jwt_mod = types.ModuleType("jwt")
+
+        class PyJWTError(Exception):
+            pass
+
+        class PyJWKClientConnectionError(PyJWTError):
+            pass
+
+        class PyJWKClient:
+            def __init__(self, uri, cache_keys=False):
+                self.uri = uri
+                self.cache_keys = cache_keys
+
+            def get_signing_key_from_jwt(self, _token):
+                return SimpleNamespace(key="shim-key")
+
+        jwt_mod.PyJWTError = PyJWTError
+        jwt_mod.PyJWKClientConnectionError = PyJWKClientConnectionError
+        jwt_mod.PyJWKClient = PyJWKClient
+        jwt_mod.get_unverified_header = make_header_decoder(PyJWTError)
+        jwt_mod.decode = make_jwt_decoder(PyJWTError)
+        sys.modules["jwt"] = jwt_mod
+
+
+def make_header_decoder(error_cls):
+    def get_unverified_header(token):
+        try:
+            parts = token.split(".")
+            if len(parts) != 3:
+                raise error_cls("Invalid token format")
+            return b64url_decode(parts[0])
+        except error_cls:
+            raise
+        except Exception as exc:
+            raise error_cls(str(exc)) from exc
+
+    return get_unverified_header
+
+
+def make_jwt_decoder(error_cls):
+    def decode(token, key=None, algorithms=None, issuer=None, audience=None, options=None):
+        opts = options or {}
+        try:
+            parts = token.split(".")
+            if len(parts) != 3:
+                raise error_cls("Invalid token format")
+            header = b64url_decode(parts[0])
+            payload = b64url_decode(parts[1])
+        except error_cls:
+            raise
+        except Exception as exc:
+            raise error_cls(str(exc)) from exc
+
+        if opts.get("verify_signature", True) is False:
+            return payload
+
+        if algorithms is not None and header.get("alg") not in algorithms:
+            raise error_cls("Invalid algorithm")
+
+        for required in opts.get("require", []):
+            if required not in payload:
+                raise error_cls(f"Missing required claim: {required}")
+
+        if "exp" in payload:
+            exp = payload["exp"]
+            if not isinstance(exp, (int, float)) or exp <= time.time():
+                raise error_cls("Token expired")
+
+        if issuer is not None and payload.get("iss") != issuer:
+            raise error_cls("Invalid issuer")
+
+        if opts.get("verify_aud", True):
+            if audience is None:
+                if "aud" in payload:
+                    raise error_cls("Invalid audience")
+            else:
+                aud_claim = payload.get("aud")
+                token_auds = aud_claim if isinstance(aud_claim, list) else ([aud_claim] if aud_claim is not None else [])
+                expected = list(audience) if isinstance(audience, (list, tuple, set)) else [audience]
+                if not any(item in expected for item in token_auds):
+                    raise error_cls("Invalid audience")
+
+        return payload
+
+    return decode
+
+
+def main():
+    cfg = json.load(sys.stdin)
+    optional = ("fastapi", "jwt", "sqlalchemy", "pydantic", "starlette")
+    missing = []
+    for name in optional:
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            missing.append(name)
+
+    try:
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        has_crypto = True
+    except ImportError:
+        rsa = None
+        has_crypto = False
+
+    if missing:
+        mode = "shim"
+        install_shims(missing)
+    elif not has_crypto:
+        mode = "jwt-no-crypto"
+    else:
+        mode = "real"
+
+    jwt_mod = importlib.import_module("jwt")
+    payload = dict(cfg["claims"])
+    payload["iss"] = cfg["issuer"]
+    payload["exp"] = int(time.time()) + 300
+    header = {"alg": "RS256", "typ": cfg["headerTyp"]}
+
+    if "jwt" not in missing and has_crypto:
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_key = private_key.public_key()
+        token = jwt_mod.encode(payload, private_key, algorithm="RS256", headers={"typ": cfg["headerTyp"], "kid": "test-kid"})
+        jwt_mod.PyJWKClient.get_signing_key_from_jwt = lambda self, _token: SimpleNamespace(key=public_key)
+    else:
+        token = make_unsigned_token(header, payload)
+        jwt_mod.PyJWKClient.get_signing_key_from_jwt = lambda self, _token: SimpleNamespace(key="mock-key")
+        if "jwt" not in missing:
+            jwt_mod.get_unverified_header = make_header_decoder(jwt_mod.PyJWTError)
+            jwt_mod.decode = make_jwt_decoder(jwt_mod.PyJWTError)
+
+    sys.path.insert(0, cfg["tmpdir"])
+    auth_mod = importlib.import_module("app.autogen.auth")
+    permissions_mod = importlib.import_module("app.autogen.permissions")
+    rule = permissions_mod.ENTITY_PERMISSIONS["projects"]["delete"]
+
+    requests = []
+    mock_response = cfg["mockResponse"]
+
+    class MockResponse:
+        def __init__(self, status_code, body_bytes):
+            self.status = status_code
+            self._body = body_bytes
+
+        def read(self):
+            return self._body
+
+    class MockHTTPSConnection:
+        def __init__(self, host, timeout=None):
+            self.entry = {
+                "host": host,
+                "timeout": timeout,
+                "method": None,
+                "path": None,
+                "headers": None,
+                "closed": False,
+            }
+            requests.append(self.entry)
+
+        def request(self, method, path, headers=None):
+            self.entry["method"] = method
+            self.entry["path"] = path
+            self.entry["headers"] = dict(headers or {})
+            if mock_response["kind"] == "os_error":
+                raise OSError(mock_response.get("message", "clerk error"))
+
+        def getresponse(self):
+            body = json.dumps(mock_response["body"]).encode("utf-8")
+            return MockResponse(mock_response["status"], body)
+
+        def close(self):
+            self.entry["closed"] = True
+
+    orig_https = http.client.HTTPSConnection
+    http.client.HTTPSConnection = MockHTTPSConnection
+    try:
+        request = SimpleNamespace(headers={"authorization": f"Bearer {token}"})
+        ctx = asyncio.run(auth_mod._require_user(request))
+        require_requests = list(requests)
+        allowed = asyncio.run(permissions_mod._checker(ctx, None)(rule))
+
+        direct_role = None
+        direct_requests = None
+        if cfg["runDirect"]:
+            requests.clear()
+            direct_role = auth_mod._clerk_membership_role(cfg["directUserId"], cfg["directOrgId"], cfg["clerkKey"])
+            direct_requests = list(requests)
+    finally:
+        http.client.HTTPSConnection = orig_https
+
+    result = {
+        "mode": mode,
+        "missing": missing,
+        "hasCrypto": has_crypto,
+        "rule": rule,
+        "ctx": {
+            "userId": ctx.user_id,
+            "workspaceId": ctx.workspace_id,
+            "organizationId": ctx.organization_id,
+            "roles": ctx.roles,
+            "membershipRole": ctx.membership_role,
+        },
+        "allowed": allowed,
+        "requireRequests": require_requests,
+        "directRole": direct_role,
+        "directRequests": direct_requests,
+    }
+    print("__APSO_TEST_RESULT__" + json.dumps(result), flush=True)
+
+
+main()
+`;
+
+describe("Python Clerk membership permissions", () => {
+  const issuer = "https://issuer.example.com/";
+  const resource = "https://api.example.test/mcp";
+  const expectedRule = { permission: "project:delete", roles: ["admin"] };
+  const recordedModes = new Set<string>();
+
+  type MockResponse =
+    | { kind: "json"; status: number; body: Record<string, unknown> }
+    | { kind: "os_error"; message: string };
+
+  interface ClerkCase {
+    mcp?: boolean;
+    env?: Record<string, string>;
+    claims: Record<string, unknown>;
+    mockResponse: MockResponse;
+    runDirect?: boolean;
+    clerkKey?: string;
+  }
+
+  interface LoggedRequest {
+    host: string;
+    timeout: number | null;
+    method: string | null;
+    path: string | null;
+    headers: Record<string, string> | null;
+    closed: boolean;
+  }
+
+  interface HarnessResult {
+    mode: "real" | "jwt-no-crypto" | "shim";
+    missing: string[];
+    hasCrypto: boolean;
+    rule: { permission: string; roles: string[] };
+    ctx: {
+      userId: string | null;
+      workspaceId: string | null;
+      organizationId: string | null;
+      roles: string[];
+      membershipRole: string | null;
+    };
+    allowed: boolean;
+    requireRequests: LoggedRequest[];
+    directRole: string | null;
+    directRequests: LoggedRequest[] | null;
+  }
+
+  const clearedEnvKeys = [
+    "CLERK_SECRET_KEY",
+    "MCP_RESOURCE_URL",
+    "AUTH_JWT_ISSUER",
+    "AUTH_JWT_AUDIENCE",
+    "AUTH_JWKS_URI",
+    "AUTH_JWT_AUTHORIZED_PARTIES",
+  ];
+
+  const keptEnvKeys = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "PYENV_ROOT",
+    "PYENV_VERSION",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+  ];
+
+  const runClerkCase = async (options: ClerkCase): Promise<HarnessResult> => {
+    const authConfig: AuthConfig = options.mcp ? { provider: "clerk", jwt: { issuer } } : jwt("clerk");
+    const files = await generators.python.generateGuards(
+      [{ ...entities[2], mcp: Boolean(options.mcp), permissions: { delete: ["admin"] } }],
+      authConfig
+    );
+    const authPy = files.find((f) => f.path === "auth.py")?.content;
+    const permissionsPy = files.find((f) => f.path === "permissions.py")?.content;
+    if (!authPy || !permissionsPy) {
+      throw new Error("Python generator did not emit auth.py and permissions.py");
+    }
+
+    const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-py-clerk-"));
+    try {
+      const autogenDir = path.join(tmpdir, "app", "autogen");
+      fs.mkdirSync(autogenDir, { recursive: true });
+      fs.writeFileSync(path.join(tmpdir, "app", "__init__.py"), "");
+      fs.writeFileSync(path.join(autogenDir, "__init__.py"), "");
+      fs.writeFileSync(path.join(autogenDir, "auth.py"), authPy);
+      fs.writeFileSync(path.join(autogenDir, "permissions.py"), permissionsPy);
+
+      const env: NodeJS.ProcessEnv = { PYTHONDONTWRITEBYTECODE: "1" };
+      for (const key of keptEnvKeys) {
+        if (process.env[key] !== undefined) env[key] = process.env[key];
+      }
+      for (const key of clearedEnvKeys) delete env[key];
+      Object.assign(env, options.env);
+
+      const payload = {
+        tmpdir,
+        issuer,
+        headerTyp: "at+jwt",
+        claims: options.claims,
+        mockResponse: options.mockResponse,
+        runDirect: Boolean(options.runDirect),
+        directUserId: "user_1",
+        directOrgId: "org_1",
+        clerkKey: options.clerkKey ?? "mock",
+      };
+
+      const proc = spawnSync("python3", ["-c", pythonClerkHarness], {
+        input: JSON.stringify(payload),
+        env,
+        encoding: "utf8",
+      });
+      if (proc.error) throw proc.error;
+      if (proc.status !== 0) {
+        throw new Error(`python3 exited with status ${proc.status}\nstdout:\n${proc.stdout}\nstderr:\n${proc.stderr}`);
+      }
+
+      const marker = "__APSO_TEST_RESULT__";
+      const line = proc.stdout.split(/\r?\n/).find((entry) => entry.startsWith(marker));
+      if (!line) {
+        throw new Error(`python3 did not print ${marker}\nstdout:\n${proc.stdout}\nstderr:\n${proc.stderr}`);
+      }
+      const parsed = JSON.parse(line.slice(marker.length)) as HarnessResult;
+      const modeKey = `${parsed.mode}:${parsed.missing.join(",")}:crypto=${parsed.hasCrypto}`;
+      if (!recordedModes.has(modeKey)) {
+        recordedModes.add(modeKey);
+        process.stdout.write(`[python-clerk-runtime] mode=${parsed.mode} missing=[${parsed.missing.join(",")}] hasCrypto=${parsed.hasCrypto}\n`);
+      }
+      expect(parsed.rule).toEqual(expectedRule);
+      return parsed;
+    } finally {
+      fs.rmSync(tmpdir, { recursive: true, force: true });
+    }
+  };
+
+  test("[444.1] allows admin delete for a roleless Clerk OAuth token with org:admin membership", async () => {
+    const result = await runClerkCase({
+      env: { CLERK_SECRET_KEY: "mock" },
+      claims: {
+        sub: "user_1",
+        aud: "api",
+        org_id: "org_1", // eslint-disable-line camelcase
+        granted_orgs: [{ id: "org_2" }, { id: "org_1" }], // eslint-disable-line camelcase
+      },
+      mockResponse: { kind: "json", status: 200, body: { data: [makeClerkMembership("org_1", "user_1", "org:admin")] } },
+      runDirect: true,
+    });
+
+    expect(result.requireRequests).toHaveLength(1);
+    expect(result.requireRequests[0]).toMatchObject({
+      host: "api.clerk.com",
+      timeout: 3,
+      method: "GET",
+      path: "/v1/organizations/org_1/memberships?user_id=user_1",
+      headers: { Authorization: "Bearer mock" },
+      closed: true,
+    });
+    expect(result.ctx).toMatchObject({
+      organizationId: "org_1",
+      workspaceId: "org_1",
+      roles: [],
+      membershipRole: "admin",
+    });
+    expect(result.allowed).toBe(true);
+    expect(result.directRequests).toHaveLength(1);
+    expect(result.directRequests![0]).toMatchObject({ host: "api.clerk.com", closed: true });
+    expect(result.directRole).toBe("admin");
+  });
+
+  test("[444.2] refuses admin delete for a roleless Clerk OAuth token with org:member membership", async () => {
+    const result = await runClerkCase({
+      env: { CLERK_SECRET_KEY: "mock" },
+      claims: {
+        sub: "user_1",
+        aud: "api",
+        org_id: "org_1", // eslint-disable-line camelcase
+      },
+      mockResponse: { kind: "json", status: 200, body: { data: [makeClerkMembership("org_1", "user_1", "org:member")] } },
+      runDirect: true,
+    });
+
+    expect(result.requireRequests).toHaveLength(1);
+    expect(result.requireRequests[0]).toMatchObject({ host: "api.clerk.com", closed: true });
+    expect(result.ctx).toMatchObject({ roles: [], membershipRole: "member" });
+    expect(result.allowed).toBe(false);
+    expect(result.directRequests).toHaveLength(1);
+    expect(result.directRequests![0]).toMatchObject({ host: "api.clerk.com", closed: true });
+    expect(result.directRole).toBe("member");
+  });
+
+  test("[444.3] refuses admin delete when CLERK_SECRET_KEY is unset or Clerk returns an error", async () => {
+    const baseClaims = {
+      sub: "user_1",
+      aud: "api",
+      org_id: "org_1", // eslint-disable-line camelcase
+    };
+
+    const unset = await runClerkCase({
+      env: {},
+      claims: baseClaims,
+      mockResponse: { kind: "json", status: 200, body: { data: [makeClerkMembership("org_1", "user_1", "org:admin")] } },
+      runDirect: false,
+    });
+    expect(unset.requireRequests).toEqual([]);
+    expect(unset.ctx.membershipRole).toBeNull();
+    expect(unset.allowed).toBe(false);
+
+    for (const mockResponse of [
+      { kind: "json" as const, status: 500, body: { errors: [] } },
+      { kind: "os_error" as const, message: "clerk unavailable" },
+    ]) {
+      const failed = await runClerkCase({
+        env: { CLERK_SECRET_KEY: "mock" },
+        claims: baseClaims,
+        mockResponse,
+        runDirect: true,
+      });
+      expect(failed.requireRequests).toHaveLength(1);
+      expect(failed.requireRequests[0]).toMatchObject({ host: "api.clerk.com", closed: true });
+      expect(failed.ctx.membershipRole).toBeNull();
+      expect(failed.allowed).toBe(false);
+      expect(failed.directRequests).toHaveLength(1);
+      expect(failed.directRequests![0]).toMatchObject({ host: "api.clerk.com", closed: true });
+      expect(failed.directRole).toBeNull();
+    }
+  });
+
+  test("[444.4] refuses membership lookup when the OAuth token audience does not match", async () => {
+    const result = await runClerkCase({
+      mcp: true,
+      env: { CLERK_SECRET_KEY: "mock", MCP_RESOURCE_URL: resource },
+      claims: {
+        sub: "user_1",
+        aud: "https://other.example.test/mcp",
+        org_id: "org_1", // eslint-disable-line camelcase
+      },
+      mockResponse: { kind: "json", status: 200, body: { data: [makeClerkMembership("org_1", "user_1", "org:admin")] } },
+    });
+
+    expect(result.requireRequests).toEqual([]);
+    expect(result.ctx).toMatchObject({
+      workspaceId: null,
+      organizationId: null,
+      membershipRole: null,
+    });
+    expect(result.allowed).toBe(false);
+  });
+
+  test("[444.5] refuses membership lookup when granted_orgs excludes org_id", async () => {
+    const result = await runClerkCase({
+      env: { CLERK_SECRET_KEY: "mock" },
+      claims: {
+        sub: "user_1",
+        aud: "api",
+        org_id: "org_1", // eslint-disable-line camelcase
+        granted_orgs: [{ id: "org_2" }], // eslint-disable-line camelcase
+      },
+      mockResponse: { kind: "json", status: 200, body: { data: [makeClerkMembership("org_1", "user_1", "org:admin")] } },
+    });
+
+    expect(result.requireRequests).toEqual([]);
+    expect(result.ctx).toMatchObject({
+      workspaceId: null,
+      organizationId: null,
+      membershipRole: null,
+    });
+    expect(result.allowed).toBe(false);
+  });
+
+  test("[444.6] refuses admin delete when Clerk returns mismatched org or user IDs or multiple rows", async () => {
+    const cases = [
+      [makeClerkMembership("org_2", "user_1", "org:admin")],
+      [makeClerkMembership("org_1", "user_2", "org:admin")],
+      [
+        makeClerkMembership("org_1", "user_1", "org:admin"),
+        makeClerkMembership("org_1", "user_1", "org:admin"),
+      ],
+    ];
+
+    for (const data of cases) {
+      const result = await runClerkCase({
+        env: { CLERK_SECRET_KEY: "mock" },
+        claims: {
+          sub: "user_1",
+          aud: "api",
+          org_id: "org_1", // eslint-disable-line camelcase
+        },
+        mockResponse: { kind: "json", status: 200, body: { data } },
+        runDirect: true,
+      });
+
+      expect(result.requireRequests).toHaveLength(1);
+      expect(result.requireRequests[0]).toMatchObject({ host: "api.clerk.com", closed: true });
+      expect(result.ctx.membershipRole).toBeNull();
+      expect(result.allowed).toBe(false);
+      expect(result.directRequests).toHaveLength(1);
+      expect(result.directRequests![0]).toMatchObject({ host: "api.clerk.com", closed: true });
+      expect(result.directRole).toBeNull();
+    }
+  });
+
+  test("[444.7] skips membership lookup when the token has o.rol set to member", async () => {
+    const result = await runClerkCase({
+      env: { CLERK_SECRET_KEY: "mock" },
+      claims: {
+        sub: "user_1",
+        aud: "api",
+        org_id: "org_1", // eslint-disable-line camelcase
+        o: { rol: "member" },
+      },
+      mockResponse: { kind: "json", status: 200, body: { data: [makeClerkMembership("org_1", "user_1", "org:admin")] } },
+    });
+
+    expect(result.requireRequests).toEqual([]);
+    expect(result.ctx).toMatchObject({ roles: ["member"], membershipRole: null });
+    expect(result.allowed).toBe(false);
+  });
+
+  test("[444.8] allows admin delete when the OAuth token audience matches MCP_RESOURCE_URL", async () => {
+    const result = await runClerkCase({
+      mcp: true,
+      env: { CLERK_SECRET_KEY: "mock", MCP_RESOURCE_URL: resource },
+      claims: {
+        sub: "user_1",
+        aud: resource,
+        org_id: "org_1", // eslint-disable-line camelcase
+      },
+      mockResponse: { kind: "json", status: 200, body: { data: [makeClerkMembership("org_1", "user_1", "org:admin")] } },
+    });
+
+    expect(result.requireRequests).toHaveLength(1);
+    expect(result.requireRequests[0]).toMatchObject({ host: "api.clerk.com", closed: true });
+    expect(result.ctx).toMatchObject({
+      organizationId: "org_1",
+      workspaceId: "org_1",
+      roles: [],
+      membershipRole: "admin",
+    });
+    expect(result.allowed).toBe(true);
   });
 });
 
