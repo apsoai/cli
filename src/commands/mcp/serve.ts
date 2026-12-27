@@ -36,7 +36,7 @@ import {
   searchExistingIssues,
   fileIssue,
 } from "../../lib/doctor/runner";
-import { isPostgrestOnly, writeAccessManifest } from "../../lib/utils/crud-deps";
+import { writeAccessManifest } from "../../lib/utils/crud-deps";
 import { createFile } from "../../lib/utils/file-system";
 import { registerSchemaTools } from "../../lib/mcp-schema-tools";
 import { formatLintReport } from "@apso/schema-tools";
@@ -405,7 +405,6 @@ export default class McpServe extends BaseCommand {
           const rootPath = path.join(process.cwd(), rootFolder);
           const autogenPath = path.join(rootPath, "autogen");
           const lowerCaseApiType = apiType.toLowerCase();
-          const postgrestOnly = isPostgrestOnly(query);
 
           const generatorConfig: GeneratorConfig = {
             language: lang,
@@ -473,7 +472,6 @@ export default class McpServe extends BaseCommand {
                 apiType: lowerCaseApiType,
                 relationshipMap,
                 auth,
-                postgrestOnly,
               }),
               generator.generateController({
                 entity,

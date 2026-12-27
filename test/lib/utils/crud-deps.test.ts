@@ -88,25 +88,23 @@ describe("ensureCrudDeps", () => {
     expect(fs.readFileSync(path.join(dir, "package.json"), "utf8").endsWith("\n")).toBe(true);
   });
 
-  test("keeps an absent legacy parser out of a PostgREST-only manifest", () => {
+  test("keeps an absent legacy parser out of an empty manifest", () => {
     const dir = projectWith({ dependencies: {} });
 
-    expect(ensureCrudDeps(dir, true)).toEqual(
-      Object.keys(APSO_CRUD_DEPS).filter((name) => name !== "@apso/crud-request")
-    );
+    expect(ensureCrudDeps(dir)).toEqual(Object.keys(APSO_CRUD_DEPS));
     expect(readPkg(dir).dependencies["@apso/crud-request"]).toBeUndefined();
-    expect(ensureCrudDeps(dir, true)).toEqual([]);
+    expect(ensureCrudDeps(dir)).toEqual([]);
   });
 
-  test.each([false, true])("leaves a current manifest untouched (PostgREST-only=%s)", (postgrestOnly) => {
+  test("leaves a current manifest untouched", () => {
     const dir = projectWith({ dependencies: { ...APSO_CRUD_DEPS } });
     const before = fs.readFileSync(path.join(dir, "package.json"), "utf8");
 
-    expect(ensureCrudDeps(dir, postgrestOnly)).toEqual([]);
+    expect(ensureCrudDeps(dir)).toEqual([]);
     expect(fs.readFileSync(path.join(dir, "package.json"), "utf8")).toBe(before);
   });
 
-  test.each([false, true])("raises declared ranges below the minimum (PostgREST-only=%s)", (postgrestOnly) => {
+  test("raises declared ranges below the minimum", () => {
     const dir = projectWith({
       dependencies: {
         "@apso/crud": "^1.0.1",
@@ -117,9 +115,9 @@ describe("ensureCrudDeps", () => {
       },
     });
 
-    expect(ensureCrudDeps(dir, postgrestOnly)).toEqual(Object.keys(APSO_CRUD_DEPS));
-    expect(readPkg(dir).dependencies).toEqual(APSO_CRUD_DEPS);
-    expect(ensureCrudDeps(dir, postgrestOnly)).toEqual([]);
+    expect(ensureCrudDeps(dir)).toEqual(Object.keys(APSO_CRUD_DEPS));
+    expect(readPkg(dir).dependencies).toEqual({ ...APSO_CRUD_DEPS, "@apso/crud-request": "^1.0.1" });
+    expect(ensureCrudDeps(dir)).toEqual([]);
   });
 
   test("leaves a local build or a tag alone", () => {
@@ -163,7 +161,7 @@ describe("generated TypeScript imports", () => {
         allEntities: entities,
         apiType: "rest",
         relationshipMap,
-        postgrestOnly,
+        query: postgrestOnly ? { dialects: ["postgrest" as const] } : undefined,
       };
       files.push(
         ...(await generator.generateEntity(args)),
@@ -178,10 +176,11 @@ describe("generated TypeScript imports", () => {
 
     const imported = new Set<string>();
     for (const f of files) {
+      expect(f.content).not.toContain("@apso/crud-request");
       for (const m of f.content.matchAll(/from ["'](@apso\/[\w-]+)/g)) imported.add(m[1]);
     }
     expect(imported.size).toBeGreaterThan(0);
-    expect(imported.has("@apso/crud-request")).toBe(!postgrestOnly);
+    expect(files.some((file) => file.content.includes("import type { ParsedRequestParams } from '@apso/crud';"))).toBe(true);
     for (const name of imported) expect(Object.keys(APSO_CRUD_DEPS)).toContain(name);
   });
 });

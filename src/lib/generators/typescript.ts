@@ -588,7 +588,6 @@ export class TypeScriptGenerator extends BaseGenerator {
       repoName,
       entityName,
       allRelatedEntities,
-      postgrestOnly: options.postgrestOnly,
     };
 
     const serviceContent = await this.renderTemplate(
