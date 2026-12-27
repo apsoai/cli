@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,7 @@ func (f clerk443Transport) RoundTrip(r *http.Request) (*http.Response, error) { 
 type clerk443Fixture struct {
 	key        *rsa.PrivateKey
 	status     int
+	err        error
 	body       string
 	mu         sync.Mutex
 	requests   []*http.Request
@@ -35,7 +37,7 @@ type clerk443Fixture struct {
 
 func newClerk443Fixture(t *testing.T) *clerk443Fixture {
 	t.Helper()
-	t.Setenv("CLERK_SECRET_KEY", "fixture-secret")
+	t.Setenv("CLERK_SECRET_KEY", "mock-secret")
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -49,17 +51,29 @@ func newClerk443Fixture(t *testing.T) *clerk443Fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwks)
+	}))
+	t.Cleanup(server.Close)
+	p := providers["https://clerk.example.test"]
+	previousJWKS := p.jwks
+	p.jwks = &lazyJWKS{url: server.URL + "/.well-known/jwks.json"}
+	t.Cleanup(func() { p.jwks = previousJWKS })
 	original := http.DefaultTransport
 	http.DefaultTransport = clerk443Transport(func(r *http.Request) (*http.Response, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		status, body := http.StatusOK, string(jwks)
+		status, body := f.status, f.body
 		switch r.URL.String() {
-		case "https://clerk.example.test/.well-known/jwks.json":
+		case server.URL + "/.well-known/jwks.json":
 			f.jwksCalls++
+			return original.RoundTrip(r)
 		case "https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1":
 			f.requests = append(f.requests, r.Clone(r.Context()))
-			status, body = f.status, f.body
+			if f.err != nil {
+				return nil, f.err
+			}
 		default:
 			f.unexpected = append(f.unexpected, r.Method+" "+r.URL.String())
 			return nil, fmt.Errorf("unexpected outbound request: %s %s", r.Method, r.URL)
@@ -80,7 +94,7 @@ func clerk443Membership(org, user, role string) string {
 func clerk443Claims() jwt.MapClaims {
 	return jwt.MapClaims{
 		"iss": "https://clerk.example.test", "sub": "user_1", "aud": "api",
-		"org_id": "org_1", "exp": time.Now().Add(time.Hour).Unix(),
+		"org_id": "org_1", "granted_orgs": []map[string]string{{"id": "org_1"}}, "exp": time.Now().Add(time.Hour).Unix(),
 	}
 }
 
@@ -108,8 +122,8 @@ func (f *clerk443Fixture) request(t *testing.T, claims jwt.MapClaims, typ string
 		c.Next()
 	})
 	api.Use(PermissionMiddleware(nil, "/api"))
-	api.DELETE("/projects/:id", func(c *gin.Context) { c.Status(http.StatusOK) })
-	req := httptest.NewRequest(http.MethodDelete, "/api/projects/1", nil)
+	api.DELETE("/invoices/:id", func(c *gin.Context) { c.Status(http.StatusOK) })
+	req := httptest.NewRequest(http.MethodDelete, "/api/invoices/1", nil)
 	req.Header.Set("Authorization", "Bearer "+signed)
 	res := httptest.NewRecorder()
 	r.ServeHTTP(res, req)
@@ -121,7 +135,7 @@ func (f *clerk443Fixture) request(t *testing.T, claims jwt.MapClaims, typ string
 		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
 			t.Fatal(err)
 		}
-		want := "Missing permission project:delete"
+		want := "Missing permission invoice:delete"
 		if status == http.StatusUnauthorized {
 			want = "Unauthorized"
 		}
@@ -153,7 +167,7 @@ func (f *clerk443Fixture) request(t *testing.T, claims jwt.MapClaims, typ string
 		t.Fatalf("Clerk requests = %d, want %d", len(f.requests), calls)
 	}
 	for _, call := range f.requests {
-		if call.Method != http.MethodGet || call.URL.String() != "https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1" || call.Header.Get("Authorization") != "Bearer fixture-secret" {
+		if call.Method != http.MethodGet || call.URL.String() != "https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1" || call.Header.Get("Authorization") != "Bearer mock-secret" {
 			t.Fatalf("unexpected Clerk request: %s %s, Authorization %q", call.Method, call.URL, call.Header.Get("Authorization"))
 		}
 	}
@@ -171,51 +185,57 @@ func TestClerk_443_2(t *testing.T) {
 }
 
 func TestClerk_443_3(t *testing.T) {
-	f := newClerk443Fixture(t)
-	t.Setenv("CLERK_SECRET_KEY", "")
-	f.request(t, clerk443Claims(), "at+jwt", http.StatusForbidden, "org_1", nil, 0)
+	for _, condition := range []string{"missing secret", "HTTP 500", "transport error"} {
+		t.Run(condition, func(t *testing.T) {
+			f := newClerk443Fixture(t)
+			calls := 1
+			switch condition {
+			case "missing secret":
+				if err := os.Unsetenv("CLERK_SECRET_KEY"); err != nil {
+					t.Fatal(err)
+				}
+				calls = 0
+			case "HTTP 500":
+				f.status = http.StatusInternalServerError
+			case "transport error":
+				f.err = fmt.Errorf("mock Clerk transport failure")
+			}
+			f.request(t, clerk443Claims(), "at+jwt", http.StatusForbidden, "org_1", nil, calls)
+		})
+	}
 }
 
 func TestClerk_443_4(t *testing.T) {
 	f := newClerk443Fixture(t)
-	f.status, f.body = http.StatusInternalServerError, `{"errors":[{"message":"server error"}]}`
-	f.request(t, clerk443Claims(), "at+jwt", http.StatusForbidden, "org_1", nil, 1)
-}
-
-func TestClerk_443_5(t *testing.T) {
-	f := newClerk443Fixture(t)
 	claims := clerk443Claims()
-	claims["aud"] = "other"
+	claims["aud"] = "other-api"
 	f.request(t, claims, "at+jwt", http.StatusUnauthorized, "", nil, 0)
 }
 
-func TestClerk_443_6(t *testing.T) {
+func TestClerk_443_5(t *testing.T) {
 	f := newClerk443Fixture(t)
 	claims := clerk443Claims()
 	claims["granted_orgs"] = []map[string]string{{"id": "org_2"}}
 	f.request(t, claims, "at+jwt", http.StatusForbidden, "", nil, 0)
 }
 
-func TestClerk_443_7(t *testing.T) {
-	f := newClerk443Fixture(t)
+func TestClerk_443_6(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"mismatched organization", clerk443Membership("org_2", "user_1", "org:admin")},
 		{"mismatched user", clerk443Membership("org_1", "user_2", "org:admin")},
 		{"multiple rows", `{"data":[{"organization":{"id":"org_1"},"public_user_data":{"user_id":"user_1"},"role":"org:admin"},{"organization":{"id":"org_1"},"public_user_data":{"user_id":"user_1"},"role":"org:admin"}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f.mu.Lock()
-			f.body, f.requests = tc.body, nil
-			f.mu.Unlock()
+			f := newClerk443Fixture(t)
+			f.body = tc.body
 			f.request(t, clerk443Claims(), "at+jwt", http.StatusForbidden, "org_1", nil, 1)
 		})
 	}
 }
 
-func TestClerk_443_8(t *testing.T) {
+func TestClerk_443_7(t *testing.T) {
 	f := newClerk443Fixture(t)
 	claims := clerk443Claims()
-	delete(claims, "org_id")
 	claims["o"] = map[string]string{"id": "org_1", "rol": "member"}
-	f.request(t, claims, "JWT", http.StatusForbidden, "org_1", []string{"member"}, 0)
+	f.request(t, claims, "at+jwt", http.StatusForbidden, "org_1", []string{"member"}, 0)
 }

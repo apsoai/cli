@@ -2118,6 +2118,7 @@ test("Gin binds field shorthands before create and update reach the service", as
 
 describe("Clerk membership roles in generated Go middleware (cli#443)", () => {
   let dir: string;
+  const goVersion = "1.26.12";
   const env: NodeJS.ProcessEnv = { ...process.env, GOFLAGS: "-mod=mod", GOPROXY: process.env.GOPROXY || "https://proxy.golang.org,direct" };
   for (const key of Object.keys(env)) {
     if (/^(APSO_API_KEY$|APSO_SERVICE_TOKEN_|AUTH_JWT_|AUTH_JWKS_URI|APSO_LOCAL$)/.test(key)) delete env[key];
@@ -2132,7 +2133,7 @@ describe("Clerk membership roles in generated Go middleware (cli#443)", () => {
 
   beforeAll(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-clerk-"));
-    const entities: Entity[] = [{ name: "Project", fields: [], permissions: { delete: ["admin"] } }];
+    const entities: Entity[] = [{ name: "Invoice", fields: [], permissions: { delete: ["admin"] } }];
     const generator = new GoGenerator(createConfig(entities));
     const files = await generator.generateGuards(entities, {
       provider: "clerk",
@@ -2146,7 +2147,7 @@ describe("Clerk membership roles in generated Go middleware (cli#443)", () => {
       fs.mkdirSync(path.dirname(full), { recursive: true });
       fs.writeFileSync(full, file.content);
     }
-    fs.writeFileSync(path.join(dir, "go.mod"), "module app\n\ngo 1.23\n");
+    fs.writeFileSync(path.join(dir, "go.mod"), `module app\n\ngo ${goVersion}\n`);
     fs.copyFileSync(path.join(__dirname, "../../fixtures/go-clerk-membership_test.go"),
       path.join(dir, "autogen/middleware/clerk_membership_test.go"));
     runGo(["mod", "tidy"]);
@@ -2163,10 +2164,18 @@ describe("Clerk membership roles in generated Go middleware (cli#443)", () => {
   };
   test("[443.1] allow admin delete with org:admin membership", () => checkScenario(1), 150_000);
   test("[443.2] refuse admin delete with org:member membership", () => checkScenario(2), 150_000);
-  test("[443.3] refuse admin delete without CLERK_SECRET_KEY", () => checkScenario(3), 150_000);
-  test("[443.4] refuse admin delete after a Clerk error", () => checkScenario(4), 150_000);
-  test("[443.5] refuse an OAuth token with the wrong audience before lookup", () => checkScenario(5), 150_000);
-  test("[443.6] skip lookup when granted_orgs excludes org_id", () => checkScenario(6), 150_000);
-  test("[443.7] refuse mismatched IDs and multiple membership rows", () => checkScenario(7), 150_000);
-  test("[443.8] skip lookup for a session token with a member role", () => checkScenario(8), 150_000);
+  test("[443.3] refuse admin delete when membership access fails", () => checkScenario(3), 150_000);
+  test("[443.4] refuse an OAuth token with an incorrect audience before lookup", () => checkScenario(4), 150_000);
+  test("[443.5] refuse lookup when granted_orgs excludes org_id", () => checkScenario(5), 150_000);
+  test("[443.6] refuse mismatched IDs and multiple membership rows", () => checkScenario(6), 150_000);
+  test("[443.7] preserve the OAuth token member role without lookup", () => checkScenario(7), 150_000);
+  test("[443.8] install a compatible Go version before CI runtime tests", () => {
+    const workflow = fs.readFileSync(path.join(__dirname, "../../../.github/workflows/unitTests.yml"), "utf8");
+    const steps = workflow.split("\n    - ");
+    const setup = steps.findIndex((step) => step.includes("uses: actions/setup-go@"));
+    const tests = steps.findIndex((step) => step.includes("run: npm run test"));
+    expect(setup).toBeGreaterThan(-1);
+    expect(tests).toBeGreaterThan(setup);
+    expect(steps[setup]).toContain(`go-version: "${goVersion}"`);
+  });
 });

@@ -1,92 +1,92 @@
 @issue-443
-Feature: Go runtime tests for Clerk OAuth membership role lookup
-  As a developer who generates a Go service with Clerk auth
-  I want runtime tests for generated Clerk membership role lookup
-  So that permission grants and refusals are verified by go test
+Feature: Clerk OAuth membership permissions in generated Go middleware
+  As a developer who generates a Go service
+  I want runtime tests for Clerk membership permissions
+  So that admin delete access follows the verified membership
 
   Background:
-    Given a Go service generated with a "clerk" auth block, issuer "https://clerk.example.test", and audience "api"
-    And entity "Project" has permissions delete ["admin"]
-    And the Go test replaces http.DefaultTransport to serve a local JWKS and mock "https://api.clerk.com" responses
+    Given generated Go middleware uses the Clerk provider
+    And the "Invoice" entity permits delete for "admin"
+    And the Go test replaces "http.DefaultTransport" with a mock Clerk transport
 
   @api @smoke @positive
-  Scenario: [443.1] Allow admin delete for a roleless Clerk OAuth token with org:admin membership
-    Given CLERK_SECRET_KEY is "fixture-secret"
-    And the bearer token has header typ "at+jwt", sub "user_1", aud "api", org_id "org_1", and no o claim
-    And mock Clerk returns status 200 with one membership for org "org_1", user "user_1", and role "org:admin"
-    When I DELETE "/api/projects/1" with that bearer token
-    Then the response status is 200
-    And Clerk receives 1 GET request to "https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1" with header "Authorization: Bearer fixture-secret"
-    And AuthContext has UserID "user_1", OrganizationID "org_1", WorkspaceID "org_1", and empty Roles
+  Scenario: [443.1] Allow admin delete with an exact admin membership
+    Given a signed roleless OAuth token has subject "user_1" and organization "org_1"
+    And its audience matches the configured Clerk audience
+    And Clerk returns one "org:admin" membership for "user_1" in "org_1"
+    When the Go test authenticates the token and checks Invoice delete permission
+    Then the membership request URL is "https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1"
+    And the membership request has "Authorization" equal to "Bearer mock-secret"
+    And AuthContext has user ID "user_1"
+    And AuthContext has workspace ID "org_1"
+    And AuthContext has organization ID "org_1"
+    And AuthContext has no token roles
+    And Invoice delete permission is allowed
 
   @api @critical @negative
-  Scenario: [443.2] Refuse admin delete for a roleless Clerk OAuth token with org:member membership
-    Given CLERK_SECRET_KEY is "fixture-secret"
-    And the bearer token has header typ "at+jwt", sub "user_1", aud "api", org_id "org_1", and no o claim
-    And mock Clerk returns status 200 with one membership for org "org_1", user "user_1", and role "org:member"
-    When I DELETE "/api/projects/1" with that bearer token
-    Then the response status is 403
-    And the error says "Missing permission project:delete"
-    And Clerk receives 1 GET request to "https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1" with header "Authorization: Bearer fixture-secret"
-    And AuthContext has UserID "user_1", OrganizationID "org_1", WorkspaceID "org_1", and empty Roles
+  Scenario: [443.2] Refuse admin delete with a member membership
+    Given the valid roleless OAuth token identifies "user_1" in "org_1"
+    And Clerk returns one "org:member" membership for "user_1" in "org_1"
+    When the Go test authenticates the token and checks Invoice delete permission
+    Then the membership request count is 1
+    And Invoice delete permission is refused
 
   @api @critical @security
-  Scenario: [443.3] Refuse admin delete when CLERK_SECRET_KEY is unset
-    Given CLERK_SECRET_KEY is unset
-    And the bearer token has header typ "at+jwt", sub "user_1", aud "api", org_id "org_1", and no o claim
-    When I DELETE "/api/projects/1" with that bearer token
-    Then the response status is 403
-    And the error says "Missing permission project:delete"
-    And Clerk receives 0 requests
-    And AuthContext has empty Roles
+  Scenario Outline: [443.3] Refuse admin delete when membership access fails
+    Given the valid roleless OAuth token identifies "user_1" in "org_1"
+    And membership access has condition "<condition>"
+    When the Go test authenticates the token and checks Invoice delete permission
+    Then Invoice delete permission is refused
+    And the membership request count is <count>
+
+    Examples:
+      | condition                 | count |
+      | CLERK_SECRET_KEY is absent | 0     |
+      | Clerk returns HTTP 500    | 1     |
+      | Clerk transport fails     | 1     |
 
   @api @critical @security
-  Scenario: [443.4] Refuse admin delete when Clerk returns an error response
-    Given CLERK_SECRET_KEY is "fixture-secret"
-    And the bearer token has header typ "at+jwt", sub "user_1", aud "api", org_id "org_1", and no o claim
-    And mock Clerk returns status 500 with body {"errors":[{"message":"server error"}]}
-    When I DELETE "/api/projects/1" with that bearer token
-    Then the response status is 403
-    And the error says "Missing permission project:delete"
-    And Clerk receives 1 GET request to "https://api.clerk.com/v1/organizations/org_1/memberships?user_id=user_1" with header "Authorization: Bearer fixture-secret"
-    And AuthContext has empty Roles
-
-  @api @critical @security
-  Scenario: [443.5] Refuse membership lookup when the OAuth token audience does not match
-    Given CLERK_SECRET_KEY is "fixture-secret"
-    And the bearer token has header typ "at+jwt", sub "user_1", aud "other", org_id "org_1", and no o claim
-    When I DELETE "/api/projects/1" with that bearer token
+  Scenario: [443.4] Refuse a token with an incorrect audience before membership access
+    Given the signed roleless OAuth token has audience "other-api"
+    And the configured Clerk audience is "api"
+    When the Go test authenticates the token
     Then the response status is 401
-    And the error says "Unauthorized"
-    And Clerk receives 0 requests
-    And no AuthContext is attached
+    And the membership request count is 0
 
   @api @critical @edge-case
-  Scenario: [443.6] Refuse membership lookup when granted_orgs excludes org_id
-    Given CLERK_SECRET_KEY is "fixture-secret"
-    And the bearer token has header typ "at+jwt", sub "user_1", aud "api", org_id "org_1", granted_orgs [{"id":"org_2"}], and no o claim
-    When I DELETE "/api/projects/1" with that bearer token
-    Then the response status is 403
-    And the error says "Missing permission project:delete"
-    And Clerk receives 0 requests
-    And AuthContext has empty OrganizationID, empty WorkspaceID, and empty Roles
+  Scenario: [443.5] Refuse membership access for an organization outside granted_orgs
+    Given the valid roleless OAuth token identifies "user_1" in "org_1"
+    And its "granted_orgs" contains only organization "org_2"
+    When the Go test authenticates the token and checks Invoice delete permission
+    Then the membership request count is 0
+    And Invoice delete permission is refused
 
   @api @critical @edge-case
-  Scenario: [443.7] Refuse admin delete when Clerk returns mismatched IDs or multiple rows
-    Given CLERK_SECRET_KEY is "fixture-secret"
-    And the bearer token has header typ "at+jwt", sub "user_1", aud "api", org_id "org_1", and no o claim
-    When I DELETE "/api/projects/1" with each invalid Clerk payload: mismatched org "org_2", mismatched user "user_2", and 2 membership rows
-    Then each response status is 403
-    And each error says "Missing permission project:delete"
-    And Clerk receives 1 request for each payload
-    And AuthContext has empty Roles for each payload
+  Scenario Outline: [443.6] Refuse admin delete for an inexact membership response
+    Given the valid roleless OAuth token identifies "user_1" in "org_1"
+    And Clerk returns "<response>"
+    When the Go test authenticates the token and checks Invoice delete permission
+    Then the membership request count is 1
+    And Invoice delete permission is refused
+
+    Examples:
+      | response                                             |
+      | one org:admin membership for user_1 in org_2           |
+      | one org:admin membership for user_2 in org_1           |
+      | two org:admin memberships for user_1 in org_1          |
 
   @api @regression @negative
-  Scenario: [443.8] Skip membership lookup when the token has o.rol set to member
-    Given CLERK_SECRET_KEY is "fixture-secret"
-    And the bearer token has header typ "JWT", sub "user_1", aud "api", o {"id":"org_1","rol":"member"}, no org_id, and no granted_orgs
-    When I DELETE "/api/projects/1" with that bearer token
-    Then the response status is 403
-    And the error says "Missing permission project:delete"
-    And Clerk receives 0 requests
-    And AuthContext has OrganizationID "org_1" and Roles ["member"]
+  Scenario: [443.7] Preserve the member role from the token without membership access
+    Given the valid OAuth token identifies "user_1" in "org_1"
+    And its "o.rol" claim is "member"
+    And Clerk would return an "org:admin" membership
+    When the Go test authenticates the token and checks Invoice delete permission
+    Then AuthContext has token role "member"
+    And the membership request count is 0
+    And Invoice delete permission is refused
+
+  @api @regression @positive
+  Scenario: [443.8] Install Go before the CI runtime tests
+    When the test reads ".github/workflows/unitTests.yml"
+    Then the workflow has an "actions/setup-go" step before "npm run test"
+    And the step selects an explicit Go version compatible with the test module
