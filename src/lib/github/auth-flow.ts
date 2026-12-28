@@ -13,6 +13,7 @@ export interface GithubAuthorizeUrlOptions {
   workspaceId: string;
   workspaceSlug?: string;
   serviceId?: string;
+  reauth?: boolean;
 }
 
 export interface EnsureGithubConnectionOptions {
@@ -115,6 +116,9 @@ export function buildGithubAuthorizeUrl(
   }
   if (opts.serviceId) {
     url.searchParams.set("serviceId", String(opts.serviceId));
+  }
+  if (opts.reauth) {
+    url.searchParams.set("reauth", "1");
   }
   return url.toString();
 }
@@ -219,6 +223,7 @@ export async function ensureGithubConnection(
     workspaceId: opts.workspaceId,
     workspaceSlug: opts.workspaceSlug,
     serviceId: opts.serviceId,
+    reauth: alreadyConnected,
   });
 
   if (isCiEnvironment()) {
@@ -320,6 +325,7 @@ export async function connectRepoWithAuthRecovery(
       workspaceId: opts.workspaceId,
       workspaceSlug: opts.workspaceSlug,
       serviceId: opts.serviceId,
+      reauth: true,
     });
     const owner = extractRepoOwner(opts.repoFullName);
     const ownerNote = owner

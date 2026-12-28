@@ -6,8 +6,8 @@ import {
   describe,
   test,
 } from "@jest/globals";
-import { ApiClientError } from "../../../src/lib/api/client";
-import { githubApi } from "../../../src/lib/api/services";
+import { api, ApiClientError } from "../../../src/lib/api/client";
+import { githubApi, servicesApi } from "../../../src/lib/api/services";
 import { globalConfig } from "../../../src/lib/config";
 import {
   buildGithubAuthorizeUrl,
@@ -47,16 +47,39 @@ describe("github auth-flow helpers", () => {
     }
   });
 
-  test("buildGithubAuthorizeUrl includes workspace and optional service parameters", () => {
+  test("buildGithubAuthorizeUrl includes workspace, optional service, and reauth parameters", () => {
     const url = buildGithubAuthorizeUrl({
       workspaceId: "1",
       workspaceSlug: "mavric",
       serviceId: "76",
+      reauth: true,
     });
 
     expect(url).toBe(
-      "https://app.apso.cloud/api/github/authorize?workspaceId=1&workspaceSlug=mavric&serviceId=76"
+      "https://app.apso.cloud/api/github/authorize?workspaceId=1&workspaceSlug=mavric&serviceId=76&reauth=1"
     );
+  });
+
+  test("servicesApi.get falls back to infrastructure_details owner and repoName", async () => {
+    jest.spyOn(api, "get").mockResolvedValue({
+      data: [
+        {
+          id: 76,
+          workspaceId: 1,
+          slug: "8e249e75",
+          name: "sales-factory-api",
+          status: "active",
+          // eslint-disable-next-line camelcase
+          infrastructure_details: {
+            githubOwner: "mavric",
+            repoName: "sales-factory-api",
+          },
+        },
+      ],
+    });
+
+    const svc = await servicesApi.get("1", "8e249e75");
+    expect(svc.githubRepo).toBe("mavric/sales-factory-api");
   });
 
   test("isGithubAccessError matches org OAuth restrictions and ignores plan limits", () => {
@@ -197,7 +220,7 @@ describe("github auth-flow helpers", () => {
 
     expect(result).toEqual({ connectionId: "conn-updated" });
     expect(openUrl).toHaveBeenCalledWith(
-      "https://app.apso.cloud/api/github/authorize?workspaceId=1&workspaceSlug=mavric&serviceId=76"
+      "https://app.apso.cloud/api/github/authorize?workspaceId=1&workspaceSlug=mavric&serviceId=76&reauth=1"
     );
     expect(connectSpy).toHaveBeenNthCalledWith(
       1,
@@ -241,7 +264,7 @@ describe("github auth-flow helpers", () => {
         sleep: asyncNoop,
       })
     ).rejects.toThrow(
-      "https://app.apso.cloud/api/github/authorize?workspaceId=1&workspaceSlug=mavric&serviceId=76"
+      "https://app.apso.cloud/api/github/authorize?workspaceId=1&workspaceSlug=mavric&serviceId=76&reauth=1"
     );
     expect(openUrl).not.toHaveBeenCalled();
   });
