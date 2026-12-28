@@ -11,6 +11,7 @@ import { runMigrationSandbox } from "../lib/migrate/sandbox";
 import { createSpinner } from "../lib/utils/spinner";
 import { isInteractive, missingFlag } from "../lib/utils/interactive";
 import { serverSidePush } from "../lib/deploy/server-push";
+import { connectRepoWithAuthRecovery } from "../lib/github/auth-flow";
 import type { Service } from "../lib/api/types";
 
 export default class Deploy extends BaseCommand {
@@ -44,7 +45,8 @@ export default class Deploy extends BaseCommand {
       default: false,
     }),
     repo: Flags.string({
-      description: "GitHub repo (owner/name) to connect when none is linked yet",
+      description:
+        "GitHub repo (owner/name) to connect when none is linked yet",
     }),
     branch: Flags.string({
       description:
@@ -74,7 +76,9 @@ export default class Deploy extends BaseCommand {
 
     // Pick the push branch now that the environment is known, before any push.
     const rows =
-      env === "staging" && !flags.branch?.trim() ? await envApi.list(service.id) : [];
+      env === "staging" && !flags.branch?.trim()
+        ? await envApi.list(service.id)
+        : [];
     let branch: string;
     try {
       branch = resolvePushBranch(env, flags.branch, rows);
@@ -139,7 +143,9 @@ export default class Deploy extends BaseCommand {
     // Determine source
     if (service.githubRepo || flags.repo) {
       this.log(
-        `Deploying "${service.name}" (${env}) from ${service.githubRepo || flags.repo}#${branch}...`
+        `Deploying "${service.name}" (${env}) from ${
+          service.githubRepo || flags.repo
+        }#${branch}...`
       );
     } else {
       this.log(`Deploying "${service.name}" (${env}) via Apso Platform...`);
@@ -170,14 +176,16 @@ export default class Deploy extends BaseCommand {
     }
 
     // Trigger build
-    const build = await withUpgradeRetry(() =>
-      buildApi.trigger(link.workspaceSlug, link.serviceSlug, env),
+    const build = await withUpgradeRetry(
+      () => buildApi.trigger(link.workspaceSlug, link.serviceSlug, env),
       { workspaceSlug: link.workspaceSlug, serviceId: service.id }
     );
     this.log(`Build started: ${build.id}`);
 
     if (flags["no-wait"]) {
-      this.log(`Deploy triggered. Run 'apso status --env ${env}' to check progress.`);
+      this.log(
+        `Deploy triggered. Run 'apso status --env ${env}' to check progress.`
+      );
       return;
     }
 
@@ -194,7 +202,8 @@ export default class Deploy extends BaseCommand {
 
     if (finalStatus.status === "success") {
       spinner.succeed("Deploy succeeded.");
-      const row = env === "production" ? undefined : await envApi.get(service.id, env);
+      const row =
+        env === "production" ? undefined : await envApi.get(service.id, env);
       const endpoint = row ? row.url : service.endpoint;
       if (endpoint) {
         this.log(`Endpoint: ${endpoint}`);
@@ -270,19 +279,30 @@ export default class Deploy extends BaseCommand {
       }
     }
 
+    let connectionId = conn.connectionId;
+
     // Only read the local git remote when git is present (a bare machine using
     // the server-side push may not have git at all).
     const localRepo = git.gitAvailable() ? git.localRepoFullName(cwd) : "";
-    let repoFullName = localRepo || service.githubRepo || repoFlag;
+    let repoFullName = repoFlag || localRepo || service.githubRepo;
     if (!repoFullName) {
-      repoFullName = await this.resolveRepo(conn.connectionId, service);
+      repoFullName = await this.resolveRepo(connectionId, service);
     }
 
     // Connect the repo to the service (records ServiceRepository) unless the
     // service is already linked to this exact repo.
     if (service.githubRepo !== repoFullName) {
       this.log(`Connecting repository ${repoFullName}...`);
-      await githubApi.connectRepo(service.id, conn.connectionId, repoFullName);
+      const link = projectLink.read();
+      const connected = await connectRepoWithAuthRecovery({
+        serviceId: service.id,
+        connectionId,
+        repoFullName,
+        workspaceId: link?.workspaceId || service.workspaceId,
+        workspaceSlug: link?.workspaceSlug,
+        log: (msg = "") => this.log(msg),
+      });
+      connectionId = connected.connectionId;
     }
 
     if (useLocalGit) {
@@ -312,7 +332,7 @@ export default class Deploy extends BaseCommand {
         await serverSidePush({
           cwd,
           serviceId: service.id,
-          connectionId: conn.connectionId,
+          connectionId,
           branch,
           message: "Deploy via Apso CLI",
         });
@@ -397,11 +417,15 @@ export function resolvePushBranch(
   if (env === "production") return "main";
   const staging = rows.find((r) => r.environment === "staging");
   if (!staging) {
-    throw new Error("This service has no staging environment. Run 'apso env add staging'.");
+    throw new Error(
+      "This service has no staging environment. Run 'apso env add staging'."
+    );
   }
   const branch = staging.branch?.trim() || "staging";
   // Production deploys push to main; the production row's own branch is production too.
-  const production = rows.find((r) => r.environment === "production")?.branch?.trim();
+  const production = rows
+    .find((r) => r.environment === "production")
+    ?.branch?.trim();
   if (branch === "main" || branch === production) {
     throw new Error(
       `The staging environment uses the production branch ${branch}. Pass --branch to choose where to push.`
