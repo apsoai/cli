@@ -1834,6 +1834,8 @@ async function serveToolMarker(project) {
   await client.connect(new StdioClientTransport({ command: CLI, args: ["mcp", "serve"], cwd: project, env: process.env, stderr: "ignore" }));
   const result = await client.callTool({ name: "scaffold_api", arguments: { language } }).finally(() => client.close());
   const manifest = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, "utf8")) : {};
+  // scaffold_api does not update .apso/autogen.lock (cli#456), so the next generate would stop.
+  sh(CLI, ["generate", "--language", language, "--force"], { cwd: project });
   t.assert("[R20] the generate tool of apso mcp serve writes the access marker", !result.isError && manifest.accessContract === 1, `${JSON.stringify(manifest)} ${JSON.stringify(result.content).slice(0, 300)}`);
   return t.failures;
 }
