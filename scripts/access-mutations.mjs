@@ -400,6 +400,11 @@ export const MUTATIONS = [
 
 /** Rules with no removal, and why. A rule marked enforced must be here or in MUTATIONS. */
 export const NOT_BREAKABLE = {
+  R15: "Enforced by the platform gateway token exchange and verified in deployed mode (apso test access --url) and local platform-mode cases.",
+  R17: "Enforced by the platform gateway header overwrite and the guard's signature verification; verified in deployed mode and auth-smoke.",
+  R18: "Enforced by the platform gateway pass-through for requests with no key; verified in deployed mode and local platform-mode cases.",
+  R19: "Enforced by the platform gateway CORS configuration, not generated service code; verified in deployed mode (apso test access --url).",
+  R20: "Enforced by platform IAM/database isolation and the engine deploy-time guard check; verified in deployed mode, build-engine, platform-infra, and auth-smoke.",
   R33: "Covered with the generated guard active. The PGlite cases compare tenant, global and token permissions with role defaults, and auth-smoke checks the same operation across tenants.",
   R23: "A tool call is the REST route run through the app's own HTTP pipeline: inside @apso/mcp in TypeScript, and as an in-memory request to the app in Python and Go. There is no separate tool path to remove a check from.",
   R25: "What a log line holds is decided inside @apso/logging, a library. The generated guards hand it the caller and the reason, never a credential, so there is no generated redaction to remove.",

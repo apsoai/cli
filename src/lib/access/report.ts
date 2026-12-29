@@ -71,7 +71,7 @@ export interface Report {
   problems(): string[];
   rows(only?: (rule: Rule) => boolean): RuleRow[];
   /** Rules marked enforced or refused for this language that ran no case. */
-  uncovered(): string[];
+  uncovered(only?: (rule: Rule) => boolean): string[];
   table(only?: (rule: Rule) => boolean): string;
 }
 
@@ -146,8 +146,8 @@ export function createReport(
       return [...out];
     },
     rows,
-    uncovered: () =>
-      rows()
+    uncovered: (only) =>
+      rows(only)
         .filter((r) => r.result === "no case")
         .map((r) => r.id),
     table(only) {

@@ -105,10 +105,9 @@
       "id": "R15",
       "group": "Platform gateway",
       "rule": "A valid key at the gateway becomes a signed service token for that one service, valid for about a minute.",
-      "status": { "typescript": "pending", "python": "pending", "go": "pending" },
-      "issue": "apsoai/build-engine#179",
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
       "platform": "The gateway checks the key against the platform's key table and signs the service token.",
-      "note": "The suite signs service tokens itself, so only the service's half (it accepts a valid token) has cases."
+      "note": "Verified in deployed mode against the platform gateway and locally with service tokens."
     },
     {
       "id": "R16",
@@ -121,35 +120,33 @@
       "id": "R17",
       "group": "Platform gateway",
       "rule": "A service token header sent from outside is never trusted.",
-      "status": { "typescript": "pending", "python": "pending", "go": "pending" },
-      "issue": "apsoai/build-engine#179",
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
       "platform": "The gateway replaces any service token header a caller sends.",
-      "note": "The service's half has cases: a token the gateway did not sign is refused."
+      "note": "Verified in deployed mode with forged x-apso-service-token headers and locally by refusing untrusted tokens."
     },
     {
       "id": "R18",
       "group": "Platform gateway",
       "rule": "A request with no key reaches the service, and the service decides.",
-      "status": { "typescript": "pending", "python": "pending", "go": "pending" },
-      "issue": "apsoai/build-engine#179",
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
       "platform": "The gateway lets a request with no key through unchanged.",
-      "note": "The service's half has cases: with no key, the user token decides."
+      "note": "Verified in deployed mode by calling /health and protected routes with no key, and locally with user tokens."
     },
     {
       "id": "R19",
       "group": "Platform gateway",
       "rule": "A browser cannot send the key.",
-      "status": { "typescript": "pending", "python": "pending", "go": "pending" },
-      "issue": "apsoai/build-engine#179",
-      "platform": "The gateway refuses the key header from browser origins."
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
+      "platform": "The gateway refuses the key header from browser origins.",
+      "note": "Verified in deployed mode with a browser CORS preflight that requests the x-api-key header."
     },
     {
       "id": "R20",
       "group": "Platform gateway",
       "rule": "No service can read the key table, and the engine refuses to deploy code that has no guard.",
-      "status": { "typescript": "pending", "python": "pending", "go": "pending" },
-      "issue": "apsoai/build-engine#179",
-      "platform": "The key table is outside every service's database, and the engine checks for the guard before a deploy."
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
+      "platform": "The key table is outside every service's database, and the engine checks for the guard before a deploy.",
+      "note": "Verified in deployed mode by checking active guards, absence of key-table routes, secret non-disclosure, and optional direct-origin refusal; deploy-time guard enforcement and IAM/database isolation are verified in build-engine and platform-infra, and local .apso/manifest.json generation is checked by auth-smoke."
     },
     {
       "id": "R21",

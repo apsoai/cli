@@ -364,7 +364,43 @@ A removal edits generated files in the temp project only. Generated services hav
 
 Runs the schema-driven cases on a project's own `.apsorc`: its entities, its `scopeBy`, its permissions and its MCP tools. It starts the service the way `apso test smoke` does, signs test tokens with a local issuer using the claim names from the project's `auth` block, and points the service at that issuer through `AUTH_JWT_ISSUER` and `AUTH_JWKS_URI` for the run. It creates one row of each entity for two test tenants and deletes them afterwards.
 
-It prints pass or fail per rule and exits 1 on any failure, so it can gate a deploy. Rules only the hosted platform provides (R15 to R20) are listed as not applicable, with what the platform adds.
+It prints pass or fail per rule and exits 1 on any failure, so it can gate a deploy. In local mode, rules only the hosted platform provides (R15 to R20) are listed as not applicable, with what the platform adds.
+
+### Deployed mode (`--url`)
+
+Pass `--url <service-url>` to run the suite against a service that the platform deployed, without a local service build or start:
+
+```bash
+APSO_ACCESS_API_KEY=... \
+APSO_ACCESS_OTHER_SERVICE_API_KEY=... \
+  apso test access --url https://staging.example.com --json
+```
+
+Required environment variables:
+
+- `APSO_ACCESS_API_KEY`: a valid API key for the target service.
+- `APSO_ACCESS_OTHER_SERVICE_API_KEY`: a valid API key for a second service on the same platform.
+
+Optional environment variables and flags:
+
+- `APSO_ACCESS_USER_TOKEN`: a valid user JWT bearer token for the target service (enables R14 and R18 user-token checks).
+- `APSO_ACCESS_OTHER_SERVICE_TOKEN`: a signed `x-apso-service-token` issued for another service (adds a direct R16 check).
+- `APSO_ACCESS_DIRECT_URL`: the direct origin URL that bypasses the gateway (adds an R20 check that raw `x-api-key` fails without a gateway token).
+- `--schema <path>`: path to an `.apsorc` file when you run outside the service repository.
+- `--route <path>` or `APSO_ACCESS_ROUTE`: protected GET route when no `.apsorc`, `--schema`, or OpenAPI document is present.
+
+The CLI never prints any API key or token value. If a required environment variable is absent, the command fails with exit code 1 and names the missing variable. When `.apsorc` entities are present, the suite creates rows only for its two test tenants and deletes them at the end.
+
+#### How R15 to R20 are proven
+
+- **R15**: A request with `APSO_ACCESS_API_KEY` reaches the protected route with HTTP 200 and seeds rows for the two test tenants when a schema is loaded.
+- **R16**: A request with `APSO_ACCESS_OTHER_SERVICE_API_KEY`, an optional `APSO_ACCESS_OTHER_SERVICE_TOKEN`, or an expired/wrong-service `x-apso-service-token` receives HTTP 401 or 403.
+- **R17**: Forged `x-apso-service-token` headers (garbage value, token signed by an outside key, and `alg: "none"`) receive HTTP 401 or 403. A forged `x-apso-service-token` sent next to `APSO_ACCESS_API_KEY` receives HTTP 200 because the gateway overwrites the header.
+- **R18**: A request with no `x-api-key` reaches `/health` (HTTP 200) and reaches the protected route for a service-generated HTTP 401 rather than a gateway HTTP 403. When `APSO_ACCESS_USER_TOKEN` is set, a request with no key and that token receives HTTP 200.
+- **R19**: An `OPTIONS` CORS preflight with `Access-Control-Request-Headers: x-api-key` receives a non-2xx status or an `Access-Control-Allow-Headers` header that omits both `x-api-key` and `*`.
+- **R20**: HTTP cannot directly inspect AWS IAM policies or database grants from a public URL. The suite proves R20 across two layers:
+  1. **HTTP checks in deployed mode**: the protected route refuses unauthenticated calls with HTTP 401 (confirming deployed code has the generated guard), no platform key-table route (`/api_keys`, `/api-keys`, `/ApiKeys`, `/api/api_keys`, `/api/api-keys`) returns HTTP 2xx, no response echoes a secret key or token, and (when `APSO_ACCESS_DIRECT_URL` is set) the direct origin refuses raw `x-api-key` with HTTP 401.
+  2. **Platform and local build-time checks**: `scripts/auth-smoke.mjs` verifies that `apso generate` writes `.apso/manifest.json` (`accessContract: 1`) and that platform-mode guards never read a key table; `apsoai/build-engine` rejects deploys without the guard marker; `apsoai/platform-infra` keeps the key table outside every service's IAM role and database.
 
 Limits:
 

@@ -8,7 +8,7 @@
 
 /* eslint-disable no-await-in-loop */
 
-import { randomUUID } from "crypto";
+import { generateKeyPairSync, randomUUID } from "crypto";
 import pluralize from "pluralize";
 import { getScopedEntities, isAppendOnly, mcpMap, mcpOperations } from "../guards";
 import { Entity, EntityPermissions } from "../types/entity";
@@ -17,7 +17,7 @@ import { kebabCase, snakeCase } from "../utils/casing";
 import { getRelationshipIdField, getRelationshipName } from "../utils/relationships/parse";
 import { planCrud } from "../verify/crud-plan";
 import { Checker, Language } from "./report";
-import { Caller } from "./tokens";
+import { Caller, sign } from "./tokens";
 
 type Headers = Record<string, string>;
 type Row = Record<string, any>;
@@ -28,6 +28,8 @@ export interface Res {
   json?: any;
   /** The Content-Range response header, when the service sent one. */
   range?: string;
+  /** Lowercased response headers. */
+  headers?: Headers;
 }
 
 export async function call(
@@ -36,19 +38,33 @@ export async function call(
   { headers = {}, body }: { headers?: Headers; body?: unknown } = {}
 ): Promise<Res> {
   try {
+    const requestHeaders: Headers =
+      method.toUpperCase() === "OPTIONS"
+        ? { ...headers }
+        : { "content-type": "application/json", ...headers };
     const res = await fetch(url, {
       method,
-      headers: { "content-type": "application/json", ...headers },
+      headers: requestHeaders,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await res.text();
+    const responseHeaders: Headers = {};
+    res.headers.forEach((value, name) => {
+      responseHeaders[name.toLowerCase()] = value;
+    });
     let json: any;
     try {
       json = withRowPaths(url, JSON.parse(text));
     } catch {
       json = undefined;
     }
-    return { status: res.status, text, json, range: res.headers.get("content-range") ?? undefined };
+    return {
+      status: res.status,
+      text,
+      json,
+      range: res.headers.get("content-range") ?? undefined,
+      headers: responseHeaders,
+    };
   } catch (error) {
     return { status: 0, text: String(error) };
   }
@@ -268,6 +284,23 @@ export interface AccessContext {
   log?: (line: string) => void;
   /** Told about answers that are not leaks but are still wrong, such as a 500 for a query the service should refuse. */
   warn?: (line: string) => void;
+  /** Present in deployed mode to run platform gateway rules R15 to R20. */
+  gateway?: GatewayContext;
+}
+
+export interface GatewayContext {
+  /** Valid API key that belongs to a different service on the same platform (R16). */
+  otherServiceKey: Headers;
+  /** Optional signed x-apso-service-token issued for another service (R16). */
+  otherServiceToken?: Headers;
+  /** Optional valid user JWT bearer header for deployed R14 and R18 checks. */
+  userToken?: Headers;
+  /** Protected GET route used when no .apsorc entities exist. */
+  probeRoute?: string;
+  /** Optional direct origin URL that bypasses the gateway (R20). */
+  directUrl?: string;
+  /** Secret values that must never appear in responses. */
+  secrets?: string[];
 }
 
 interface Tenant {
@@ -555,19 +588,233 @@ export function widened(model: AccessModel, entity: AccessEntity, res: Res, thei
 
 // ---------- the cases ----------
 
+const KEY_TABLE_PATHS = [
+  "/api_keys",
+  "/api-keys",
+  "/ApiKeys",
+  "/api/api_keys",
+  "/api/api-keys",
+];
+
+/**
+ * Return true when a browser CORS preflight that requests x-api-key is refused.
+ * A browser blocks the request when the status is 4xx/5xx or when
+ * Access-Control-Allow-Headers omits both x-api-key and *.
+ */
+export function preflightRefusesApiKey(res: Res): boolean {
+  if (res.status === 0) return false;
+  if (res.status >= 400) return true;
+  if (res.status < 200 || res.status >= 300) return false;
+  const raw = res.headers?.["access-control-allow-headers"] ?? "";
+  const allowed = new Set(
+    raw
+      .split(",")
+      .map((header) => header.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  return !allowed.has("x-api-key") && !allowed.has("*");
+}
+
+function responseLeaksSecret(responses: Res[], secrets: string[]): boolean {
+  return secrets.some(
+    (secret) =>
+      secret.length > 0 &&
+      responses.some(
+        (res) =>
+          res.text.includes(secret) ||
+          Object.values(res.headers ?? {}).some((value) => value.includes(secret))
+      )
+  );
+}
+
 async function whoIsCalling(ctx: AccessContext): Promise<void> {
-  const { base, model, t, key } = ctx;
+  const { base, model, t, key, gateway } = ctx;
   t.expect("[R1] /health is public", await call("GET", `${base}/health`), 200);
   for (const entity of model.entities)
     t.expect(`[R1] ${entity.name}: no credential`, await call("GET", base + entity.route), 401);
-  const first = model.entities[0];
-  if (!first) return;
+  const targetRoute = model.entities[0]?.route ?? gateway?.probeRoute;
+  if (model.entities.length === 0 && targetRoute)
+    t.expect(`[R1] ${targetRoute}: no credential`, await call("GET", base + targetRoute), 401);
+  if (!targetRoute) return;
   for (const bad of ctx.badTokens ?? [])
-    t.expect(`[R2] ${bad.label}`, await call("GET", base + first.route, { headers: bad.headers }), 401);
-  t.expect("[R5] a key that is not the service's key", await call("GET", base + first.route, { headers: { "x-api-key": "apso-access-wrong-key" } }), 401);
-  t.expect("[R13] the service's key is a service caller", await call("GET", base + first.route, { headers: key }), 200);
-  if (ctx.user)
-    t.expect("[R14] a wrong key is refused even with a valid user token", await call("GET", base + first.route, { headers: { ...ctx.user({ tenant: "1" }), "x-api-key": "apso-access-wrong-key" } }), 401);
+    t.expect(`[R2] ${bad.label}`, await call("GET", base + targetRoute, { headers: bad.headers }), 401);
+  const badKeyStatuses = gateway ? [401, 403] : [401];
+  t.expect(
+    "[R5] a key that is not the service's key",
+    await call("GET", base + targetRoute, { headers: { "x-api-key": "apso-access-wrong-key" } }),
+    ...badKeyStatuses
+  );
+  t.expect("[R13] the service's key is a service caller", await call("GET", base + targetRoute, { headers: key }), 200);
+  const userHeaders = ctx.user?.({ tenant: "1" }) ?? gateway?.userToken;
+  if (userHeaders)
+    t.expect(
+      "[R14] a wrong key is refused even with a valid user token",
+      await call("GET", base + targetRoute, { headers: { ...userHeaders, "x-api-key": "apso-access-wrong-key" } }),
+      ...badKeyStatuses
+    );
+}
+
+/**
+ * Run platform gateway cases R15 to R20 against a deployed service URL.
+ */
+async function gatewayCases(ctx: AccessContext): Promise<void> {
+  const { base, model, t, key, gateway } = ctx;
+  if (!gateway) return;
+  const targetRoute = model.entities[0]?.route ?? gateway.probeRoute;
+  if (!targetRoute) {
+    t.assert("[R15] deployed service has a protected route to test", false, "no entity route or probe route configured");
+    return;
+  }
+
+  const responses: Res[] = [];
+  const now = Math.floor(Date.now() / 1000);
+  const outsideKey = generateKeyPairSync("ec", { namedCurve: "P-256" });
+
+  // R15: a valid API key reaches the deployed service as a service caller.
+  const validKeyRes = await call("GET", base + targetRoute, { headers: key });
+  responses.push(validKeyRes);
+  t.expect("[R15] gateway accepts a valid API key as a service caller", validKeyRes, 200);
+
+  // R16: an API key or service token for a different service gets a refusal.
+  const otherKeyRes = await call("GET", base + targetRoute, { headers: gateway.otherServiceKey });
+  responses.push(otherKeyRes);
+  t.expect("[R16] gateway refuses an API key belonging to another service", otherKeyRes, 401, 403);
+
+  if (gateway.otherServiceToken) {
+    const otherTokenRes = await call("GET", base + targetRoute, { headers: gateway.otherServiceToken });
+    responses.push(otherTokenRes);
+    t.expect("[R16] service refuses a service token issued for another service", otherTokenRes, 401, 403);
+  }
+
+  const expiredOtherToken = sign(
+    {
+      iss: "https://gateway.apso.invalid",
+      aud: "svc_other_service",
+      sub: "apikey:other_service",
+      iat: now - 120,
+      exp: now - 60,
+    },
+    "ES256",
+    outsideKey.privateKey,
+    { kid: "other" }
+  );
+  const expiredRes = await call("GET", base + targetRoute, {
+    headers: { "x-apso-service-token": expiredOtherToken },
+  });
+  responses.push(expiredRes);
+  t.expect("[R16] expired or wrong-service token header is refused", expiredRes, 401, 403);
+
+  // R17: a forged service token header from an outside caller is never trusted.
+  const forgedJunkRes = await call("GET", base + targetRoute, {
+    headers: { "x-apso-service-token": "not.a.valid.token" },
+  });
+  responses.push(forgedJunkRes);
+  t.expect("[R17] forged x-apso-service-token header with garbage value is refused", forgedJunkRes, 401, 403);
+
+  const forgedSignedToken = sign(
+    {
+      iss: "https://evil.example",
+      aud: base,
+      sub: "apikey:forged",
+      iat: now,
+      exp: now + 60,
+    },
+    "ES256",
+    outsideKey.privateKey,
+    { kid: "forged" }
+  );
+  const forgedSignedRes = await call("GET", base + targetRoute, {
+    headers: { "x-apso-service-token": forgedSignedToken },
+  });
+  responses.push(forgedSignedRes);
+  t.expect("[R17] forged x-apso-service-token signed by an outside key is refused", forgedSignedRes, 401, 403);
+
+  const forgedNoneToken = sign(
+    {
+      iss: "https://evil.example",
+      aud: base,
+      sub: "apikey:forged",
+      iat: now,
+      exp: now + 60,
+    },
+    "none",
+    ""
+  );
+  const forgedNoneRes = await call("GET", base + targetRoute, {
+    headers: { "x-apso-service-token": forgedNoneToken },
+  });
+  responses.push(forgedNoneRes);
+  t.expect('[R17] forged x-apso-service-token with alg "none" is refused', forgedNoneRes, 401, 403);
+
+  const overwriteRes = await call("GET", base + targetRoute, {
+    headers: { ...key, "x-apso-service-token": "forged.caller.token" },
+  });
+  responses.push(overwriteRes);
+  t.expect("[R17] gateway overwrites a caller-supplied x-apso-service-token when a valid key is sent", overwriteRes, 200);
+
+  // R18: a request with no key reaches the service, and the service gives the answer.
+  const healthRes = await call("GET", `${base}/health`);
+  responses.push(healthRes);
+  t.expect("[R18] request with no API key reaches /health", healthRes, 200);
+
+  const noKeyRes = await call("GET", base + targetRoute, {
+    headers: { "x-request-id": `apso-access-r18-${randomUUID()}` },
+  });
+  responses.push(noKeyRes);
+  t.expect("[R18] request with no API key reaches the service and gets 401", noKeyRes, 401);
+
+  if (gateway.userToken) {
+    const userRes = await call("GET", base + targetRoute, { headers: gateway.userToken });
+    responses.push(userRes);
+    t.expect("[R18] request with no API key and a valid user token reaches the service", userRes, 200);
+  }
+
+  // R19: a browser preflight that asks for the x-api-key header gets a refusal.
+  const preflightRes = await call("OPTIONS", base + targetRoute, {
+    headers: {
+      origin: "https://browser.example",
+      "access-control-request-method": "GET",
+      "access-control-request-headers": "x-api-key",
+    },
+  });
+  responses.push(preflightRes);
+  t.assert(
+    "[R19] browser CORS preflight requesting x-api-key is refused",
+    preflightRefusesApiKey(preflightRes),
+    `status ${preflightRes.status}, allow-headers: ${preflightRes.headers?.["access-control-allow-headers"] ?? "(none)"}`
+  );
+
+  // R20: deployed service enforces the guard, exposes no key table, and leaks no secret keys.
+  t.expect("[R20] deployed service enforces the generated guard on protected routes", noKeyRes, 401);
+
+  const declaredRoutes = new Set(model.entities.map((entity) => entity.route.toLowerCase()));
+  const exposedPaths: string[] = [];
+  for (const candidate of KEY_TABLE_PATHS) {
+    if (declaredRoutes.has(candidate.toLowerCase())) continue;
+    const probe = await call("GET", base + candidate, { headers: key });
+    responses.push(probe);
+    if (probe.status >= 200 && probe.status < 300) exposedPaths.push(`${candidate} (${probe.status})`);
+  }
+  t.assert(
+    "[R20] deployed service exposes no platform API key table route",
+    exposedPaths.length === 0,
+    exposedPaths.length > 0 ? `exposed: ${exposedPaths.join(", ")}` : ""
+  );
+
+  t.assert(
+    "[R20] deployed service responses do not echo API key or token secrets",
+    !responseLeaksSecret(responses, gateway.secrets ?? []),
+    "response body or header echoed a secret value"
+  );
+
+  if (gateway.directUrl) {
+    const directRes = await call("GET", `${gateway.directUrl}${targetRoute}`, { headers: key });
+    t.expect(
+      "[R20] direct service origin refuses raw x-api-key without a gateway service token",
+      directRes,
+      401
+    );
+  }
 }
 
 /**
@@ -1415,10 +1662,19 @@ async function userScopeCases(
 export async function runAccessCases(ctx: AccessContext): Promise<void> {
   const { model } = ctx;
   await whoIsCalling(ctx);
+  await gatewayCases(ctx);
   await nestjsxRefused(ctx);
   for (const s of model.skipped) ctx.log?.(`  skip ${s.name}: ${s.reason}`);
   const [a, b] = await seed(ctx);
   try {
+    if (ctx.gateway && model.entities.length > 0) {
+      const seededBoth = model.entities.some((entity) => Boolean(a.rows[entity.name] && b.rows[entity.name]));
+      ctx.t.assert(
+        "[R15] gateway service caller creates rows for two test tenants",
+        seededBoth,
+        "could not create rows for both test tenants"
+      );
+    }
     for (const entity of model.entities.filter((e) => e.appendOnly))
       await appendOnlyCases(ctx, entity, a, ctx.user?.({ tenant: a.value, roles: callerRoles(model) }));
     if (ctx.user) {
