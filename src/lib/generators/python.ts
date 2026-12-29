@@ -899,10 +899,9 @@ export class PythonGenerator extends BaseGenerator {
       // An id with no database default (a text id, or a uuid id that says so):
       // the caller sends it on create.
       suppliesId: addDefaultPKProperty && suppliesOwnId(entity),
-      // The service sets a scopeBy id from the caller on create.
-      idScoped: Boolean(
-        entityScope(entity, Boolean(options.auth))?.fields.some((f) => f.field === "id")
-      ),
+      // The service sets these from the caller on create, after the schema is
+      // validated, and refuses a create that still has none (cli#454).
+      scopeFields: (entityScope(entity, Boolean(options.auth))?.fields ?? []).map((f) => f.field),
       apiType: apiType ?? "rest",
       importEnums: typeExistsInEntity(entity, "enum") !== -1,
     };

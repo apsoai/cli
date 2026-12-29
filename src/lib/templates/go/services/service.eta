@@ -296,12 +296,12 @@ func (s *<%= it.entityName %>Service) insert(ctx context.Context, input *dto.<%=
 		}
 	}
 <% }) %>
-<% if (it.suppliesId && it.scope.fields.some((f) => f.column === 'id')) { -%>
-	// A caller with no tenant scope (an API key, a bypass role) names the id.
-	if item.ID == "" {
-		return nil, &utils.QueryError{Msg: "id is required"}
+<% it.requiredScope.forEach((f) => { -%>
+	// A caller with no tenant scope (an API key, a bypass role) names it.
+	if isUnset(item, <%~ JSON.stringify(f.goField) %>) {
+		return nil, &utils.QueryError{Msg: <%~ JSON.stringify(f.column + " is required") %>}
 	}
-<% } -%>
+<% }) -%>
 <% if (it.scope.nested.length > 0) { %>
 	// A parent this entity is scoped through must be in the caller's tenant.
 	if err := middleware.CheckParents(ctx, s.db, <%~ JSON.stringify(it.entityName) %>, map[string]interface{}{

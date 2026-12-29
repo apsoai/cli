@@ -947,6 +947,10 @@ async function crudAndScope(base, t, auth, auth2, noTenant, support) {
 
   if (as2) {
     t.assert("[R8] create body cannot pick another tenant", String(read.json?.organizationId) === String(id1), `organizationId=${read.json?.organizationId}`);
+    // cli#454: the service sets the tenant, so a signed-in caller need not send it.
+    const unsent = await call("POST", base + PROJECTS, { headers: as1, body: { title: "No tenant sent" } });
+    if (t.expect("[R8] create without the scope field", unsent, 200, 201))
+      t.assert("[R8] it is stored in the caller's tenant", String(unsent.json?.organizationId) === String(id1), `organizationId=${unsent.json?.organizationId}`);
     t.expect("[R6] other tenant cannot read the project", await call("GET", `${base}${PROJECTS}/${pid}`, { headers: as2 }), 403, 404);
     const theirs = await call("GET", base + PROJECTS, { headers: as2 });
     t.expect("[R6] other tenant lists projects", theirs, 200);

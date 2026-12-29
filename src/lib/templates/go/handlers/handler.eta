@@ -231,7 +231,7 @@ func (h *<%= it.entityName %>Handler) Create(c *gin.Context) {
 			return
 		}
 <% } %>
-<% if (it.suppliesId && it.scope?.fields.some((f) => f.field === 'id')) { -%>
+<% if (it.scope?.fields.length) { -%>
 		if qe, ok := utils.AsQueryError(err); ok {
 			c.JSON(qe.Status(), gin.H{"error": qe.Error()})
 			return

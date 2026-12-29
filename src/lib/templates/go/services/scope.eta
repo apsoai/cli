@@ -61,6 +61,11 @@ func setFromString(model interface{}, field, value string) error {
 	return nil
 }
 
+// isUnset reports whether a model's field has no value: nil, "" or 0.
+func isUnset(model interface{}, field string) bool {
+	return reflect.ValueOf(model).FieldByName(field).IsZero()
+}
+
 // ErrInvalidScopeKey means a scoped operation did not receive the full key.
 var ErrInvalidScopeKey = errors.New("expected the complete primary key")
 
