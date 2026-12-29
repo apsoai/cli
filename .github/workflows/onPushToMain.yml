@@ -27,6 +27,56 @@ jobs:
     - name: Build
       run: npm run build
 
+    - name: Run access rules suite against staging
+      id: staging_access_gate
+      env:
+        STAGING_ACCESS_SERVICE_URL: ${{ secrets.STAGING_ACCESS_SERVICE_URL }}
+        APSO_ACCESS_API_KEY: ${{ secrets.STAGING_ACCESS_API_KEY }}
+        APSO_ACCESS_OTHER_SERVICE_API_KEY: ${{ secrets.STAGING_ACCESS_OTHER_SERVICE_API_KEY }}
+        APSO_ACCESS_USER_TOKEN: ${{ secrets.STAGING_ACCESS_USER_TOKEN }}
+        APSO_ACCESS_OTHER_SERVICE_TOKEN: ${{ secrets.STAGING_ACCESS_OTHER_SERVICE_TOKEN }}
+        APSO_ACCESS_DIRECT_URL: ${{ secrets.STAGING_ACCESS_DIRECT_URL }}
+        APSO_ACCESS_ROUTE: ${{ secrets.STAGING_ACCESS_ROUTE }}
+        APSO_INTERNAL: '1'
+        APSO_TELEMETRY: '0'
+      run: |
+        set -euo pipefail
+        set +x
+
+        missing=""
+        if [ -z "${STAGING_ACCESS_SERVICE_URL:-}" ]; then
+          missing="${missing}${missing:+, }STAGING_ACCESS_SERVICE_URL"
+        fi
+        if [ -z "${APSO_ACCESS_API_KEY:-}" ]; then
+          missing="${missing}${missing:+, }STAGING_ACCESS_API_KEY"
+        fi
+        if [ -z "${APSO_ACCESS_OTHER_SERVICE_API_KEY:-}" ]; then
+          missing="${missing}${missing:+, }STAGING_ACCESS_OTHER_SERVICE_API_KEY"
+        fi
+        if [ -n "$missing" ]; then
+          msg="Missing required GitHub Actions secret(s) for staging access gate: ${missing}"
+          echo "::error::${msg}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf "## Staging Access Rules Gate: FAILED\n\n%s\n" "$msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 1
+        fi
+
+        RESULT_FILE="$(mktemp)"
+        trap 'rm -f "$RESULT_FILE"' EXIT
+
+        set +e
+        node ./bin/run test access --url "$STAGING_ACCESS_SERVICE_URL" --json > "$RESULT_FILE"
+        status=$?
+        node scripts/format-access-summary.mjs "$RESULT_FILE"
+        summary_status=$?
+        set -e
+
+        if [ "$status" -ne 0 ]; then
+          exit "$status"
+        fi
+        exit "$summary_status"
+
     - name: Bump version and tag
       id: bump_version
       uses: phips28/gh-action-bump-version@fdad52b3b3bbe8fad96b8ca18c56127a96f603db # v11.0.7
