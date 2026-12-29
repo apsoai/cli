@@ -60,6 +60,11 @@ function mapServiceStatus(raw: Raw): Service["status"] {
 
 function adaptService(raw: Raw): Service {
   const repo: Raw | undefined = raw.serviceRepository ?? raw.service_repository;
+  const infra: Raw | undefined = raw.infrastructure_details;
+  const infraRepo =
+    infra?.githubOwner && infra?.repoName
+      ? `${infra.githubOwner}/${infra.repoName}`
+      : undefined;
   const branch: Raw | undefined = Array.isArray(raw.serviceBranches)
     ? raw.serviceBranches[0]
     : undefined;
@@ -74,14 +79,21 @@ function adaptService(raw: Raw): Service {
     updatedAt: raw.updated_at ?? raw.updatedAt,
     lastDeployedAt: raw.s3_code_last_saved_at ?? undefined,
     githubRepo:
-      repo?.repo_full_name ?? repo?.full_name ?? repo?.repository ?? undefined,
+      repo?.repo_full_name ??
+      repo?.full_name ??
+      repo?.repository ??
+      infraRepo ??
+      undefined,
     githubBranch: branch?.branch_name ?? branch?.name ?? undefined,
     endpoint: raw.base_url ?? undefined,
   };
 }
 
 /** Backend crud list ({data,count,total,page,pageCount}) -> CLI PaginatedResponse. */
-function adaptPaginated<T>(raw: Raw, mapItem: (r: Raw) => T): PaginatedResponse<T> {
+function adaptPaginated<T>(
+  raw: Raw,
+  mapItem: (r: Raw) => T
+): PaginatedResponse<T> {
   const items: Raw[] = Array.isArray(raw) ? raw : raw?.data ?? [];
   const total = raw?.total ?? items.length;
   const page = raw?.page ?? 1;
@@ -272,7 +284,10 @@ async function resolveServiceId(serviceSlugOrId: string): Promise<string> {
  */
 export const schemaApi = {
   /** The service's .apsorc, or null when the platform has none yet. */
-  async get(_workspaceSlug: string, serviceSlug: string): Promise<ApsorcType | null> {
+  async get(
+    _workspaceSlug: string,
+    serviceSlug: string
+  ): Promise<ApsorcType | null> {
     const id = await resolveServiceId(serviceSlug);
     return apsorcFromService(await api.get<Raw>(`/api/services/${id}`));
   },
@@ -326,19 +341,35 @@ export const buildApi = {
     env: ServiceEnv = "production"
   ): Promise<BuildStatus> {
     const id = await resolveServiceId(serviceSlugOrId);
-    await api.post<Raw>(`/api/services/${id}/deploy`, { target: "apso", environment: env });
+    await api.post<Raw>(`/api/services/${id}/deploy`, {
+      target: "apso",
+      environment: env,
+    });
     return this.getStatus(id, env);
   },
 
   /** No dedicated builds resource: production reads the service record, staging its own environment row. */
-  async getStatus(serviceId: string, env: ServiceEnv = "production"): Promise<BuildStatus> {
+  async getStatus(
+    serviceId: string,
+    env: ServiceEnv = "production"
+  ): Promise<BuildStatus> {
     if (env === "production") return buildStatusFromService(serviceId);
     const row = await envApi.get(serviceId, env);
-    if (!row) throw new Error(`This service has no ${env} environment. Run 'apso env add ${env}'.`);
-    return toBuildStatus(serviceId, row.buildStatus ?? row.status, row.updatedAt);
+    if (!row)
+      throw new Error(
+        `This service has no ${env} environment. Run 'apso env add ${env}'.`
+      );
+    return toBuildStatus(
+      serviceId,
+      row.buildStatus ?? row.status,
+      row.updatedAt
+    );
   },
 
-  async getLatest(_workspaceSlug: string, serviceSlugOrId: string): Promise<BuildStatus | null> {
+  async getLatest(
+    _workspaceSlug: string,
+    serviceSlugOrId: string
+  ): Promise<BuildStatus | null> {
     const id = await resolveServiceId(serviceSlugOrId);
     return buildStatusFromService(id);
   },
@@ -359,7 +390,8 @@ export const buildApi = {
     while (Date.now() - startTime < maxWait) {
       const status = await this.getStatus(serviceId, options?.env);
       if (options?.onProgress) options.onProgress(status);
-      if (status.status === "success" || status.status === "failed") return status;
+      if (status.status === "success" || status.status === "failed")
+        return status;
       await new Promise((resolve) => {
         setTimeout(resolve, pollInterval);
       });
@@ -371,23 +403,38 @@ export const buildApi = {
 
 async function buildStatusFromService(serviceId: string): Promise<BuildStatus> {
   const raw = await api.get<Raw>(`/api/services/${serviceId}`);
-  return toBuildStatus(String(raw.id), raw.build_status, raw.updated_at ?? raw.created_at);
+  return toBuildStatus(
+    String(raw.id),
+    raw.build_status,
+    raw.updated_at ?? raw.created_at
+  );
 }
 
 export const NOT_DEPLOYED_MESSAGE =
   "Service is not deployed yet. Run 'apso deploy' to deploy it.";
 
 /** Maps a platform build_status (service record or environment row) to the CLI's five states. */
-export function toBuildStatus(serviceId: string, buildStatus: unknown, updatedAt?: string): BuildStatus {
+export function toBuildStatus(
+  serviceId: string,
+  buildStatus: unknown,
+  updatedAt?: string
+): BuildStatus {
   const b = String(buildStatus ?? "").toLowerCase();
   const status: BuildStatus["status"] =
-    b === "ready" ? "success" : b === "failed" || b === "error" ? "failed" : b === "new" || b === "" ? "undeployed" : "building";
+    b === "ready"
+      ? "success"
+      : b === "failed" || b === "error"
+      ? "failed"
+      : b === "new" || b === ""
+      ? "undeployed"
+      : "building";
   return {
     id: serviceId,
     serviceId,
     status,
     startedAt: updatedAt ?? new Date().toISOString(),
-    completedAt: status === "success" || status === "failed" ? updatedAt : undefined,
+    completedAt:
+      status === "success" || status === "failed" ? updatedAt : undefined,
   };
 }
 
@@ -422,14 +469,24 @@ export const envApi = {
   async configureClerk(
     serviceId: string,
     environment: ServiceEnv,
-    settings: { issuer: string; expectedAuth: NonNullable<ApsorcType["auth"]> | null; secret: string }
+    settings: {
+      issuer: string;
+      expectedAuth: NonNullable<ApsorcType["auth"]> | null;
+      secret: string;
+    }
   ): Promise<boolean> {
-    const result = await api.patch<{ provider: string; providerChanged: boolean }>(
+    const result = await api.patch<{
+      provider: string;
+      providerChanged: boolean;
+    }>(
       `/api/services/${serviceId}/environment-variables/clerk-provider`,
       settings,
       { params: { environment } }
     );
-    if (result?.provider !== "clerk" || typeof result.providerChanged !== "boolean") {
+    if (
+      result?.provider !== "clerk" ||
+      typeof result.providerChanged !== "boolean"
+    ) {
       throw new Error("The platform did not confirm the Clerk configuration.");
     }
     return result.providerChanged;
@@ -450,7 +507,10 @@ export const envApi = {
     }));
   },
 
-  async get(serviceId: string, env: ServiceEnv): Promise<Environment | undefined> {
+  async get(
+    serviceId: string,
+    env: ServiceEnv
+  ): Promise<Environment | undefined> {
     const envs = await this.list(serviceId);
     return envs.find((e) => e.environment === env);
   },
@@ -464,7 +524,9 @@ export const envApi = {
   },
 
   promotePreview(serviceId: string): Promise<PromotePreview> {
-    return api.get<PromotePreview>(`/api/services/${serviceId}/environments/promote-preview`);
+    return api.get<PromotePreview>(
+      `/api/services/${serviceId}/environments/promote-preview`
+    );
   },
 
   promote(serviceId: string): Promise<Raw> {
@@ -476,9 +538,12 @@ export const envApi = {
  * GitHub API
  */
 export const githubApi = {
-  async getConnection(_workspaceSlug?: string): Promise<GitHubConnection & { connectionId?: string }> {
+  async getConnection(
+    _workspaceSlug?: string
+  ): Promise<GitHubConnection & { connectionId?: string }> {
     const raw = await api.get<Raw>("/api/github/connections");
-    const statuses: Raw[] = raw?.connectionStatuses ?? raw?.data ?? (Array.isArray(raw) ? raw : []);
+    const statuses: Raw[] =
+      raw?.connectionStatuses ?? raw?.data ?? (Array.isArray(raw) ? raw : []);
     const first = statuses[0];
     return {
       connected: Boolean(first),
@@ -490,7 +555,12 @@ export const githubApi = {
 
   async listRepos(
     _workspaceSlug: string,
-    options?: { page?: number; pageSize?: number; search?: string; connectionId?: string }
+    options?: {
+      page?: number;
+      pageSize?: number;
+      search?: string;
+      connectionId?: string;
+    }
   ): Promise<PaginatedResponse<GitHubRepo>> {
     const params: Record<string, string | number | undefined> = {};
     if (options?.connectionId) params.connectionId = options.connectionId;
