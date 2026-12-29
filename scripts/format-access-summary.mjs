@@ -33,8 +33,23 @@ function escapeCell(text) {
   return String(text ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 }
 
+function isPassingResult(result) {
+  const lines = Array.isArray(result?.lines) ? result.lines : [];
+  const failures = Array.isArray(result?.failures) ? result.failures : [];
+  const failedSteps = Array.isArray(result?.steps)
+    ? result.steps.filter((s) => !s.ok)
+    : [];
+  return Boolean(
+    result &&
+      result.ok === true &&
+      lines.length > 0 &&
+      failures.length === 0 &&
+      failedSteps.length === 0
+  );
+}
+
 export function formatSummaryMarkdown(result, secrets = []) {
-  const statusLabel = result?.ok ? "PASSED" : "FAILED";
+  const statusLabel = isPassingResult(result) ? "PASSED" : "FAILED";
   const out = [`## Staging Access Rules Gate: ${statusLabel}`, ""];
 
   const failedSteps = Array.isArray(result?.steps)
@@ -88,8 +103,8 @@ function main() {
     markdown = formatSummaryMarkdown(parsed, secrets);
     const total = Array.isArray(parsed.lines) ? parsed.lines.length : 0;
     const failed = Array.isArray(parsed.failures) ? parsed.failures.length : 0;
-    valid = Boolean(parsed && parsed.ok === true && total > 0 && failed === 0);
-    stdoutLine = parsed.ok
+    valid = isPassingResult(parsed);
+    stdoutLine = valid
       ? `Staging access rules gate PASSED (${total} rules reported, 0 failed cases).`
       : `Staging access rules gate FAILED (${total} rules reported, ${failed} failed cases).`;
   } catch (error) {

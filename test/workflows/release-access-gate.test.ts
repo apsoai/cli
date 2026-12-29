@@ -244,6 +244,23 @@ process.exit(${exitCode});
       );
       expect(badJsonRun.status).toBe(1);
       expect(fs.readFileSync(badJsonSummary, "utf8")).toContain("Staging Access Rules Gate: FAILED");
+
+      // Empty lines with ok: true still fails and prints FAILED in summary and stdout
+      const emptyLinesSummary = path.join(tmpDir, "empty-lines-summary.md");
+      writeStub({ ok: true, steps: [], lines: [], failures: [], notes: [] }, 0);
+      const emptyLinesRun = runGateScript(
+        gateScript,
+        {
+          GITHUB_STEP_SUMMARY: emptyLinesSummary,
+          STAGING_ACCESS_SERVICE_URL: stagingUrl,
+          APSO_ACCESS_API_KEY: apiKey,
+          APSO_ACCESS_OTHER_SERVICE_API_KEY: otherKey,
+        },
+        tmpDir
+      );
+      expect(emptyLinesRun.status).toBe(1);
+      expect(emptyLinesRun.stdout).toContain("Staging access rules gate FAILED");
+      expect(fs.readFileSync(emptyLinesSummary, "utf8")).toContain("Staging Access Rules Gate: FAILED");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
