@@ -3805,7 +3805,8 @@ try {
 // fail the run: the rule list and the suite cannot drift apart.
 if (warnings.size > 0) console.log(`\nWarnings (not rule failures):\n${[...warnings].map((w) => `- ${w}`).join("\n")}`);
 console.log(`\n${report.table()}`);
-const drift = [...report.problems(), ...(only.length === 0 ? report.uncovered().map((id) => `${id} is marked ${access.RULES.find((r) => r.id === id).status[language]} for ${language} in src/lib/access/rules.json but no case ran for it`) : [])];
+// R19 (browser preflight refusal for x-api-key) is enforced by the platform gateway and proven in deployed mode (apso test access --url).
+const drift = [...report.problems(), ...(only.length === 0 ? report.uncovered((rule) => rule.id !== "R19").map((id) => `${id} is marked ${access.RULES.find((r) => r.id === id).status[language]} for ${language} in src/lib/access/rules.json but no case ran for it`) : [])];
 for (const d of drift) failures.push(`rules: ${d}`);
 if (process.env.AUTH_SMOKE_RESULTS)
   fs.writeFileSync(process.env.AUTH_SMOKE_RESULTS, JSON.stringify({ language, rows: report.rows(), results: report.results, failures }, null, 2));

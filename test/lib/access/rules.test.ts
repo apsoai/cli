@@ -201,7 +201,7 @@ describe("a run's record", () => {
     expect(row("R6").result).toBe("pass");
     expect(row("R7").result).toBe("FAIL");
     expect(row("R8").result).toBe("no case");
-    expect(row("R19").result).toBe("-");
+    expect(row("R4").result).toBe("-");
     expect(report.uncovered()).toContain("R8");
     expect(report.uncovered()).not.toContain("R6");
     expect(report.problems()).toEqual([
