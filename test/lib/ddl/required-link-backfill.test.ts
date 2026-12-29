@@ -1,4 +1,4 @@
-import { describe, expect, test } from "@jest/globals";
+import { describe, expect, test, jest } from "@jest/globals";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -68,6 +68,9 @@ async function runMigrateAndVerify(
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
+
+// The verify runs are slow on CI runners, as in wrappers.test.ts.
+jest.setTimeout(120_000);
 
 describe("apso migrate asks for backfill when a link makes a key required (apsoai/cli#409)", () => {
   test("new required ManyToOne on a saved entity raises an open backfill question", () => {

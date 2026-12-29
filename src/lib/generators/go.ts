@@ -762,6 +762,9 @@ export class GoGenerator extends BaseGenerator {
       rs.some((r) => r.type === "ManyToOne" && r.cascadeInsert && r.name === entityName)
     );
 
+    const key = this.goKey(entity, relationships, allEntities);
+    const scope = this.goScope(entity, Boolean(options.auth), allEntities);
+
     const pluralEntityName = pluralize(entityName);
     const primaryKeyType = entity.primaryKeyType || "serial";
     const createdAt = entity.created_at;
@@ -772,7 +775,7 @@ export class GoGenerator extends BaseGenerator {
       pluralName: pascalCase(pluralEntityName),
       route: kebabCase(pluralEntityName),
       primaryKeyType,
-      ...this.goKey(entity, relationships, allEntities),
+      ...key,
       createdAt,
       updatedAt,
       columns,
@@ -787,7 +790,17 @@ export class GoGenerator extends BaseGenerator {
         readRoute: options.auth ? kebabCase(pluralize(r.name)) : "",
       })),
       parents: parentLinks(entity, relationships, allEntities, this.config.relationshipMap),
-      scope: this.goScope(entity, Boolean(options.auth), allEntities),
+      scope,
+      // The scope fields a create cannot store empty. A caller with no tenant
+      // scope (an API key, a bypass role) must send them.
+      requiredScope: (scope?.fields ?? []).filter(
+        ({ field }) =>
+          (field === "id" && key.suppliesId) ||
+          columns.some((c: any) => c.name === field && c.mustSend) ||
+          goRelationships.some(
+            (r) => r.owns && !r.fkNullable && !r.cascadeInsert && `${r.camelReferenceName}Id` === field
+          )
+      ),
       references: this.goReferences(entity, goRelationships, allEntities, options.auth),
     };
 
@@ -808,10 +821,17 @@ export class GoGenerator extends BaseGenerator {
       entityScope(entity, Boolean(options.auth))?.fields.map((f) => f.field)
     );
 
-    const columns = this.getGoFieldsForTemplate(fields, entity).map((column) => ({
-      ...column,
-      binding: shorthandBinding(column, entityName),
-    }));
+    const columns = this.getGoFieldsForTemplate(fields, entity).map((column) => {
+      // The service sets a scopeBy column from the caller on create, after this
+      // DTO is validated, and refuses a create that still has none (cli#454).
+      const scoped = scopeFields.has(column.name);
+      return {
+        ...column,
+        scoped,
+        mustSend: column.mustSend && !scoped,
+        binding: shorthandBinding(column, entityName),
+      };
+    });
     const goRelationships = this.goAssociations(
       entity,
       relationships,
@@ -1071,8 +1091,7 @@ ${modelRefs}
     const owned = this.goAssociations(entity, relationships, allEntities).filter((a) => a.owns);
     const { ownKey, key, hasId, suppliesId } = this.goKey(entity, relationships, allEntities);
     // The service sets a scopeBy column or foreign key from the caller, so a create need
-    // not send it (decision 15). The resolver skips the DTO "required" rule of an unsent
-    // scopeBy column and keeps every other rule.
+    // not send it (decision 15).
     const scoped = new Set(entityScope(entity, Boolean(auth))?.fields.map((f) => f.field));
     const createColumns = columns.filter((c: any) => !c.generated);
     const updateColumns = createColumns.filter((c: any) => !c.primary);
@@ -1110,10 +1129,6 @@ ${modelRefs}
         }),
       ],
       createNumeric: graphqlNumeric(createColumns),
-      // Go fields of required scopeBy columns that the create validation may skip.
-      createScoped: createColumns
-        .filter((c: any) => c.mustSend && scoped.has(c.name))
-        .map((c: any) => c.pascalName),
       appendOnly,
       updateFields: appendOnly ? [] : [
         ...updateColumns.map((c: any) => ({ name: c.name, type: graphqlColumnType(c) })),
@@ -1276,7 +1291,7 @@ ${modelRefs}
           c.type === "enum" && Array.isArray(c.values)
             ? { type: "string", enum: c.values }
             : jsonType(c.goType);
-        if (create && c.mustSend) required.push(c.name);
+        if (create && c.mustSend && !scoped.has(c.name)) required.push(c.name);
       }
       for (const a of this.goAssociations(entity, relationshipMap[entity.name] || [], entities)) {
         if (!a.owns) continue;

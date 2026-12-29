@@ -186,7 +186,7 @@ exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is 
 
 exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: schemas/organization.py 1`] = `"23bcef0d5304ee2ae38707900a8836eee5f9886454febc4b5a1bc311d3b81eae"`;
 
-exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: schemas/project.py 1`] = `"12d041624a1e50325a6efac379ef26dee7a7dacb8b5cabe03ceb5b1c2e9ca3c2"`;
+exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: schemas/project.py 1`] = `"7d9b4371fdb689d0c2e27489c240040ec9f71625def434219e8d3bc73c6749c8"`;
 
 exports[`Python GraphQL API (apsoai/cli#317) [317.12] REST generation output is unchanged with auth, scopeBy and permissions: schemas/rolepermission.py 1`] = `"2c050332b12e422e6b313dd16c8fd46bc5b6f0ae8e48c1a6650cb581aac9e5f7"`;
 

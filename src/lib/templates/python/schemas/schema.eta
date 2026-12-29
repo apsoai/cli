@@ -63,9 +63,9 @@ class <%= it.entityName %><%= it.nestedParents.length ? 'CreateFields' : 'Create
 <% if (it.suppliesId) { -%>
 <% const idType = it.primaryKeyType === 'text' ? 'str' : 'UUID'; -%>
 <% /* No URL can reach a row with an empty key. The service checks or sets a scoped id. */ -%>
-    id: <%~ it.idScoped ? `Optional[${idType}] = None` : idType === 'str' ? 'Annotated[str, Field(min_length=1)]' : idType %>
+    id: <%~ it.scopeFields.includes('id') ? `Optional[${idType}] = None` : idType === 'str' ? 'Annotated[str, Field(min_length=1)]' : idType %>
 <% } -%>
-<% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).forEach((field) => { -%>
+<% it.columns.filter(c => !['id', 'createdAt', 'updatedAt', 'created_at', 'updated_at'].includes(c.name)).map((c) => it.scopeFields.includes(c.name) ? { ...c, required: false } : c).forEach((field) => { -%>
 <% if (field.requestAnnotation) { -%>
     <%= field.name %>: <%~ !field.required ? `Optional[${field.requestAnnotation}] = None` : field.requestAnnotation %>
 <% } else { -%>
@@ -74,7 +74,7 @@ class <%= it.entityName %><%= it.nestedParents.length ? 'CreateFields' : 'Create
 <% }); -%>
 <% /* Add foreign key fields for ManyToOne relationships */ -%>
 <% it.associations.filter(a => a.type === 'ManyToOne' || (a.type === 'OneToOne' && a.joinTable)).forEach((assoc) => { -%>
-    <%= assoc.camelCasedId %>: <% if (assoc.nullable || assoc.type === 'OneToOne') { %>Optional[<%= assoc.fkIn %>] = None<% } else { %><%= assoc.fkIn %><% } %>
+    <%= assoc.camelCasedId %>: <% if (assoc.nullable || assoc.type === 'OneToOne' || it.scopeFields.includes(assoc.camelCasedId)) { %>Optional[<%= assoc.fkIn %>] = None<% } else { %><%= assoc.fkIn %><% } %>
 <% }); -%>
 
 

@@ -46,7 +46,8 @@ describe("primaryKeyType text (apsoai/cli#414)", () => {
     const region = await generate("python", "Region");
     expect(region.at("schemas/")).toMatch(/class RegionCreate\(BaseModel\):[^\n]*\n[^\n]*\n {4}id: Annotated\[str, Field\(min_length=1\)]\n/);
     const patient = await generate("python", "Patient");
-    expect(patient.at("schemas/")).toContain("    clinicId: str\n");
+    // The link is the patient's scopeBy field, so a create may leave it out (cli#454).
+    expect(patient.at("schemas/")).toContain("    clinicId: Optional[str] = None\n");
     expect(patient.at("schemas/")).not.toMatch(/clinicId: (Optional\[)?int/);
   });
 
