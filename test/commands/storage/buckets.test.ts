@@ -326,6 +326,22 @@ describe("apso storage (#465)", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("[465.8] names the login command when the server refuses a refreshed login", async () => {
+    storage = () => json(401, { message: "Unauthorized" });
+    const fetchStub = global.fetch;
+    global.fetch = jest.fn(async (input: unknown, init: RequestInit = {}) =>
+      new URL(String(input)).pathname === "/api/auth/cli/refresh"
+        ? json(200, { accessToken: "token-2", expiresIn: 3600 })
+        : fetchStub(input as string, init)
+    ) as unknown as typeof fetch;
+    const { error, stdout } = await create("--json");
+    expect(error?.oclif?.exit).toBeGreaterThan(0);
+    expect(error?.message).toContain("apso login");
+    expect(error?.message).not.toContain("token-");
+    expect(stdout).toBe("");
+    expect(posts().map((call) => call.headers.Authorization)).toEqual(["Bearer token-1", "Bearer token-2"]);
+  });
+
   it("[465.9] refuses a list for an environment that does not exist", async () => {
     storage = (call) =>
       call.path.includes("/environments/staging/")
@@ -488,5 +504,19 @@ describe("apso storage (#465)", () => {
       expect(error?.oclif?.exit).toBeGreaterThan(0);
       expect(error?.message).toContain("storage is not available on this platform server");
     }
+  });
+
+  it("[465.18] sends a create one time when the server reports a storage failure", async () => {
+    storage = () => json(503, { statusCode: 503, message: "Storage unavailable" });
+    const text = await create();
+    expect(text.error).not.toBeNull();
+    expect(text.error?.message).toContain("Storage unavailable");
+    expect(text.stdout).not.toContain("is ready");
+    expect(posts()).toHaveLength(1);
+
+    const asJson = await create("--json");
+    expect(asJson.error?.message).toContain("Storage unavailable");
+    expect(asJson.stdout).toBe("");
+    expect(posts()).toHaveLength(2);
   });
 });

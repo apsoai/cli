@@ -151,3 +151,12 @@ Feature: Storage bucket commands for a linked service
     When I run "apso storage list" and "apso storage create invoices"
     Then each command exits with a non-zero status
     And each error message contains "storage is not available on this platform server"
+
+  @api @critical @negative
+  Scenario: [465.18] Send a create one time when the server reports a storage failure
+    Given the platform server answers a POST to the bucket path with status 503 and the message "Storage unavailable"
+    When I run "apso storage create invoices"
+    Then the command exits with a non-zero status
+    And the error message contains "Storage unavailable"
+    And the POST is sent 1 time
+    And the output does not contain "is ready"

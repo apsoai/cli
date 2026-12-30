@@ -57,6 +57,11 @@ export async function storageRequest<T>(
     return await request();
   } catch (error) {
     if (!(error instanceof ApiClientError)) throw error;
+    // After a refresh that worked, the client passes on only the server's message.
+    // The stored login still looks valid, so 'apso login' alone would keep it.
+    if (error.isAuthError() && !error.message.includes("apso login")) {
+      cmd.error("The platform server refused your login. Run 'apso logout', then 'apso login'.");
+    }
     if (error.statusCode === 403 && !error.code) {
       cmd.error(
         `Access to the storage of service "${target.service}" was denied. A workspace Owner or Admin with deploy access is necessary.`

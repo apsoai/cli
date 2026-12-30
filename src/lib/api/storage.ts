@@ -2,7 +2,7 @@
  * Storage API
  *
  * Unlike the other services, these requests go directly to the platform server:
- * the web app (the configured apiUrl) has no route for them.
+ * the storage route of the web app (the configured apiUrl) accepts no tenant.
  */
 
 import { api } from "./client";
