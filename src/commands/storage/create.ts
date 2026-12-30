@@ -26,6 +26,7 @@ export default class StorageCreate extends BaseCommand {
 
   async run(): Promise<void> {
     const { args, flags } = await this.parse(StorageCreate);
+    if (!args.name.trim()) this.error("Bucket name must not be empty.");
     const target = await storageTarget(this, flags);
     if (!flags.json) logTarget(this, target);
     const bucket = await storageRequest(this, target, () => storageApi.createBucket(target, args.name));

@@ -47,10 +47,16 @@ function platformServerUrl(): string {
   const override = process.env.APSO_SERVER_URL?.trim();
   if (override) {
     const url = parseUrl(override);
-    if (url?.protocol !== "https:" && url?.protocol !== "http:") {
-      throw new Error("APSO_SERVER_URL is not a valid http or https URL.");
+    if (
+      !url ||
+      (url.protocol !== "https:" &&
+        !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) ||
+      url.username || url.password || url.pathname !== "/" ||
+      override.includes("?") || override.includes("#")
+    ) {
+      throw new Error("APSO_SERVER_URL must be an HTTPS origin, or an HTTP origin on localhost, 127.0.0.1 or [::1], without credentials, a path, a query or a fragment.");
     }
-    return override;
+    return url.origin;
   }
   const { apiUrl } = globalConfig.read();
   const server = PLATFORM_SERVERS[parseUrl(apiUrl)?.origin ?? ""];
@@ -83,7 +89,8 @@ function adaptBucket(raw: Record<string, any> | null | undefined): StorageBucket
   if (
     typeof raw?.id !== "string" ||
     typeof raw.name !== "string" ||
-    typeof raw.isPublic !== "boolean"
+    typeof raw.isPublic !== "boolean" ||
+    (raw.archived_at !== undefined && raw.archived_at !== null && typeof raw.archived_at !== "string")
   ) {
     throw unexpected();
   }

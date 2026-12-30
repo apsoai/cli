@@ -296,8 +296,8 @@ export interface SyncQueueFile {
  * Default values for global configuration
  */
 export const DEFAULT_GLOBAL_CONFIG: GlobalConfigFile = {
-  // The CLI talks to the BFF (the app's /api/* routes), not the internal
-  // backend on api.apso.dev. Override for staging with
+  // The CLI uses the web app for service requests and token refresh. Storage uses the platform server.
+  // Select the staging web app with
   // APSO_API_URL=https://app.staging.apso.cloud.
   apiUrl: "https://app.apso.cloud",
   webUrl: "https://app.apso.cloud",

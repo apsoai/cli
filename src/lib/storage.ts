@@ -69,6 +69,7 @@ export async function storageRequest<T>(
       }
       cmd.error(
         `No storage found for service "${target.service}", environment "${target.environment}", tenant "${target.tenant}". ` +
+          "Storage might be unavailable or disabled for this service. " +
           "Check the environment with 'apso env list', the --tenant value, and your access to the service."
       );
     }

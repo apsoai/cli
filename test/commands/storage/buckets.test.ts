@@ -169,6 +169,23 @@ describe("apso storage (#465)", () => {
     expect(posts()[1].body).toEqual(posts()[0].body);
   });
 
+  it.each(["", "  "])("[465.1] refuses an empty bucket name %j", async (name) => {
+    const { error, stdout } = await run(StorageCreate, [name, "--json"]);
+    expect(error?.oclif?.exit).toBeGreaterThan(0);
+    expect(stdout).toBe("");
+    expect(storageCalls()).toHaveLength(0);
+  });
+
+  it("[465.1] refuses malformed create responses", async () => {
+    for (const body of [{}, { bucket: { ...bucket("invoices"), archived_at: 123 } }]) { // eslint-disable-line camelcase
+      storage = () => json(201, body);
+      // eslint-disable-next-line no-await-in-loop
+      const { error, stdout } = await create("--json");
+      expect(error?.message).toContain("unexpected");
+      expect(stdout).toBe("");
+    }
+  });
+
   it("[465.2] lists the buckets of the linked service as JSON", async () => {
     storage = () =>
       json(200, { buckets: [bucket("invoices"), bucket("reports", true, "2026-12-01T00:00:00.000Z")] });
@@ -207,13 +224,25 @@ describe("apso storage (#465)", () => {
   });
 
   it("[465.2] refuses a response that is not a bucket list", async () => {
-    for (const body of [{}, { buckets: [{ id: "id-1", name: "invoices" }] }, { buckets: [null] }]) {
+    for (const body of [
+      {},
+      { buckets: [{ id: "id-1", name: "invoices" }] },
+      { buckets: [null] },
+      { buckets: [{ ...bucket("invoices"), archived_at: 123 }] }, // eslint-disable-line camelcase
+    ]) {
       storage = () => json(200, body);
       // eslint-disable-next-line no-await-in-loop
       const { error, stdout } = await list("--json");
       expect(error?.message).toContain("unexpected");
       expect(stdout).toBe("");
     }
+  });
+
+  it("[465.2] emits null when the server omits the archive date", async () => {
+    storage = () => json(200, { buckets: [{ id: "id-invoices", name: "invoices", isPublic: false }] });
+    const { error, stdout } = await list("--json");
+    expect(error).toBeNull();
+    expect(JSON.parse(stdout).buckets[0].archivedAt).toBeNull();
   });
 
   it("[465.3] prints the target service and environment before each result", async () => {
@@ -304,7 +333,9 @@ describe("apso storage (#465)", () => {
         : json(200, { buckets: [] });
     const { error } = await list("--env", "staging");
     expect(error?.oclif?.exit).toBeGreaterThan(0);
-    for (const text of ["my-api", "staging", "apso env list"]) expect(error?.message).toContain(text);
+    for (const text of ["my-api", "staging", "apso env list", "unavailable or disabled"]) {
+      expect(error?.message).toContain(text);
+    }
   });
 
   it("[465.10] refuses a create when the server denies access", async () => {
@@ -381,6 +412,10 @@ describe("apso storage (#465)", () => {
     ["https://app.staging.apso.cloud", "", "https://api.staging.apso.dev"],
     ["https://app.apso.cloud/", "", "https://api.apso.dev"],
     ["https://app.apso.cloud", "http://127.0.0.1:4010", "http://127.0.0.1:4010"],
+    ["https://app.apso.cloud", " http://localhost:4010/ ", "http://localhost:4010"],
+    ["https://app.apso.cloud", "http://[::1]:4010", "http://[::1]:4010"],
+    ["https://app.apso.cloud", "https://local.example/", "https://local.example"],
+    ["https://app.apso.cloud", "  ", "https://api.apso.dev"],
   ])("[465.15] with API URL %s and APSO_SERVER_URL %j sends the login to %s", async (apiUrl, serverUrl, target) => {
     process.env.APSO_API_URL = apiUrl;
     if (serverUrl) process.env.APSO_SERVER_URL = serverUrl;
@@ -396,11 +431,46 @@ describe("apso storage (#465)", () => {
     expect(storageCalls()).toHaveLength(0);
   });
 
-  it("[465.15] refuses an APSO_SERVER_URL that is not an HTTP URL", async () => {
-    process.env.APSO_SERVER_URL = "localhost:4010";
+  it.each([
+    "localhost:4010",
+    "http://remote.example",
+    "https://user:password@local.example",
+    "https://local.example/storage",
+    "https://local.example?query=1",
+    "https://local.example#fragment",
+  ])("[465.15] refuses an invalid APSO_SERVER_URL %j", async (serverUrl) => {
+    process.env.APSO_SERVER_URL = serverUrl;
     const { error } = await list();
     expect(error?.message).toContain("APSO_SERVER_URL");
     expect(storageCalls()).toHaveLength(0);
+  });
+
+  it("[465.15] refreshes on the web app and resends storage with the replacement token", async () => {
+    process.env.APSO_API_URL = APP + "/";
+    const fetchStub = global.fetch;
+    global.fetch = jest.fn(async (input: unknown, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/auth/cli/refresh") {
+        calls.push({ origin: url.origin, path: url.pathname, method: String(init.method), headers: {}, body: undefined });
+        return json(200, { accessToken: "token-2", expiresIn: 3600 });
+      }
+      return fetchStub(input as string, init);
+    }) as unknown as typeof fetch;
+    storage = (call) => call.headers.Authorization === "Bearer token-1"
+      ? json(401, { message: "Unauthorized" })
+      : json(200, { buckets: [] });
+
+    const { error } = await list();
+
+    expect(error).toBeNull();
+    expect(storageCalls().map((call) => [call.origin, call.headers.Authorization])).toEqual([
+      [SERVER, "Bearer token-1"],
+      [SERVER, "Bearer token-2"],
+    ]);
+    expect(calls.filter((call) => call.path === "/api/auth/cli/refresh")).toMatchObject([
+      { origin: APP, method: "POST" },
+    ]);
+    expect(calls.find((call) => call.path === "/api/services")?.origin).toBe(APP);
   });
 
   it("[465.16] uses the linked workspace when APSO_WORKSPACE_ID names a different one", async () => {

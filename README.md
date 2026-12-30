@@ -417,6 +417,8 @@ Environment variables override config file values:
 
 The `apso storage` commands send requests directly to the platform server. The CLI selects that server from `apiUrl`. For a local server, or for an `apiUrl` that is not an Apso web app, set `APSO_SERVER_URL` to the platform server URL. The CLI sends your login token to that server, so use only a server that you trust.
 
+Use an HTTPS origin for `APSO_SERVER_URL`. HTTP is permitted on `localhost`, `127.0.0.1`, or `[::1]`. The URL cannot contain credentials, a path, a query, or a fragment. Token refresh uses the configured web app.
+
 ### `apso schema`
 
 Manage schema synchronization between local `.apsorc` and the platform.
