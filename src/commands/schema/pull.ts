@@ -62,7 +62,7 @@ export default class SchemaPull extends BaseCommand {
       const local = readApsorcFile(configPath).apsorc;
       if (local.storage !== undefined) {
         apsorcData = { ...apsorcData, storage: local.storage };
-        this.log("The remote schema omits storage. The local storage declaration is retained.");
+        this.log("The remote schema omits storage. The local storage declaration is retained. A subsequent schema push publishes this local storage.");
       }
     }
 

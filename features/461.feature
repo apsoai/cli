@@ -21,46 +21,50 @@ Feature: Storage declarations in .apsorc
     When the CLI parses and converts the schema
     Then the entity and relationship results equal the existing results
     And the converted schema has no storage property
-    And the parser works with production dependencies only
+    And home, environment, and argv storage do not enter the project declaration
 
   @api @critical @negative
   Scenario: [461.3] Reject invalid storage input at each validation entry point
     Given storage fixtures contain invalid names, duplicate names, invalid flags, and invalid container shapes
-    When each fixture reaches parseApsorc, local schema validation, and both MCP validation paths
+    When each fixture reaches parseApsorc, local schema validation, schema lint, and both MCP validation paths
     Then each entry point rejects each fixture
-    And generation rejects each fixture before any generated file write
+    And CLI generation and MCP scaffold_api reject each fixture before any generated file write
+    And MCP lint_schema rejects each fixture
     And each error identifies the invalid storage field
 
   @api @critical @negative @security
   Scenario: [461.4] Refuse embedded provider credentials
-    Given a project author puts credential value "provider-secret-fixture" inside a storage declaration
+    Given credential fixtures put "provider-secret-fixture" in unknown properties, unknown property names, and wrong-typed flags
     When the author submits the declaration through each schema validation path
     Then each path rejects the declaration
     And no error contains "provider-secret-fixture"
     And no telemetry error contains "provider-secret-fixture"
     And malformed JSON errors omit "provider-secret-fixture"
+    And the MCP current-schema resource refuses the invalid declaration
     And no provider request occurs
-    And get_schema, lint_schema, and add_entity reject the unsafe file before a read or write
 
   @api @regression @positive
   Scenario: [461.5] Preserve storage through shared schema tools
     Given .apsorc declares bucket "invoices" with public false and versioning true
-    When the schema converts to ServiceSchema and returns through the service adapter
-    Then conversion to .apsorc retains the original storage declaration
-    And schema validate sends the declaration to schemaApi.validate
-    And schemaApi.update includes the declaration in its existing payload
-    And schemaApi.diff retains its existing no-change result
-    And granular MCP edits retain valid storage
-    And empty remote schema strings permit the first schema push
+    When shared schema conversion and the service adapter process the declaration
+    Then both results retain the original storage declaration
+    And schemaApi.update includes the declaration in its existing apsorc payload
+    And schema push publishes a change to storage alone
+    And schema diff reports "relationships and settings"
+    And bucket order and omitted flags remain distinct in diff and hashes
 
   @e2e @regression @positive
   Scenario: [461.6] Preserve storage during file rewrites
     Given an existing .apsorc declares bucket "invoices" with public false and versioning true
+    When schema lint fixes a field name
+    Then the written .apsorc retains the original storage declaration
+    When an MCP schema tool changes an entity
+    Then the written .apsorc retains the original storage declaration
     When schema pull receives a schema without storage
     Then the written .apsorc retains the original storage declaration
     And the backup retains the original file
-    When a granular MCP tool edits a file that has comments
-    Then the tool returns a backup path for the original file
+    And pull reports retained local storage
+    And schema diff still reports the local storage difference
     When database import replaces the entities in that file
     Then the written .apsorc retains the original storage declaration
     When schema pull receives bucket "assets" with public true
@@ -89,17 +93,16 @@ Feature: Storage declarations in .apsorc
   @e2e @critical @negative
   Scenario: [461.9] Stop invalid storage before file replacement
     Given the target .apsorc contains invalid storage
-    When schema pull or database import would retain that storage
+    When schema pull, schema lint, an MCP tool, or database import would retain that storage
     Then the command fails before confirmation, backup, or write
     And the target file remains unchanged
-    And JSON arrays and stray characters before JSON cannot bypass the check
-    Given a remote schema contains invalid storage
-    When schema pull receives that schema
+    Given remote fixtures contain invalid storage or malformed JSON
+    When schema pull receives each fixture
     Then the command fails before confirmation, backup, or write
 
   @e2e @regression @edge-case
   Scenario: [461.10] Retain storage from the exact file target
-    Given import --out targets a commented .apsorc with bucket "invoices"
+    Given import --out targets a JSON object with an internal comment and bucket "invoices"
     And the home configuration declares bucket "unrelated"
     When database import writes the target file
     Then the target file retains bucket "invoices"

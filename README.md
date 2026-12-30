@@ -526,9 +526,11 @@ The optional `storage` block declares bucket metadata in `.apsorc`.
 Each bucket requires a unique `name` with 1 to 80 Unicode code points and at least one non-whitespace character.
 The CLI preserves the exact name.
 The optional `public` flag defaults to false.
-The optional `versioning` flag accepts a boolean. An absent flag makes no request to enable versioning.
+The optional `versioning` flag accepts a boolean.
+If `versioning` is absent, the CLI makes no versioning request.
 Only `buckets`, `name`, `public`, and `versioning` are permitted at their respective levels.
 Provider credentials never belong in `.apsorc`.
+The CLI cannot find a credential in a valid bucket name.
 
 Validate the declaration with `apso schema validate --local`.
 Code generation preserves the declaration and makes no provider request.
@@ -537,4 +539,4 @@ These declarations do not perform provider operations.
 
 If the remote schema omits storage, `apso schema pull` retains local storage and reports this action.
 An explicit remote empty `buckets` array replaces the local declaration with that empty array.
-A subsequent `apso schema push` can restore the retained declaration on the platform.
+A subsequent `apso schema push` publishes the retained declaration on the platform.

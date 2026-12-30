@@ -164,5 +164,16 @@
         }
       ]
     }
+  },
+  {
+    "label": "credential flag",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "public": "provider-secret-fixture"
+        }
+      ]
+    }
   }
 ]

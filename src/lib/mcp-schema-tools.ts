@@ -5,6 +5,7 @@ import { formatLintReport, runSchemaTool, Schema, schemaTools } from "@apso/sche
 import { lintApsorcSchema, SHORTHAND_KEYS, shorthandErrorKeys, shorthandKind } from "./field-shorthands";
 import { findConfigPath, readApsorcFile } from "./apsorc-parser";
 import { createBackup } from "./config";
+import { parseStorage, StorageConfig } from "./storage";
 
 export interface SchemaToolFileResult {
   ok: boolean;
@@ -17,7 +18,7 @@ export interface SchemaToolFileResult {
   lint: { errorCount: number; warningCount: number; report: string };
 }
 
-type ApsorcFile = Schema & { version?: number };
+type ApsorcFile = Schema & { version?: number; storage?: StorageConfig };
 type AnyField = Record<string, unknown> & { name?: unknown; type?: unknown };
 const fieldsOfEntity = (schema: Schema, entity: string): AnyField[] => {
   const e = (schema.entities ?? []).find((x) => x?.name === entity) as { fields?: AnyField[] } | undefined;
@@ -66,6 +67,7 @@ export function applySchemaToolToFile(configPath: string, name: string, input: u
   const before = shorthandErrorKeys(lintBefore);
   const result = runSchemaTool(apsorc, name, input);
   const schema = keepShorthands(apsorc, result.schema, input);
+  parseStorage((schema as ApsorcFile).storage);
   const lint = schema === apsorc ? lintBefore : lintApsorcSchema(schema);
   // A change that adds a FIELD_SHORTHAND_* error, compared as a set of
   // code, entity and field, is refused and nothing is written.

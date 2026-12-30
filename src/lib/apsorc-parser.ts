@@ -2,7 +2,6 @@ import { encryptionErrors } from "./field-encryption";
 import * as fs from "fs";
 import * as path from "path";
 import rc from "rc";
-import { createRequire } from "module";
 import { parseStorage, StorageConfig } from "./storage";
 import { Entity } from "./types/entity";
 import { Index } from "./types/indices";
@@ -229,7 +228,7 @@ const parseRc = (): ApsorcType => {
   const project = configPath ? readApsorcFile(configPath).apsorc : undefined;
   let apsoConfig;
   try {
-    apsoConfig = rc("apso", undefined, undefined, parseApsorcContent);
+    apsoConfig = rc("apso");
   } catch {
     throw new Error("Cannot parse .apsorc configuration.");
   }
@@ -385,21 +384,6 @@ export const parseApsorc = (): ParsedApsorc => {
   }
 };
 
-const parseApsorcContent = (content: string): ApsorcType => {
-  const stripComments: (text: string) => string = createRequire(require.resolve("rc"))("strip-json-comments");
-  const text = stripComments(content);
-  // Reject JSON punctuation outside INI values before INI accepts the text.
-  const json = text.split(/\r?\n/).some((line) => {
-    const trimmed = line.trim();
-    if (/^[#;]/.test(trimmed)) return false;
-    const section = /^\[[^"[\]{}]+]\s*(?:[#;].*)?$/.test(trimmed);
-    return /^[^=]*["{}]/.test(trimmed) || (trimmed.startsWith("[") && !section);
-  });
-  if (json) return JSON.parse(text);
-  const parse: (text: string) => ApsorcType = require("rc/lib/utils").parse;
-  return parse(content);
-};
-
 /**
  * Read the exact .apsorc file before a command replaces it.
  * @param filePath - The target path, or the nearest project file when absent.
@@ -415,12 +399,23 @@ export const readApsorcFile = (filePath?: string): {
   }
   let apsorc: ApsorcType;
   try {
-    apsorc = parseApsorcContent(fs.readFileSync(configPath, "utf8"));
+    const content = fs.readFileSync(configPath, "utf8");
+    // INI accepts malformed JSON as keys, so reject JSON punctuation outside values.
+    if (!/^\s*{/.test(content) && content.split(/\r?\n/).some((line) => {
+      const text = line.trim();
+      if (/^[#;]/.test(text)) return false;
+      const section = /^\[[^"[\]{}]+]\s*(?:[#;].*)?$/.test(text);
+      return /^[^=]*["{}]/.test(text) || (text.startsWith("[") && !section);
+    })) throw new Error("Cannot parse .apsorc configuration.");
+    const parse: (text: string) => ApsorcType = require("rc/lib/utils").parse;
+    apsorc = parse(content);
   } catch {
     throw new Error("Cannot read or parse .apsorc file.");
   }
   if (!apsorc || typeof apsorc !== "object" || Array.isArray(apsorc))
     throw new Error(".apsorc must be an object.");
+  if (!["version", "rootFolder", "apiType", "entities", "relationships", "auth", "language", "emitEvents", "http", "coAuthor", "query", "guards", "storage"].some((key) => Object.prototype.hasOwnProperty.call(apsorc, key)))
+    throw new Error("Cannot parse a recognizable .apsorc configuration.");
   parseStorage(apsorc.storage);
   return { configPath, apsorc };
 };
