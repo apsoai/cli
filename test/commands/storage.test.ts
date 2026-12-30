@@ -31,6 +31,7 @@ const withoutStorage = () => {
 type ToolResult = { isError?: boolean; content: { text?: string }[] };
 type Handler = (args: { schema_json?: string }) => Promise<ToolResult>;
 let validateMcp: Handler;
+let granularTools: Record<string, (input: unknown) => Promise<ToolResult>>;
 let currentSchema: () => Promise<{ contents: { text: string }[] }>;
 let dir: string;
 let homeDir: string;
@@ -83,9 +84,11 @@ beforeEach(() => {
   jest.spyOn(telemetry, "captureException").mockImplementation(() => { /* no-op */ });
   jest.spyOn(telemetry, "capturePostHogException").mockImplementation(() => { /* no-op */ });
   jest.spyOn(telemetry, "shutdownTelemetry").mockResolvedValue();
+  granularTools = {};
   const server = {
     tool: (...args: unknown[]) => {
       if (args[0] === "validate_schema") validateMcp = args.at(-1) as Handler;
+      granularTools[args[0] as string] = args.at(-1) as (input: unknown) => Promise<ToolResult>;
     },
   };
   const mcp = new McpServe([], {} as never) as unknown as { registerTools: (server: unknown) => void };
@@ -110,6 +113,39 @@ afterEach(() => {
 });
 
 describe("storage declarations", () => {
+  test("[461.2] parses with the comment parser available only through rc", () => {
+    jest.doMock("strip-json-comments", () => {
+      throw new Error("The dev-only module is absent.");
+    });
+    try {
+      expect(readApsorcFile().apsorc).toEqual(valid);
+    } finally {
+      jest.dontMock("strip-json-comments");
+    }
+  });
+
+  test.each(["get_schema", "lint_schema", "add_entity"])("[461.4] %s refuses unsafe storage and redacts syntax errors", async (name) => {
+    write({ ...valid, storage: { buckets: [{ name: "invoices", credentials: { token: secret } }] } });
+    const before = fs.readFileSync(".apsorc", "utf8");
+    const input = name === "add_entity" ? { name: "Receipt", fields: [{ name: "title", type: "text" }] } : name === "get_schema" ? { format: "json" } : {};
+    const invalidResult = await granularTools[name](input);
+    expect(invalidResult.isError).toBe(true);
+    expect(JSON.stringify(invalidResult)).not.toContain(secret);
+    expect(fs.readFileSync(".apsorc", "utf8")).toBe(before);
+    const malformed = `{ "storage": { "token": "${secret}" broken } }`;
+    fs.writeFileSync(".apsorc", malformed);
+    const malformedResult = await granularTools[name](input);
+    expect(malformedResult.isError).toBe(true);
+    expect(JSON.stringify(malformedResult)).not.toContain(secret);
+    expect(fs.readFileSync(".apsorc", "utf8")).toBe(malformed);
+  });
+
+  test("[461.5] granular schema edits retain valid storage", async () => {
+    const result = await granularTools.add_entity({ name: "Receipt", fields: [{ name: "title", type: "text" }] });
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(fs.readFileSync(".apsorc").toString()).storage).toEqual(storage);
+  });
+
   test.each(["", "null", "[]", '"text"'])("[461.3] refuses supplied MCP JSON root %s", async (schema_json) => {
     const result = await validateMcp({ schema_json });
     expect(result.isError).toBe(true);

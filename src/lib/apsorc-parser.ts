@@ -2,6 +2,7 @@ import { encryptionErrors } from "./field-encryption";
 import * as fs from "fs";
 import * as path from "path";
 import rc from "rc";
+import { createRequire } from "module";
 import { parseStorage, StorageConfig } from "./storage";
 import { Entity } from "./types/entity";
 import { Index } from "./types/indices";
@@ -385,8 +386,7 @@ export const parseApsorc = (): ParsedApsorc => {
 };
 
 const parseApsorcContent = (content: string): ApsorcType => {
-  // eslint-disable-next-line node/no-extraneous-require -- rc installs this parser dependency.
-  const stripComments: (text: string) => string = require("strip-json-comments");
+  const stripComments: (text: string) => string = createRequire(require.resolve("rc"))("strip-json-comments");
   const text = stripComments(content);
   // Reject JSON without its first brace before INI accepts the text.
   if (/^\s*"/.test(text)) JSON.parse(text);

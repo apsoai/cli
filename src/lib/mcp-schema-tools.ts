@@ -2,7 +2,7 @@ import * as fs from "fs";
 import { z } from "zod";
 import { formatLintReport, runSchemaTool, Schema, schemaTools } from "@apso/schema-tools";
 import { lintApsorcSchema, SHORTHAND_KEYS, shorthandErrorKeys, shorthandKind } from "./field-shorthands";
-import { findConfigPath } from "./apsorc-parser";
+import { findConfigPath, readApsorcFile } from "./apsorc-parser";
 
 export interface SchemaToolFileResult {
   ok: boolean;
@@ -55,8 +55,7 @@ const keepShorthands = (before: Schema, after: Schema, input: unknown): Schema =
  * (apsoai/cli#296) are checked here too, since the package does not know them.
  */
 export function applySchemaToolToFile(configPath: string, name: string, input: unknown): SchemaToolFileResult {
-  // eslint-disable-next-line unicorn/prefer-json-parse-buffer -- JSON.parse's TS type requires a string
-  const apsorc = JSON.parse(fs.readFileSync(configPath, "utf-8")) as ApsorcFile;
+  const apsorc = readApsorcFile(configPath).apsorc as ApsorcFile;
   if (apsorc.version !== 2) {
     throw new Error("The schema tools support version 2 .apsorc files only.");
   }

@@ -21,6 +21,7 @@ Feature: Storage declarations in .apsorc
     When the CLI parses and converts the schema
     Then the entity and relationship results equal the existing results
     And the converted schema has no storage property
+    And the parser works with production dependencies only
 
   @api @critical @negative
   Scenario: [461.3] Reject invalid storage input at each validation entry point
@@ -39,6 +40,7 @@ Feature: Storage declarations in .apsorc
     And no telemetry error contains "provider-secret-fixture"
     And malformed JSON errors omit "provider-secret-fixture"
     And no provider request occurs
+    And get_schema, lint_schema, and add_entity reject the unsafe file before a read or write
 
   @api @regression @positive
   Scenario: [461.5] Preserve storage through shared schema tools
@@ -48,6 +50,7 @@ Feature: Storage declarations in .apsorc
     And schema validate sends the declaration to schemaApi.validate
     And schemaApi.update includes the declaration in its existing payload
     And schemaApi.diff retains its existing no-change result
+    And granular MCP edits retain valid storage
 
   @e2e @regression @positive
   Scenario: [461.6] Preserve storage during file rewrites
