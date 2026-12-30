@@ -187,3 +187,147 @@ test("[461.15] applies a nullable answer even when the effective schema needs no
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const backupsIn = (dir: string) => {
+  const backups = path.join(dir, ".apso/backups");
+  return fs.existsSync(backups) ? fs.readdirSync(backups) : [];
+};
+
+test("[461.15] writes nothing when the schema has invalid storage", () => {
+  const { dir, base, file, text, planPath } = nullableProject();
+  try {
+    const invalid = text.replace('"public": false', '"public": null');
+    expect(invalid).not.toBe(text);
+    fs.writeFileSync(file, invalid);
+    const plan = fs.readFileSync(planPath, "utf8");
+    expect(() => writePlannedMigration(dir, base as never, "Nullable", planPath)).toThrow(/storage/);
+    expect(fs.readFileSync(file, "utf8")).toBe(invalid);
+    expect(fs.readFileSync(planPath, "utf8")).toBe(plan);
+    expect(backupsIn(dir)).toEqual([]);
+    expect(fs.existsSync(path.join(dir, "src/migrations"))).toBe(false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[461.15] stops before a write when a nullable target is ambiguous", () => {
+  const { dir, base, file, text, planPath } = nullableProject();
+  try {
+    const schema = readApsorcFile(file).apsorc;
+    schema.relationships.push({ ...schema.relationships[0] });
+    const ambiguous = JSON.stringify(schema);
+    expect(ambiguous).not.toBe(text);
+    fs.writeFileSync(file, ambiguous);
+    const plan = fs.readFileSync(planPath, "utf8");
+    expect(() => writePlannedMigration(dir, base as never, "Nullable", planPath)).toThrow(/exactly one/);
+    expect(fs.readFileSync(file, "utf8")).toBe(ambiguous);
+    expect(fs.readFileSync(planPath, "utf8")).toBe(plan);
+    expect(backupsIn(dir)).toEqual([]);
+    expect(fs.existsSync(path.join(dir, "src/migrations"))).toBe(false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[461.16] refuses a malformed plan before a migration, backup, or schema write", () => {
+  const { dir, base, file, text, planPath } = nullableProject();
+  const secret = "provider-secret-fixture";
+  const malformed = `{"x":${secret}}`;
+  try {
+    fs.writeFileSync(planPath, malformed);
+    let message = "";
+    try {
+      writePlannedMigration(dir, base as never, "Nullable", planPath);
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toContain(planPath);
+    // Node cuts the text it quotes, so also look for the start of the value.
+    expect(message).not.toContain("provider");
+    expect(fs.readFileSync(file, "utf8")).toBe(text);
+    expect(fs.readFileSync(planPath, "utf8")).toBe(malformed);
+    expect(backupsIn(dir)).toEqual([]);
+    expect(fs.existsSync(path.join(dir, "src/migrations"))).toBe(false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[461.17] keeps each backup when the clock does not advance", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-backup-"));
+  const file = path.join(dir, ".apsorc");
+  jest.spyOn(Date.prototype, "toISOString").mockReturnValue("2026-01-01T00:00:00.000Z");
+  try {
+    const originals = ["first\r\n", "second", "third"];
+    const backups = originals.map((text) => {
+      fs.writeFileSync(file, text);
+      return manager.createBackup(file, dir);
+    });
+    expect(new Set(backups).size).toBe(3);
+    expect(backups.map((backup) => fs.readFileSync(backup, "utf8"))).toEqual(originals);
+  } finally {
+    jest.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function linkedProject() {
+  const project = nullableProject();
+  const target = path.join(project.dir, "schemas/service.apsorc");
+  fs.mkdirSync(path.dirname(target));
+  fs.renameSync(project.file, target);
+  fs.chmodSync(target, 0o600);
+  fs.symlinkSync("schemas/service.apsorc", project.file);
+  return { ...project, target };
+}
+
+test("[461.17] updates the file behind a symlink and keeps its mode", () => {
+  const { dir, base, file, target, planPath } = linkedProject();
+  try {
+    expect(writePlannedMigration(dir, base as never, "Nullable", planPath)).toMatchObject({ ok: true, schemaUpdated: true });
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(fs.realpathSync(file)).toBe(fs.realpathSync(target));
+    expect(readApsorcFile(target).apsorc.entities[0].fields![1].nullable).toBe(true);
+    expect(fs.statSync(target).mode % 0o1000).toBe(0o600);
+    expect(fs.readdirSync(path.dirname(target))).toEqual(["service.apsorc"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.each([0o644, 0o666])("[461.17] keeps schema mode %s despite the process umask", (mode) => {
+  const { dir, base, file, planPath } = nullableProject();
+  const umask = process.umask(0o077);
+  try {
+    fs.chmodSync(file, mode);
+    writePlannedMigration(dir, base as never, "Nullable", planPath);
+    expect(fs.statSync(file).mode % 0o1000).toBe(mode);
+  } finally {
+    process.umask(umask);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.each(["-migration.ts", "-migration.plan.json"])("[461.17] names the backup and the recovery step when the %s write fails", (suffix) => {
+  const { dir, base, text, planPath } = linkedProject();
+  const write = fs.writeFileSync;
+  jest.spyOn(require("fs") as typeof fs, "writeFileSync").mockImplementation((target, ...args) => {
+    if (String(target).endsWith(suffix)) throw new Error("migration failed");
+    return write(target, ...args);
+  });
+  try {
+    let message = "";
+    try {
+      writePlannedMigration(dir, base as never, "Nullable", planPath);
+    } catch (error) {
+      message = String(error);
+    }
+    const [backup] = backupsIn(dir);
+    expect(message).toContain(path.join(dir, ".apso/backups", backup));
+    expect(message).toMatch(/copy .* to .*\.apsorc/i);
+    expect(fs.readFileSync(path.join(dir, ".apso/backups", backup), "utf8")).toBe(text);
+  } finally {
+    jest.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

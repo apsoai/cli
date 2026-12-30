@@ -6,7 +6,7 @@ import type { Environment, ServiceEnv } from "../lib/api/services";
 import { asEnv, envFlag } from "../lib/environments";
 import { withUpgradeRetry } from "../lib/upgrade";
 import * as git from "../lib/git";
-import { parseApsorc } from "../lib/apsorc-parser";
+import { ParsedApsorc, parseApsorc } from "../lib/apsorc-parser";
 import { runMigrationSandbox } from "../lib/migrate/sandbox";
 import { createSpinner } from "../lib/utils/spinner";
 import { isInteractive, missingFlag } from "../lib/utils/interactive";
@@ -69,6 +69,17 @@ export default class Deploy extends BaseCommand {
       this.error("Project not linked. Run 'apso link' first.");
     }
 
+    // Check the schema before any request (unless the check is skipped).
+    let parsed: ParsedApsorc | undefined;
+    if (!flags["skip-migrate"]) {
+      try {
+        parsed = parseApsorc();
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.error(`Failed to parse .apsorc: ${msg}`);
+      }
+    }
+
     // Fetch service
     const service = await servicesApi.get(link.workspaceId, link.serviceSlug);
 
@@ -84,15 +95,7 @@ export default class Deploy extends BaseCommand {
 
     // Run migration sandbox (unless skipped)
     let migrationCount = 0;
-    if (!flags["skip-migrate"]) {
-      let parsed;
-      try {
-        parsed = parseApsorc();
-      } catch (error: unknown) {
-        const msg = error instanceof Error ? error.message : String(error);
-        this.error(`Failed to parse .apsorc: ${msg}`);
-      }
-
+    if (parsed) {
       this.log("Running migration check...");
       const result = await runMigrationSandbox({
         entities: parsed.entities,

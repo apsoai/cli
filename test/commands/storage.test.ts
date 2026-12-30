@@ -4,8 +4,12 @@ import * as os from "os";
 import * as path from "path";
 import Ajv from "ajv";
 import inquirer from "inquirer";
+import Deploy from "../../src/commands/deploy";
 import Dev from "../../src/commands/dev";
+import Doctor from "../../src/commands/doctor";
 import Init from "../../src/commands/init";
+import Migrate from "../../src/commands/migrate";
+import MigratePlan from "../../src/commands/migrate/plan";
 import { writeApsorcIdentity } from "../../src/lib/utils/apsorc-identity";
 import { stampApsorcLanguage } from "../../src/lib/utils/template";
 import TestAccess from "../../src/commands/test/access";
@@ -21,7 +25,8 @@ import Import, { writeApsorcFile } from "../../src/commands/import";
 import McpServe, { validateSchemaObject } from "../../src/commands/mcp/serve";
 import { parseApsorc, parseApsorcV1, parseApsorcV2, readApsorcFile, findConfigPath } from "../../src/lib/apsorc-parser";
 import { apsorcToServiceSchema, computeSchemaHash } from "../../src/lib/utils/schema-convert";
-import { schemaApi } from "../../src/lib/api/services";
+import { buildApi, schemaApi, servicesApi } from "../../src/lib/api/services";
+import * as doctorRunner from "../../src/lib/doctor/runner";
 import { writePlannedMigration } from "../../src/lib/ddl/migration-file";
 import { api } from "../../src/lib/api/client";
 import { credentials, projectLink } from "../../src/lib/config";
@@ -716,4 +721,106 @@ test("[461.3] validates storage when dev reads the project language", () => {
   expect(dev.detectLanguage()).toBe("python");
   write({ ...valid, language: "go", storage: { buckets: [{ name: "" }] } });
   expect(dev.detectLanguage()).toBe("typescript");
+});
+
+test.each(invalid)("[461.3] deploy and doctor refuse $label before a request or a diagnostic", async ({ storage: badStorage }) => {
+  const service = jest.spyOn(servicesApi, "get").mockResolvedValue({ id: "123", name: "invoice" } as never);
+  const trigger = jest.spyOn(buildApi, "trigger").mockResolvedValue({ id: "1" } as never);
+  const diagnostics = jest.spyOn(doctorRunner, "runDiagnostics").mockResolvedValue([]);
+  write({ ...valid, storage: badStorage });
+  const before = fs.readFileSync(".apsorc", "utf8");
+  const deploy = command(Deploy, { env: "production", yes: true, "skip-push": true, "no-wait": true });
+  const doctor = command(Doctor, { json: true });
+  for (const instance of [deploy, doctor]) {
+    // eslint-disable-next-line no-await-in-loop -- Each command must reject the fixture.
+    const error = await instance.run().catch((error_) => error_);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toMatch(/storage/);
+    expect(error.message).not.toContain(secret);
+  }
+  expect(service).not.toHaveBeenCalled();
+  expect(trigger).not.toHaveBeenCalled();
+  expect(diagnostics).not.toHaveBeenCalled();
+  expect(fs.readFileSync(".apsorc", "utf8")).toBe(before);
+});
+
+test("[461.3] deploy and doctor accept a valid storage declaration", async () => {
+  jest.spyOn(servicesApi, "get").mockResolvedValue({ id: "123", name: "invoice" } as never);
+  const trigger = jest.spyOn(buildApi, "trigger").mockResolvedValue({ id: "1" } as never);
+  const diagnostics = jest.spyOn(doctorRunner, "runDiagnostics").mockResolvedValue([]);
+  await command(Deploy, { env: "production", yes: true, "skip-push": true, "no-wait": true }).run();
+  await command(Doctor, { json: true }).run();
+  expect(trigger).toHaveBeenCalledTimes(1);
+  expect(diagnostics).toHaveBeenCalledTimes(1);
+  expect(readApsorcFile().apsorc.storage).toEqual(storage);
+});
+
+test.each([
+  ["duplicate", [{ name: secret }, { name: secret }]],
+  ["long", [{ name: secret.repeat(4) }]],
+])("[461.4] omits a %s bucket name from errors", async (_label, buckets) => {
+  const schema = { ...valid, storage: { buckets } };
+  write(schema);
+  for (const read of [() => parseApsorc(), () => readApsorcFile()]) {
+    expect(read).toThrow(/storage\.buckets\[\d]\.name/);
+    expect(read).not.toThrow(secret);
+  }
+  for (const args of [{ schema_json: JSON.stringify(schema) }, {}]) {
+    // eslint-disable-next-line no-await-in-loop -- Both MCP paths must omit the name.
+    const result = await validateMcp(args);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(secret);
+  }
+});
+
+test("[461.14] ignores home and environment storage and refuses null storage in an access schema", async () => {
+  const run = jest.spyOn(access, "accessTest").mockResolvedValue({ ok: true, steps: [], lines: [], failures: [], notes: [] } as never);
+  write({ ...valid, storage: { buckets: [{ name: "unrelated" }] } }, path.join(homeDir, ".apsorc"));
+  const storageKey = "apso_storage__buckets";
+  process.env[storageKey] = "unrelated";
+  const flags = { schema: "access.apsorc", url: "https://service.example", json: true };
+  write(withoutStorage(), "access.apsorc");
+  await command(TestAccess, flags).run();
+  const [, entities, relationships, options] = run.mock.calls[0];
+  expect((options as { storage?: unknown }).storage).toBeUndefined();
+  write(valid, "access.apsorc");
+  await command(TestAccess, flags).run();
+  expect(run.mock.calls[1][1]).toEqual(entities);
+  expect(run.mock.calls[1][2]).toEqual(relationships);
+  expect(run.mock.calls[1][3]).toMatchObject({ storage });
+  run.mockClear();
+  write({ ...valid, storage: null }, "access.apsorc");
+  logs = [];
+  await expect(command(TestAccess, flags).run()).rejects.toThrow();
+  expect(logs.join("\n")).toContain("storage must be an object");
+  expect(run).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["migrate plan", MigratePlan, []],
+  ["migrate", Migrate, ["--skip-generate"]],
+])("[461.16] apso %s refuses a malformed plan without source text", async (_label, Command, args) => {
+  const { info } = console;
+  const planPath = path.join(dir, ".apso/migration-plan.json");
+  const malformed = `{"x":${secret}}`;
+  fs.mkdirSync(path.dirname(planPath), { recursive: true });
+  fs.writeFileSync(planPath, malformed);
+  write(valid, "deployed.apsorc");
+  jest.spyOn(Command.prototype, "log").mockImplementation((message) => {
+    logs.push(String(message));
+  });
+  try {
+    const error = await Command.run(["--baseline", "deployed.apsorc", ...args], root).catch((error_) => error_);
+    expect(error).toBeInstanceOf(Error);
+    const output = [String(error), ...logs].join("\n");
+    expect(output).toContain(planPath);
+    // Node cuts the text it quotes, so also look for the start of the value.
+    expect(output).not.toContain("provider");
+    const { calls } = (telemetry.capturePostHogException as jest.Mock).mock;
+    expect(calls.map(([reported]) => String(reported)).join("\n")).not.toContain(secret);
+    expect(JSON.stringify((telemetry.track as jest.Mock).mock.calls)).not.toContain(secret);
+    expect(fs.readFileSync(planPath, "utf8")).toBe(malformed);
+  } finally {
+    console.info = info;
+  }
 });

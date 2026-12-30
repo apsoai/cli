@@ -6,7 +6,7 @@ import BaseCommand from "../lib/base-command";
 import { readApsorcFile } from "../lib/apsorc-parser";
 import { writePlannedMigration } from "../lib/ddl/migration-file";
 import { openQuestions, Plan, planWithAnswers, Question } from "../lib/plan";
-import { Baseline, baselineFile, resolveBaseline } from "../lib/plan/baseline";
+import { Baseline, baselineFile, readSavedPlan, resolveBaseline } from "../lib/plan/baseline";
 import { describeQuestion, optionLabel, splitDefaults, sqlHint } from "../lib/plan/prompts";
 import {
   cliBinPath,
@@ -112,11 +112,9 @@ export default class Migrate extends BaseCommand {
     }
     this.say(`Comparing with ${baseline.source}.`);
 
-    const previous: Plan | undefined = fs.existsSync(planPath)
-      ? JSON.parse(fs.readFileSync(planPath).toString())
-      : undefined;
     let plan: Plan;
     try {
+      const previous = fs.existsSync(planPath) ? readSavedPlan(planPath) : undefined;
       plan = planWithAnswers(baseline.schema, apsorc, previous, flags.answer);
     } catch (error) {
       this.fail((error as Error).message);

@@ -217,3 +217,35 @@ Feature: Storage declarations in .apsorc
     Then the backup or the target file contains the exact initial bytes
     When a subsequent migration write fails
     Then the backup contains the exact initial bytes
+
+  @api @critical @negative @security
+  Scenario: [461.16] Refuse a malformed saved plan without source text
+    Given a saved plan has malformed JSON that contains "provider-secret-fixture"
+    When resolveBaseline reads the plan beside the last migration
+    Then the command fails and does not use a different baseline
+    And no error contains "provider-secret-fixture"
+    When resolveBaseline reads the plan in .apso/migration-plan.json
+    Then the command fails and does not use a different baseline
+    And no error contains "provider-secret-fixture"
+    When I run "apso migrate plan --baseline deployed.apsorc" with that plan
+    Then the command fails
+    And no error contains "provider-secret-fixture"
+    When I run "apso migrate --baseline deployed.apsorc" with that plan
+    Then the command fails
+    And no error contains "provider-secret-fixture"
+    When writePlannedMigration reads that plan
+    Then the command writes no migration, backup, or schema
+    And no error contains "provider-secret-fixture"
+
+  @api @critical @edge-case
+  Scenario: [461.17] Keep each initial file and the target file properties
+    Given the clock has one fixed time
+    When createBackup saves two different .apsorc files with the same name
+    Then the two backups contain the exact bytes of their initial files
+    Given .apsorc is a symlink to a schema file with mode 600
+    When writePlannedMigration applies a "nullable" answer
+    Then .apsorc is a symlink to the same schema file
+    And the schema file has nullable true for the target
+    And the schema file has mode 600
+    When a subsequent migration write fails
+    Then the error contains the backup path and the recovery step

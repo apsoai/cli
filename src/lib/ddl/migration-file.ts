@@ -10,8 +10,8 @@ import { isDeepStrictEqual } from "util";
 import { applyEdits, modify } from "jsonc-parser";
 import { createBackup } from "../config/manager";
 import { ApsorcType, parseApsorcText, readApsorcFile } from "../apsorc-parser";
-import { openQuestions, Plan, planMigration, Question } from "../plan";
-import { migrationExtension, migrationsDir } from "../plan/baseline";
+import { openQuestions, planMigration, Question } from "../plan";
+import { migrationExtension, migrationsDir, readSavedPlan } from "../plan/baseline";
 import { pascalCase, snakeCase } from "../utils/casing";
 import { reviewMigration, Finding } from "../verify/review";
 import { applyNullableBackfills, changeDdl, DownDdl, downDdl } from "./change";
@@ -215,6 +215,84 @@ export interface PlannedMigration {
   steps: { name: string; ok: boolean; output?: string }[];
 }
 
+/**
+ * Set nullable on each field and relationship that effectiveAfter makes
+ * nullable. All other bytes stay the same.
+ * @param original - The bytes of the schema file.
+ * @param after - The schema in that file.
+ * @param effectiveAfter - The schema with the nullable answers applied.
+ * @returns The new text of the schema file.
+ */
+function nullableText(
+  original: Buffer,
+  after: ApsorcType,
+  effectiveAfter: ApsorcType
+): string {
+  let text = original.toString("utf8");
+  const setNullable = (location: (string | number)[], matches: number) => {
+    if (matches !== 1)
+      throw new Error(
+        "Cannot set nullable in .apsorc: the answer must match exactly one field or relationship. Edit .apsorc, then run the command again."
+      );
+    text = applyEdits(text, modify(text, [...location, "nullable"], true, {}));
+  };
+  for (const [i, entity] of effectiveAfter.entities.entries()) {
+    for (const [j, field] of (entity.fields ?? []).entries()) {
+      if (field.nullable && !after.entities[i].fields?.[j].nullable)
+        setNullable(
+          ["entities", i, "fields", j],
+          after.entities
+            .filter((e) => e.name === entity.name)
+            .flatMap((e) => e.fields ?? [])
+            .filter((f) => f.name === field.name).length
+        );
+    }
+  }
+  for (const [i, link] of (effectiveAfter.relationships ?? []).entries()) {
+    if (link.nullable && !after.relationships[i].nullable)
+      setNullable(
+        ["relationships", i],
+        after.relationships.filter(
+          (r) =>
+            r.from === link.from &&
+            r.to === link.to &&
+            r.type === link.type &&
+            r.to_name === link.to_name
+        ).length
+      );
+  }
+  if (
+    !Buffer.from(original.toString("utf8")).equals(original) ||
+    !isDeepStrictEqual(parseApsorcText(text), effectiveAfter)
+  )
+    throw new Error("Cannot preserve the schema during nullable edits.");
+  return text;
+}
+
+/**
+ * Replace a file, or the file its symlink names, and keep the mode.
+ * @param file - The path to replace.
+ * @param text - The new content.
+ * @param now - The time stamp for the temporary file name.
+ * @returns Nothing.
+ */
+function replaceFile(file: string, text: string, now: number): void {
+  const target = fs.realpathSync(file);
+  const mode = fs.statSync(target).mode % 0o1_0000;
+  const temporary = path.join(
+    path.dirname(target),
+    `.apsorc-${process.pid}-${now}.tmp`
+  );
+  try {
+    fs.writeFileSync(temporary, text, { flag: "wx", mode: 0o600 });
+    // The umask limits the mode of a new file, so set the mode after the write.
+    fs.chmodSync(temporary, mode);
+    fs.renameSync(temporary, target);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 export function writePlannedMigration(
   projectDir: string,
   before: ApsorcType,
@@ -223,9 +301,7 @@ export function writePlannedMigration(
   now = Date.now()
 ): PlannedMigration {
   const after = readApsorcFile(path.join(projectDir, ".apsorc")).apsorc;
-  const previous: Plan | undefined = fs.existsSync(planPath)
-    ? JSON.parse(fs.readFileSync(planPath).toString())
-    : undefined;
+  const previous = fs.existsSync(planPath) ? readSavedPlan(planPath) : undefined;
   const plan = planMigration(before, after, previous);
   const savePlan = () => {
     fs.mkdirSync(path.dirname(planPath), { recursive: true });
@@ -277,33 +353,13 @@ export function writePlannedMigration(
       ],
     };
   }
+  let backupPath: string | undefined;
+  const schemaFile = path.join(projectDir, ".apsorc");
   if (schemaUpdated) {
-    const file = path.join(projectDir, ".apsorc");
-    let text = fs.readFileSync(file, "utf8");
-    const setNullable = (location: (string | number)[]) => {
-      text = applyEdits(text, modify(text, [...location, "nullable"], true, {}));
-    };
-    for (const [i, entity] of effectiveAfter.entities.entries()) {
-      for (const [j, field] of (entity.fields ?? []).entries()) {
-        if (field.nullable && !after.entities[i].fields?.[j].nullable)
-          setNullable(["entities", i, "fields", j]);
-      }
-    }
-    for (const [i, link] of (effectiveAfter.relationships ?? []).entries()) {
-      if (link.nullable && !after.relationships[i].nullable)
-        setNullable(["relationships", i]);
-    }
-    if (!isDeepStrictEqual(parseApsorcText(text), effectiveAfter))
-      throw new Error("Cannot preserve the schema during nullable edits.");
+    const text = nullableText(fs.readFileSync(schemaFile), after, effectiveAfter);
     savePlan();
-    createBackup(file, projectDir);
-    const temporary = path.join(projectDir, `.apsorc-${process.pid}-${now}.tmp`);
-    try {
-      fs.writeFileSync(temporary, text, { flag: "wx" });
-      fs.renameSync(temporary, file);
-    } finally {
-      fs.rmSync(temporary, { force: true });
-    }
+    backupPath = createBackup(schemaFile, projectDir);
+    replaceFile(schemaFile, text, now);
   }
 
   if (!schemaUpdated) savePlan();
@@ -316,7 +372,6 @@ export function writePlannedMigration(
     };
   const className = `${pascalCase(name)}Migration${now}`;
   const dir = migrationsDir(projectDir, effectiveAfter);
-  fs.mkdirSync(dir, { recursive: true });
   // goose orders by the number before "_", and its own files use
   // YYYYMMDDHHMMSS, so Python and Go use that too.
   const stamp = new Date(now).toISOString().replace(/\D/g, "").slice(0, 14);
@@ -325,20 +380,29 @@ export function writePlannedMigration(
       ? `${stamp}_${snakeCase(name)}`
       : `${now}-${name}-migration`;
   const file = base + migrationExtension(effectiveAfter);
-  const source =
-    effectiveAfter.language === "python"
-      ? alembicMigration(stamp, alembicHead(dir), up, down)
-      : effectiveAfter.language === "go"
-      ? gooseMigration(up, down)
-      : typeormMigration(className, up, down);
-  fs.writeFileSync(path.join(dir, file), source);
-  fs.writeFileSync(
-    path.join(dir, `${base}.plan.json`),
-    // The schemas let later runs find the baseline without being told.
-    JSON.stringify({ ...plan, before, after: effectiveAfter }, null, 2) + "\n"
-  );
-  // The answers now live beside the migration; the next change starts fresh.
-  fs.rmSync(planPath, { force: true });
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const source =
+      effectiveAfter.language === "python"
+        ? alembicMigration(stamp, alembicHead(dir), up, down)
+        : effectiveAfter.language === "go"
+        ? gooseMigration(up, down)
+        : typeormMigration(className, up, down);
+    fs.writeFileSync(path.join(dir, file), source);
+    fs.writeFileSync(
+      path.join(dir, `${base}.plan.json`),
+      // The schemas let later runs find the baseline without being told.
+      JSON.stringify({ ...plan, before, after: effectiveAfter }, null, 2) + "\n"
+    );
+    // The answers now live beside the migration; the next change starts fresh.
+    fs.rmSync(planPath, { force: true });
+  } catch (error) {
+    if (!backupPath) throw error;
+    const { code } = error as NodeJS.ErrnoException;
+    throw new Error(
+      `Cannot write the migration${code ? ` (${code})` : ""}. The command already changed .apsorc. To restore it, copy ${backupPath} to ${schemaFile}.`
+    );
+  }
   const rel = (f: string) => path.relative(projectDir, path.join(dir, f));
   return {
     ok: true,

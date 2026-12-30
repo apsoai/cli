@@ -4,7 +4,7 @@ import { Flags } from "@oclif/core";
 import BaseCommand from "../../lib/base-command";
 import { readApsorcFile } from "../../lib/apsorc-parser";
 import { openQuestions, Plan, planWithAnswers } from "../../lib/plan";
-import { Baseline, resolveBaseline } from "../../lib/plan/baseline";
+import { Baseline, readSavedPlan, resolveBaseline } from "../../lib/plan/baseline";
 import { describeQuestion } from "../../lib/plan/prompts";
 
 export default class MigratePlan extends BaseCommand {
@@ -59,11 +59,9 @@ export default class MigratePlan extends BaseCommand {
     // Keep stdout pure JSON for agents: parser notices go to stderr.
     if (json) console.info = (...m: unknown[]) => process.stderr.write(m.join(" ") + "\n");
 
-    const previous: Plan | undefined = fs.existsSync(planPath)
-      ? JSON.parse(fs.readFileSync(planPath).toString())
-      : undefined;
     let plan: Plan;
     try {
+      const previous = fs.existsSync(planPath) ? readSavedPlan(planPath) : undefined;
       plan = planWithAnswers(before, after, previous, flags.answer);
     } catch (error) {
       this.error((error as Error).message, { exit: 1 });
