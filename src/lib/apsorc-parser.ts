@@ -1,6 +1,7 @@
 import { encryptionErrors } from "./field-encryption";
 import * as fs from "fs";
 import * as path from "path";
+import * as os from "os";
 import rc from "rc";
 import { parseStorage, StorageConfig } from "./storage";
 import { Entity } from "./types/entity";
@@ -421,17 +422,15 @@ export const readApsorcFile = (filePath?: string): {
 };
 
 export const findConfigPath = (): string | null => {
+  const home = process.env.HOME || os.homedir();
+  const homeDir = fs.existsSync(home) ? fs.realpathSync(home) : path.resolve(home);
   let currentDir = process.cwd();
-  while (currentDir !== path.parse(currentDir).root) {
+  while (currentDir !== homeDir) {
     const configPath = path.join(currentDir, ".apsorc");
-    if (fs.existsSync(configPath)) {
-      return configPath;
-    }
-    currentDir = path.dirname(currentDir);
-  }
-  const rootConfigPath = path.join(currentDir, ".apsorc");
-  if (fs.existsSync(rootConfigPath)) {
-    return rootConfigPath;
+    if (fs.existsSync(configPath)) return configPath;
+    const parent = path.dirname(currentDir);
+    if (parent === currentDir) break;
+    currentDir = parent;
   }
   return null;
 };

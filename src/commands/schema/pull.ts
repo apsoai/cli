@@ -58,12 +58,10 @@ export default class SchemaPull extends BaseCommand {
 
     parseStorage(apsorcData.storage);
     const remoteHash = computeSchemaHash(apsorcData);
-    if (apsorcData.storage === undefined) {
-      const local = readApsorcFile(configPath).apsorc;
-      if (local.storage !== undefined) {
-        apsorcData = { ...apsorcData, storage: local.storage };
-        this.log("The remote schema omits storage. The local storage declaration is retained. A subsequent schema push publishes this local storage.");
-      }
+    const local = readApsorcFile(configPath).apsorc;
+    if (apsorcData.storage === undefined && local.storage !== undefined) {
+      apsorcData = { ...apsorcData, storage: local.storage };
+      this.log("The remote schema omits storage. The local storage declaration is retained. A subsequent schema push publishes this local storage.");
     }
 
     // Show what will change

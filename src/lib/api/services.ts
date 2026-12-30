@@ -285,9 +285,12 @@ export const schemaApi = {
   ): Promise<ApsorcType | null> {
     parseStorage(apsorc.storage);
     const id = await resolveServiceId(serviceSlugOrId);
-    return apsorcFromService(
-      await api.patch<Raw>(`/api/services/${id}`, { apsorc })
-    );
+    const response = await api.patch<Raw>(`/api/services/${id}`, { apsorc });
+    try {
+      return apsorcFromService(response);
+    } catch (error) {
+      throw new Error(`The schema update response is invalid. The server may have applied the request. ${error instanceof Error ? error.message : "Cannot read the response schema."}`);
+    }
   },
 
   // Validation is computed locally by the CLI (the schema format is fully

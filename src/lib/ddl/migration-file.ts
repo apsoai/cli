@@ -6,7 +6,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { ApsorcType } from "../apsorc-parser";
+import { ApsorcType, readApsorcFile } from "../apsorc-parser";
 import { openQuestions, Plan, planMigration, Question } from "../plan";
 import { migrationExtension, migrationsDir } from "../plan/baseline";
 import { pascalCase, snakeCase } from "../utils/casing";
@@ -219,9 +219,7 @@ export function writePlannedMigration(
   planPath: string,
   now = Date.now()
 ): PlannedMigration {
-  const after: ApsorcType = JSON.parse(
-    fs.readFileSync(path.join(projectDir, ".apsorc")).toString()
-  );
+  const after = readApsorcFile(path.join(projectDir, ".apsorc")).apsorc;
   const previous: Plan | undefined = fs.existsSync(planPath)
     ? JSON.parse(fs.readFileSync(planPath).toString())
     : undefined;

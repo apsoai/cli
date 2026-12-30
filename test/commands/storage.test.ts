@@ -16,6 +16,7 @@ import McpServe, { validateSchemaObject } from "../../src/commands/mcp/serve";
 import { parseApsorc, parseApsorcV1, parseApsorcV2, readApsorcFile } from "../../src/lib/apsorc-parser";
 import { apsorcToServiceSchema, computeSchemaHash } from "../../src/lib/utils/schema-convert";
 import { schemaApi } from "../../src/lib/api/services";
+import { writePlannedMigration } from "../../src/lib/ddl/migration-file";
 import { api } from "../../src/lib/api/client";
 import { credentials, projectLink } from "../../src/lib/config";
 import * as manager from "../../src/lib/config/manager";
@@ -116,12 +117,44 @@ afterEach(() => {
 });
 
 describe("storage declarations", () => {
+  test.each([{ buckets: [{ name: "home-only" }] }, null])("[461.2] ignores the parent home storage declaration %j", (declaration) => {
+    write({ ...valid, storage: declaration }, path.join(homeDir, ".apsorc"));
+    const project = path.join(homeDir, "project");
+    fs.mkdirSync(project);
+    process.chdir(project);
+    expect(parseApsorc()).not.toHaveProperty("storage");
+    expect(parseApsorc().entities).toEqual(valid.entities);
+    expect(() => readApsorcFile()).toThrow(/No .apsorc/);
+  });
+
+  test("[461.6] planned migrations read internal comments and retain storage", () => {
+    const after = { ...valid, entities: [...valid.entities, { name: "Receipt", created_at: true, updated_at: true, fields: [{ name: "title", type: "text" }] }] };
+    const original = JSON.stringify(after).replace("{", "{\n// project schema\n");
+    fs.writeFileSync(".apsorc", original);
+    const result = writePlannedMigration(dir, valid, "StorageSchema", path.join(dir, ".apso/migration-plan.json"));
+    expect(result.ok).toBe(true);
+    expect(result.needed).toBe(true);
+    expect(fs.existsSync(path.join(dir, result.file!))).toBe(true);
+    expect(fs.readFileSync(".apsorc", "utf8")).toBe(original);
+    expect(readApsorcFile().apsorc.storage).toEqual(storage);
+  });
+
+  test("[461.4] planned migrations sanitize malformed schema errors before a plan write", () => {
+    fs.writeFileSync(".apsorc", `{ "storage": "${secret}" broken }`);
+    const planPath = path.join(dir, ".apso/migration-plan.json");
+    expect(() => writePlannedMigration(dir, valid, "StorageSchema", planPath)).toThrow(/parse/);
+    expect(() => writePlannedMigration(dir, valid, "StorageSchema", planPath)).not.toThrow(secret);
+    expect(fs.existsSync(planPath)).toBe(false);
+  });
+
   test.each(["", " \t\n", "{}", '{"unrelated": true}', "unknown=value\n"])("[461.9] refuses an unrecognized target %j before any file change", async (text) => {
     fs.writeFileSync(".apsorc", text);
     const backup = jest.spyOn(manager, "createBackup");
-    jest.spyOn(schemaApi, "get").mockResolvedValue(withoutStorage());
+    const get = jest.spyOn(schemaApi, "get").mockResolvedValue(withoutStorage());
     expect(() => readApsorcFile()).toThrow();
     await expect(command(SchemaPull, { yes: false }).run()).rejects.toThrow();
+    get.mockResolvedValue(valid);
+    await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/parse|object/);
     await expect(importCommand({ out: ".apsorc", yes: false }).run()).rejects.toThrow();
     await expect(command(SchemaLint, { fix: true }).run()).rejects.toThrow();
     const result = await granularTools.add_entity({ name: "Receipt" });
@@ -203,8 +236,15 @@ describe("storage declarations", () => {
     const patch = jest.spyOn(api, "patch").mockResolvedValue({ apsorc: { ...valid, storage: null } } as never);
     await expect(schemaApi.update("team", "123", { ...valid, storage: null } as never)).rejects.toThrow(/storage/);
     expect(patch).not.toHaveBeenCalled();
-    await expect(schemaApi.update("team", "123", valid)).rejects.toThrow(/storage/);
+    const responseError = await schemaApi.update("team", "123", valid).catch((error) => error);
+    expect(responseError).toBeInstanceOf(Error);
+    expect(responseError.message).toMatch(/response.*server may have applied the request/i);
+    expect(responseError.message).toContain("storage");
+    expect(responseError).not.toHaveProperty("cause");
     expect(patch).toHaveBeenCalledTimes(1);
+    patch.mockRejectedValue(new Error("Request denied."));
+    await expect(schemaApi.update("team", "123", valid)).rejects.toThrow("Request denied.");
+    expect(patch).toHaveBeenCalledTimes(2);
     expect(fs.readFileSync(path.join(root, "README.md"), "utf8")).toMatch(/cannot (find|detect) a credential in a valid bucket name/);
   });
 
@@ -318,11 +358,14 @@ describe("storage declarations", () => {
     expect(JSON.parse(fs.readFileSync(".apsorc").toString())).toEqual(valid);
   });
 
-  test("[461.6] replaces invalid local storage when the remote declares valid storage", async () => {
-    write({ ...valid, storage: null });
+  test("[461.9] refuses invalid local storage when the remote declares valid storage", async () => {
+    const local = { ...valid, storage: null };
+    write(local);
     jest.spyOn(schemaApi, "get").mockResolvedValue(valid);
-    await command(SchemaPull, { yes: true }).run();
-    expect(JSON.parse(fs.readFileSync(".apsorc").toString())).toEqual(valid);
+    const backup = jest.spyOn(manager, "createBackup");
+    await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/storage/);
+    expect(backup).not.toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(".apsorc").toString())).toEqual(local);
   });
 
   test("[461.1] validates and generates without a schema rewrite in either parser version", async () => {
