@@ -12,6 +12,7 @@
  */
 
 import { api } from "./client";
+import { parseStorage } from "../storage";
 import { credentials } from "../config";
 import {
   UserProfile,
@@ -282,6 +283,7 @@ export const schemaApi = {
     serviceSlugOrId: string,
     apsorc: ApsorcType
   ): Promise<ApsorcType | null> {
+    parseStorage(apsorc.storage);
     const id = await resolveServiceId(serviceSlugOrId);
     return apsorcFromService(
       await api.patch<Raw>(`/api/services/${id}`, { apsorc })
@@ -307,12 +309,19 @@ export const schemaApi = {
 
 function apsorcFromService(raw: Raw): ApsorcType | null {
   const rc = raw.apsorc;
+  let apsorc: ApsorcType | null;
   try {
     // Old rows hold the .apsorc as a JSON string.
-    return (typeof rc === "string" ? JSON.parse(rc) : rc) ?? null;
+    apsorc = (typeof rc === "string" ? JSON.parse(rc) : rc) ?? null;
   } catch {
-    return null;
+    throw new Error("Cannot parse remote .apsorc JSON.");
   }
+  if (apsorc !== null) {
+    if (typeof apsorc !== "object" || Array.isArray(apsorc))
+      throw new Error("Remote .apsorc must be an object.");
+    parseStorage(apsorc.storage);
+  }
+  return apsorc;
 }
 
 /**

@@ -4,6 +4,8 @@
  * TypeScript interfaces for platform API responses and requests.
  */
 
+import { StorageConfig } from "../storage";
+
 /**
  * API error response structure
  */
@@ -67,6 +69,7 @@ export interface Service {
  * This represents the platform's ServiceSchema format
  */
 export interface ServiceSchema {
+  storage?: StorageConfig;
   id: string;
   serviceId: string;
   version: number;

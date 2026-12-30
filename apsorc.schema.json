@@ -4,6 +4,42 @@
   "description": "Schema for the .apsorc file used by APSO to define entities and relationships.",
   "type": "object",
   "properties": {
+    "storage": {
+      "description": "Optional bucket declarations. The public flag defaults to false. Declaration removal never requests data deletion.",
+      "type": "object",
+      "required": [
+        "buckets"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "buckets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80,
+                "pattern": "\\S"
+              },
+              "public": {
+                "type": "boolean",
+                "description": "The bucket is private when this flag is absent."
+              },
+              "versioning": {
+                "type": "boolean",
+                "description": "An absent flag makes no request to enable versioning."
+              }
+            }
+          }
+        }
+      }
+    },
     "version": {
       "description": "Schema version identifier.",
       "type": "integer",

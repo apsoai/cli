@@ -1,0 +1,286 @@
+import { afterEach, beforeEach, describe, expect, jest, test } from "@jest/globals";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import Ajv from "ajv";
+import inquirer from "inquirer";
+import Generate from "../../src/commands/generate";
+import SchemaValidate, { localSchemaCheck } from "../../src/commands/schema/validate";
+import SchemaPull from "../../src/commands/schema/pull";
+import SchemaPush from "../../src/commands/schema/push";
+import Import, { writeApsorcFile } from "../../src/commands/import";
+import McpServe, { validateSchemaObject } from "../../src/commands/mcp/serve";
+import { parseApsorc, parseApsorcV1, parseApsorcV2, readApsorcFile } from "../../src/lib/apsorc-parser";
+import { apsorcToServiceSchema, computeSchemaHash } from "../../src/lib/utils/schema-convert";
+import { schemaApi } from "../../src/lib/api/services";
+import { api } from "../../src/lib/api/client";
+import { credentials, projectLink } from "../../src/lib/config";
+import * as manager from "../../src/lib/config/manager";
+import * as telemetry from "../../src/lib/telemetry/telemetry";
+
+const root = path.resolve(__dirname, "../..");
+const valid = JSON.parse(fs.readFileSync(path.join(root, "test/apsorc-json/storage-valid.json")).toString());
+const invalid: { label: string; storage: unknown }[] = JSON.parse(fs.readFileSync(path.join(root, "test/apsorc-json/storage-invalid.json")).toString());
+const storage = valid.storage;
+const secret = "provider-secret-fixture";
+const withoutStorage = () => {
+  const schema = { ...valid };
+  delete schema.storage;
+  return schema;
+};
+type ToolResult = { isError?: boolean; content: { text?: string }[] };
+type Handler = (args: { schema_json?: string }) => Promise<ToolResult>;
+let validateMcp: Handler;
+let dir: string;
+let homeDir: string;
+let logs: string[];
+const cwd = process.cwd();
+const originalHome = process.env.HOME;
+const originalArgs = process.argv;
+const originalExit = process.exitCode;
+let apsoEnv: Record<string, string | undefined>;
+
+function write(schema: unknown, file = ".apsorc") {
+  fs.writeFileSync(file, JSON.stringify(schema, null, 2));
+}
+
+function command<T>(Command: new (...args: any[]) => T, flags: object): T {
+  const instance = new Command([], {} as never);
+  Object.assign(instance as object, {
+    parse: async () => ({ flags }),
+    log: (...args: unknown[]) => { logs.push(args.join(" ")); },
+    warn: (message: unknown) => { logs.push(String(message)); },
+    error: (error: unknown) => { throw error instanceof Error ? error : new Error(String(error)); },
+  });
+  return instance;
+}
+
+beforeEach(() => {
+  dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "apso-storage-")));
+  homeDir = path.join(dir, "home");
+  fs.mkdirSync(homeDir);
+  process.chdir(dir);
+  process.env.HOME = homeDir;
+  process.argv = [process.execPath, "apso"];
+  apsoEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^apso_/i.test(key)));
+  for (const key of Object.keys(apsoEnv)) delete process.env[key];
+  logs = [];
+  write(valid);
+  jest.spyOn(console, "log").mockImplementation(() => { /* no-op */ });
+  jest.spyOn(credentials, "isValid").mockReturnValue(true);
+  jest.spyOn(projectLink, "exists").mockReturnValue(true);
+  jest.spyOn(projectLink, "read").mockReturnValue({ workspaceSlug: "team", serviceSlug: "123" } as never);
+  jest.spyOn(projectLink, "updateSyncMetadata").mockImplementation(() => { /* no-op */ });
+  jest.spyOn(inquirer, "prompt").mockResolvedValue({ confirm: true });
+  jest.spyOn(telemetry, "track").mockImplementation(() => { /* no-op */ });
+  jest.spyOn(telemetry, "captureException").mockImplementation(() => { /* no-op */ });
+  jest.spyOn(telemetry, "capturePostHogException").mockImplementation(() => { /* no-op */ });
+  jest.spyOn(telemetry, "shutdownTelemetry").mockResolvedValue();
+  const server = {
+    tool: (...args: unknown[]) => {
+      if (args[0] === "validate_schema") validateMcp = args.at(-1) as Handler;
+    },
+  };
+  const mcp = new McpServe([], {} as never) as unknown as { registerTools: (server: unknown) => void };
+  mcp.registerTools(server);
+});
+
+afterEach(() => {
+  process.chdir(cwd);
+  fs.rmSync(dir, { recursive: true, force: true });
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  for (const key of Object.keys(process.env)) if (/^apso_/i.test(key)) delete process.env[key];
+  Object.assign(process.env, apsoEnv);
+  process.argv = originalArgs;
+  process.exitCode = originalExit;
+  jest.restoreAllMocks();
+});
+
+describe("storage declarations", () => {
+  test("[461.1] validates and generates without a schema rewrite in either parser version", async () => {
+    const before = fs.readFileSync(".apsorc");
+    await command(SchemaValidate, { local: true }).run();
+    expect(logs).toContain("Validation passed.");
+    expect(parseApsorc()).toHaveProperty("storage", storage);
+    expect(parseApsorcV1({ ...valid, version: 1 })).toHaveProperty("storage", storage);
+    expect(parseApsorcV2(valid)).toHaveProperty("storage", storage);
+    await command(Generate, { language: "typescript", "skip-format": true }).run();
+    expect(fs.existsSync("src/autogen/Invoice/Invoice.entity.ts")).toBe(true);
+    expect(fs.readFileSync(".apsorc").equals(before)).toBe(true);
+  });
+
+  test("[461.2] keeps entity and relationship results unchanged without storage", () => {
+    const plain = withoutStorage();
+    write(plain);
+    const parsed = parseApsorc();
+    expect(parsed).not.toHaveProperty("storage");
+    expect(parsed.entities).toEqual(plain.entities);
+    expect(parsed.relationshipMap).toEqual({});
+    expect(apsorcToServiceSchema(parsed)).not.toHaveProperty("storage");
+    expect(apsorcToServiceSchema(parsed).entities[0].name).toBe("Invoice");
+  });
+
+  test.each(invalid)("[461.3] refuses $label at every validation and generation entry point", async ({ label, storage: badStorage }) => {
+    const schema = { ...valid, storage: badStorage };
+    write(schema);
+    expect(() => parseApsorc()).toThrow(/storage/);
+    expect(() => parseApsorcV1(schema)).toThrow(/storage/);
+    expect(() => parseApsorcV2(schema)).toThrow(/storage/);
+    await expect(localSchemaCheck()).rejects.toThrow(/storage/);
+    expect(validateSchemaObject(schema).join("\n")).toContain("storage");
+    for (const args of [{ schema_json: JSON.stringify(schema) }, {}]) {
+      // eslint-disable-next-line no-await-in-loop -- each fixture uses both MCP paths
+      const result = await validateMcp(args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("storage");
+    }
+    await expect(command(Generate, { language: "typescript", "skip-format": true }).run()).rejects.toThrow(/storage/);
+    expect(fs.existsSync("src")).toBe(false);
+    const jsonSchema = JSON.parse(fs.readFileSync(path.join(root, "apsorc.schema.json")).toString());
+    const check = new Ajv({ strict: false }).compile(jsonSchema.properties.storage);
+    // JSON Schema cannot compare one property across array items.
+    if (label !== "duplicate names") expect(check(badStorage)).toBe(false);
+  });
+
+  test("[461.4] keeps credential values and keys out of errors and telemetry, including JSON syntax failures", async () => {
+    const get = jest.spyOn(api, "get");
+    const patch = jest.spyOn(api, "patch");
+    for (const item of invalid.filter((fixture) => /credential|unknown/.test(fixture.label))) {
+      const schema = { ...valid, storage: item.storage };
+      write(schema);
+      // eslint-disable-next-line no-await-in-loop -- inspect telemetry for both credential positions
+      await expect(Generate.run(["--language", "typescript", "--skip-format"], root)).rejects.toThrow(/storage/);
+      // eslint-disable-next-line no-await-in-loop -- the command error must omit the credential
+      await expect(command(SchemaValidate, { local: true }).run()).rejects.not.toThrow(secret);
+      // eslint-disable-next-line no-await-in-loop -- each path must omit supplied values and keys
+      expect(JSON.stringify(await validateMcp({ schema_json: JSON.stringify(schema) }))).not.toContain(secret);
+      // eslint-disable-next-line no-await-in-loop -- current-file MCP validation must also be safe
+      expect(JSON.stringify(await validateMcp({}))).not.toContain(secret);
+    }
+    const malformed = `{ "storage": { "buckets": [], "token": "${secret}" broken } }`;
+    fs.writeFileSync(".apsorc", malformed);
+    expect(() => parseApsorc()).toThrow(/parse/);
+    expect(() => parseApsorc()).not.toThrow(secret);
+    expect(() => readApsorcFile()).not.toThrow(secret);
+    await expect(Generate.run(["--language", "typescript", "--skip-format"], root)).rejects.not.toThrow(secret);
+    await expect(command(SchemaValidate, { local: true }).run()).rejects.not.toThrow(secret);
+    for (const args of [{ schema_json: malformed }, {}]) {
+      // eslint-disable-next-line no-await-in-loop -- both MCP paths parse untrusted text
+      const result = await validateMcp(args);
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain(secret);
+    }
+    expect(JSON.stringify((telemetry.track as jest.Mock).mock.calls)).not.toContain(secret);
+    const errors = (telemetry.capturePostHogException as jest.Mock).mock.calls.map(([error]) => String(error));
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.join("\n")).not.toContain(secret);
+    expect(get).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+    expect(validateSchemaObject(null as never)).toEqual([expect.stringContaining("object")]);
+  });
+
+  test("[461.5] carries storage through conversion, server validation, update, get, and unchanged diff", async () => {
+    expect(apsorcToServiceSchema(parseApsorc())).toHaveProperty("storage", storage);
+    const validate = jest.spyOn(schemaApi, "validate").mockResolvedValue({ valid: true, errors: [] });
+    await command(SchemaValidate, { local: false }).run();
+    expect(validate).toHaveBeenCalledWith("team", "123", expect.objectContaining({ storage }));
+    const patch = jest.spyOn(api, "patch").mockResolvedValue({ apsorc: JSON.stringify(valid) } as never);
+    const get = jest.spyOn(api, "get").mockResolvedValue({ apsorc: valid } as never);
+    expect(await schemaApi.update("team", "123", valid)).toEqual(valid);
+    expect(patch).toHaveBeenCalledWith("/api/services/123", { apsorc: valid });
+    expect(await schemaApi.get("team", "123")).toEqual(valid);
+    expect(await schemaApi.diff("team", "123", valid)).toEqual({ hasChanges: false, added: [], removed: [], modified: [] });
+    get.mockResolvedValue({ apsorc: withoutStorage(), storage } as never);
+    expect(await schemaApi.get("team", "123")).not.toHaveProperty("storage");
+    get.mockResolvedValue({ apsorc: JSON.stringify({ ...valid, storage: null }) } as never);
+    await expect(schemaApi.get("team", "123")).rejects.toThrow(/storage/);
+    get.mockResolvedValue({ apsorc: `{ "storage": "${secret}" broken }` } as never);
+    await expect(schemaApi.get("team", "123")).rejects.not.toThrow(secret);
+  });
+
+  test("[461.6] retains local storage and the original backup, then accepts an explicit remote declaration", async () => {
+    const original = fs.readFileSync(".apsorc");
+    const get = jest.spyOn(schemaApi, "get").mockResolvedValue(withoutStorage());
+    const backup = jest.spyOn(manager, "createBackup");
+    await command(SchemaPull, { yes: true }).run();
+    expect(JSON.parse(fs.readFileSync(".apsorc").toString()).storage).toEqual(storage);
+    expect(fs.readFileSync(backup.mock.results[0].value as string).equals(original)).toBe(true);
+    expect(logs.join("\n")).toContain("remote schema omits storage");
+    expect(projectLink.updateSyncMetadata).toHaveBeenLastCalledWith(expect.objectContaining({
+      localSchemaHash: computeSchemaHash(valid),
+      remoteSchemaHash: computeSchemaHash(withoutStorage()),
+    }));
+    writeApsorcFile({ ...withoutStorage(), entities: [] }, ".apsorc");
+    expect(JSON.parse(fs.readFileSync(".apsorc").toString()).storage).toEqual(storage);
+    const remote = { ...valid, storage: { buckets: [{ name: "assets", public: true }] } };
+    get.mockResolvedValue(remote);
+    await command(SchemaPull, { yes: true }).run();
+    expect(JSON.parse(fs.readFileSync(".apsorc").toString()).storage).toEqual(remote.storage);
+    expect(projectLink.updateSyncMetadata).toHaveBeenLastCalledWith(expect.objectContaining({ remoteSchemaHash: computeSchemaHash(remote) }));
+  });
+
+  test("[461.7] leaves optional flags absent and never issues a data deletion request", async () => {
+    const declaration = { buckets: [{ name: "invoices" }] };
+    write({ ...valid, storage: declaration });
+    expect(apsorcToServiceSchema(parseApsorc())).toHaveProperty("storage", declaration);
+    expect(apsorcToServiceSchema(parseApsorc())).not.toHaveProperty("storage.buckets.0.public");
+    const get = jest.spyOn(api, "get").mockResolvedValue({ apsorc: valid } as never);
+    const patch = jest.spyOn(api, "patch").mockResolvedValue({ apsorc: withoutStorage() } as never);
+    const remove = jest.spyOn(api, "delete");
+    write(withoutStorage());
+    await command(SchemaPush, { yes: true }).run();
+    expect(get).toHaveBeenCalledWith("/api/services/123");
+    expect(patch).toHaveBeenCalledWith("/api/services/123", { apsorc: withoutStorage() });
+    expect(remove).not.toHaveBeenCalled();
+    const readme = fs.readFileSync(path.join(root, "README.md"), "utf8");
+    expect(readme).toMatch(/public[^\n]*defaults to `?false/);
+    expect(readme).toMatch(/remov[^\n]*never requests data deletion/i);
+  });
+
+  test.each(["a", "a".repeat(80), "😀".repeat(80)])("[461.8] accepts the name boundary %s", async (name) => {
+    const declaration = { buckets: [{ name }] };
+    write({ ...valid, storage: declaration });
+    expect(parseApsorc()).toHaveProperty("storage", declaration);
+    const checked = await localSchemaCheck();
+    expect(checked.errors).toEqual([]);
+    const schema = JSON.parse(fs.readFileSync(path.join(root, "apsorc.schema.json")).toString());
+    expect(new Ajv({ strict: false }).compile(schema.properties.storage)(declaration)).toBe(true);
+    write({ ...valid, storage: { buckets: [] } });
+    expect(parseApsorc()).toHaveProperty("storage.buckets", []);
+  });
+
+  test("[461.9] stops invalid target or remote storage before prompts, backups, and file writes", async () => {
+    const get = jest.spyOn(schemaApi, "get").mockResolvedValue(withoutStorage());
+    const backup = jest.spyOn(manager, "createBackup");
+    const bad = { ...valid, storage: { buckets: [{ name: "invoice", public: "false" }] } };
+    write(bad);
+    const before = fs.readFileSync(".apsorc");
+    await expect(command(SchemaPull, { yes: false }).run()).rejects.toThrow(/storage/);
+    expect(() => writeApsorcFile(withoutStorage(), ".apsorc")).toThrow(/storage/);
+    const importer = command(Import, { schema: "public", "connection-string": "postgresql://fixture", out: ".apsorc", yes: false });
+    Object.assign(importer, { makeIntrospector: () => ({ introspect: async () => ({ schema: "public", tables: [{ name: "invoice", primaryKey: ["id"], columns: [{ name: "id", udtName: "int4", dataType: "base", nullable: false, default: null, ordinal: 1, isEnum: false }], foreignKeys: [], uniqueConstraints: [], indexes: [] }], enums: [], skipped: { views: [], systemSchemas: [] } }) }) });
+    await expect(importer.run()).rejects.toThrow(/storage/);
+    expect(fs.readFileSync(".apsorc").equals(before)).toBe(true);
+    write(valid);
+    get.mockResolvedValue(bad as never);
+    await expect(command(SchemaPull, { yes: false }).run()).rejects.toThrow(/storage/);
+    expect(inquirer.prompt).not.toHaveBeenCalled();
+    expect(backup).not.toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(".apsorc").toString())).toEqual(valid);
+  });
+
+  test("[461.10] reads the exact commented output file and accepts explicit empty remote buckets", async () => {
+    write({ ...valid, storage: { buckets: [{ name: "unrelated" }] } }, path.join(homeDir, ".apsorc"));
+    const out = path.join(dir, "target.apsorc");
+    fs.writeFileSync(out, JSON.stringify(valid).replace('"version":', '/* local schema */ "version":'));
+    writeApsorcFile({ ...withoutStorage(), entities: [] }, out);
+    expect(JSON.parse(fs.readFileSync(out).toString()).storage).toEqual(storage);
+    fs.writeFileSync(".apsorc", `[storage]\nbuckets[]=invalid\n`);
+    expect(() => writeApsorcFile(withoutStorage(), ".apsorc")).toThrow(/storage/);
+    write(valid);
+    jest.spyOn(schemaApi, "get").mockResolvedValue({ ...valid, storage: { buckets: [] } });
+    await command(SchemaPull, { yes: true }).run();
+    expect(JSON.parse(fs.readFileSync(".apsorc").toString()).storage).toEqual({ buckets: [] });
+  });
+});

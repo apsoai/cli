@@ -4,7 +4,8 @@ import inquirer from "inquirer";
 import BaseCommand from "../../lib/base-command";
 import { credentials, projectLink, createBackup } from "../../lib/config";
 import { schemaApi } from "../../lib/api/services";
-import { findConfigPath } from "../../lib/apsorc-parser";
+import { findConfigPath, readApsorcFile } from "../../lib/apsorc-parser";
+import { parseStorage } from "../../lib/storage";
 import { computeSchemaHash } from "../../lib/utils/schema-convert";
 import { isInteractive, missingFlag } from "../../lib/utils/interactive";
 
@@ -39,7 +40,7 @@ export default class SchemaPull extends BaseCommand {
     }
 
     // The platform stores the .apsorc whole, so it is written back as it is.
-    const apsorcData = await schemaApi.get(
+    let apsorcData = await schemaApi.get(
       link.workspaceSlug,
       link.serviceSlug
     );
@@ -53,6 +54,14 @@ export default class SchemaPull extends BaseCommand {
     const configPath = findConfigPath();
     if (!configPath) {
       this.error("No .apsorc file found. Run 'apso init' first.");
+    }
+
+    parseStorage(apsorcData.storage);
+    const local = readApsorcFile(configPath).apsorc;
+    const remoteHash = computeSchemaHash(apsorcData);
+    if (apsorcData.storage === undefined && local.storage !== undefined) {
+      apsorcData = { ...apsorcData, storage: local.storage };
+      this.log("The remote schema omits storage. The local storage declaration is retained.");
     }
 
     // Show what will change
@@ -97,7 +106,7 @@ export default class SchemaPull extends BaseCommand {
     projectLink.updateSyncMetadata({
       lastSyncedAt: new Date().toISOString(),
       localSchemaHash: hash,
-      remoteSchemaHash: hash,
+      remoteSchemaHash: remoteHash,
     });
 
     this.log("Schema pulled successfully.");

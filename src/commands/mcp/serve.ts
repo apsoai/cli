@@ -7,6 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import BaseCommand from "../../lib/base-command";
+import { parseStorage } from "../../lib/storage";
 import { track, captureException } from "../../lib/telemetry/telemetry";
 import { parseApsorc, findConfigPath } from "../../lib/apsorc-parser";
 import {
@@ -253,7 +254,12 @@ export default class McpServe extends BaseCommand {
         try {
           if (schema_json) {
             // Validate the provided JSON
-            const schema = JSON.parse(schema_json);
+            let schema;
+            try {
+              schema = JSON.parse(schema_json);
+            } catch {
+              throw new Error("Cannot parse schema JSON.");
+            }
             const errors = validateSchemaObject(schema);
             let lintReport = "";
             if (errors.length === 0) {
@@ -1051,6 +1057,13 @@ export default class McpServe extends BaseCommand {
 
 // ── Validation helper ──────────────────────────────────────────────
 export function validateSchemaObject(schema: Record<string, unknown>): string[] {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema))
+    return ["Schema must be an object."];
+  try {
+    parseStorage(schema.storage);
+  } catch (error) {
+    return [(error as Error).message];
+  }
   const errors: string[] = [];
 
   if (!schema.version) {
