@@ -75,7 +75,7 @@ Add to your MCP configuration:
 | Resource | URI | Description |
 |----------|-----|-------------|
 | Schema reference | `apso://schema-guide` | Schema design guidelines and examples |
-| Current schema | `apso://current-schema` | Your project's current `.apsorc` |
+| Current schema | `apso://current-schema` | The validated `.apsorc` of your project, as JSON without comments |
 
 ## Connect
 

@@ -249,3 +249,43 @@ Feature: Storage declarations in .apsorc
     And the schema file has mode 600
     When a subsequent migration write fails
     Then the error contains the backup path and the recovery step
+
+  @api @critical @edge-case
+  Scenario: [461.18] Delete the plan file when a nullable answer needs no SQL
+    Given the deployed schema has nullable field "title" on entity "Invoice"
+    And .apsorc makes that field required
+    And the migration plan answers that field with "nullable"
+    When writePlannedMigration applies that answer
+    Then the result has needed false and schemaUpdated true
+    And the target field or relationship has nullable true
+    And a backup contains the exact initial file bytes
+    And the command writes no migration
+    And the file .apso/migration-plan.json does not exist
+    When the author makes the field required again and runs writePlannedMigration
+    Then the result contains an open question for that field
+    And the target file does not change
+    Given the plan file has the "nullable" answer and .apsorc makes the field required
+    When the backup write fails
+    Then the target file does not change
+    And the plan file keeps the "nullable" answer
+    When the schema replacement fails
+    Then the plan file keeps the "nullable" answer
+    When the plan file deletion fails
+    Then the error contains the plan path, the backup path and the recovery step
+
+  @api @critical @security
+  Scenario: [461.19] Return validated content from the MCP current-schema resource
+    Given .apsorc declares bucket "invoices" with public false and versioning true
+    When an MCP client reads "apso://current-schema"
+    Then the resource returns JSON that equals the validated schema
+    And the resource has the type "application/json"
+    And the resource keeps the entities and relationships
+    Given .apsorc has a first storage property that contains "provider-secret-fixture"
+    And a second storage property in the same object declares bucket "invoices"
+    When an MCP client reads "apso://current-schema"
+    Then the resource returns the storage declaration with bucket "invoices"
+    And the resource text does not contain "provider-secret-fixture"
+    Given .apsorc has a comment that contains "provider-secret-fixture"
+    When an MCP client reads "apso://current-schema"
+    Then the resource text does not contain "provider-secret-fixture"
+    And the target file does not change

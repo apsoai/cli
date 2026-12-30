@@ -1042,8 +1042,8 @@ export default class McpServe extends BaseCommand {
 
         let content: string;
         try {
-          readApsorcFile(configPath);
-          content = fs.readFileSync(configPath, "utf-8");
+          // The file text can show a duplicate key or a comment that the validation does not see.
+          content = JSON.stringify(readApsorcFile(configPath).apsorc, null, 2);
         } catch {
           throw new Error("Cannot read current schema.");
         }

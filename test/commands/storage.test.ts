@@ -9,6 +9,7 @@ import Dev from "../../src/commands/dev";
 import Doctor from "../../src/commands/doctor";
 import Init from "../../src/commands/init";
 import Migrate from "../../src/commands/migrate";
+import MigrateGenerate from "../../src/commands/migrate/generate";
 import MigratePlan from "../../src/commands/migrate/plan";
 import { writeApsorcIdentity } from "../../src/lib/utils/apsorc-identity";
 import { stampApsorcLanguage } from "../../src/lib/utils/template";
@@ -48,7 +49,7 @@ type ToolResult = { isError?: boolean; content: { text?: string }[] };
 type Handler = (args: { schema_json?: string }) => Promise<ToolResult>;
 let validateMcp: Handler;
 let granularTools: Record<string, (input: unknown) => Promise<ToolResult>>;
-let currentSchema: () => Promise<{ contents: { text: string }[] }>;
+let currentSchema: () => Promise<{ contents: { uri: string; mimeType: string; text: string }[] }>;
 let dir: string;
 let homeDir: string;
 let logs: string[];
@@ -907,6 +908,7 @@ test.each([
   const [name] = fs.readdirSync(".apso/backups");
   const backup = path.join(".apso/backups", name);
   expect(fs.readFileSync(backup, "utf8")).toBe(original);
+  expect(fs.existsSync(".apso/migration-plan.json")).toBe(false);
   const output = logs.join("\n");
   if (json) expect(JSON.parse(output)).toEqual({ status: "up-to-date", schemaUpdated: true, backup });
   else {
@@ -914,4 +916,54 @@ test.each([
     expect(output).toContain(backup);
     expect(output).not.toContain("The database already matches .apsorc. Nothing to migrate.");
   }
+});
+
+const titleSchema = (nullable: boolean) => ({
+  ...valid,
+  entities: [{ name: "Invoice", fields: [{ name: "title", type: "text", nullable }] }],
+});
+
+test("[461.18] apso migrate generate deletes the plan after a nullable answer that needs no SQL", async () => {
+  write(titleSchema(false));
+  write(titleSchema(true), "deployed.apsorc");
+  jest.spyOn(MigratePlan.prototype, "log").mockImplementation(() => { /* no-op */ });
+  jest.spyOn(MigrateGenerate.prototype, "log").mockImplementation((message) => {
+    logs.push(String(message));
+  });
+  await MigratePlan.run(["--baseline", "deployed.apsorc", "--answer", "backfill:Invoice.title=nullable"], root);
+  expect(fs.existsSync(".apso/migration-plan.json")).toBe(true);
+  await MigrateGenerate.run(["--baseline", "deployed.apsorc", "--json"], root);
+  expect(JSON.parse(logs.join("\n"))).toMatchObject({ ok: true, needed: false, schemaUpdated: true });
+  expect(readApsorcFile().apsorc.entities[0].fields![0].nullable).toBe(true);
+  expect(fs.existsSync(".apso/migration-plan.json")).toBe(false);
+});
+
+test("[461.19] the current-schema resource returns the validated schema as JSON", async () => {
+  const schema = { ...valid, relationships: [{ from: "Invoice", to: "Invoice", type: "ManyToOne", to_name: "parent", nullable: true }] };
+  const text = `// ${secret}\n${JSON.stringify(schema).replace("{", `{ /* ${secret} */ `)}`;
+  fs.writeFileSync(".apsorc", text);
+  const { contents } = await currentSchema();
+  expect(contents).toHaveLength(1);
+  expect(contents[0]).toMatchObject({ uri: "apso://current-schema", mimeType: "application/json" });
+  expect(JSON.parse(contents[0].text)).toEqual(schema);
+  expect(contents[0].text).not.toContain(secret);
+  expect(fs.readFileSync(".apsorc", "utf8")).toBe(text);
+});
+
+test("[461.19] the current-schema resource omits a replaced duplicate storage value", async () => {
+  // JSON.stringify cannot write a duplicate key, so add the first one as text.
+  const text = JSON.stringify(valid).replace("{", `{"storage":{"token":"${secret}"},`);
+  fs.writeFileSync(".apsorc", text);
+  const { contents } = await currentSchema();
+  expect(JSON.parse(contents[0].text).storage).toEqual(storage);
+  expect(contents[0].text).not.toContain(secret);
+  expect(fs.readFileSync(".apsorc", "utf8")).toBe(text);
+});
+
+test("[461.19] the current-schema resource keeps its refusal and absent-file replies", async () => {
+  write({ ...valid, storage: { buckets: [], [secret]: true } });
+  await expect(currentSchema()).rejects.toThrow(/^Cannot read current schema\.$/);
+  fs.rmSync(".apsorc");
+  const { contents } = await currentSchema();
+  expect(contents[0]).toMatchObject({ mimeType: "text/plain", text: expect.stringContaining("No .apsorc file found") });
 });

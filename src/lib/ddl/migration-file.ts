@@ -365,7 +365,18 @@ export function writePlannedMigration(
   }
 
   if (!schemaUpdated) savePlan();
-  if (up.length === 0)
+  if (up.length === 0) {
+    // .apsorc now holds the nullable answers. If the plan stays, a later run uses them again.
+    if (backupPath) {
+      try {
+        fs.rmSync(planPath, { force: true });
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        throw new Error(
+          `Cannot delete the used migration plan${code ? ` (${code})` : ""}. The command already changed .apsorc. Delete ${planPath} before the next run. To restore .apsorc, copy ${backupPath} to ${schemaFile}.`
+        );
+      }
+    }
     return {
       ok: true,
       needed: false,
@@ -375,6 +386,7 @@ export function writePlannedMigration(
       }),
       steps: [{ name: "render", ok: true }],
     };
+  }
   const className = `${pascalCase(name)}Migration${now}`;
   const dir = migrationsDir(projectDir, effectiveAfter);
   // goose orders by the number before "_", and its own files use

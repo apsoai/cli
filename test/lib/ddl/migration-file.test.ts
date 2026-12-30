@@ -331,3 +331,83 @@ test.each(["-migration.ts", "-migration.plan.json"])("[461.17] names the backup 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function deployedNullableProject() {
+  const { dir, file, planPath } = nullableProject();
+  const deployed = readApsorcFile(file).apsorc;
+  deployed.entities = [{ name: "Invoice", fields: [{ name: "title", type: "text", nullable: true }] }] as never;
+  deployed.relationships = [];
+  const text = "// schema comment\r\n" + JSON.stringify(deployed, null, 2).replace('"nullable": true', '"nullable": false');
+  fs.writeFileSync(file, text);
+  const plan = planMigration(deployed, readApsorcFile(file).apsorc);
+  expect(plan.questions.map((q) => q.id)).toEqual(["backfill:Invoice.title"]);
+  plan.questions[0].answer = "nullable";
+  fs.writeFileSync(planPath, JSON.stringify(plan));
+  return { dir, deployed, file, text, planPath };
+}
+
+test("[461.18] deletes the used plan file, so a required field raises the question again", () => {
+  const { dir, deployed, file, text, planPath } = deployedNullableProject();
+  try {
+    const result = writePlannedMigration(dir, deployed, "Nullable", planPath);
+    expect(result).toMatchObject({ ok: true, needed: false, schemaUpdated: true });
+    expect(readApsorcFile(file).apsorc.entities[0].fields![0].nullable).toBe(true);
+    expect(fs.readFileSync(path.join(dir, result.backup!), "utf8")).toBe(text);
+    expect(fs.existsSync(path.join(dir, "src/migrations"))).toBe(false);
+    expect(fs.existsSync(planPath)).toBe(false);
+
+    fs.writeFileSync(file, text);
+    const again = writePlannedMigration(dir, deployed, "Nullable", planPath);
+    expect(again.ok).toBe(false);
+    expect(again.open?.map((q) => q.id)).toEqual(["backfill:Invoice.title"]);
+    expect(fs.readFileSync(file, "utf8")).toBe(text);
+    expect(backupsIn(dir)).toHaveLength(1);
+    // The plan with the open question stays for the author to answer.
+    expect(fs.existsSync(planPath)).toBe(true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.each(["backup", "rename"])("[461.18] keeps the target and the nullable answer when the %s fails", (failure) => {
+  const { dir, deployed, file, text, planPath } = deployedNullableProject();
+  const fail = () => {
+    throw new Error(`${failure} failed`);
+  };
+  if (failure === "backup") jest.spyOn(manager, "createBackup").mockImplementation(fail);
+  else jest.spyOn(require("fs") as typeof fs, "renameSync").mockImplementation(fail);
+  try {
+    expect(() => writePlannedMigration(dir, deployed, "Nullable", planPath)).toThrow(`${failure} failed`);
+    expect(fs.readFileSync(file, "utf8")).toBe(text);
+    expect(JSON.parse(fs.readFileSync(planPath).toString()).questions[0].answer).toBe("nullable");
+  } finally {
+    jest.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[461.18] names the plan, the backup and the recovery step when the plan deletion fails", () => {
+  const { dir, deployed, file, text, planPath } = deployedNullableProject();
+  const remove = fs.rmSync;
+  jest.spyOn(require("fs") as typeof fs, "rmSync").mockImplementation((target, options) => {
+    if (target === planPath) throw Object.assign(new Error("deletion failed"), { code: "EACCES" });
+    remove(target, options);
+  });
+  try {
+    let message = "";
+    try {
+      writePlannedMigration(dir, deployed, "Nullable", planPath);
+    } catch (error) {
+      message = String(error);
+    }
+    const [backup] = backupsIn(dir);
+    expect(message).toContain("EACCES");
+    expect(message).toContain(`Delete ${planPath}`);
+    expect(message).toContain(`copy ${path.join(dir, ".apso/backups", backup)} to ${file}`);
+    expect(fs.readFileSync(path.join(dir, ".apso/backups", backup), "utf8")).toBe(text);
+    expect(readApsorcFile(file).apsorc.entities[0].fields![0].nullable).toBe(true);
+  } finally {
+    jest.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
