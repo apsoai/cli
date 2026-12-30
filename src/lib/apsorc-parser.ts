@@ -388,10 +388,16 @@ export const parseApsorc = (): ParsedApsorc => {
 const parseApsorcContent = (content: string): ApsorcType => {
   const stripComments: (text: string) => string = createRequire(require.resolve("rc"))("strip-json-comments");
   const text = stripComments(content);
-  // Reject JSON without its first brace before INI accepts the text.
-  if (/^\s*"/.test(text)) JSON.parse(text);
+  // Reject JSON punctuation outside INI values before INI accepts the text.
+  const json = text.split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    if (/^[#;]/.test(trimmed)) return false;
+    const section = /^\[[^"[\]{}]+]\s*(?:[#;].*)?$/.test(trimmed);
+    return /^[^=]*["{}]/.test(trimmed) || (trimmed.startsWith("[") && !section);
+  });
+  if (json) return JSON.parse(text);
   const parse: (text: string) => ApsorcType = require("rc/lib/utils").parse;
-  return parse(/^\s*{/.test(text) ? text : content);
+  return parse(content);
 };
 
 /**

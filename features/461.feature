@@ -51,6 +51,7 @@ Feature: Storage declarations in .apsorc
     And schemaApi.update includes the declaration in its existing payload
     And schemaApi.diff retains its existing no-change result
     And granular MCP edits retain valid storage
+    And empty remote schema strings permit the first schema push
 
   @e2e @regression @positive
   Scenario: [461.6] Preserve storage during file rewrites
@@ -58,6 +59,8 @@ Feature: Storage declarations in .apsorc
     When schema pull receives a schema without storage
     Then the written .apsorc retains the original storage declaration
     And the backup retains the original file
+    When a granular MCP tool edits a file that has comments
+    Then the tool returns a backup path for the original file
     When database import replaces the entities in that file
     Then the written .apsorc retains the original storage declaration
     When schema pull receives bucket "assets" with public true
@@ -89,6 +92,7 @@ Feature: Storage declarations in .apsorc
     When schema pull or database import would retain that storage
     Then the command fails before confirmation, backup, or write
     And the target file remains unchanged
+    And JSON arrays and stray characters before JSON cannot bypass the check
     Given a remote schema contains invalid storage
     When schema pull receives that schema
     Then the command fails before confirmation, backup, or write

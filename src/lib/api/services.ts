@@ -309,6 +309,7 @@ export const schemaApi = {
 
 function apsorcFromService(raw: Raw): ApsorcType | null {
   const rc = raw.apsorc;
+  if (typeof rc === "string" && rc.trim() === "") return null;
   let apsorc: ApsorcType | null;
   try {
     // Old rows hold the .apsorc as a JSON string.

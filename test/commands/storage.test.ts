@@ -146,6 +146,61 @@ describe("storage declarations", () => {
     expect(JSON.parse(fs.readFileSync(".apsorc").toString()).storage).toEqual(storage);
   });
 
+  test.each(["// local schema\n", "/* local schema */\n"])("[461.6] granular MCP edits preserve a backup after comment %s", async (comment) => {
+    const original = comment + JSON.stringify(valid);
+    fs.writeFileSync(".apsorc", original);
+    const backup = jest.spyOn(manager, "createBackup");
+    await granularTools.get_schema({ format: "json" });
+    await granularTools.add_entity({ name: "Invoice" });
+    expect(backup).not.toHaveBeenCalled();
+    const result = await granularTools.add_entity({ name: "Receipt", fields: [{ name: "title", type: "text" }] });
+    expect(result.isError).toBe(false);
+    expect(backup).toHaveBeenCalledTimes(1);
+    const backupPath = backup.mock.results[0]?.value as string;
+    expect(fs.readFileSync(backupPath, "utf8")).toBe(original);
+    expect(JSON.parse(result.content[0].text!).backupPath).toBe(backupPath);
+    expect(JSON.parse(fs.readFileSync(".apsorc")).storage).toEqual(storage);
+  });
+
+  test("[461.6] stops an MCP edit when its backup fails", async () => {
+    const original = fs.readFileSync(".apsorc", "utf8");
+    jest.spyOn(manager, "createBackup").mockImplementation(() => {
+      throw new Error("Backup unavailable.");
+    });
+    const result = await granularTools.add_entity({ name: "Receipt", fields: [{ name: "title", type: "text" }] });
+    expect(result.isError).toBe(true);
+    expect(fs.readFileSync(".apsorc", "utf8")).toBe(original);
+  });
+
+  test.each(["x", ",", "x\n", "[", "\n// local schema\nx"])("[461.9] refuses JSON with prefix %j before retention or resource output", async (prefix) => {
+    const malformed = prefix + JSON.stringify({ ...valid, storage: { buckets: [{ name: "invoices", token: secret }] } }) + (prefix === "[" ? "]" : "");
+    fs.writeFileSync(".apsorc", malformed);
+    const backup = jest.spyOn(manager, "createBackup");
+    jest.spyOn(schemaApi, "get").mockResolvedValue(withoutStorage());
+    expect(() => readApsorcFile()).toThrow(/parse|object/);
+    expect(() => readApsorcFile()).not.toThrow(secret);
+    await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/parse|object/);
+    await expect(importCommand({ out: ".apsorc", yes: true }).run()).rejects.toThrow(/parse|object/);
+    await expect(currentSchema()).rejects.toThrow("Cannot read current schema.");
+    const result = await granularTools.get_schema({ format: "json" });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(inquirer.prompt).not.toHaveBeenCalled();
+    expect(backup).not.toHaveBeenCalled();
+    expect(fs.readFileSync(".apsorc", "utf8")).toBe(malformed);
+  });
+
+  test.each(["", " \t\n"])("[461.5] treats empty remote schema %j as absent", async (apsorc) => {
+    jest.spyOn(api, "get").mockResolvedValue({ apsorc } as never);
+    expect(await schemaApi.get("team", "123")).toBeNull();
+    expect(await schemaApi.diff("team", "123", valid)).toMatchObject({ hasChanges: true });
+    await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/no schema/i);
+    expect(JSON.parse(fs.readFileSync(".apsorc"))).toEqual(valid);
+    const patch = jest.spyOn(api, "patch").mockResolvedValue({ apsorc: valid } as never);
+    await command(SchemaPush, { yes: true }).run();
+    expect(patch).toHaveBeenCalledWith("/api/services/123", { apsorc: valid });
+  });
+
   test.each(["", "null", "[]", '"text"'])("[461.3] refuses supplied MCP JSON root %s", async (schema_json) => {
     const result = await validateMcp({ schema_json });
     expect(result.isError).toBe(true);
@@ -216,10 +271,11 @@ describe("storage declarations", () => {
   });
 
   test("[461.2] accepts an INI project without storage", () => {
-    fs.writeFileSync(".apsorc", "rootFolder=src\napiType=Rest\nproviderUrl=https://example.test\n");
+    fs.writeFileSync(".apsorc", '# INI comment with { and "\nrootFolder=src\napiType=Rest\nproviderUrl=https://example.test\nmetadata={"local":true}\n[custom]\nenabled=true\n');
     expect(parseApsorc()).toMatchObject({ entities: [], relationshipMap: {} });
     expect(parseApsorc()).not.toHaveProperty("storage");
     expect((readApsorcFile().apsorc as unknown as { providerUrl: string }).providerUrl).toBe("https://example.test");
+    expect(readApsorcFile().apsorc).toMatchObject({ metadata: '{"local":true}', custom: { enabled: true } });
   });
 
   test.each(invalid)("[461.3] refuses $label at every validation and generation entry point", async ({ label, storage: badStorage }) => {

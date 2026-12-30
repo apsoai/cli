@@ -1,8 +1,10 @@
 import * as fs from "fs";
+import * as path from "path";
 import { z } from "zod";
 import { formatLintReport, runSchemaTool, Schema, schemaTools } from "@apso/schema-tools";
 import { lintApsorcSchema, SHORTHAND_KEYS, shorthandErrorKeys, shorthandKind } from "./field-shorthands";
 import { findConfigPath, readApsorcFile } from "./apsorc-parser";
+import { createBackup } from "./config";
 
 export interface SchemaToolFileResult {
   ok: boolean;
@@ -11,6 +13,7 @@ export interface SchemaToolFileResult {
   configPath: string;
   /** True when the operation changed the schema and .apsorc was rewritten. */
   saved: boolean;
+  backupPath?: string;
   lint: { errorCount: number; warningCount: number; report: string };
 }
 
@@ -70,7 +73,11 @@ export function applySchemaToolToFile(configPath: string, name: string, input: u
   const shorthandError = schema !== apsorc && added.length > 0;
   const ok = result.ok && !shorthandError;
   const saved = ok && schema !== apsorc;
-  if (saved) fs.writeFileSync(configPath, `${JSON.stringify(schema, null, 2)}\n`, "utf-8");
+  let backupPath: string | undefined;
+  if (saved) {
+    backupPath = createBackup(configPath, path.dirname(configPath));
+    fs.writeFileSync(configPath, `${JSON.stringify(schema, null, 2)}\n`, "utf-8");
+  }
   // The lint result describes the file as it now is.
   const kept = saved ? lint : lintBefore;
   // lint_schema from @apso/schema-tools knows only its own rules, so its
@@ -87,6 +94,7 @@ export function applySchemaToolToFile(configPath: string, name: string, input: u
     ...(data === undefined ? {} : { data }),
     configPath,
     saved,
+    ...(backupPath === undefined ? {} : { backupPath }),
     lint: { errorCount: kept.errorCount, warningCount: kept.warningCount, report: formatLintReport(kept) },
   };
 }
