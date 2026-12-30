@@ -159,7 +159,7 @@ describe("storage declarations", () => {
     const backupPath = backup.mock.results[0]?.value as string;
     expect(fs.readFileSync(backupPath, "utf8")).toBe(original);
     expect(JSON.parse(result.content[0].text!).backupPath).toBe(backupPath);
-    expect(JSON.parse(fs.readFileSync(".apsorc")).storage).toEqual(storage);
+    expect(JSON.parse(fs.readFileSync(".apsorc").toString()).storage).toEqual(storage);
   });
 
   test("[461.6] stops an MCP edit when its backup fails", async () => {
@@ -195,7 +195,7 @@ describe("storage declarations", () => {
     expect(await schemaApi.get("team", "123")).toBeNull();
     expect(await schemaApi.diff("team", "123", valid)).toMatchObject({ hasChanges: true });
     await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/no schema/i);
-    expect(JSON.parse(fs.readFileSync(".apsorc"))).toEqual(valid);
+    expect(JSON.parse(fs.readFileSync(".apsorc").toString())).toEqual(valid);
     const patch = jest.spyOn(api, "patch").mockResolvedValue({ apsorc: valid } as never);
     await command(SchemaPush, { yes: true }).run();
     expect(patch).toHaveBeenCalledWith("/api/services/123", { apsorc: valid });
