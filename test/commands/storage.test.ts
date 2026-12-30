@@ -32,6 +32,7 @@ import { api } from "../../src/lib/api/client";
 import { credentials, projectLink } from "../../src/lib/config";
 import * as manager from "../../src/lib/config/manager";
 import * as telemetry from "../../src/lib/telemetry/telemetry";
+import * as verify from "../../src/lib/verify";
 
 const root = path.resolve(__dirname, "../..");
 const valid = JSON.parse(fs.readFileSync(path.join(root, "test/apsorc-json/storage-valid.json")).toString());
@@ -822,5 +823,57 @@ test.each([
     expect(fs.readFileSync(planPath, "utf8")).toBe(malformed);
   } finally {
     console.info = info;
+  }
+});
+
+test.each([
+  ["typescript", false, false],
+  ["typescript", true, false],
+  ["python", true, false],
+  ["go", true, false],
+  ["typescript", true, true],
+])("[461.15] apso migrate reports a nullable answer that needs no SQL (%s, json %s, skip-generate %s)", async (language, json, skip) => {
+  const { info } = console;
+  const terminal = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  const schema = (nullable: boolean) => ({
+    ...valid,
+    language,
+    entities: [{ name: "Invoice", fields: [{ name: "title", type: "text", ...(nullable && { nullable }) }] }],
+  });
+  write(schema(false));
+  write(schema(true), "deployed.apsorc");
+  const original = fs.readFileSync(".apsorc", "utf8");
+  // Record what each generate run reads, because the rewrite must come first.
+  const generated: unknown[] = [];
+  jest.spyOn(verify, "run").mockImplementation(async (_cmd, args) => {
+    expect(args.slice(1)).toEqual(["generate", "--language", language]);
+    generated.push(readApsorcFile().apsorc.entities[0].fields![0].nullable);
+    return { ok: true, output: "" };
+  });
+  jest.spyOn(Migrate.prototype, "log").mockImplementation((message) => {
+    logs.push(String(message));
+  });
+  Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+  try {
+    await Migrate.run([
+      "--baseline", "deployed.apsorc", "--answer", "backfill:Invoice.title=nullable",
+      ...(json ? ["--json"] : []), ...(skip ? ["--skip-generate"] : []),
+    ], root);
+  } finally {
+    console.info = info;
+    if (terminal) Object.defineProperty(process.stdout, "isTTY", terminal);
+    else delete (process.stdout as { isTTY?: boolean }).isTTY;
+  }
+  expect(readApsorcFile().apsorc.entities[0].fields![0].nullable).toBe(true);
+  expect(generated).toEqual(skip ? [] : [undefined, true]);
+  const [name] = fs.readdirSync(".apso/backups");
+  const backup = path.join(".apso/backups", name);
+  expect(fs.readFileSync(backup, "utf8")).toBe(original);
+  const output = logs.join("\n");
+  if (json) expect(JSON.parse(output)).toEqual({ status: "up-to-date", schemaUpdated: true, backup });
+  else {
+    expect(output).toContain("Updated .apsorc");
+    expect(output).toContain(backup);
+    expect(output).not.toContain("The database already matches .apsorc. Nothing to migrate.");
   }
 });

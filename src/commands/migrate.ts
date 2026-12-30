@@ -149,6 +149,19 @@ export default class Migrate extends BaseCommand {
 
     const written = writePlannedMigration(cwd, baseline.schema, flags.name, planPath);
     if (!written.ok) this.fail(written.steps.map((s) => s.output).filter(Boolean).join("\n"));
+    if (!written.needed && written.schemaUpdated) {
+      const update = { schemaUpdated: true, backup: written.backup };
+      this.say(`Updated .apsorc with the nullable answers. The initial file is in ${written.backup}.`);
+      if (!flags["skip-generate"]) {
+        this.say("Regenerating code for updated .apsorc...");
+        const language = apsorc.language ?? "typescript";
+        const gen = await run(process.execPath, [cliBin, "generate", "--language", language], cwd);
+        if (!gen.ok) this.fail(`apso generate failed:\n${gen.output.trim().split("\n").slice(-15).join("\n")}`, update);
+      }
+      this.say("The database already matches the updated .apsorc. No migration is necessary.");
+      this.out("up-to-date", update);
+      return;
+    }
     if (!written.needed) {
       this.say("The database already matches .apsorc. Nothing to migrate.");
       this.out("up-to-date", {});

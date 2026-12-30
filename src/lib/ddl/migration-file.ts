@@ -211,6 +211,8 @@ export interface PlannedMigration {
   planFile?: string;
   /** True when answering "nullable" updated .apsorc to mark a link nullable. */
   schemaUpdated?: boolean;
+  /** The copy of the initial .apsorc, when no migration was needed but .apsorc changed. */
+  backup?: string;
   findings?: Finding[];
   steps: { name: string; ok: boolean; output?: string }[];
 }
@@ -367,7 +369,10 @@ export function writePlannedMigration(
     return {
       ok: true,
       needed: false,
-      ...(schemaUpdated && { schemaUpdated: true }),
+      ...(backupPath && {
+        schemaUpdated: true,
+        backup: path.relative(projectDir, backupPath),
+      }),
       steps: [{ name: "render", ok: true }],
     };
   const className = `${pascalCase(name)}Migration${now}`;
