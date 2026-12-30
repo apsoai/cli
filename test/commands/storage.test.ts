@@ -234,7 +234,7 @@ describe("storage declarations", () => {
     expect(patch).toHaveBeenCalledWith("/api/services/123", { apsorc: withoutStorage() });
     expect(remove).not.toHaveBeenCalled();
     const readme = fs.readFileSync(path.join(root, "README.md"), "utf8");
-    expect(readme).toMatch(/public[^\n]*defaults to `?false/);
+    expect(readme).toMatch(/public[^\n]*defaults to false/);
     expect(readme).toMatch(/remov[^\n]*never requests data deletion/i);
   });
 
