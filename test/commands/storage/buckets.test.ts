@@ -35,6 +35,8 @@ let savedEnv: NodeJS.ProcessEnv;
 let savedExitCode: typeof process.exitCode;
 let dir: string;
 let calls: Call[];
+// The service id that the platform returns for the linked slug.
+let platformServiceId: unknown;
 // Answers each request that goes to a storage path.
 let storage: (call: Call) => Response;
 
@@ -95,6 +97,17 @@ async function run(command: typeof StorageCreate | typeof StorageList, args: str
 const create = (...args: string[]) => run(StorageCreate, ["invoices", ...args]);
 const list = (...args: string[]) => run(StorageList, args);
 
+const expectLinkRefusal = async () => {
+  for (const command of [list, create]) {
+    // eslint-disable-next-line no-await-in-loop
+    const { error, stdout } = await command();
+    expect(error?.oclif?.exit).toBeGreaterThan(0);
+    expect(error?.message).toContain("apso link");
+    expect(stdout).toBe("");
+  }
+  expect(storageCalls()).toHaveLength(0);
+};
+
 describe("apso storage (#465)", () => {
   beforeEach(() => {
     savedEnv = { ...process.env };
@@ -123,6 +136,7 @@ describe("apso storage (#465)", () => {
     );
 
     calls = [];
+    platformServiceId = 100;
     storage = bucketStore("invoices");
     global.fetch = jest.fn(async (input: unknown, init: RequestInit = {}) => {
       const url = new URL(String(input));
@@ -136,7 +150,7 @@ describe("apso storage (#465)", () => {
       calls.push(call);
       if (STORAGE_PATH.test(call.path)) return storage(call);
       if (call.path === "/api/services") {
-        return json(200, { data: [{ id: 100, slug: "my-api", name: "My API" }] });
+        return json(200, { data: [{ id: platformServiceId, slug: "my-api", name: "My API" }] });
       }
       if (call.path === "/api/auth/cli/refresh") return json(401, { message: "Unauthorized" });
       return json(500, { message: `Unexpected request: ${call.path}` });
@@ -519,4 +533,23 @@ describe("apso storage (#465)", () => {
     expect(asJson.stdout).toBe("");
     expect(posts()).toHaveLength(2);
   });
+
+  it.each(["..", "42/../7", "", "0", "42\n"])(
+    "[465.19] refuses the linked workspace id %j that changes the request path",
+    async (workspaceId) => {
+      fs.writeFileSync(
+        linkPath(),
+        JSON.stringify({ workspaceId, serviceId: "99", serviceSlug: "my-api", linkedAt: "2026-01-01T00:00:00.000Z" })
+      );
+      await expectLinkRefusal();
+    }
+  );
+
+  it.each(["..", "100/../7", ""])(
+    "[465.19] refuses the service id %j that changes the request path",
+    async (id) => {
+      platformServiceId = id;
+      await expectLinkRefusal();
+    }
+  );
 });

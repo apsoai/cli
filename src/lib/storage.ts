@@ -21,13 +21,21 @@ export const tenantFlag = Flags.string({
 /** A storage target with the service slug, which the output shows. */
 export type LinkedStorageTarget = StorageTarget & { service: string };
 
+// The server's id format. encodeURIComponent keeps "..", so an incorrect or
+// hostile .apso/link.json could otherwise select a different route.
+const PLATFORM_ID = /^[1-9]\d*$/;
+
 export async function storageTarget(
   cmd: Command,
   flags: { env: string; tenant: string }
 ): Promise<LinkedStorageTarget> {
   const service = await linkedService(cmd);
+  const workspaceId = String(projectLink.read()!.workspaceId);
+  if (!PLATFORM_ID.test(workspaceId) || !PLATFORM_ID.test(service.id)) {
+    cmd.error("The linked workspace or service has an invalid ID. Run 'apso link' again.");
+  }
   return {
-    workspaceId: String(projectLink.read()!.workspaceId),
+    workspaceId,
     serviceId: service.id,
     service: service.slug,
     environment: asEnv(flags.env),

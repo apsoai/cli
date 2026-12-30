@@ -160,3 +160,17 @@ Feature: Storage bucket commands for a linked service
     And the error message contains "Storage unavailable"
     And the POST is sent 1 time
     And the output does not contain "is ready"
+
+  @api @critical @security
+  Scenario Outline: [465.19] Refuse a linked workspace id that changes the request path
+    Given the file ".apso/link.json" has the workspaceId "<workspace_id>"
+    When I run "apso storage list" and "apso storage create invoices"
+    Then each command exits with a non-zero status
+    And each error message contains "apso link"
+    And no storage request is sent
+
+    Examples:
+      | workspace_id |
+      | ..           |
+      | 42/../7      |
+      |              |
