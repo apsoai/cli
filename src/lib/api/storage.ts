@@ -1,0 +1,118 @@
+/**
+ * Storage API
+ *
+ * Unlike the other services, these requests go directly to the platform server:
+ * the web app (the configured apiUrl) has no route for them.
+ */
+
+import { api } from "./client";
+import { globalConfig } from "../config";
+import type { ServiceEnv } from "./services";
+
+/** The service environment and tenant whose buckets a request acts on. */
+export interface StorageTarget {
+  workspaceId: string;
+  serviceId: string;
+  environment: ServiceEnv;
+  tenant: string;
+}
+
+export interface StorageBucket {
+  id: string;
+  name: string;
+  isPublic: boolean;
+  archivedAt: string | null;
+}
+
+/** The platform server behind each web app origin. */
+const PLATFORM_SERVERS: Record<string, string> = {
+  "https://app.apso.cloud": "https://api.apso.dev",
+  "https://app.staging.apso.cloud": "https://api.staging.apso.dev",
+};
+
+function parseUrl(value: string): URL | null {
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The platform server for the configured apiUrl. An apiUrl with no known server
+ * is an error, so the login token never goes to a server it was not issued for.
+ * @returns the server's URL
+ */
+function platformServerUrl(): string {
+  const override = process.env.APSO_SERVER_URL?.trim();
+  if (override) {
+    const url = parseUrl(override);
+    if (url?.protocol !== "https:" && url?.protocol !== "http:") {
+      throw new Error("APSO_SERVER_URL is not a valid http or https URL.");
+    }
+    return override;
+  }
+  const { apiUrl } = globalConfig.read();
+  const server = PLATFORM_SERVERS[parseUrl(apiUrl)?.origin ?? ""];
+  if (!server) {
+    throw new Error(
+      `No platform server is known for the API URL ${apiUrl}. Set APSO_SERVER_URL to the platform server URL.`
+    );
+  }
+  return server;
+}
+
+function bucketsPath(target: StorageTarget): string {
+  const segment = encodeURIComponent;
+  return (
+    `/workspaces/${segment(target.workspaceId)}/services/${segment(target.serviceId)}` +
+    `/environments/${segment(target.environment)}/tenants/${segment(target.tenant)}/storage/buckets`
+  );
+}
+
+// The explicit workspace header stops an APSO_WORKSPACE_ID value from naming a
+// different workspace than the path does.
+const requestOptions = (target: StorageTarget) => ({
+  baseUrl: platformServerUrl(),
+  headers: { "X-Workspace-Id": target.workspaceId },
+});
+
+const unexpected = () => new Error("The platform server sent an unexpected storage response.");
+
+function adaptBucket(raw: Record<string, any> | null | undefined): StorageBucket {
+  if (
+    typeof raw?.id !== "string" ||
+    typeof raw.name !== "string" ||
+    typeof raw.isPublic !== "boolean"
+  ) {
+    throw unexpected();
+  }
+  return {
+    id: raw.id,
+    name: raw.name,
+    isPublic: raw.isPublic,
+    archivedAt: raw.archived_at ?? null,
+  };
+}
+
+export const storageApi = {
+  // The server returns the stored bucket when the name already exists, so the
+  // result can be a bucket with public access.
+  async createBucket(target: StorageTarget, name: string): Promise<StorageBucket> {
+    const raw = await api.post<{ bucket?: Record<string, any> }>(
+      bucketsPath(target),
+      { name, isPublic: false },
+      requestOptions(target)
+    );
+    return adaptBucket(raw?.bucket);
+  },
+
+  async listBuckets(target: StorageTarget): Promise<StorageBucket[]> {
+    const raw = await api.get<{ buckets?: Record<string, any>[] }>(
+      bucketsPath(target),
+      requestOptions(target)
+    );
+    if (!Array.isArray(raw?.buckets)) throw unexpected();
+    return raw.buckets.map((bucket) => adaptBucket(bucket));
+  },
+};

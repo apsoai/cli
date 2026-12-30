@@ -188,6 +188,7 @@ its foreign key `ON DELETE` or `ON UPDATE` actions.
 | [projects](#apso-projects) | | List services in a workspace |
 | [config](#apso-config) | `get`, `set`, `reset` | View or modify CLI configuration |
 | [schema](#apso-schema) | `diff`, `push`, `pull`, `validate` | Manage schema sync with platform |
+| [storage](#apso-storage-create) | `create`, `list` | Create and list storage buckets |
 | [mcp serve](#mcp-server-ai-editor-integration) | | Start MCP server for AI editors |
 
 ## Command reference
@@ -414,6 +415,8 @@ Environment variables override config file values:
 | `NO_COLOR` or `APSO_NO_COLOR=true` | `noColor` |
 | `APSO_TELEMETRY=0` / `DO_NOT_TRACK=1` | `telemetryDisabled` |
 
+The `apso storage` commands send requests directly to the platform server. The CLI selects that server from `apiUrl`. For a local server, or for an `apiUrl` that is not an Apso web app, set `APSO_SERVER_URL` to the platform server URL. The CLI sends your login token to that server, so use only a server that you trust.
+
 ### `apso schema`
 
 Manage schema synchronization between local `.apsorc` and the platform.
@@ -424,6 +427,41 @@ apso schema diff         # Show diff between local and remote
 apso schema push         # Push local schema to platform
 apso schema pull         # Pull remote schema to local
 ```
+
+### `apso storage create`
+
+Create a private storage bucket for the linked service. The command uses your Apso login and needs no storage provider key.
+
+```bash
+apso storage create invoices
+apso storage create invoices --env staging --tenant acme
+apso storage create invoices --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--private` | Create a private bucket. Each new bucket is private, with or without this option | `false` |
+| `--json` | Output as JSON | `false` |
+
+If a private bucket with the same name exists, the command succeeds and returns that bucket. If the bucket has public access, the command fails and does not change it.
+
+### `apso storage list`
+
+List the storage buckets of the linked service.
+
+```bash
+apso storage list
+apso storage list --env staging --tenant acme
+apso storage list --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the buckets | `default` |
+| `--json` | Output as JSON | `false` |
 
 ## Global options
 

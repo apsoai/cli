@@ -1,0 +1,422 @@
+import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+
+jest.mock("../../../src/lib/telemetry/telemetry");
+
+import StorageCreate from "../../../src/commands/storage/create";
+import StorageList from "../../../src/commands/storage/list";
+
+const root = path.resolve(__dirname, "../../..");
+const APP = "https://app.apso.cloud";
+const SERVER = "https://api.apso.dev";
+const BUCKET_PATH =
+  "/workspaces/42/services/100/environments/production/tenants/default/storage/buckets";
+const STORAGE_PATH = /\/storage\/buckets$/;
+
+type RawBucket = {
+  id: string;
+  name: string;
+  isPublic: boolean;
+  archived_at: string | null; // eslint-disable-line camelcase
+};
+type Call = {
+  origin: string;
+  path: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+};
+type Result = { error: (Error & { oclif?: { exit?: number } }) | null; stdout: string };
+
+const realFetch = global.fetch;
+let savedEnv: NodeJS.ProcessEnv;
+let savedExitCode: typeof process.exitCode;
+let dir: string;
+let calls: Call[];
+// Answers each request that goes to a storage path.
+let storage: (call: Call) => Response;
+
+const json = (status: number, body: unknown): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+const bucket = (name: string, isPublic = false, archivedAt: string | null = null): RawBucket => ({
+  id: `id-${name}`,
+  name,
+  isPublic,
+  archived_at: archivedAt, // eslint-disable-line camelcase
+});
+
+const linkPath = () => path.join(dir, ".apso", "link.json");
+const storageCalls = () => calls.filter((c) => STORAGE_PATH.test(c.path));
+const posts = () => storageCalls().filter((c) => c.method === "POST");
+
+const signIn = (expiresAt = "2099-01-01T00:00:00.000Z") =>
+  fs.writeFileSync(
+    path.join(dir, "credentials.json"),
+    JSON.stringify({
+      tokens: { accessToken: "token-1", refreshToken: "refresh-1", expiresAt, tokenType: "Bearer" },
+      user: { id: "user-1", email: "user@example.com" },
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      cliVersion: "0.0.0",
+    })
+  );
+
+// A platform server that keeps one bucket for each name, as the real one does.
+const bucketStore = (...names: string[]) => {
+  const stored = new Map(names.map((name) => [name, bucket(name)]));
+  return (call: Call): Response => {
+    if (call.method === "GET") return json(200, { buckets: [...stored.values()] });
+    const { name } = call.body as { name: string };
+    if (!stored.has(name)) stored.set(name, bucket(name));
+    return json(201, { bucket: stored.get(name) });
+  };
+};
+
+async function run(command: typeof StorageCreate | typeof StorageList, args: string[]): Promise<Result> {
+  const lines: string[] = [];
+  const log = jest.spyOn(command.prototype, "log").mockImplementation((line) => {
+    lines.push(String(line));
+  });
+  let error: Result["error"] = null;
+  try {
+    await command.run(args, root);
+  } catch (error_) {
+    error = error_ as Error;
+  }
+  log.mockRestore();
+  return { error, stdout: lines.join("\n") };
+}
+
+const create = (...args: string[]) => run(StorageCreate, ["invoices", ...args]);
+const list = (...args: string[]) => run(StorageList, args);
+
+describe("apso storage (#465)", () => {
+  beforeEach(() => {
+    savedEnv = { ...process.env };
+    // oclif sets process.exitCode for each error, which would fail the jest run.
+    savedExitCode = process.exitCode;
+    for (const key of Object.keys(process.env)) {
+      if (/^APSO_|R2|CLOUDFLARE/.test(key)) delete process.env[key];
+    }
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-storage-"));
+    process.env.APSO_CONFIG_DIR = dir;
+    process.env.APSO_CACHE_DIR = path.join(dir, "cache");
+    process.env.APSO_API_URL = APP;
+    jest.spyOn(process, "cwd").mockReturnValue(dir);
+    signIn();
+    fs.mkdirSync(path.join(dir, ".apso"));
+    fs.writeFileSync(
+      linkPath(),
+      JSON.stringify({
+        workspaceId: "42",
+        workspaceSlug: "my-team",
+        // The link can hold an old id; the commands use the id the platform returns.
+        serviceId: "99",
+        serviceSlug: "my-api",
+        linkedAt: "2026-01-01T00:00:00.000Z",
+      })
+    );
+
+    calls = [];
+    storage = bucketStore("invoices");
+    global.fetch = jest.fn(async (input: unknown, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      const call: Call = {
+        origin: url.origin,
+        path: url.pathname,
+        method: String(init.method),
+        headers: { ...(init.headers as Record<string, string>) },
+        body: init.body ? JSON.parse(String(init.body)) : undefined,
+      };
+      calls.push(call);
+      if (STORAGE_PATH.test(call.path)) return storage(call);
+      if (call.path === "/api/services") {
+        return json(200, { data: [{ id: 100, slug: "my-api", name: "My API" }] });
+      }
+      if (call.path === "/api/auth/cli/refresh") return json(401, { message: "Unauthorized" });
+      return json(500, { message: `Unexpected request: ${call.path}` });
+    }) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = realFetch;
+    jest.restoreAllMocks();
+    process.env = savedEnv;
+    process.exitCode = savedExitCode;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("[465.1] creates a private bucket for the linked service", async () => {
+    storage = () => json(201, { bucket: bucket("invoices") });
+
+    const { error, stdout } = await create();
+
+    expect(error).toBeNull();
+    expect(posts()).toHaveLength(1);
+    expect(posts()[0]).toMatchObject({ origin: SERVER, path: BUCKET_PATH });
+    expect(posts()[0].headers.Authorization).toBe("Bearer token-1");
+    expect(posts()[0].body).toEqual({ name: "invoices", isPublic: false });
+    expect(stdout).toContain('Bucket "invoices" is ready (private).');
+
+    const explicit = await create("--private");
+    expect(explicit.error).toBeNull();
+    expect(posts()).toHaveLength(2);
+    expect(posts()[1].body).toEqual(posts()[0].body);
+  });
+
+  it("[465.2] lists the buckets of the linked service as JSON", async () => {
+    storage = () =>
+      json(200, { buckets: [bucket("invoices"), bucket("reports", true, "2026-12-01T00:00:00.000Z")] });
+
+    const { error, stdout } = await list("--json");
+
+    expect(error).toBeNull();
+    expect(storageCalls()).toHaveLength(1);
+    expect(storageCalls()[0]).toMatchObject({ method: "GET", origin: SERVER, path: BUCKET_PATH });
+    expect(JSON.parse(stdout)).toEqual({
+      service: "my-api",
+      environment: "production",
+      tenant: "default",
+      buckets: [
+        { id: "id-invoices", name: "invoices", isPublic: false, archivedAt: null },
+        { id: "id-reports", name: "reports", isPublic: true, archivedAt: "2026-12-01T00:00:00.000Z" },
+      ],
+    });
+  });
+
+  it("[465.2] shows the access and the archived state of each bucket as text", async () => {
+    storage = () =>
+      json(200, { buckets: [bucket("invoices"), bucket("reports", true, "2026-12-01T00:00:00.000Z")] });
+    const { stdout } = await list();
+    const rows = stdout.split("\n");
+    expect(rows.find((row) => row.startsWith("invoices"))).toMatch(/^invoices\s+private$/);
+    expect(rows.find((row) => row.startsWith("reports"))).toMatch(/^reports\s+public\s+archived$/);
+  });
+
+  it("[465.2] reports an empty list", async () => {
+    storage = bucketStore();
+    const text = await list();
+    const asJson = await list("--json");
+    expect(text.stdout).toContain("No buckets.");
+    expect(JSON.parse(asJson.stdout).buckets).toEqual([]);
+  });
+
+  it("[465.2] refuses a response that is not a bucket list", async () => {
+    for (const body of [{}, { buckets: [{ id: "id-1", name: "invoices" }] }, { buckets: [null] }]) {
+      storage = () => json(200, body);
+      // eslint-disable-next-line no-await-in-loop
+      const { error, stdout } = await list("--json");
+      expect(error?.message).toContain("unexpected");
+      expect(stdout).toBe("");
+    }
+  });
+
+  it("[465.3] prints the target service and environment before each result", async () => {
+    for (const { error, stdout } of [await list(), await create()]) {
+      expect(error).toBeNull();
+      const result = stdout.indexOf("invoices");
+      expect(result).toBeGreaterThan(-1);
+      for (const target of ["my-api", "production"]) {
+        expect(stdout.indexOf(target)).toBeGreaterThan(-1);
+        expect(stdout.indexOf(target)).toBeLessThan(result);
+      }
+    }
+  });
+
+  it("[465.4] sends the tenant default when the --tenant flag is absent", async () => {
+    await list();
+    await create();
+    expect(storageCalls().map((c) => c.method)).toEqual(["GET", "POST"]);
+    for (const call of storageCalls()) expect(call.path).toContain("/tenants/default/storage/buckets");
+  });
+
+  it("[465.5] sends the --tenant value in the tenant path segment", async () => {
+    const link = fs.readFileSync(linkPath(), "utf8");
+    await list("--tenant", "acme");
+    await create("--tenant", "acme");
+    expect(storageCalls()).toHaveLength(2);
+    for (const call of storageCalls()) expect(call.path).toContain("/tenants/acme/storage/buckets");
+    expect(fs.readFileSync(linkPath(), "utf8")).toBe(link);
+
+    // A slash stays inside the tenant segment.
+    await list("--tenant", "a/../b");
+    expect(storageCalls()[2].path).toContain("/tenants/a%2F..%2Fb/storage/buckets");
+  });
+
+  it("[465.6] selects the staging environment with the --env flag", async () => {
+    const results = [await list("--env", "staging"), await create("--env", "staging")];
+    for (const { error, stdout } of results) {
+      expect(error).toBeNull();
+      expect(stdout).toContain("staging");
+    }
+    expect(storageCalls()).toHaveLength(2);
+    for (const call of storageCalls()) {
+      expect(call.path).toContain("/environments/staging/");
+      expect(call.origin).toBe(SERVER);
+    }
+  });
+
+  it("[465.7] repeats a create and keeps one bucket", async () => {
+    storage = bucketStore();
+    const first = await create("--json");
+    const second = await create("--json");
+    const listed = await list("--json");
+    expect(first.error).toBeNull();
+    expect(second.error).toBeNull();
+    expect(posts()).toHaveLength(2);
+    expect(JSON.parse(first.stdout)).toEqual({
+      service: "my-api",
+      environment: "production",
+      tenant: "default",
+      bucket: { id: "id-invoices", name: "invoices", isPublic: false, archivedAt: null },
+    });
+    expect(JSON.parse(second.stdout).bucket.id).toBe(JSON.parse(first.stdout).bucket.id);
+    expect(JSON.parse(listed.stdout).buckets).toHaveLength(1);
+  });
+
+  it("[465.8] refuses a create when the login is expired", async () => {
+    storage = () => json(401, { message: "Unauthorized" });
+    const { error, stdout } = await create();
+    expect(error?.message).toContain("apso login");
+    expect(stdout).not.toContain("is ready");
+    expect(calls.filter((c) => c.path === "/api/auth/cli/refresh")).toMatchObject([
+      { origin: APP, method: "POST" },
+    ]);
+  });
+
+  it("[465.8] sends no request when the stored login is past its local expiry", async () => {
+    signIn("2020-01-01T00:00:00.000Z");
+    const { error, stdout } = await create();
+    expect(error?.message).toContain("apso login");
+    expect(stdout).toBe("");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("[465.9] refuses a list for an environment that does not exist", async () => {
+    storage = (call) =>
+      call.path.includes("/environments/staging/")
+        ? json(404, { message: "Not Found" })
+        : json(200, { buckets: [] });
+    const { error } = await list("--env", "staging");
+    expect(error?.oclif?.exit).toBeGreaterThan(0);
+    for (const text of ["my-api", "staging", "apso env list"]) expect(error?.message).toContain(text);
+  });
+
+  it("[465.10] refuses a create when the server denies access", async () => {
+    storage = () => json(403, { statusCode: 403, message: "Forbidden" });
+    const { error, stdout } = await create();
+    expect(error?.oclif?.exit).toBeGreaterThan(0);
+    expect(error?.message).toContain("Owner or Admin");
+    expect(posts()).toHaveLength(1);
+    expect(stdout).not.toContain("is ready");
+  });
+
+  it("[465.10] shows the server message for a denial that has a code", async () => {
+    storage = () => json(403, { code: "SERVICE_SUSPENDED", message: "This service is suspended." });
+    const { error, stdout } = await create("--json");
+    expect(error?.message).toContain("This service is suspended.");
+    expect(error?.message).not.toContain("Owner or Admin");
+    expect(stdout).toBe("");
+  });
+
+  it("[465.11] refuses a create for a tenant that the server does not accept", async () => {
+    storage = (call) =>
+      call.path.includes("/tenants/other/")
+        ? json(404, { message: "Not Found" })
+        : json(201, { bucket: bucket("invoices") });
+    const { error } = await create("--tenant", "other");
+    expect(error?.oclif?.exit).toBeGreaterThan(0);
+    expect(error?.message).toContain("other");
+    expect(error?.message).toContain("--tenant");
+    expect(storageCalls()).toHaveLength(1);
+    expect(storageCalls()[0].path).toContain("/tenants/other/");
+  });
+
+  it("[465.12] completes a create with no Cloudflare R2 key in the environment", async () => {
+    expect(Object.keys(process.env).filter((key) => /R2|CLOUDFLARE/.test(key))).toEqual([]);
+    const isTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+    try {
+      const { error, stdout } = await create();
+      expect(error).toBeNull();
+      expect(stdout).toContain("is ready");
+      expect(stdout).not.toMatch(/r2|cloudflare/i);
+    } finally {
+      if (isTTY) Object.defineProperty(process.stdin, "isTTY", isTTY);
+      else delete (process.stdin as { isTTY?: boolean }).isTTY;
+    }
+  });
+
+  it("[465.13] reports a failure when the bucket exists with public access", async () => {
+    storage = () => json(201, { bucket: bucket("invoices", true) });
+    for (const args of [[], ["--json"]]) {
+      // eslint-disable-next-line no-await-in-loop
+      const { error, stdout } = await create(...args);
+      expect(error?.oclif?.exit).toBeGreaterThan(0);
+      expect(error?.message).toContain("public");
+      expect(stdout).not.toContain("invoices");
+    }
+    expect(storageCalls().map((c) => c.method)).toEqual(["POST", "POST"]);
+  });
+
+  it.each([".", "..", "", "  "])(
+    "[465.14] refuses the tenant value %j that changes the request path",
+    async (tenant) => {
+      for (const command of [list, create]) {
+        // eslint-disable-next-line no-await-in-loop
+        const { error } = await command("--tenant", tenant);
+        expect(error?.oclif?.exit).toBeGreaterThan(0);
+        expect(error?.message).toContain("--tenant");
+      }
+      expect(storageCalls()).toHaveLength(0);
+    }
+  );
+
+  it.each([
+    ["https://app.staging.apso.cloud", "", "https://api.staging.apso.dev"],
+    ["https://app.apso.cloud/", "", "https://api.apso.dev"],
+    ["https://app.apso.cloud", "http://127.0.0.1:4010", "http://127.0.0.1:4010"],
+  ])("[465.15] with API URL %s and APSO_SERVER_URL %j sends the login to %s", async (apiUrl, serverUrl, target) => {
+    process.env.APSO_API_URL = apiUrl;
+    if (serverUrl) process.env.APSO_SERVER_URL = serverUrl;
+    const { error } = await list();
+    expect(error).toBeNull();
+    expect(storageCalls().map((c) => c.origin)).toEqual([target]);
+  });
+
+  it("[465.15] sends the login to no server when the API URL is unknown", async () => {
+    process.env.APSO_API_URL = "https://unknown.example";
+    const { error } = await list();
+    expect(error?.message).toContain("APSO_SERVER_URL");
+    expect(storageCalls()).toHaveLength(0);
+  });
+
+  it("[465.15] refuses an APSO_SERVER_URL that is not an HTTP URL", async () => {
+    process.env.APSO_SERVER_URL = "localhost:4010";
+    const { error } = await list();
+    expect(error?.message).toContain("APSO_SERVER_URL");
+    expect(storageCalls()).toHaveLength(0);
+  });
+
+  it("[465.16] uses the linked workspace when APSO_WORKSPACE_ID names a different one", async () => {
+    process.env.APSO_WORKSPACE_ID = "77";
+    const { error } = await list();
+    expect(error).toBeNull();
+    expect(storageCalls()).toHaveLength(1);
+    expect(storageCalls()[0].path.startsWith("/workspaces/42/")).toBe(true);
+    expect(storageCalls()[0].headers["X-Workspace-Id"]).toBe("42");
+  });
+
+  it("[465.17] reports a platform server that has no storage routes", async () => {
+    storage = (call) => json(404, { message: `Cannot ${call.method} ${call.path}` });
+    for (const { error } of [await list(), await create()]) {
+      expect(error?.oclif?.exit).toBeGreaterThan(0);
+      expect(error?.message).toContain("storage is not available on this platform server");
+    }
+  });
+});

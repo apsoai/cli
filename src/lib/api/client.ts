@@ -301,10 +301,11 @@ export async function apiRequest<T>(
     headers = {},
     timeout = DEFAULT_TIMEOUT,
     skipAuth = false,
+    baseUrl,
   } = options;
 
   const config = globalConfig.read();
-  const url = buildUrl(config.apiUrl, path, params);
+  const url = buildUrl(baseUrl ?? config.apiUrl, path, params);
   const retryOnFailure = RETRYABLE_METHODS.has(method);
 
   // Build request headers
