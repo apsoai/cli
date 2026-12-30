@@ -13,7 +13,7 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import pluralize from "pluralize";
-import { parseApsorcV2, readApsorcFile } from "../apsorc-parser";
+import { parseApsorcV1, parseApsorcV2, readApsorcFile } from "../apsorc-parser";
 import { literal, schemaDdl, tableName } from "../ddl";
 import { catalogDiff, readCatalog } from "../ddl/catalog";
 import { migrationSql, typeormMigration } from "../ddl/migration-file";
@@ -94,18 +94,13 @@ export async function buildBaseline(
   dataDir: string,
   cliBin: string
 ): Promise<Step> {
-  // Nothing deployed yet: the scratch database stays empty, so the first
-  // migration creates every table. generate refuses an empty schema.
-  // An unparsable baseline falls through, so generate reports it as a failed step.
-  let empty = false;
   try {
-    empty =
-      parseApsorcV2(JSON.parse(fs.readFileSync(baselineApsorc).toString()))
-        .entities.length === 0;
-  } catch {
-    // generate below reports the error.
+    const { apsorc } = readApsorcFile(baselineApsorc);
+    const parsed = apsorc.version === 1 ? parseApsorcV1(apsorc) : parseApsorcV2(apsorc);
+    if (parsed.entities.length === 0) return { name: "baseline", ok: true };
+  } catch (error) {
+    return { name: "baseline", ok: false, output: (error as Error).message };
   }
-  if (empty) return { name: "baseline", ok: true };
   const copy = fs.mkdtempSync(path.join(os.tmpdir(), "apso-baseline-"));
   try {
     fs.cpSync(projectDir, copy, {
@@ -132,7 +127,13 @@ export async function buildBaseline(
     const gen = await run(
       process.execPath,
       [cliBin, "generate", "--skip-format", "--language", "typescript"],
-      copy
+      copy,
+      {
+        HOME: copy,
+        USERPROFILE: copy,
+        DO_NOT_TRACK: "1",
+        ...Object.fromEntries(Object.keys(process.env).filter((key) => /^apso_/i.test(key)).map((key) => [key, undefined])),
+      }
     );
     if (!gen.ok) return step("baseline", gen);
     const built = await build(copy);

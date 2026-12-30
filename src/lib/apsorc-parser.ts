@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import rc from "rc";
+import { stripComments } from "jsonc-parser";
 import { parseStorage, StorageConfig } from "./storage";
 import { Entity } from "./types/entity";
 import { Index } from "./types/indices";
@@ -229,7 +230,7 @@ const parseRc = (): ApsorcType => {
   const project = configPath ? readApsorcFile(configPath).apsorc : undefined;
   let apsoConfig;
   try {
-    apsoConfig = rc("apso");
+    apsoConfig = rc("apso", {}, undefined, (text: string) => require("rc/lib/utils").parse(withoutPreamble(text)));
   } catch {
     throw new Error("Cannot parse .apsorc configuration.");
   }
@@ -398,18 +399,34 @@ export const readApsorcFile = (filePath?: string): {
   if (!configPath) {
     throw new Error("No .apsorc found in this directory or any parent.");
   }
+  let content: string;
+  try {
+    content = fs.readFileSync(configPath, "utf8");
+  } catch {
+    throw new Error("Cannot read or parse .apsorc file.");
+  }
+  return { configPath, apsorc: parseApsorcText(content) };
+};
+
+const withoutPreamble = (text: string) => text.replace(/^(?:\s|\/\/[^\n\r]*|\/\*[\S\s]*?\*\/)*/, "");
+
+export function parseApsorcText(content: string): ApsorcType {
   let apsorc: ApsorcType;
   try {
-    const content = fs.readFileSync(configPath, "utf8");
-    // INI accepts malformed JSON as keys, so reject JSON punctuation outside values.
-    if (!/^\s*{/.test(content) && content.split(/\r?\n/).some((line) => {
-      const text = line.trim();
-      if (/^[#;]/.test(text)) return false;
-      const section = /^\[[^"[\]{}]+]\s*(?:[#;].*)?$/.test(text);
-      return /^[^=]*["{}]/.test(text) || (text.startsWith("[") && !section);
-    })) throw new Error("Cannot parse .apsorc configuration.");
-    const parse: (text: string) => ApsorcType = require("rc/lib/utils").parse;
-    apsorc = parse(content);
+    const text = withoutPreamble(content).trim();
+    if (!text) throw new Error("Cannot parse .apsorc configuration.");
+    if (text.startsWith("{") || /^\[\s*(?:[\d"\]{]|true|false|null)/.test(text)) {
+      apsorc = JSON.parse(stripComments(content));
+    } else {
+      if (text.split(/\r?\n/).some((line) => {
+        const value = line.trim();
+        if (/^[#;]/.test(value)) return false;
+        const section = /^\[[^"[\]{}]+]\s*(?:[#;].*)?$/.test(value);
+        return /^[^=]*["{}]/.test(value) || (value.startsWith("[") && !section);
+      })) throw new Error("Cannot parse .apsorc configuration.");
+      const parse: (text: string) => ApsorcType = require("rc/lib/utils").parse;
+      apsorc = parse(text);
+    }
   } catch {
     throw new Error("Cannot read or parse .apsorc file.");
   }
@@ -418,8 +435,8 @@ export const readApsorcFile = (filePath?: string): {
   if (!["version", "rootFolder", "apiType", "entities", "relationships", "auth", "language", "emitEvents", "http", "coAuthor", "query", "guards", "storage"].some((key) => Object.prototype.hasOwnProperty.call(apsorc, key)))
     throw new Error("Cannot parse a recognizable .apsorc configuration.");
   parseStorage(apsorc.storage);
-  return { configPath, apsorc };
-};
+  return apsorc;
+}
 
 export const findConfigPath = (): string | null => {
   const home = (process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME) || os.homedir();

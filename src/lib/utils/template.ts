@@ -1,3 +1,4 @@
+import { parseStorage } from "../storage";
 import { randomBytes } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -130,7 +131,8 @@ export function stampApsorcLanguage(
 
   try {
     const raw = fs.readFileSync(apsorcPath, "utf-8");
-    const config = JSON.parse(raw) as { language?: string };
+    const config = JSON.parse(raw) as { language?: string; storage?: unknown };
+    parseStorage(config.storage);
     if (config.language) return;
     config.language = language;
     const indent = raw.match(/^([\t ]+)"/m)?.[1] ?? "  ";

@@ -1,3 +1,4 @@
+import { readApsorcFile } from "../lib/apsorc-parser";
 import { Flags } from "@oclif/core";
 import * as fs from "fs";
 import * as path from "path";
@@ -65,7 +66,7 @@ export default class Init extends BaseCommand {
     // sit in this directory without making the directory a project.
     if (flags.schema) {
       try {
-        JSON.parse(fs.readFileSync(flags.schema).toString());
+        readApsorcFile(flags.schema);
       } catch {
         this.error(`--schema ${flags.schema} is not a readable .apsorc file.`);
       }

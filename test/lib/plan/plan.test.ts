@@ -89,7 +89,7 @@ describe("planMigration on the migration eval cases", () => {
 
   test("required-field: existing rows need a region", () => {
     expect(asked("required-field")).toEqual([
-      { id: "backfill:Company.region", options: ["us", "eu", "apac", "sql"] },
+      { id: "backfill:Company.region", options: ["us", "eu", "apac", "sql", "nullable"] },
     ]);
   });
 

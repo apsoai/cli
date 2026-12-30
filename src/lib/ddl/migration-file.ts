@@ -6,7 +6,10 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { ApsorcType, readApsorcFile } from "../apsorc-parser";
+import { isDeepStrictEqual } from "util";
+import { applyEdits, modify } from "jsonc-parser";
+import { createBackup } from "../config/manager";
+import { ApsorcType, parseApsorcText, readApsorcFile } from "../apsorc-parser";
 import { openQuestions, Plan, planMigration, Question } from "../plan";
 import { migrationExtension, migrationsDir } from "../plan/baseline";
 import { pascalCase, snakeCase } from "../utils/casing";
@@ -224,14 +227,17 @@ export function writePlannedMigration(
     ? JSON.parse(fs.readFileSync(planPath).toString())
     : undefined;
   const plan = planMigration(before, after, previous);
-  fs.mkdirSync(path.dirname(planPath), { recursive: true });
-  fs.writeFileSync(
-    planPath,
-    JSON.stringify({ ...plan, before }, null, 2) + "\n"
-  );
+  const savePlan = () => {
+    fs.mkdirSync(path.dirname(planPath), { recursive: true });
+    fs.writeFileSync(
+      planPath,
+      JSON.stringify({ ...plan, before }, null, 2) + "\n"
+    );
+  };
 
   const open = openQuestions(plan);
-  if (open.length > 0)
+  if (open.length > 0) {
+    savePlan();
     return {
       ok: false,
       needed: true,
@@ -247,6 +253,7 @@ export function writePlannedMigration(
         },
       ],
     };
+  }
 
   const { schema: effectiveAfter, changed: schemaUpdated } =
     applyNullableBackfills(after, plan);
@@ -257,6 +264,7 @@ export function writePlannedMigration(
     down = downDdl(before, effectiveAfter, plan);
   } catch (error) {
     const output = error instanceof Error ? error.message : String(error);
+    savePlan();
     return {
       ok: false,
       needed: true,
@@ -269,16 +277,43 @@ export function writePlannedMigration(
       ],
     };
   }
-  if (up.length === 0)
-    return { ok: true, needed: false, steps: [{ name: "render", ok: true }] };
-
   if (schemaUpdated) {
-    fs.writeFileSync(
-      path.join(projectDir, ".apsorc"),
-      JSON.stringify(effectiveAfter, null, 2) + "\n"
-    );
+    const file = path.join(projectDir, ".apsorc");
+    let text = fs.readFileSync(file, "utf8");
+    const setNullable = (location: (string | number)[]) => {
+      text = applyEdits(text, modify(text, [...location, "nullable"], true, {}));
+    };
+    for (const [i, entity] of effectiveAfter.entities.entries()) {
+      for (const [j, field] of (entity.fields ?? []).entries()) {
+        if (field.nullable && !after.entities[i].fields?.[j].nullable)
+          setNullable(["entities", i, "fields", j]);
+      }
+    }
+    for (const [i, link] of (effectiveAfter.relationships ?? []).entries()) {
+      if (link.nullable && !after.relationships[i].nullable)
+        setNullable(["relationships", i]);
+    }
+    if (!isDeepStrictEqual(parseApsorcText(text), effectiveAfter))
+      throw new Error("Cannot preserve the schema during nullable edits.");
+    savePlan();
+    createBackup(file, projectDir);
+    const temporary = path.join(projectDir, `.apsorc-${process.pid}-${now}.tmp`);
+    try {
+      fs.writeFileSync(temporary, text, { flag: "wx" });
+      fs.renameSync(temporary, file);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
   }
 
+  if (!schemaUpdated) savePlan();
+  if (up.length === 0)
+    return {
+      ok: true,
+      needed: false,
+      ...(schemaUpdated && { schemaUpdated: true }),
+      steps: [{ name: "render", ok: true }],
+    };
   const className = `${pascalCase(name)}Migration${now}`;
   const dir = migrationsDir(projectDir, effectiveAfter);
   fs.mkdirSync(dir, { recursive: true });

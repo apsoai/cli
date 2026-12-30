@@ -92,6 +92,7 @@ export interface DeployedAccessOptions {
 }
 
 export interface AccessOptions {
+  storage?: import("../storage").StorageConfig;
   skipBuild?: boolean;
   language?: TargetLanguage;
   auth?: AuthConfig;

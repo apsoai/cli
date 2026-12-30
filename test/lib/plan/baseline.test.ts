@@ -3,7 +3,7 @@ import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { resolveBaseline } from "../../../src/lib/plan/baseline";
+import { baselineFile, resolveBaseline } from "../../../src/lib/plan/baseline";
 
 const schema = (n: number) =>
   ({
@@ -93,4 +93,82 @@ describe("resolveBaseline", () => {
   test("says what to do when nothing tells it", () => {
     expect(() => resolveBaseline(project(), schema(9))).toThrow(/--baseline/);
   });
+});
+
+const storage = { buckets: [{ name: "invoices", public: false, versioning: true }] };
+
+test("[461.12] reads an isolated explicit JSONC baseline and refuses invalid files", () => {
+  const dir = project();
+  const file = path.join(dir, "deployed.apsorc");
+  fs.writeFileSync(file, "// baseline\n" + JSON.stringify({ ...schema(1), storage }));
+  const storageKey = "apso_storage__buckets";
+  process.env[storageKey] = "unrelated";
+  try {
+    const result = resolveBaseline(dir, schema(9), file);
+    expect(result.schema.storage).toEqual(storage);
+    expect(result.source).toBe(file);
+    for (const text of ['{"provider-secret-fixture":', JSON.stringify({ ...schema(1), storage: { buckets: [{ name: "" }] } })]) {
+      fs.writeFileSync(file, text);
+      expect(() => resolveBaseline(dir, schema(9), file)).toThrow();
+      try {
+        resolveBaseline(dir, schema(9), file);
+      } catch (error) {
+        expect(String(error)).not.toContain("provider-secret-fixture");
+      }
+    }
+    fs.rmSync(file);
+    expect(() => resolveBaseline(dir, schema(9), file)).toThrow();
+  } finally {
+    delete process.env[storageKey];
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[461.13] reads committed JSONC and rejects corrupt committed schemas without fallback", () => {
+  const dir = project();
+  git(dir, "init", "-q");
+  fs.writeFileSync(path.join(dir, "src/migrations/1-Init.ts"), "");
+  try {
+    for (const text of ["// baseline\n" + JSON.stringify({ ...schema(1), storage }), '{"provider-secret-fixture":', JSON.stringify({ ...schema(1), storage: { buckets: [{ name: "" }] } }), ""]) {
+      fs.writeFileSync(path.join(dir, ".apsorc"), text);
+      fs.appendFileSync(path.join(dir, "src/migrations/1-Init.ts"), " ");
+      git(dir, "add", "-A");
+      git(dir, "commit", "-qm", "baseline");
+      if (text.startsWith("//")) {
+        expect(resolveBaseline(dir, schema(9)).schema.storage).toEqual(storage);
+        expect(resolveBaseline(dir, schema(9)).source).toContain("the last commit");
+      } else {
+        expect(() => resolveBaseline(dir, schema(9))).toThrow();
+        try {
+          resolveBaseline(dir, schema(9));
+        } catch (error) {
+          expect(String(error)).not.toContain("provider-secret-fixture");
+          expect(String(error)).not.toContain("Can't tell");
+        }
+        const explicit = path.join(dir, "deployed.apsorc");
+        fs.writeFileSync(explicit, JSON.stringify({ ...schema(1), storage }));
+        expect(resolveBaseline(dir, schema(9), explicit).schema.storage).toEqual(storage);
+        fs.rmSync(explicit);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[461.13] refuses invalid storage in saved baseline schemas before export", () => {
+  const dir = project();
+  const invalid = { ...schema(1), storage: { buckets: [{ name: "" }] } };
+  const planPath = path.join(dir, "working.json");
+  try {
+    fs.writeFileSync(planPath, JSON.stringify({ before: invalid }));
+    expect(() => resolveBaseline(dir, schema(9), undefined, planPath)).toThrow(/storage/);
+    savePlan(dir, 1000, 1, 2);
+    const saved = path.join(dir, "src/migrations/1000-SchemaUpdate-migration.plan.json");
+    fs.writeFileSync(saved, JSON.stringify({ before: schema(1), after: invalid }));
+    expect(() => resolveBaseline(dir, schema(9))).toThrow(/storage/);
+    expect(() => baselineFile({ schema: invalid, source: "saved plan" })).toThrow(/storage/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

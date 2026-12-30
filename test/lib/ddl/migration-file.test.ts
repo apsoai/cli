@@ -1,4 +1,4 @@
-import { expect, describe, test } from "@jest/globals";
+import { expect, describe, test, jest } from "@jest/globals";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -6,6 +6,10 @@ import {
   typeormMigration,
   writePlannedMigration,
 } from "../../../src/lib/ddl/migration-file";
+
+import * as manager from "../../../src/lib/config/manager";
+import { planMigration } from "../../../src/lib/plan";
+import { readApsorcFile } from "../../../src/lib/apsorc-parser";
 
 const fixture = (c: string, f: string) =>
   path.join(__dirname, "../../fixtures/plan", c, f);
@@ -83,4 +87,103 @@ describe("typeormMigration", () => {
       "can't be reversed automatically: backfill:Contact.fullName: needs a value"
     );
   });
+});
+
+function nullableProject() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-nullable-"));
+  const base = { version: 2, rootFolder: "src", entities: [
+    { name: "Invoice", fields: [{ name: "title", type: "text" }] },
+    { name: "Account", fields: [{ name: "title", type: "text" }, { name: "code", type: "text", nullable: false }] },
+  ], relationships: [] };
+  const after = JSON.parse(JSON.stringify(base));
+  after.storage = { buckets: [{ name: "invoices", public: false, versioning: true }] };
+  after.entities[0].fields.push({ name: "code", type: "text" });
+  after.entities[0].fields[0].default = '{"name":"code","nullable":false}';
+  after.relationships = [{ from: "Invoice", to: "Account", type: "ManyToOne", to_name: "owner", nullable: false }];
+  const text = "// schema comment\r\n" + JSON.stringify(after, null, 2).replace(
+    '"version": 2,', '"version": 2, // "nullable": false and "code"\n'
+  ).replace(/\n/g, "\r\n");
+  const file = path.join(dir, ".apsorc");
+  fs.writeFileSync(file, text);
+  const planPath = path.join(dir, ".apso/migration-plan.json");
+  fs.mkdirSync(path.dirname(planPath));
+  const plan = planMigration(base as never, after);
+  for (const q of plan.questions) q.answer = "nullable";
+  fs.writeFileSync(planPath, JSON.stringify(plan));
+  return { dir, base, file, text, planPath };
+}
+
+test("[461.15] changes only target nullable properties and backs up the exact JSONC once", () => {
+  const { dir, base, file, text, planPath } = nullableProject();
+  const backup = jest.spyOn(manager, "createBackup");
+  try {
+    const result = writePlannedMigration(dir, base as never, "Nullable", planPath);
+    expect(result.ok).toBe(true);
+    expect(result.schemaUpdated).toBe(true);
+    expect(backup).toHaveBeenCalledTimes(1);
+    expect(backup).toHaveBeenCalledWith(file, dir);
+    expect(fs.readFileSync(backup.mock.results[0].value as string, "utf8")).toBe(text);
+    const updated = fs.readFileSync(file, "utf8");
+    expect(updated).toContain('// schema comment\r\n');
+    expect(updated).toContain('// "nullable": false and "code"\r\n');
+    const parsed = readApsorcFile(file).apsorc;
+    expect(parsed.entities[0].fields![1].nullable).toBe(true);
+    expect(parsed.entities[1].fields![1].nullable).toBe(false);
+    expect(parsed.entities[0].fields![0].default).toBe('{"name":"code","nullable":false}');
+    expect(parsed.relationships[0].nullable).toBe(true);
+    expect(parsed.storage).toEqual({ buckets: [{ name: "invoices", public: false, versioning: true }] });
+    expect(updated.match(/"nullable": true/g)).toHaveLength(2);
+    expect(updated.replace(/\r\n/g, "")).not.toContain("\n");
+  } finally {
+      jest.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("[461.15] preserves the original if backup, replacement, or a later migration write fails", () => {
+  for (const failure of ["backup", "rename", "migration"]) {
+    const { dir, base, file, text, planPath } = nullableProject();
+    const backup = jest.spyOn(manager, "createBackup");
+    if (failure === "backup") backup.mockImplementation(() => {
+      throw new Error("backup failed");
+    });
+    if (failure === "rename") jest.spyOn(require("fs"), "renameSync").mockImplementation(() => {
+      throw new Error("rename failed");
+    });
+    if (failure === "migration") {
+      const write = fs.writeFileSync;
+      jest.spyOn(require("fs") as typeof fs, "writeFileSync").mockImplementation((target, ...args) => {
+        if (String(target).endsWith("-migration.ts")) throw new Error("migration failed");
+        return write(target, ...args);
+      });
+    }
+    try {
+      expect(() => writePlannedMigration(dir, base as never, "Nullable", planPath)).toThrow();
+      if (failure === "backup") expect(fs.readFileSync(file, "utf8")).toBe(text);
+      else expect(fs.readFileSync(backup.mock.results[0].value as string, "utf8")).toBe(text);
+    } finally {
+      jest.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("[461.15] applies a nullable answer even when the effective schema needs no migration", () => {
+  const { dir, file, planPath } = nullableProject();
+  try {
+    const after = readApsorcFile(file).apsorc;
+    const deployed = JSON.parse(JSON.stringify(after));
+    deployed.entities[0].fields[1].nullable = true;
+    deployed.relationships[0].nullable = true;
+    const plan = planMigration(deployed, after);
+    for (const q of plan.questions) q.answer = "nullable";
+    fs.writeFileSync(planPath, JSON.stringify(plan));
+    const result = writePlannedMigration(dir, deployed, "Nullable", planPath);
+    expect(result).toMatchObject({ ok: true, needed: false, schemaUpdated: true });
+    expect(readApsorcFile(file).apsorc.entities[0].fields![1].nullable).toBe(true);
+    expect(readApsorcFile(file).apsorc.relationships[0].nullable).toBe(true);
+    expect(fs.existsSync(path.join(dir, "src/migrations"))).toBe(false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

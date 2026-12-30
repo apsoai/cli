@@ -4,6 +4,12 @@ import * as os from "os";
 import * as path from "path";
 import Ajv from "ajv";
 import inquirer from "inquirer";
+import Dev from "../../src/commands/dev";
+import Init from "../../src/commands/init";
+import { writeApsorcIdentity } from "../../src/lib/utils/apsorc-identity";
+import { stampApsorcLanguage } from "../../src/lib/utils/template";
+import TestAccess from "../../src/commands/test/access";
+import * as access from "../../src/lib/access/run";
 import Generate from "../../src/commands/generate";
 import SchemaValidate, { localSchemaCheck } from "../../src/commands/schema/validate";
 import SchemaLint, { lintApsorc } from "../../src/commands/schema/lint";
@@ -206,7 +212,7 @@ describe("storage declarations", () => {
     expect(() => readApsorcFile()).toThrow();
     await expect(command(SchemaPull, { yes: false }).run()).rejects.toThrow();
     get.mockResolvedValue(valid);
-    await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/parse|object/);
+    await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/parse|object|storage/);
     await expect(importCommand({ out: ".apsorc", yes: false }).run()).rejects.toThrow();
     await expect(command(SchemaLint, { fix: true }).run()).rejects.toThrow();
     const result = await granularTools.add_entity({ name: "Receipt" });
@@ -364,10 +370,10 @@ describe("storage declarations", () => {
     fs.writeFileSync(".apsorc", malformed);
     const backup = jest.spyOn(manager, "createBackup");
     jest.spyOn(schemaApi, "get").mockResolvedValue(withoutStorage());
-    expect(() => readApsorcFile()).toThrow(/parse|object/);
+    expect(() => readApsorcFile()).toThrow(/parse|object|storage/);
     expect(() => readApsorcFile()).not.toThrow(secret);
-    await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/parse|object/);
-    await expect(importCommand({ out: ".apsorc", yes: true }).run()).rejects.toThrow(/parse|object/);
+    await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/parse|object|storage/);
+    await expect(importCommand({ out: ".apsorc", yes: true }).run()).rejects.toThrow(/parse|object|storage/);
     await expect(currentSchema()).rejects.toThrow("Cannot read current schema.");
     const result = await granularTools.get_schema({ format: "json" });
     expect(result.isError).toBe(true);
@@ -668,4 +674,46 @@ describe("storage declarations", () => {
     await command(SchemaPull, { yes: true }).run();
     expect(JSON.parse(fs.readFileSync(".apsorc").toString()).storage).toEqual({ buckets: [] });
   });
+});
+
+test("[461.14] reads explicit JSONC for access tests and rejects unsafe files before requests", async () => {
+  const run = jest.spyOn(access, "accessTest").mockResolvedValue({ ok: true, steps: [], lines: [], failures: [], notes: [] } as never);
+  for (const version of [1, 2]) {
+    fs.writeFileSync("access.apsorc", "// access schema\n" + JSON.stringify({ ...valid, version }));
+    const instance = command(TestAccess, { schema: "access.apsorc", url: "https://service.example", json: true });
+    // eslint-disable-next-line no-await-in-loop -- Each case replaces the same schema file.
+    await instance.run();
+    expect(run).toHaveBeenLastCalledWith(dir, expect.any(Array), expect.any(Object), expect.objectContaining({ storage }));
+  }
+  for (const text of ['{"provider-secret-fixture":', JSON.stringify({ ...valid, storage: { buckets: [{ name: "" }] } })]) {
+    run.mockClear();
+    logs = [];
+    fs.writeFileSync("access.apsorc", text);
+    // eslint-disable-next-line no-await-in-loop -- Each case replaces the same schema file.
+    await expect(command(TestAccess, { schema: "access.apsorc", url: "https://service.example", json: true }).run()).rejects.toThrow();
+    expect(run).not.toHaveBeenCalled();
+    expect(logs.join(" ")).not.toContain(secret);
+  }
+});
+
+test("[461.9] rejects invalid storage before init and metadata writers replace a schema", async () => {
+  const bad = { ...valid, storage: { buckets: [{ name: "" }] } };
+  delete bad.language;
+  const text = JSON.stringify(bad);
+  fs.writeFileSync(".apsorc", text);
+  expect(writeApsorcIdentity(dir, { serviceName: "invoice", serviceId: "1", workspaceId: "1" })).toBe(false);
+  stampApsorcLanguage(dir, "typescript", () => {
+    throw new Error("unexpected write");
+  });
+  expect(fs.readFileSync(".apsorc", "utf8")).toBe(text);
+  await expect(command(Init, { schema: ".apsorc", name: "invoice", language: "typescript" }).run()).rejects.toThrow(/readable .apsorc/);
+  expect(fs.readFileSync(".apsorc", "utf8")).toBe(text);
+});
+
+test("[461.3] validates storage when dev reads the project language", () => {
+  const dev = command(Dev, {}) as unknown as { detectLanguage: () => string };
+  fs.writeFileSync(".apsorc", "// project\n" + JSON.stringify({ ...valid, language: "python" }));
+  expect(dev.detectLanguage()).toBe("python");
+  write({ ...valid, language: "go", storage: { buckets: [{ name: "" }] } });
+  expect(dev.detectLanguage()).toBe("typescript");
 });
