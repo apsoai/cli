@@ -13,7 +13,7 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import pluralize from "pluralize";
-import { parseApsorcV2 } from "../apsorc-parser";
+import { parseApsorcV2, readApsorcFile } from "../apsorc-parser";
 import { literal, schemaDdl, tableName } from "../ddl";
 import { catalogDiff, readCatalog } from "../ddl/catalog";
 import { migrationSql, typeormMigration } from "../ddl/migration-file";
@@ -376,7 +376,7 @@ export async function verifyMigration(
   const targetApsorc = path.join(projectDir, ".apsorc");
   if (/\.(py|sql)$/.test(migrationFile) ||
       [baselineApsorc, targetApsorc].some((file) =>
-        fs.existsSync(file) && JSON.parse(fs.readFileSync(file).toString()).entities?.some((entity: Entity) => entity.partitionBy))) {
+        fs.existsSync(file) && readApsorcFile(file).apsorc.entities?.some((entity: Entity) => entity.partitionBy))) {
     return verifySqlMigration(projectDir, baselineApsorc, migrationFile, cliBin, {
       seedFile,
       checkFile,
@@ -464,7 +464,7 @@ export async function verifyMigration(
  * alone, so the scratch database gets the rows here before TypeORM compares.
  */
 const generatedMetadataSql = (apsorcFile: string): string | undefined => {
-  const { entities } = parseApsorcV2(JSON.parse(fs.readFileSync(apsorcFile).toString()));
+  const { entities } = parseApsorcV2(readApsorcFile(apsorcFile).apsorc);
   const rows = entities.flatMap((e) =>
     (e.fields ?? [])
       .filter((f) => f.generated)
@@ -479,7 +479,7 @@ const generatedMetadataSql = (apsorcFile: string): string | undefined => {
 };
 
 const ddlOf = (apsorcFile: string) =>
-  schemaDdl(parseApsorcV2(JSON.parse(fs.readFileSync(apsorcFile).toString()))).join(";\n");
+  schemaDdl(parseApsorcV2(readApsorcFile(apsorcFile).apsorc)).join(";\n");
 
 /**
  * Verify a migration against PostgreSQL catalogs. Apso's DDL writer builds the deployed schema, the

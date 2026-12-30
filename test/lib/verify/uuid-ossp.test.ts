@@ -143,7 +143,10 @@ describe("apso migrate uuid-ossp verification", () => {
       };
       const baselinePath = path.join(dir, "baseline.apsorc");
       fs.writeFileSync(baselinePath, JSON.stringify(apsorc));
-      fs.writeFileSync(path.join(dir, ".apsorc"), JSON.stringify(apsorc));
+      fs.writeFileSync(
+        path.join(dir, ".apsorc"),
+        JSON.stringify({ ...apsorc, storage: { buckets: [{ name: "invoices" }] } }).replace("{", "{\n// storage declaration\n")
+      );
 
       fs.mkdirSync(path.join(dir, "src", "migrations"), { recursive: true });
       fs.mkdirSync(path.join(dir, "dist", "migrations"), { recursive: true });

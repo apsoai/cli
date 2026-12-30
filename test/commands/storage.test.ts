@@ -13,7 +13,7 @@ import SchemaPull from "../../src/commands/schema/pull";
 import SchemaPush from "../../src/commands/schema/push";
 import Import, { writeApsorcFile } from "../../src/commands/import";
 import McpServe, { validateSchemaObject } from "../../src/commands/mcp/serve";
-import { parseApsorc, parseApsorcV1, parseApsorcV2, readApsorcFile } from "../../src/lib/apsorc-parser";
+import { parseApsorc, parseApsorcV1, parseApsorcV2, readApsorcFile, findConfigPath } from "../../src/lib/apsorc-parser";
 import { apsorcToServiceSchema, computeSchemaHash } from "../../src/lib/utils/schema-convert";
 import { schemaApi } from "../../src/lib/api/services";
 import { writePlannedMigration } from "../../src/lib/ddl/migration-file";
@@ -117,6 +117,58 @@ afterEach(() => {
 });
 
 describe("storage declarations", () => {
+  test("[461.1] accepts a project in HOME and validates its storage before generation", async () => {
+    process.env.HOME = dir;
+    expect(findConfigPath()).toBe(path.join(dir, ".apsorc"));
+    expect(readApsorcFile().apsorc.storage).toEqual(storage);
+    expect(parseApsorc().storage).toEqual(storage);
+    await command(SchemaValidate, { local: true }).run();
+    expect(logs).toContain("Validation passed.");
+    write({ ...valid, storage: null });
+    await expect(command(Generate, { language: "typescript", "skip-format": true }).run()).rejects.toThrow(/storage/);
+    expect(fs.existsSync("src")).toBe(false);
+  });
+
+  test("[461.2] excludes parent storage through a symbolic path to HOME", () => {
+    write(valid, path.join(homeDir, ".apsorc"));
+    fs.mkdirSync(path.join(homeDir, "project"));
+    const alias = path.join(dir, "home-alias");
+    fs.symlinkSync(homeDir, alias, "dir");
+    jest.spyOn(process, "cwd").mockReturnValue(path.join(alias, "project"));
+    expect(findConfigPath()).toBeNull();
+  });
+
+  test("[461.2] uses USERPROFILE for the Windows home boundary", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const profile = process.env.USERPROFILE;
+    try {
+      Object.defineProperty(process, "platform", { value: "win32" });
+      process.env.USERPROFILE = homeDir;
+      process.env.HOME = path.join(dir, "git-bash-home");
+      fs.mkdirSync(process.env.HOME);
+      write(valid, path.join(homeDir, ".apsorc"));
+      const child = path.join(homeDir, "project");
+      fs.mkdirSync(child);
+      process.chdir(child);
+      expect(findConfigPath()).toBeNull();
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      if (profile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = profile;
+    }
+  });
+
+  test("[461.3] validates local storage before the pull request", async () => {
+    write({ ...valid, storage: null });
+    const get = jest.spyOn(schemaApi, "get").mockResolvedValue(null);
+    const backup = jest.spyOn(manager, "createBackup");
+    await expect(command(SchemaPull, { yes: true }).run()).rejects.toThrow(/storage/);
+    expect(get).not.toHaveBeenCalled();
+    expect(backup).not.toHaveBeenCalled();
+    expect(inquirer.prompt).not.toHaveBeenCalled();
+  });
+
+
   test.each([{ buckets: [{ name: "home-only" }] }, null])("[461.2] ignores the parent home storage declaration %j", (declaration) => {
     write({ ...valid, storage: declaration }, path.join(homeDir, ".apsorc"));
     const project = path.join(homeDir, "project");

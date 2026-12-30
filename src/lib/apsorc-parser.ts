@@ -422,15 +422,15 @@ export const readApsorcFile = (filePath?: string): {
 };
 
 export const findConfigPath = (): string | null => {
-  const home = process.env.HOME || os.homedir();
+  const home = (process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME) || os.homedir();
   const homeDir = fs.existsSync(home) ? fs.realpathSync(home) : path.resolve(home);
-  let currentDir = process.cwd();
-  while (currentDir !== homeDir) {
+  let currentDir = fs.realpathSync(process.cwd());
+  do {
     const configPath = path.join(currentDir, ".apsorc");
     if (fs.existsSync(configPath)) return configPath;
     const parent = path.dirname(currentDir);
-    if (parent === currentDir) break;
+    if (parent === currentDir || currentDir === homeDir) break;
     currentDir = parent;
-  }
+  } while (currentDir !== homeDir);
   return null;
 };
