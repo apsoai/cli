@@ -29,7 +29,8 @@
               },
               "public": {
                 "type": "boolean",
-                "description": "The bucket is private when this flag is absent."
+                "description": "The bucket is private when this flag is absent.",
+                "default": false
               },
               "versioning": {
                 "type": "boolean",

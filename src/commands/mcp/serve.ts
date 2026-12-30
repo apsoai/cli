@@ -9,7 +9,7 @@ import { z } from "zod";
 import BaseCommand from "../../lib/base-command";
 import { parseStorage } from "../../lib/storage";
 import { track, captureException } from "../../lib/telemetry/telemetry";
-import { parseApsorc, findConfigPath } from "../../lib/apsorc-parser";
+import { parseApsorc, findConfigPath, readApsorcFile } from "../../lib/apsorc-parser";
 import {
   createGenerator,
   isLanguageSupported,
@@ -252,7 +252,7 @@ export default class McpServe extends BaseCommand {
       },
       async ({ schema_json }) => {
         try {
-          if (schema_json) {
+          if (schema_json !== undefined) {
             // Validate the provided JSON
             let schema;
             try {
@@ -1040,7 +1040,13 @@ export default class McpServe extends BaseCommand {
           };
         }
 
-        const content = fs.readFileSync(configPath, "utf-8");
+        let content: string;
+        try {
+          readApsorcFile(configPath);
+          content = fs.readFileSync(configPath, "utf-8");
+        } catch {
+          throw new Error("Cannot read current schema.");
+        }
         return {
           contents: [
             {

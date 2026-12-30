@@ -64,7 +64,6 @@ export type ApsorcType = {
 };
 
 type ParsedApsorcData = {
-  storage?: StorageConfig;
   entities: Entity[];
   relationshipMap: RelationshipMap;
 };
@@ -87,7 +86,7 @@ export type ParsedApsorc = {
 };
 
 export const parseApsorcV1 = (apsorc: ApsorcType): ParsedApsorcData => {
-  const storage = parseStorage(apsorc.storage);
+  parseStorage(apsorc.storage);
   const { entities } = apsorc;
   const errors = encryptionErrors(entities);
   if (errors.length > 0) throw new Error(errors.join("\n"));
@@ -95,7 +94,7 @@ export const parseApsorcV1 = (apsorc: ApsorcType): ParsedApsorcData => {
   for (const entity of entities) {
     delete entity.associations;
   }
-  return { entities, relationshipMap, ...(storage === undefined ? {} : { storage }) };
+  return { entities, relationshipMap };
 };
 
 /**
@@ -210,7 +209,7 @@ export const dedupeOneToOneUniques = (
 };
 
 export const parseApsorcV2 = (apsorc: ApsorcType): ParsedApsorcData => {
-  const storage = parseStorage(apsorc.storage);
+  parseStorage(apsorc.storage);
   // A raw .apsorc may omit "relationships" (fresh scaffolds do); parseRc
   // defaults it, but migrate and verify read the file directly.
   const { entities, relationships: apsoRelationships = [] } = apsorc;
@@ -221,20 +220,19 @@ export const parseApsorcV2 = (apsorc: ApsorcType): ParsedApsorcData => {
       dedupeOneToOneUniques(dedupeIndexes(entity), relationshipMap[entity.name])
     ),
     relationshipMap,
-    ...(storage === undefined ? {} : { storage }),
   };
 };
 
 const parseRc = (): ApsorcType => {
   const configPath = findConfigPath();
-  if (configPath) readApsorcFile(configPath);
+  const project = configPath ? readApsorcFile(configPath).apsorc : undefined;
   let apsoConfig;
   try {
-    apsoConfig = rc("apso");
+    apsoConfig = rc("apso", undefined, undefined, parseApsorcContent);
   } catch {
     throw new Error("Cannot parse .apsorc configuration.");
   }
-  const storage = parseStorage(apsoConfig.storage);
+  const storage = project?.storage;
   const rootFolder = apsoConfig.rootFolder || "src";
   const apiType = apsoConfig.apiType || "Rest";
   const version = apsoConfig.version || 1;
@@ -319,6 +317,7 @@ export const parseApsorc = (): ParsedApsorc => {
       case 1: {
         const v1Start = performance.now();
         const result = {
+          ...(apsoConfig.storage === undefined ? {} : { storage: apsoConfig.storage }),
           rootFolder: apsoConfig.rootFolder,
           apiType: apsoConfig.apiType,
           auth: apsoConfig.auth,
@@ -348,6 +347,7 @@ export const parseApsorc = (): ParsedApsorc => {
       }
       case 2: {
         const result = {
+          ...(apsoConfig.storage === undefined ? {} : { storage: apsoConfig.storage }),
           rootFolder: apsoConfig.rootFolder,
           apiType: apsoConfig.apiType,
           auth: apsoConfig.auth,
@@ -384,11 +384,16 @@ export const parseApsorc = (): ParsedApsorc => {
   }
 };
 
-/**
- * Finds the .apsorc configuration file path.
- * Searches upwards from the current working directory.
- * @returns The absolute path to the .apsorc file, or null if not found.
- */
+const parseApsorcContent = (content: string): ApsorcType => {
+  // eslint-disable-next-line node/no-extraneous-require -- rc installs this parser dependency.
+  const stripComments: (text: string) => string = require("strip-json-comments");
+  const text = stripComments(content);
+  // Reject JSON without its first brace before INI accepts the text.
+  if (/^\s*"/.test(text)) JSON.parse(text);
+  const parse: (text: string) => ApsorcType = require("rc/lib/utils").parse;
+  return parse(/^\s*{/.test(text) ? text : content);
+};
+
 /**
  * Read the exact .apsorc file before a command replaces it.
  * @param filePath - The target path, or the nearest project file when absent.
@@ -404,9 +409,7 @@ export const readApsorcFile = (filePath?: string): {
   }
   let apsorc: ApsorcType;
   try {
-    // rc syntax supports JSON comments and INI without account configuration.
-    const parse: (content: string) => ApsorcType = require("rc/lib/utils").parse;
-    apsorc = parse(fs.readFileSync(configPath, "utf8"));
+    apsorc = parseApsorcContent(fs.readFileSync(configPath, "utf8"));
   } catch {
     throw new Error("Cannot read or parse .apsorc file.");
   }
