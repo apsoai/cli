@@ -287,7 +287,7 @@ apso deploy --no-wait
 | Option | Description | Default |
 |--------|-------------|---------|
 | `-y, --yes` | Skip confirmation prompt | `false` |
-| `--skip-migrate` | Skip local migration validation | `false` |
+| `--skip-migrate` | Skip local migration validation. A deploy that pushes code still checks the `storage` declaration | `false` |
 | `--no-wait` | Trigger deploy without waiting for completion | `false` |
 
 If schema changes are detected, `apso deploy` shows the migration SQL and asks for confirmation before proceeding. If the migration fails locally, the deploy is blocked.

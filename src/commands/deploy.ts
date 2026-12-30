@@ -6,7 +6,7 @@ import type { Environment, ServiceEnv } from "../lib/api/services";
 import { asEnv, envFlag } from "../lib/environments";
 import { withUpgradeRetry } from "../lib/upgrade";
 import * as git from "../lib/git";
-import { ParsedApsorc, parseApsorc } from "../lib/apsorc-parser";
+import { ParsedApsorc, findConfigPath, parseApsorc, readApsorcFile } from "../lib/apsorc-parser";
 import { runMigrationSandbox } from "../lib/migrate/sandbox";
 import { createSpinner } from "../lib/utils/spinner";
 import { isInteractive, missingFlag } from "../lib/utils/interactive";
@@ -69,15 +69,13 @@ export default class Deploy extends BaseCommand {
       this.error("Project not linked. Run 'apso link' first.");
     }
 
-    // Check the schema before any request (unless the check is skipped).
+    // Check the schema before any request.
     let parsed: ParsedApsorc | undefined;
-    if (!flags["skip-migrate"]) {
-      try {
-        parsed = parseApsorc();
-      } catch (error: unknown) {
-        const msg = error instanceof Error ? error.message : String(error);
-        this.error(`Failed to parse .apsorc: ${msg}`);
-      }
+    try {
+      parsed = checkSchema(flags["skip-migrate"], flags["skip-push"]);
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.error(`Failed to parse .apsorc: ${msg}`);
     }
 
     // Fetch service
@@ -379,6 +377,22 @@ export default class Deploy extends BaseCommand {
     }
     return repo;
   }
+}
+
+/**
+ * Check the local schema before a deploy sends a request.
+ * --skip-migrate skips the migration check, but a push still uploads .apsorc,
+ * so its storage declaration must be valid. With --skip-push too, the deploy
+ * does not use the local file.
+ *
+ * @param {boolean} skipMigrate - The --skip-migrate flag.
+ * @param {boolean} skipPush - The --skip-push flag.
+ * @returns {ParsedApsorc | undefined} The schema for the migration check, or undefined when it is skipped.
+ */
+function checkSchema(skipMigrate: boolean, skipPush: boolean): ParsedApsorc | undefined {
+  if (!skipMigrate) return parseApsorc();
+  if (!skipPush && findConfigPath()) readApsorcFile();
+  return undefined;
 }
 
 /**

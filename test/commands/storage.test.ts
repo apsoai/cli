@@ -745,6 +745,44 @@ test.each(invalid)("[461.3] deploy and doctor refuse $label before a request or 
   expect(fs.readFileSync(".apsorc", "utf8")).toBe(before);
 });
 
+test.each(invalid)("[461.3] deploy with skip-migrate refuses $label before a request", async ({ storage: badStorage }) => {
+  const service = jest.spyOn(servicesApi, "get").mockResolvedValue({ id: "123", name: "invoice" } as never);
+  const trigger = jest.spyOn(buildApi, "trigger").mockResolvedValue({ id: "1" } as never);
+  write({ ...valid, storage: badStorage });
+  const error = await command(Deploy, { env: "production", yes: true, "skip-migrate": true, "no-wait": true }).run().catch((error_) => error_);
+  expect(error).toBeInstanceOf(Error);
+  expect(error.message).toMatch(/storage/);
+  expect(error.message).not.toContain(secret);
+  expect(service).not.toHaveBeenCalled();
+  expect(trigger).not.toHaveBeenCalled();
+});
+
+test("[461.4] deploy with skip-migrate redacts malformed JSON before a request", async () => {
+  const service = jest.spyOn(servicesApi, "get").mockResolvedValue({ id: "123", name: "invoice" } as never);
+  fs.writeFileSync(".apsorc", `{"storage": ${secret}}`);
+  const error = await command(Deploy, { env: "production", yes: true, "skip-migrate": true, "no-wait": true }).run().catch((error_) => error_);
+  expect(error.message).toMatch(/Failed to parse .apsorc/);
+  expect(error.message).not.toContain(secret);
+  expect(service).not.toHaveBeenCalled();
+});
+
+test("[461.2] deploy with skip-migrate continues with valid storage and with no .apsorc", async () => {
+  const service = jest.spyOn(servicesApi, "get").mockRejectedValue(new Error("request reached"));
+  const flags = { env: "production", yes: true, "skip-migrate": true, "no-wait": true };
+  await expect(command(Deploy, flags).run()).rejects.toThrow("request reached");
+  fs.unlinkSync(".apsorc");
+  await expect(command(Deploy, flags).run()).rejects.toThrow("request reached");
+  expect(service).toHaveBeenCalledTimes(2);
+});
+
+test("[461.3] deploy with skip-migrate and skip-push does not read the local schema", async () => {
+  jest.spyOn(servicesApi, "get").mockResolvedValue({ id: "123", name: "invoice" } as never);
+  const trigger = jest.spyOn(buildApi, "trigger").mockResolvedValue({ id: "1" } as never);
+  write({ ...valid, storage: null });
+  await command(Deploy, { env: "production", yes: true, "skip-migrate": true, "skip-push": true, "no-wait": true }).run();
+  expect(trigger).toHaveBeenCalledTimes(1);
+});
+
 test("[461.3] deploy and doctor accept a valid storage declaration", async () => {
   jest.spyOn(servicesApi, "get").mockResolvedValue({ id: "123", name: "invoice" } as never);
   const trigger = jest.spyOn(buildApi, "trigger").mockResolvedValue({ id: "1" } as never);
