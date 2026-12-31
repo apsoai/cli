@@ -376,6 +376,7 @@ export default class McpServe extends BaseCommand {
             query,
             guards,
             http,
+            storage,
             language: configLanguage,
           } = parseApsorc();
 
@@ -416,6 +417,7 @@ export default class McpServe extends BaseCommand {
             auth,
             // The top-level "http" default, as apso generate reads it.
             http,
+            storage,
           };
 
           const generator = createGenerator(generatorConfig);

@@ -157,6 +157,18 @@ claude mcp add --transport http my-api http://localhost:3000/mcp/internal --head
 
 Set `MCP_RESOURCE_URL` to the public URL of `/mcp` when the service runs behind a proxy. Details are in [docs/access-rules.md](docs/access-rules.md#mcp-addresses).
 
+### File tools for a Python service
+
+A Python service with an `auth` block and storage buckets in `.apsorc` serves file tools at `/mcp`. No entity needs `mcp`.
+
+```json
+{ "storage": { "buckets": [{ "name": "invoices", "public": false, "versioning": true }] } }
+```
+
+Signed-in users get `upload_file`, `list_files`, `download_file` and `delete_file`. Each call uses the user's own token and tenant. A file can have a maximum size of 1 MiB. `delete_file` deletes one version. `create_file_link` is for platform operators only.
+
+The platform must supply the variable `APSO_STORAGE_CONFIG` and trust your sign-in provider. Without the variable, the service lists no file tools. See [Storage tools](docs/access-rules.md#storage-tools-in-python).
+
 ## Append-only entities
 
 Set `"appendOnly": true` on an entity such as an audit log. Its generated

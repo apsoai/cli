@@ -36,6 +36,7 @@ import {
   joinColumnErrors,
 } from "../utils/relationships";
 import { camelCase } from "../utils/casing";
+import { hostedStorageBuckets, STORAGE_TOOL_NAMES } from "../hosted-storage";
 import { getEventEmittingEntities } from "../events";
 import {
   authEntityRoutes,
@@ -392,6 +393,30 @@ export function ensurePythonLogging(projectDir: string): void {
   fs.writeFileSync(file, source.replace(anchor, `$1${setup}$2`));
 }
 
+/** One message per entity whose MCP tools take the name of a storage tool. */
+function storageToolNameErrors(entities: Entity[]): string[] {
+  return entities.flatMap((entity) => {
+    let names;
+    try {
+      names = mcpToolNames(entity);
+    } catch {
+      // generateGuards reports an mcp setting that is not valid.
+      return [];
+    }
+    const { mcp, mcpName, mcpPluralName } = names;
+    const taken = mcp
+      .flatMap((op) => (op === "read" ? [`list_${mcpPluralName}`, `get_${mcpName}`] : [`${op}_${mcpName}`]))
+      .filter((name) => STORAGE_TOOL_NAMES.includes(name));
+    return taken.length > 0
+      ? [
+          `${entity.name}.mcp: ${taken.join(" and ")} ${
+            taken.length === 1 ? "is a storage tool name" : "are storage tool names"
+          }. Rename ${entity.name} or remove its mcp setting for ${taken.length === 1 ? "that operation" : "those operations"}.`,
+        ]
+      : [];
+  });
+}
+
 /** Generate SQLAlchemy models, Pydantic schemas, and FastAPI routers. */
 export class PythonGenerator extends BaseGenerator {
   constructor(config: GeneratorConfig) {
@@ -427,6 +452,10 @@ export class PythonGenerator extends BaseGenerator {
     errors.push(...joinColumnErrors(config.relationshipMap, "Python"));
     errors.push(...pythonCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
     errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
+    if (hostedStorageBuckets(config.auth, config.storage).length > 0)
+      errors.push(...storageToolNameErrors(config.entities ?? []));
+    else if (config.storage?.buckets.length && !config.auth)
+      warnings.push("The storage tools need an auth block in .apsorc, so none were generated.");
     for (const e of config.entities ?? [])
       if (e.sqlIndexes?.length)
         errors.push(
@@ -1225,7 +1254,9 @@ ${downStatements || "    pass"}
     auth?: AuthConfig,
     relationshipMap: RelationshipMap = this.config.relationshipMap ?? {}
   ): Promise<GeneratedFile[]> {
-    const mcp = entities.some((e) => mcpToolNames(e, auth).mcp.length > 0);
+    const buckets = hostedStorageBuckets(auth, this.config.storage);
+    const storage = buckets.length > 0;
+    const mcp = storage || entities.some((e) => mcpToolNames(e, auth).mcp.length > 0);
     // Fails on a grants entity that would be an escalation path.
     const permissions = getPermissionConfig(entities, relationshipMap, auth);
     if (permissions && !auth)
@@ -1288,7 +1319,12 @@ ${downStatements || "    pass"}
     if (mcp)
       files.push({
         path: "mcp.py",
-        content: await this.renderTemplate("./mcp", { external: Boolean(data.jwt) }),
+        content: await this.renderTemplate("./mcp", { external: Boolean(data.jwt), storage }),
+      });
+    if (storage)
+      files.push({
+        path: "storage.py",
+        content: await this.renderTemplate("./storage", { buckets, tools: STORAGE_TOOL_NAMES }),
       });
     return files;
   }

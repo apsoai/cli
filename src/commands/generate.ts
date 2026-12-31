@@ -33,6 +33,7 @@ import {
 } from "../lib/utils/autogen-lock";
 import { installCoAuthorHook, installVerifyHook } from "../lib/utils/git-hooks";
 import { tenantClaimWarnings } from "../lib/guards";
+import { hostedStorageBuckets, servesMcp } from "../lib/hosted-storage";
 import {
   JOSE_DEP,
   PYJWT_DEP,
@@ -113,7 +114,7 @@ export default class Generate extends BaseCommand {
     }
 
     const totalBuildStart = performance.now();
-    const { rootFolder, entities, relationshipMap, apiType, auth, emitEvents, http, coAuthor, query, guards, language: configLanguage } = parseApsorc();
+    const { rootFolder, entities, relationshipMap, apiType, auth, emitEvents, http, coAuthor, query, guards, storage, language: configLanguage } = parseApsorc();
     const lowerCaseApiType = apiType.toLowerCase();
     const postgrestOnly = isPostgrestOnly(query);
     const emptyRestTemplate = entities.length === 0 && lowerCaseApiType === "rest" && (adopt || verify);
@@ -196,6 +197,7 @@ export default class Generate extends BaseCommand {
       auth,
       emitEvents,
       http,
+      storage,
     };
 
     const generator = createGenerator(generatorConfig);
@@ -218,7 +220,8 @@ export default class Generate extends BaseCommand {
         { exit: 1 }
       );
     }
-    for (const warning of tenantClaimWarnings(entities, auth)) this.warn(warning);
+    const storageTools = language === "python" && hostedStorageBuckets(auth, storage).length > 0;
+    for (const warning of tenantClaimWarnings(entities, auth, storageTools)) this.warn(warning);
 
     // Generate enums
     const enumFiles = await generator.generateEnums(entities, lowerCaseApiType);
@@ -518,7 +521,7 @@ export default class Generate extends BaseCommand {
 
     if (
       (language === "python" || language === "go") &&
-      !entities.some((entity) => entity.mcp)
+      !servesMcp(language, generatorConfig)
     ) {
       const unwired = removeAppMcpWiring(process.cwd(), language);
       if (unwired.length > 0)
@@ -529,7 +532,7 @@ export default class Generate extends BaseCommand {
 
     if (
       (language === "python" || language === "go") &&
-      entities.some((entity) => entity.mcp)
+      servesMcp(language, generatorConfig)
     ) {
       const wired = ensureAppMcpWiring(process.cwd(), language);
       if (wired.length > 0)
@@ -663,7 +666,7 @@ export default class Generate extends BaseCommand {
 
     const compilation = await checkCompilation(projectDir, language, {
       graphql: lowerCaseApiType === "graphql",
-      mcp: entities.some((entity) => entity.mcp),
+      mcp: servesMcp(language, generatorConfig),
     });
     if (compilation.status === "skipped") {
       this.logToStderr(`[apso] Warning: Skipped compilation. ${compilation.reason}`);

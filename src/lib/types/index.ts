@@ -47,6 +47,7 @@ export {
   TypeScriptLanguageConfig,
   LanguageConfig,
   GeneratorConfig,
+  StorageConfig,
   EntityGenerationOptions,
   ControllerGenerationOptions,
   ServiceGenerationOptions,

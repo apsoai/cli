@@ -21,6 +21,12 @@ top-level arguments, the JSON body is the "body" argument. When an agent calls
 a tool, the request is sent through this app in memory with the caller's
 headers, so authentication, permissions and tenant scoping run exactly as they
 do for a REST caller. Tools never call a service or the database.
+<% if (it.storage) { -%>
+
+The storage tools are the exception: they are not routes. A signed-in user on
+/mcp gets them next to the route tools, and storage.py sends their calls to the
+Apso storage API. A caller on /mcp/internal has no tenant, so it has none.
+<% } -%>
 
 Every request passes the service's own auth check first, on the credential
 its address reads. A request with no valid credential gets a 401.
@@ -56,6 +62,9 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .auth import <% if (it.external) { %>_PROVIDERS, <% } %>require_auth
+<% if (it.storage) { -%>
+from .storage import OPERATOR_HEADER, STORAGE_TOOLS, call_storage_tool, list_storage_tools
+<% } -%>
 
 MCP_PATH = "/mcp"
 INTERNAL = "/internal"
@@ -76,6 +85,10 @@ NOT_FORWARDED = {
     "mcp-protocol-version",
     "mcp-session-id",
     "transfer-encoding",
+<% if (it.storage) { -%>
+    # A platform operator's session, for create_file_link only.
+    OPERATOR_HEADER,
+<% } -%>
 }
 
 _LIST_PARAMETERS = {
@@ -240,11 +253,21 @@ def _metadata_url(request: Request, suffix: str = "") -> str:
     return f"{resource.scheme}://{resource.netloc}{PRM_PATH}{resource.path}"
 
 
+<% if (it.storage) { -%>
+def _signed_in(request: Any) -> bool:
+    """True for a user, who can have a tenant; false for an API key caller."""
+    return request is not None and bool(request.state.auth.user_id)
+
+
+<% } -%>
 def mount_mcp(app: FastAPI) -> None:
     """Serve the routes marked with mcp_tool as MCP tools. Call it after the routers are included."""
     tools: Dict[str, dict] = {}
 
     async def list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
+<% if (it.storage) { -%>
+        storage_tools = await list_storage_tools(ctx.request) if _signed_in(ctx.request) else []
+<% } -%>
         return types.ListToolsResult(
             tools=[
                 types.Tool(
@@ -257,9 +280,19 @@ def mount_mcp(app: FastAPI) -> None:
                 )
                 for tool in tools.values()
             ]
+<% if (it.storage) { -%>
+            + storage_tools
+<% } -%>
         )
 
     async def call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+<% if (it.storage) { -%>
+        if params.name in STORAGE_TOOLS and _signed_in(ctx.request):
+            result = await call_storage_tool(ctx.request, params.name, params.arguments or {})
+            if result is not None:
+                ctx.request.state.apso_mcp_tool = params.name
+                return result
+<% } -%>
         tool = tools.get(params.name)
         if tool is None:
             return _text(f"Unknown tool {params.name}", True)
@@ -342,6 +375,12 @@ def mount_mcp(app: FastAPI) -> None:
     async def lifespan(started: Any):
         # Read the tools once every route is registered; a bad marker stops start-up.
         tools.update({tool["name"]: tool for tool in tools_from_document(app.openapi())})
+<% if (it.storage) { -%>
+        for name in STORAGE_TOOLS:
+            if name in tools:
+                route = f'{tools[name]["method"]} {tools[name]["path"]}'
+                raise RuntimeError(f'mcp_tool on {route}: "{name}" is the name of a storage tool; use another name')
+<% } -%>
         async with manager.run():
             async with inner(started) as state:
                 yield state

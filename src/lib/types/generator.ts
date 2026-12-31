@@ -108,6 +108,11 @@ export type LanguageConfig =
   | GoLanguageConfig
   | TypeScriptLanguageConfig;
 
+/** The .apsorc `storage` block: the buckets the platform provisions for the service. */
+export interface StorageConfig {
+  buckets: { name: string; public?: boolean; versioning?: boolean }[];
+}
+
 /**
  * Extended configuration including language settings
  */
@@ -153,6 +158,11 @@ export interface GeneratorConfig {
    * Effective per-entity value is `entity.http ?? http ?? true`.
    */
   http?: boolean;
+
+  /**
+   * Storage buckets the service declares (optional)
+   */
+  storage?: StorageConfig;
 
   /**
    * Language-specific configuration options
