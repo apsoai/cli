@@ -178,7 +178,7 @@ A Python service with an `auth` block and storage buckets in `.apsorc` serves fi
 { "storage": { "buckets": [{ "name": "invoices", "public": false, "versioning": true }] } }
 ```
 
-Signed-in users get `upload_file`, `list_files`, `download_file` and `delete_file`. Each call uses the tenant of the user. The service signs its own token for the call, so the sign-in token of the user stays in the service. A file can have a maximum size of 1 MiB. `delete_file` deletes one version. `create_file_link` is for platform operators only.
+Signed-in users get `upload_file`, `list_files`, `download_file` and `delete_file`. Each call sends tenant `default`. A bucket with no policy refuses each call. Users of different organizations share the same buckets unless a `folder` policy separates them. Python does not support `auth.scopes`; limit operations with bucket `policies`. The service signs its own token for the call, so the sign-in token of the user stays in the service. A file can have a maximum size of 1 MiB. `delete_file` deletes one version. `create_file_link` is for platform operators only.
 
 The platform must supply the variables `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY`. Without a valid value for both, the service lists no file tools. After a change to one of them, restart the service. See [Storage tools](docs/access-rules.md#storage-tools-in-python).
 
@@ -194,7 +194,7 @@ A Go service with an `auth` block and one or more [storage buckets](#storage-dec
 | `delete_file` | Deletes one version of a file |
 | `create_file_link` | Creates a temporary link to one version. For platform operators only |
 
-- Each signed-in user of a tenant can use all files of that tenant. The storage grants belong to the service, not to one user.
+- Each call sends tenant `default`. A bucket with no policy refuses each call. Users of different organizations share the same buckets unless a `folder` policy separates them. The storage grants belong to the service, not to one user. Go does not support `auth.scopes`; limit operations with bucket `policies`.
 - `list_files` gives only the current version. If you need to delete an earlier version, keep the `versionId` from the `upload_file` result.
 - The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. After a change to one of them, restart the service.
 - An entity tool cannot have the name of a file tool. For example, `apso generate` refuses `"mcp": true` on an entity `File`.
@@ -212,8 +212,8 @@ To add the tools to an existing service:
 3. Run `npm install`.
 4. Deploy the service.
 
-- Each signed-in user of a tenant can use and permanently delete all files of that tenant. The user needs no storage permission. With `"scopes": true` in the `auth` block, the token also needs the [storage scopes](docs/hosted-storage-upgrade.md#token-claims) of the tool.
-- The tenant comes from the token. The platform supplies the bucket of the tenant `default`, so a user of a different tenant gets status 404.
+- Each call sends tenant `default`. A bucket with no policy refuses each call. Users of different organizations share the same buckets unless a `folder` policy separates them.
+- The user needs no storage permission. With `"scopes": true` in the `auth` block, a call needs both a matching bucket policy and the [storage scopes](docs/hosted-storage-upgrade.md#token-claims) of the tool (`storage:upload` and `storage:write`, `storage:list`, `storage:download`, `storage:remove`).
 - The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. On your own machine, give the PEM key with real line breaks, not with `\n` text.
 - `upload_file` and `download_file` have a limit of 1 MiB for each file.
 - `create_file_link` is at `/mcp`. It needs the token of a signed-in user and the platform session of an operator in the `X-Apso-Operator-Token` header. The user needs no storage permission. With `"scopes": true`, the token also needs the scope `storage:download`.
@@ -775,7 +775,7 @@ The optional `policies` list declares which application users can use the files 
 - An absent or empty `policies` list gives no user access.
 - The platform records no uploader, so there is no owner condition.
 
-Generated TypeScript and Python services enforce these policies on each file tool call from a signed-in user. A bucket with no policy refuses each call. Generated Go services do not enforce these policies yet. [apsoai/cli#508](https://github.com/apsoai/cli/issues/508) tracks that work.
+Generated TypeScript, Python and Go services enforce these policies on each file tool call from a signed-in user (rules R36 to R38 in `src/lib/access/rules.json`). A bucket with no policy refuses each call.
 
 Provider credentials never belong in `.apsorc`.
 The CLI cannot find a credential in a valid bucket name.

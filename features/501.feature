@@ -92,18 +92,18 @@ Feature: One storage access rule for generated TypeScript, Python and Go service
     Then the command succeeds
     And the output does not contain "auth.claims.permissions"
 
-  @api @regression @positive
+  @e2e @critical @positive
   Scenario: [501.9] State the necessary claims in the upgrade guide
     When I read "docs/hosted-storage-upgrade.md"
     Then a table has one row for each of "upload_file", "list_files", "download_file" and "delete_file"
     And each row states that the tool needs no "storage:" permission in TypeScript, Python or Go
-    And the guide states that TypeScript and Python need a tenant claim
-    And the guide states that Go needs a tenant claim when an entity has scopeBy
+    And the guide states that TypeScript, Python and Go need no tenant claim for storage tools
+    And the guide states that the service always sends tenant "default"
     And the guide states that a "storage:" name in the permissions claim has no effect
-    And the guide states that each user of a tenant can delete all files of that tenant
+    And the guide states that if a bucket policy permits "remove" for "signed-in", each signed-in user can delete all files of that bucket
     And each row names the "storage:" scopes that the tool needs when auth.scopes is true in TypeScript
     And the guide states that the TypeScript tools take no "bucket" argument
-    And the guide states that a new TypeScript project with no ".apso/autogen.lock" can need "apso generate --adopt"
+    And the "Regenerate the service" section states that a new TypeScript project with no ".apso/autogen.lock" can need "apso generate --adopt"
 
   @e2e @regression @edge-case
   Scenario: [501.10] Ignore a partial list of storage permissions
