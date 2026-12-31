@@ -446,6 +446,8 @@ To test library builds that are not on npm yet, point `APSO_CRUD_TARBALL`, `APSO
 
 Add leg names to run part of it: `node scripts/auth-smoke.mjs go generate jwt`.
 
+To check the storage tools of a generated service, run `node scripts/auth-smoke.mjs go storage-lifecycle`. The leg also accepts `typescript` and `python`. It uses a local stub of the platform storage API (`scripts/storage-stub.mjs`), so it needs no platform account. `test/scripts/storage-lifecycle-e2e.test.ts` runs the leg for the three languages.
+
 ## Break each rule
 
 A rule is only covered if removing its protection turns a case for that rule red. `scripts/break-each-rule.mjs` generates the service, removes one protection at a time from the generated code (the list is `scripts/access-mutations.mjs`), runs the suite, and fails if any removal goes unnoticed.
