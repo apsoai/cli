@@ -2,7 +2,7 @@
 Feature: Hosted storage tools for generated Python services
   As a developer of a Python service with declared storage buckets
   I want the hosted MCP endpoint to serve file tools
-  So that signed-in users can use their tenant's files through an MCP client
+  So that signed-in users can use the files of the service through an MCP client
 
   Background:
     Given a generated Python service with a "jwt" auth block and the storage bucket "invoices" is running
@@ -10,6 +10,7 @@ Feature: Hosted storage tools for generated Python services
     And a storage API stub verifies the application token, the tenant and the grant of each request
     And APSO_STORAGE_CONFIG has workspace "1", service "2" and environment "staging"
     And APSO_STORAGE_CONFIG has the bucket "invoices"
+    And the bucket "invoices" has a "signed-in" policy with operations "upload", "list", "download" and "remove"
 
   @e2e @smoke @positive
   Scenario: [470.1] Upload and download a file through hosted MCP
@@ -18,7 +19,7 @@ Feature: Hosted storage tools for generated Python services
     When the user calls upload_file on "/mcp" with bucket "invoices" and the bytes [0, 255, 128]
     And the user calls download_file with the returned objectId and versionId
     Then contentBase64 decodes to the bytes [0, 255, 128]
-    And the stub receives the two requests under "/workspaces/1/services/2/environments/staging/tenants/1/storage/buckets/"
+    And the stub receives the two requests under "/workspaces/1/services/2/environments/staging/tenants/default/storage/buckets/"
     And the upload request has the header "X-Upload-Attempt-Id" equal to that attemptId
     And each request has an "ApsoApplication" token that the storage signing key signed, not the user token
 
@@ -27,7 +28,7 @@ Feature: Hosted storage tools for generated Python services
     Given no entity in .apsorc has mcp
     When a signed-in user lists the tools on "/mcp"
     Then the tools are "delete_file", "download_file", "list_files" and "upload_file"
-    And a list_files call with bucket "invoices" returns the objectId and versionId of each file of tenant "1"
+    And a list_files call with bucket "invoices" returns the objectId and versionId of each file of the storage tenant "default"
 
   @e2e @critical @security
   Scenario: [470.3] Reject a caller without the required storage grant
@@ -38,11 +39,11 @@ Feature: Hosted storage tools for generated Python services
     And the stub stores no file and removes no version
 
   @e2e @critical @security
-  Scenario: [470.4] Reject access to the files of another tenant
-    Given tenant "1" owns the file "a.bin"
-    When a user of tenant "2" calls download_file and delete_file with the objectId and versionId of "a.bin"
-    Then each tool result is an error that says "HTTP 404"
-    And the stub receives each request under "/tenants/2/"
+  Scenario: [470.4] Use one storage tenant for the users of each organization
+    Given the storage tenant "default" has the file "a.bin"
+    When a user of tenant "1" and a user of tenant "2" call download_file with the objectId and versionId of "a.bin"
+    Then no tool result is an error
+    And the stub receives each request under "/tenants/default/"
     When the user of tenant "2" calls list_files with the argument tenant "1"
     Then the tool result is an error and the stub receives no request
     And "a.bin" still has its version
@@ -163,11 +164,11 @@ Feature: Hosted storage tools for generated Python services
     And "app/autogen/storage.py" and "app/autogen/mcp.py" do not exist
 
   @e2e @critical @security
-  Scenario: [470.19] Reject a storage call without a tenant claim
+  Scenario: [470.19] Accept a storage call without a tenant claim
     Given a user token with no tenant claim
     When the user calls list_files with bucket "invoices"
-    Then the error says "No tenant in the auth context"
-    And the stub receives no request
+    Then the tool result is not an error
+    And the stub receives the request under "/tenants/default/"
 
   @e2e @critical @negative
   Scenario: [470.20] Stop startup when a custom route uses a storage tool name
@@ -201,9 +202,9 @@ Feature: Hosted storage tools for generated Python services
     Then the tools on "/mcp" do not include a storage tool
 
   @e2e @critical @security
-  Scenario: [470.24] Keep a tenant value in one path segment
-    Given a user token with the tenant claim "1/storage?x"
+  Scenario: [470.24] Keep the tenant claim of the user out of the storage path
+    Given a user token with the tenant claim "1/storage?x", ".." or "."
     When the user calls list_files with bucket "invoices"
-    Then the stub receives a request under "/tenants/1%2Fstorage%3Fx/storage/"
-    When a user with the tenant claim ".." calls list_files
-    Then the tool result is an error and the stub receives no request
+    Then the tool result is not an error
+    And the stub receives a request under "/tenants/default/storage/"
+    And no request path contains the tenant claim

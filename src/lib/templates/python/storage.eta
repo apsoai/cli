@@ -13,10 +13,14 @@ The platform supplies two variables, read once when the service starts:
 
 Without a valid value for both, the service runs with no storage tools.
 
-Each request has the tenant of the caller in its path and in a token that
+Each request has the storage tenant "default" in its path and in a token that
 expires after 60 seconds. The caller's sign-in token stays in this service. The
 platform checks the service, the tenant and the grant on each request. A caller
 cannot name a tenant or a bucket ID.
+
+The storage policies of .apsorc decide which files a user can use. A call that
+no policy of the bucket permits is refused. The policies apply to the four file
+tools, not to create_file_link.
 
 create_file_link acts for a platform operator. The caller sends its own
 platform session in the x-apso-operator-token header on each request. The token
@@ -29,8 +33,8 @@ import os
 import re
 import time
 import unicodedata
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
-from urllib.parse import quote, urlsplit
+from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple
+from urllib.parse import urlsplit
 
 import httpx
 import jwt
@@ -40,8 +44,15 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from mcp import types
 from starlette.requests import Request
 
+from .auth import _claim
+
 STORAGE_TOOLS = <%~ JSON.stringify(it.tools).replace(/,/g, ', ') %>
-DECLARED_BUCKETS = <%~ JSON.stringify(it.buckets) %>
+# The buckets of .apsorc, each with its storage policies.
+_DECLARED = <%~ JSON.stringify(it.buckets) %>
+
+DECLARED_BUCKETS = [bucket["name"] for bucket in _DECLARED]
+# Every organization of the service uses this one storage tenant.
+STORAGE_TENANT = "default"
 OPERATOR_HEADER = "x-apso-operator-token"
 MAX_FILE_BYTES = 1048576
 MAX_ERROR_BYTES = 16384
@@ -54,6 +65,9 @@ _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 class StorageError(Exception):
     """A failure whose message is safe to show the caller."""
+
+
+_REQUEST_FAILED = "Storage request failed."
 
 
 # ---------- binding ----------
@@ -249,7 +263,8 @@ _TOOLS: Dict[str, _Tool] = {
         ("bucket", "name", "mimeType", "contentBase64", "attemptId"),
     ),
     "list_files": _Tool(
-        "List files with their id and versionId.",
+        "List files with their id and versionId. A page can have fewer files than limit, or no files, "
+        "when hasMore is true. Send nextCursor as cursor to get the next page.",
         ("bucket",),
         {"limit": 50, "cursor": None, "filter": None},
         read_only=True,
@@ -287,6 +302,44 @@ def _parse_arguments(tool: _Tool, sent: Dict[str, Any]) -> Dict[str, Any]:
         except ValueError:
             raise StorageError(f"{name} must be {_ARGUMENTS[name].rule}") from None
     return parsed
+
+
+# ---------- policies ----------
+
+_POLICIES: Dict[str, List[Dict[str, Any]]] = {bucket["name"]: bucket["policies"] for bucket in _DECLARED}
+# File tool -> the operation that a policy names.
+_OPERATIONS = {
+    "upload_file": "upload",
+    "list_files": "list",
+    "download_file": "download",
+    "delete_file": "remove",
+}
+
+
+def _permitted_folders(bucket: str, operation: str, claims: Dict[str, Any]) -> Optional[List[str]]:
+    """The folders whose files this user can use, or None for all files. Raises when no policy permits the call."""
+    conditions = [policy["condition"] for policy in _POLICIES[bucket] if operation in policy["operations"]]
+    if not conditions:
+        raise StorageError(f'No storage policy of bucket "{bucket}" permits the operation "{operation}".')
+    if any(condition["type"] == "signed-in" for condition in conditions):
+        return None
+    folders: List[str] = []
+    for condition in conditions:
+        folder = _claim(claims, condition["claim"])
+        # Only text is a folder: a number is not converted.
+        if isinstance(folder, str) and folder not in ("", ".", "..", *folders) and not re.search(r"[/\\]", folder):
+            folders.append(folder)
+    if not folders:
+        raise StorageError(
+            f'The storage policies of bucket "{bucket}" do not permit the operation "{operation}" for this user.'
+        )
+    return folders
+
+
+def _in_folders(name: str, folders: List[str]) -> bool:
+    """True when the first folder of the file name is one of the folders."""
+    first, *rest = name.split("/")
+    return bool(rest) and first in folders and not any(part in (".", "..") for part in rest)
 
 
 # ---------- requests ----------
@@ -336,29 +389,96 @@ async def _send(
             return body, response.headers.get("content-type") or "application/octet-stream"
 
 
-def _application_token(binding: _Binding, user_id: str, tenant: str) -> str:
-    """Identifies this service, the caller and the tenant to the platform for one request."""
+def _application_token(binding: _Binding, user_id: str) -> str:
+    """Identifies this service and the caller to the platform for one request."""
     claims = {
         "iss": f"apso:service:{binding.service}:{binding.environment}",
         "aud": "apso-storage",
         "sub": user_id,
         "serviceId": binding.service,
         "environmentId": binding.environment,
-        "tenantId": tenant,
+        "tenantId": STORAGE_TENANT,
         "exp": int(time.time()) + 60,
     }
     return jwt.encode(claims, _SIGNING_KEY, algorithm="ES256")
 
 
+def _object_name(item: Any) -> str:
+    """The file name in an object of a platform response."""
+    name = item.get("name") if isinstance(item, dict) else None
+    if not isinstance(name, str):
+        raise StorageError(_REQUEST_FAILED)
+    return name
+
+
+def _permitted_page(body: bytes, folders: List[str], text: str) -> Dict[str, Any]:
+    """
+    A list response with only the files that the user can use. The platform
+    finds the filter text at any position in a name, and its count includes the
+    files of other folders.
+    """
+    page = json.loads(body)
+    found = page.get("objects") if isinstance(page, dict) else None
+    if not isinstance(found, list):
+        raise StorageError(_REQUEST_FAILED)
+    names = [_object_name(item) for item in found]
+    objects = [item for item, name in zip(found, names) if _in_folders(name, folders) and text in name]
+    return {
+        "objects": objects,
+        "count": len(objects),
+        "hasMore": page.get("hasMore"),
+        "nextCursor": page.get("nextCursor"),
+    }
+
+
+async def _list_folders(
+    fetch: Callable[[Dict[str, Any]], Awaitable[bytes]], folders: List[str], args: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    One page of the files in the folders. Each platform request has one folder
+    as its filter, never the text of the caller: hasMore of a request with that
+    text would tell the caller if a file in a different folder matches it.
+
+    With two or more folders, the cursor is "<folder>/<platform cursor>". The
+    platform accepts its cursor only with the limit and filter it came from, so
+    each request has the limit of the caller. When the files of a folder do not
+    fit on the page, the next page starts with that folder.
+    """
+    text = args["filter"] or ""
+    limit, cursor, rest = args["limit"], args["cursor"], folders
+    if len(folders) > 1 and cursor is not None:
+        first, slash, cursor = cursor.partition("/")
+        if not slash or first not in folders:
+            raise StorageError("cursor must be nextCursor of the previous page")
+        cursor = cursor or None
+        rest = folders[folders.index(first) :]
+
+    objects: List[Any] = []
+    following = None
+    for folder in rest:
+        if len(objects) == limit:
+            following = f"{folder}/"
+            break
+        params = {"limit": limit, "filter": f"{folder}/"}
+        if cursor is not None:
+            params["cursor"] = cursor
+        page = _permitted_page(await fetch(params), [folder], text)
+        if len(folders) == 1:
+            return page
+        if objects and len(objects) + page["count"] > limit:
+            following = f"{folder}/"
+            break
+        objects += page["objects"]
+        if page["hasMore"]:
+            following = f"{folder}/{page['nextCursor']}"
+            break
+        cursor = None
+    return {"objects": objects, "count": len(objects), "hasMore": following is not None, "nextCursor": following}
+
+
 async def _run(binding: _Binding, request: Request, name: str, sent: Dict[str, Any], operator: str) -> Any:
-    tenant = request.state.auth.workspace_id
-    if not tenant:
-        raise StorageError("No tenant in the auth context")
-    # Dot segments would change the path, and encoding does not protect them.
-    if tenant in (".", ".."):
-        raise StorageError("The tenant in the auth context is not valid")
     args = _parse_arguments(_TOOLS[name], sent)
-    objects = f"{binding.root}/tenants/{quote(tenant, safe='')}/storage/buckets/{args['bucket']}/objects"
+    objects = f"{binding.root}/tenants/{STORAGE_TENANT}/storage/buckets/{args['bucket']}/objects"
 
     if name == "create_file_link":
         # The operator's request; it carries no application token.
@@ -366,9 +486,29 @@ async def _run(binding: _Binding, request: Request, name: str, sent: Dict[str, A
         body, _ = await _send("POST", f"{objects}/{args['objectId']}/links", f"Bearer {operator}", json=link)
         return json.loads(body)
 
-    # require_auth verified this user and tenant on this request.
-    user = "ApsoApplication " + _application_token(binding, request.state.auth.user_id, tenant)
+    # require_auth verified this user on this request.
+    auth = request.state.auth
+    bucket, operation = sent["bucket"], _OPERATIONS[name]
+    folders = _permitted_folders(bucket, operation, auth.claims)
+
+    def user() -> str:
+        return "ApsoApplication " + _application_token(binding, auth.user_id)
+
+    def check_file(file_name: str) -> None:
+        if folders is not None and not _in_folders(file_name, folders):
+            # The file name can hold an ID of a different user, so the text leaves it out.
+            raise StorageError(
+                f'The storage policies of bucket "{bucket}" do not permit the operation "{operation}" for this file.'
+            )
+
+    if folders is not None and name in ("download_file", "delete_file"):
+        # The caller sends an ID only, so the platform gives the name.
+        body, _ = await _send("GET", f"{objects}/{args['objectId']}", user())
+        found = json.loads(body)
+        check_file(_object_name(found.get("object") if isinstance(found, dict) else None))
+
     if name == "upload_file":
+        check_file(args["name"])
         content = args["contentBase64"]
         headers = {
             "content-type": "application/octet-stream",
@@ -376,16 +516,21 @@ async def _run(binding: _Binding, request: Request, name: str, sent: Dict[str, A
             "x-file-size": str(len(content)),
             "x-upload-attempt-id": args["attemptId"],
         }
-        body, _ = await _send("POST", objects, user, headers, params={"name": args["name"]}, content=content)
+        body, _ = await _send("POST", objects, user(), headers, params={"name": args["name"]}, content=content)
     elif name == "list_files":
-        params = {key: args[key] for key in ("limit", "cursor", "filter") if args[key] is not None}
-        body, _ = await _send("GET", objects, user, params=params)
+
+        async def fetch(params: Dict[str, Any]) -> bytes:
+            return (await _send("GET", objects, user(), params=params))[0]
+
+        if folders is not None:
+            return await _list_folders(fetch, folders, args)
+        body = await fetch({key: args[key] for key in ("limit", "cursor", "filter") if args[key] is not None})
     elif name == "download_file":
         url = f"{objects}/{args['objectId']}/versions/{args['versionId']}/download"
-        body, mime_type = await _send("GET", url, user, limit=MAX_FILE_BYTES)
+        body, mime_type = await _send("GET", url, user(), limit=MAX_FILE_BYTES)
         return {"contentBase64": base64.b64encode(body).decode(), "mimeType": mime_type}
     else:
-        body, _ = await _send("DELETE", f"{objects}/{args['objectId']}", user, params={"version": args["versionId"]})
+        body, _ = await _send("DELETE", f"{objects}/{args['objectId']}", user(), params={"version": args["versionId"]})
     return json.loads(body)
 
 
@@ -434,5 +579,5 @@ async def call_storage_tool(request: Request, name: str, sent: Dict[str, Any]) -
         text, is_error = str(e), True
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError):
         # The exception's own text can hold the URL.
-        text, is_error = "Storage request failed.", True
+        text, is_error = _REQUEST_FAILED, True
     return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=is_error)

@@ -12,7 +12,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import Generate from "../../../src/commands/generate";
 import SchemaValidate from "../../../src/commands/schema/validate";
-import { tenantClaimWarnings } from "../../../src/lib/guards";
 
 // apsoai/cli#470: hosted storage tools for Python services. Each scenario runs
 // the generated service under uvicorn and talks to /mcp with the MCP SDK client.
@@ -22,6 +21,14 @@ jest.setTimeout(300_000);
 const MIB = 1024 * 1024;
 const INVOICES = "6264dc30-276a-4f36-bcec-355c27e69274";
 const PAYROLL = "0b9f3a52-7a0e-4d7e-8f0a-3f1b1f0f8a11";
+/** The buckets of features/511.feature, with their policies. */
+const POLICY_STORAGE = JSON.parse(
+  fs.readFileSync(path.join(__dirname, "../../fixtures/storage-policies.json")).toString()
+);
+/** Bucket name -> bucket ID, for each bucket the storage API has. */
+const BUCKET_IDS: Record<string, string> = Object.fromEntries(
+  POLICY_STORAGE.buckets.map(({ name }: { name: string }) => [name, name === "invoices" ? INVOICES : crypto.randomUUID()])
+);
 const API_KEY = "sk_storage_test";
 const STORAGE_TOOLS = ["delete_file", "download_file", "list_files", "upload_file"];
 const SCOPE = "/workspaces/1/services/2/environments/staging";
@@ -107,6 +114,8 @@ interface Recorded {
 }
 interface StoredFile {
   tenant: string;
+  /** The bucket ID. */
+  bucket: string;
   objectId: string;
   versionId: string;
   name: string;
@@ -195,14 +204,15 @@ function storageApi(request: Recorded, response: http.ServerResponse): unknown {
   if (!target) return refuse(404);
   const [, encodedTenant, bucket, objectId, action] = target;
   const tenant = decodeURIComponent(encodedTenant);
-  if (claims.tenantId !== tenant || bucket !== INVOICES || tenant !== "1") return refuse(404);
-  const own = files.filter((f) => f.tenant === tenant);
+  if (claims.tenantId !== tenant || !Object.values(BUCKET_IDS).includes(bucket) || tenant !== "default") return refuse(404);
+  const own = files.filter((f) => f.tenant === tenant && f.bucket === bucket);
 
   if (request.method === "GET" && !objectId) {
     if (!grants.has("list")) return refuse(403);
+    const found = own.filter((f) => f.name.includes(request.query.get("filter") ?? ""));
     return json(response, 200, {
-      objects: own.map((f) => ({ id: f.objectId, name: f.name, versionId: f.versionId })),
-      count: own.length,
+      objects: found.map((f) => ({ id: f.objectId, name: f.name, versionId: f.versionId })),
+      count: found.length,
       hasMore: false,
       nextCursor: null,
     });
@@ -212,6 +222,7 @@ function storageApi(request: Recorded, response: http.ServerResponse): unknown {
     if (Number(request.headers["x-file-size"]) !== request.body.length) return refuse(400);
     const file = {
       tenant,
+      bucket,
       objectId: crypto.randomUUID(),
       versionId: crypto.randomUUID(),
       name: request.query.get("name")!,
@@ -222,6 +233,12 @@ function storageApi(request: Recorded, response: http.ServerResponse): unknown {
     return json(response, 200, {
       object: { id: file.objectId, versionId: file.versionId, name: file.name, size: file.bytes.length },
     });
+  }
+  if (request.method === "GET" && !action) {
+    const file = own.find((f) => f.objectId === objectId);
+    if (!file) return refuse(404);
+    if (!grants.has("metadata")) return refuse(403);
+    return json(response, 200, { object: { id: file.objectId, name: file.name, versionId: file.versionId } });
   }
   if (request.method === "GET") {
     const file = own.find((f) => f.objectId === objectId && action === "/versions/" + f.versionId + "/download");
@@ -268,7 +285,8 @@ const stub = http.createServer((incoming, response) => {
 
 const store = (file: Partial<StoredFile> = {}): StoredFile => {
   const stored = {
-    tenant: "1",
+    tenant: "default",
+    bucket: INVOICES,
     objectId: crypto.randomUUID(),
     versionId: crypto.randomUUID(),
     name: "a.bin",
@@ -282,7 +300,17 @@ const store = (file: Partial<StoredFile> = {}): StoredFile => {
 
 // ---------- generated project ----------
 
-const STORAGE = { buckets: [{ name: "invoices", public: false, versioning: true }] };
+const EACH_OPERATION = ["upload", "list", "download", "remove"];
+const STORAGE = {
+  buckets: [
+    {
+      name: "invoices",
+      public: false,
+      versioning: true,
+      policies: [{ operations: EACH_OPERATION, condition: { type: "signed-in" } }],
+    },
+  ],
+};
 const item = (options = {}) => ({ name: "Item", fields: [{ name: "title", type: "text" }], ...options });
 const authBlock = (origin = base) => ({
   provider: "jwt",
@@ -354,6 +382,8 @@ async function inProject(root: string, run: () => Promise<unknown>) {
   const spies = [
     jest.spyOn(console, "log").mockImplementation(capture),
     jest.spyOn(console, "warn").mockImplementation(capture),
+    // A command prints its warnings here.
+    jest.spyOn(console, "error").mockImplementation(capture),
     jest.spyOn(process.stdout, "write").mockImplementation(write as never),
     jest.spyOn(process.stderr, "write").mockImplementation(write as never),
   ];
@@ -403,6 +433,13 @@ const binding = (changes: Record<string, unknown> = {}) =>
     buckets: { invoices: INVOICES },
     ...changes,
   });
+
+/** The environment of a service that has each bucket of features/511.feature. */
+const POLICY_ENV = {
+  get APSO_STORAGE_CONFIG() {
+    return binding({ buckets: BUCKET_IDS });
+  },
+};
 
 interface Service {
   url: string;
@@ -535,6 +572,8 @@ const selected = (file: StoredFile) => ({ bucket: "invoices", objectId: file.obj
 /** The Background's service: storage, sign-in, and no entity with mcp. */
 let project = "";
 let service: Service;
+/** The Background's service of features/511.feature. */
+let policyService: Service;
 
 beforeAll(async () => {
   python = pythonRuntime();
@@ -545,12 +584,15 @@ beforeAll(async () => {
   project = createProject();
   await generate(project);
   service = await start(project);
+  const policyProject = createProject({ storage: POLICY_STORAGE });
+  await generate(policyProject);
+  policyService = await start(policyProject, POLICY_ENV);
 }, 600_000);
 
 beforeEach(() => {
   requests = [];
   files = [];
-  grants = new Set(["upload", "download", "list", "remove"]);
+  grants = new Set(["upload", "download", "list", "remove", "metadata"]);
   operators = new Map([["operator-1", true]]);
   override = undefined;
 });
@@ -582,7 +624,7 @@ test("[470.1] uploads and downloads a file through hosted MCP", async () => {
   expect([...Buffer.from(downloaded.json.contentBase64, "base64")]).toEqual([0, 255, 128]);
   expect(downloaded.json.mimeType).toBe("application/octet-stream");
 
-  const objects = SCOPE + "/tenants/1/storage/buckets/" + INVOICES + "/objects";
+  const objects = SCOPE + "/tenants/default/storage/buckets/" + INVOICES + "/objects";
   expect(requests.map((r) => r.method + " " + r.url)).toEqual([
     "POST " + objects + "?name=a.bin",
     "GET " + objects + "/" + objectId + "/versions/" + versionId + "/download",
@@ -594,7 +636,7 @@ test("[470.1] uploads and downloads a file through hosted MCP", async () => {
     "x-upload-attempt-id": args.attemptId,
   });
   for (const request of requests) {
-    expect(verified(applicationToken(request))).toMatchObject({ sub: "user_1", tenantId: "1" });
+    expect(verified(applicationToken(request))).toMatchObject({ sub: "user_1", tenantId: "default" });
     expect(applicationToken(request)).not.toBe(headers.authorization.slice("Bearer ".length));
   }
 });
@@ -644,13 +686,16 @@ test("[470.3] rejects a caller without the required storage grant", async () => 
   expect(files).toEqual([file]);
 });
 
-test("[470.4] rejects access to the files of another tenant", async () => {
+test("[470.4] uses one storage tenant for the users of each organization", async () => {
   const file = store();
+  for (const organization of ["1", "2"]) {
+    // eslint-disable-next-line no-await-in-loop -- one caller at a time
+    const user = await connect(service, signedIn(organization));
+    // eslint-disable-next-line no-await-in-loop
+    expect(await user.call("download_file", selected(file))).toMatchObject({ isError: false });
+  }
+  expect(requests.map((r) => r.path.startsWith(SCOPE + "/tenants/default/"))).toEqual([true, true]);
   const mcp = await connect(service, signedIn("2"));
-  for (const tool of ["download_file", "delete_file"])
-    // eslint-disable-next-line no-await-in-loop -- one call at a time
-    expect(await mcp.call(tool, selected(file))).toMatchObject({ isError: true, text: "Storage returned HTTP 404." });
-  expect(requests.map((r) => r.path.startsWith(SCOPE + "/tenants/2/"))).toEqual([true, true]);
   const named = await mcp.call("list_files", { bucket: "invoices", tenant: "1" });
   expect(named.isError).toBe(true);
   expect(named.text).toContain("tenant");
@@ -707,7 +752,7 @@ test("[470.7] creates a file link after platform authorization", async () => {
   expect(link.json).toEqual({ url: "https://apso.example/storage/links/opaque", expiresIn: 3600 });
   expect(requests).toHaveLength(1);
   expect(requests[0].path).toBe(
-    SCOPE + "/tenants/1/storage/buckets/" + INVOICES + "/objects/" + file.objectId + "/links"
+    SCOPE + "/tenants/default/storage/buckets/" + INVOICES + "/objects/" + file.objectId + "/links"
   );
   expect(requests[0].headers.authorization).toBe("Bearer operator-1");
   expect(JSON.parse(requests[0].body.toString())).toEqual({ version: file.versionId, expiresIn: 3600 });
@@ -737,7 +782,7 @@ test("[470.9] deletes only the selected file version", async () => {
   const mcp = await connect(service, signedIn("1"));
   expect(await mcp.call("delete_file", selected(v1))).toMatchObject({ isError: false, text: '{"success": true}' });
   expect(requests.map((r) => r.method + " " + r.url)).toEqual([
-    "DELETE " + SCOPE + "/tenants/1/storage/buckets/" + INVOICES + "/objects/" + v1.objectId + "?version=" + v1.versionId,
+    "DELETE " + SCOPE + "/tenants/default/storage/buckets/" + INVOICES + "/objects/" + v1.objectId + "?version=" + v1.versionId,
   ]);
   expect(await mcp.call("download_file", selected(v1))).toMatchObject({ isError: true });
   const kept = await mcp.call("download_file", selected(v2));
@@ -936,13 +981,10 @@ test("[470.18] generates no storage tools without an auth block", async () => {
   expect(written["app/main.py"]).not.toContain("mount_mcp(app)");
 });
 
-test("[470.19] rejects a storage call without a tenant claim", async () => {
+test("[470.19] accepts a storage call without a tenant claim", async () => {
   const mcp = await connect(service, signedIn());
-  expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({
-    isError: true,
-    text: "No tenant in the auth context",
-  });
-  expect(requests).toEqual([]);
+  expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({ isError: false });
+  expect(requests.map((r) => r.path.startsWith(SCOPE + "/tenants/default/"))).toEqual([true]);
 });
 
 test("[470.20] stops startup when a custom route uses a storage tool name", async () => {
@@ -1030,19 +1072,15 @@ test("[470.23] uses only the buckets that .apsorc declares", async () => {
   await other.stop();
 });
 
-test("[470.24] keeps a tenant value in one path segment", async () => {
-  const mcp = await connect(service, signedIn("1/storage?x"));
-  await mcp.call("list_files", { bucket: "invoices" });
-  expect(requests).toHaveLength(1);
-  expect(requests[0].path).toContain("/tenants/1%2Fstorage%3Fx/storage/");
-  requests = [];
-  for (const tenant of ["..", "."]) {
+test("[470.24] keeps the tenant claim of the user out of the storage path", async () => {
+  for (const tenant of ["1/storage?x", "..", "."]) {
+    requests = [];
     // eslint-disable-next-line no-await-in-loop -- one caller at a time
-    const dots = await connect(service, signedIn(tenant));
+    const mcp = await connect(service, signedIn(tenant));
     // eslint-disable-next-line no-await-in-loop
-    expect(await dots.call("list_files", { bucket: "invoices" })).toMatchObject({ isError: true });
+    expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({ isError: false });
+    expect(requests.map((r) => r.path)).toEqual([SCOPE + "/tenants/default/storage/buckets/" + INVOICES + "/objects"]);
   }
-  expect(requests).toEqual([]);
 });
 
 test("[493.1] uses the file tools when the sign-in key differs from the storage signing key", async () => {
@@ -1075,7 +1113,7 @@ test("[493.2] signs each storage request with a 60 second token", async () => {
       sub: "user_1",
       serviceId: "2",
       environmentId: "staging",
-      tenantId: "1",
+      tenantId: "default",
       exp: expect.any(Number),
     });
     expect(claims!.exp).toBeGreaterThan(request.at);
@@ -1231,7 +1269,7 @@ test("[493.8] uses the file tools with an RS256 sign-in provider", async () => {
   const mcp = await connect(rs256, { authorization: "Bearer " + userToken("1", {}, rsaKeys.privateKey) });
   expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({ isError: false });
   expect(requests).toHaveLength(1);
-  expect(verified(applicationToken(requests[0]))).toMatchObject({ sub: "user_1", tenantId: "1" });
+  expect(verified(applicationToken(requests[0]))).toMatchObject({ sub: "user_1", tenantId: "default" });
   await rs256.stop();
 });
 
@@ -1246,9 +1284,428 @@ test("removing storage takes /mcp out of a service with no other tool", async ()
   expect(written).not.toHaveProperty(["app/autogen/storage.py"]);
 });
 
-test("a provider with no tenant claim is warned about when storage tools are generated", () => {
-  const auth = { provider: "jwt", jwt: { issuer: "https://issuer.example.com" } } as never;
-  expect(tenantClaimWarnings([], auth)).toEqual([]);
-  expect(tenantClaimWarnings([], auth, true)).toEqual([expect.stringMatching(/no tenant claim.*storage tools/)]);
-  expect(tenantClaimWarnings([], authBlock("https://issuer.example.com") as never, true)).toEqual([]);
+// ---------- storage policies (apsoai/cli#511) ----------
+
+const FILE_TOOLS: [tool: string, operation: string][] = [
+  ["upload_file", "upload"],
+  ["list_files", "list"],
+  ["download_file", "download"],
+  ["delete_file", "remove"],
+];
+const organizationOf = (user: string) => (user === "user_c" ? "org_2" : "org_1");
+
+/** An MCP client of one signed-in user of features/511.feature. An undefined claim is absent from the token. */
+const connectAs = (user: string, claims: Record<string, unknown> = {}) =>
+  connect(policyService, {
+    // eslint-disable-next-line camelcase -- the claim name of the feature
+    authorization: "Bearer " + userToken(undefined, { sub: user, org_id: organizationOf(user), ...claims }),
+  });
+
+const put = (bucket: string, name: string, bytes = Buffer.from([1])) => store({ bucket: BUCKET_IDS[bucket], name, bytes });
+const pick = (bucket: string, file: StoredFile) => ({ ...selected(file), bucket });
+/** Valid arguments of one file tool. */
+const validArguments = (tool: string, bucket: string, file: StoredFile): Record<string, unknown> => {
+  if (tool === "upload_file") return upload(Buffer.from("x"), { bucket, name: file.name });
+  return tool === "list_files" ? { bucket } : pick(bucket, file);
+};
+const listedNames = (result: ToolResult) => result.json.objects.map((object: { name: string }) => object.name);
+const refusedFile = (bucket: string, operation: string) => ({
+  isError: true,
+  text: "The storage policies of bucket \"" + bucket + "\" do not permit the operation \"" + operation + "\" for this file.",
 });
+const unnamed = (bucket: string, operation: string) => ({
+  isError: true,
+  text: "No storage policy of bucket \"" + bucket + "\" permits the operation \"" + operation + "\".",
+});
+
+test.each(FILE_TOOLS)("[511.1] refuses %s for a bucket with no policy", async (tool, operation) => {
+  const file = put("invoices", "user_a/a.bin");
+  const mcp = await connectAs("user_a");
+  expect(await mcp.names()).toEqual(STORAGE_TOOLS);
+  expect(await mcp.call(tool, validArguments(tool, "invoices", file))).toMatchObject(unnamed("invoices", operation));
+  expect(requests).toEqual([]);
+});
+
+test("[511.2] permits upload, list, download and remove with a signed-in policy", async () => {
+  const first = await connectAs("user_a");
+  const second = await connectAs("user_b");
+  const uploaded = await first.call("upload_file", upload(Buffer.from([0, 255, 128]), { bucket: "shared" }));
+  expect(uploaded.isError).toBe(false);
+  expect(listedNames(await second.call("list_files", { bucket: "shared" }))).toEqual(["a.bin"]);
+  const downloaded = await second.call("download_file", pick("shared", files[0]));
+  expect([...Buffer.from(downloaded.json.contentBase64, "base64")]).toEqual([0, 255, 128]);
+  const removed = await second.call("delete_file", pick("shared", files[0]));
+  expect(removed.json).toEqual({ success: true });
+  expect(files).toEqual([]);
+  expect(requests).toHaveLength(4);
+});
+
+test.each([
+  ["upload_file", "upload"],
+  ["delete_file", "remove"],
+])("[511.3] refuses %s when no policy of the bucket names the operation", async (tool, operation) => {
+  const file = put("readonly", "a.bin");
+  const mcp = await connectAs("user_a");
+  expect(await mcp.call(tool, validArguments(tool, "readonly", file))).toMatchObject(unnamed("readonly", operation));
+  expect(requests).toEqual([]);
+  expect(files).toEqual([file]);
+});
+
+test("[511.4] permits a user to use its own folder", async () => {
+  const mcp = await connectAs("user_a");
+  const name = "user_a/2026/a.bin";
+  const uploaded = await mcp.call("upload_file", upload(Buffer.from([1, 2]), { bucket: "own", name }));
+  expect(uploaded.isError).toBe(false);
+  expect(listedNames(await mcp.call("list_files", { bucket: "own" }))).toEqual([name]);
+  const downloaded = await mcp.call("download_file", pick("own", files[0]));
+  expect([...Buffer.from(downloaded.json.contentBase64, "base64")]).toEqual([1, 2]);
+  const removed = await mcp.call("delete_file", pick("own", files[0]));
+  expect(removed.json).toEqual({ success: true });
+});
+
+test("[511.5] refuses a user for a file in the folder of a different user", async () => {
+  const file = put("own", "user_b/b.bin");
+  const mcp = await connectAs("user_a");
+  const uploaded = await mcp.call("upload_file", upload(Buffer.from("x"), { bucket: "own", name: "user_b/x.bin" }));
+  expect(uploaded).toMatchObject(refusedFile("own", "upload"));
+  expect(requests).toEqual([]);
+  const downloaded = await mcp.call("download_file", pick("own", file));
+  expect(downloaded).toMatchObject(refusedFile("own", "download"));
+  const removed = await mcp.call("delete_file", pick("own", file));
+  expect(removed).toMatchObject(refusedFile("own", "remove"));
+  for (const result of [uploaded, downloaded, removed]) expect(result.text).not.toContain("user_b");
+  // Only the two metadata requests.
+  const objects = SCOPE + "/tenants/default/storage/buckets/" + BUCKET_IDS.own + "/objects/";
+  expect(requests.map((r) => r.method + " " + r.url)).toEqual(["GET " + objects + file.objectId, "GET " + objects + file.objectId]);
+  expect(files).toEqual([file]);
+});
+
+test.each([
+  ["user_a/../user_b/x", "name must be"],
+  ["user_a/./x", "name must be"],
+  ["/x", "name must be"],
+  ["user_a", "do not permit the operation"],
+  ["user_ab/x", "do not permit the operation"],
+  ["USER_A/x", "do not permit the operation"],
+  ["x/user_a/y", "do not permit the operation"],
+])("[511.6] refuses the file name %s, which is not in the folder of the user", async (name, text) => {
+  const mcp = await connectAs("user_a");
+  const result = await mcp.call("upload_file", upload(Buffer.from("x"), { bucket: "own", name }));
+  expect(result.isError).toBe(true);
+  expect(result.text).toContain(text);
+  expect(requests).toEqual([]);
+});
+
+test("[511.7] limits list_files to the folder of the user", async () => {
+  for (const name of ["user_a/a.pdf", "user_a/b.txt", "user_ab/c.pdf", "user_b/user_a/d.pdf"]) put("own", name);
+  const mcp = await connectAs("user_a");
+  const all = await mcp.call("list_files", { bucket: "own" });
+  expect(listedNames(all)).toEqual(["user_a/a.pdf", "user_a/b.txt"]);
+  expect(all.json).toMatchObject({ count: 2, hasMore: false, nextCursor: null });
+  expect(requests.map((r) => r.query.get("filter"))).toEqual(["user_a/"]);
+  expect(listedNames(await mcp.call("list_files", { bucket: "own", filter: ".pdf" }))).toEqual(["user_a/a.pdf"]);
+  expect(listedNames(await mcp.call("list_files", { bucket: "own", filter: "user_b/" }))).toEqual([]);
+});
+
+test("[511.8] keeps the page cursor when a page has only files of other folders", async () => {
+  const pages = [
+    { objects: [{ id: "1", name: "user_b/user_a/d.pdf" }], count: 2, hasMore: true, nextCursor: "a+b" },
+    { objects: [{ id: "2", name: "user_a/a.pdf" }], count: 2, hasMore: false, nextCursor: null },
+  ];
+  override = (_request, response) => Boolean(json(response, 200, pages[requests.length - 1]));
+  const mcp = await connectAs("user_a");
+  const first = await mcp.call("list_files", { bucket: "own", limit: 1 });
+  expect(first.json).toEqual({ objects: [], count: 0, hasMore: true, nextCursor: "a+b" });
+  const second = await mcp.call("list_files", { bucket: "own", limit: 1, cursor: "a+b" });
+  expect(listedNames(second)).toEqual(["user_a/a.pdf"]);
+  expect(requests.map((r) => [r.query.get("filter"), r.query.get("cursor")])).toEqual([
+    ["user_a/", null],
+    ["user_a/", "a+b"],
+  ]);
+});
+
+test("a list response with an incorrect shape is a storage failure", async () => {
+  const mcp = await connectAs("user_a");
+  for (const body of [[], {}, { objects: {} }, { objects: [null] }, { objects: [{ name: 7 }] }]) {
+    override = (_request, response) => Boolean(json(response, 200, body));
+    // eslint-disable-next-line no-await-in-loop -- the stub's answer changes for each call
+    const result = await mcp.call("list_files", { bucket: "own" });
+    expect([body, result.isError, result.text]).toEqual([body, true, "Storage request failed."]);
+  }
+});
+
+test("[511.9] shares one folder between two users of one organization", async () => {
+  const first = await connectAs("user_a");
+  const second = await connectAs("user_b");
+  const name = "org_1/plan.pdf";
+  const uploaded = await first.call("upload_file", upload(Buffer.from([7]), { bucket: "team", name }));
+  expect(uploaded.isError).toBe(false);
+  expect(listedNames(await second.call("list_files", { bucket: "team" }))).toEqual([name]);
+  const downloaded = await second.call("download_file", pick("team", files[0]));
+  expect([...Buffer.from(downloaded.json.contentBase64, "base64")]).toEqual([7]);
+});
+
+test("[511.10] refuses a user of a different organization for the shared folder", async () => {
+  const file = put("team", "org_1/plan.pdf");
+  const mcp = await connectAs("user_c");
+  const uploaded = await mcp.call("upload_file", upload(Buffer.from("x"), { bucket: "team", name: "org_1/x.pdf" }));
+  expect(uploaded).toMatchObject(refusedFile("team", "upload"));
+  expect(await mcp.call("download_file", pick("team", file))).toMatchObject(refusedFile("team", "download"));
+  expect(await mcp.call("delete_file", pick("team", file))).toMatchObject(refusedFile("team", "remove"));
+  expect(listedNames(await mcp.call("list_files", { bucket: "team" }))).toEqual([]);
+  expect(files).toEqual([file]);
+});
+
+test.each([
+  ["absent", undefined],
+  ["null", null],
+  ["the number 1", 1],
+  ["a list", ["org_1"]],
+  ["empty", ""],
+  ["one dot", "."],
+  ["two dots", ".."],
+  ["a path", "org_1/x"],
+  ["a backslash path", "org_1\\x"],
+])("[511.11] refuses a user whose folder claim is %s", async (_label, value) => {
+  const file = put("team", "org_1/plan.pdf");
+  // eslint-disable-next-line camelcase -- the claim name of the feature
+  const mcp = await connectAs("user_a", { org_id: value });
+  for (const [tool, operation] of FILE_TOOLS)
+    // eslint-disable-next-line no-await-in-loop -- one call at a time
+    expect(await mcp.call(tool, validArguments(tool, "team", file))).toMatchObject({
+      isError: true,
+      text: "The storage policies of bucket \"team\" do not permit the operation \"" + operation + "\" for this user.",
+    });
+  expect(requests).toEqual([]);
+});
+
+test.each([["org_1"], [undefined], [".."], ["1/storage?x"]])(
+  "[511.12] sends each storage request to tenant default when the tenant claim is %s",
+  async (orgId) => {
+    const mcp = await connectAs("user_a", { orgId });
+    const results = [await mcp.call("upload_file", upload(Buffer.from("x"), { bucket: "shared" }))];
+    const file = pick("shared", files[0]);
+    results.push(
+      await mcp.call("list_files", { bucket: "shared" }),
+      await mcp.call("download_file", file),
+      await mcp.call("delete_file", file)
+    );
+    expect(results.map((result) => result.isError)).toEqual([false, false, false, false]);
+    expect(requests).toHaveLength(4);
+    for (const request of requests) {
+      expect(request.path).toContain("/tenants/default/storage/buckets/");
+      expect(verified(applicationToken(request))).toMatchObject({ tenantId: "default" });
+    }
+  }
+);
+
+test("[511.13] permits a call when one of the policies of the bucket permits it", async () => {
+  put("mixed", "user_a/a.pdf");
+  put("mixed", "org_1/b.pdf");
+  const other = put("mixed", "user_b/c.pdf");
+  const mcp = await connectAs("user_a");
+  expect(listedNames(await mcp.call("list_files", { bucket: "mixed" }))).toEqual(["user_a/a.pdf", "org_1/b.pdf"]);
+  expect(requests.map((r) => r.query.get("filter"))).toEqual(["user_a/", "org_1/"]);
+  expect(listedNames(await mcp.call("list_files", { bucket: "mixed", filter: "b.pdf" }))).toEqual(["org_1/b.pdf"]);
+  expect(requests.slice(2).map((r) => r.query.get("filter"))).toEqual(["user_a/", "org_1/"]);
+  expect(await mcp.call("download_file", pick("mixed", other))).toMatchObject({ isError: false });
+  const uploaded = await mcp.call("upload_file", upload(Buffer.from("x"), { bucket: "mixed", name: "org_1/x.pdf" }));
+  expect(uploaded).toMatchObject(refusedFile("mixed", "upload"));
+});
+
+test.each([
+  ["status 404", 404, {}, "Storage returned HTTP 404."],
+  ["status 403", 403, {}, "Storage returned HTTP 403."],
+  ["the body {}", 200, {}, "Storage request failed."],
+  ["the object name 7", 200, { object: { name: 7 } }, "Storage request failed."],
+  ["a list", 200, [], "Storage request failed."],
+])("[511.14] refuses a download and a removal when the metadata answer is %s", async (_label, status, body, text) => {
+  const file = put("own", "user_a/a.bin");
+  override = (request, response) =>
+    request.path.endsWith("/objects/" + file.objectId) && request.method === "GET" && Boolean(json(response, status, body));
+  const mcp = await connectAs("user_a");
+  for (const tool of ["download_file", "delete_file"])
+    // eslint-disable-next-line no-await-in-loop -- one call at a time
+    expect(await mcp.call(tool, pick("own", file))).toMatchObject({ isError: true, text });
+  expect(requests.map((r) => [r.method, r.path.endsWith("/objects/" + file.objectId)])).toEqual([
+    ["GET", true],
+    ["GET", true],
+  ]);
+  expect(files).toEqual([file]);
+});
+
+test("[511.15] keeps create_file_link as an operator tool", async () => {
+  const file = put("invoices", "a.bin");
+  const user = await connectAs("user_a");
+  expect(await user.names()).toEqual(STORAGE_TOOLS);
+  const operator = await connect(policyService, signedIn(undefined, "operator-1"));
+  const link = await operator.call("create_file_link", pick("invoices", file));
+  expect(link.isError).toBe(false);
+  expect(link.json).toEqual({ url: expect.any(String), expiresIn: 3600 });
+  expect(requests).toHaveLength(1);
+  expect(requests[0].path).toContain("/tenants/default/storage/buckets/");
+  expect(requests[0].headers.authorization).toBe("Bearer operator-1");
+});
+
+test("[511.16] returns 401 for a request with no token", async () => {
+  const response = await fetch(policyService.url + "/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "list_files", arguments: { bucket: "shared" } },
+    }),
+  });
+  await response.text();
+  expect(response.status).toBe(401);
+  expect(requests).toEqual([]);
+});
+
+test("[511.17] serves no storage tool on the internal MCP address", async () => {
+  const root = createProject({ storage: POLICY_STORAGE, entities: [item({ mcp: true })] });
+  await generate(root);
+  const mixed = await start(root, POLICY_ENV);
+  const internal = await connect(mixed, { "x-api-key": API_KEY }, "/mcp/internal");
+  expect(await internal.names()).toEqual(["create_item", "delete_item", "get_item", "list_items", "update_item"]);
+  expect(await internal.call("list_files", { bucket: "shared" })).toMatchObject({
+    isError: true,
+    text: "Unknown tool list_files",
+  });
+  expect(requests).toEqual([]);
+  await mixed.stop();
+});
+
+/** What a command printed, in one line: oclif breaks a warning into lines that start with a mark. */
+const text = (output: string) => output.replace(/[\s›]+/g, " ");
+
+test("[511.18] shows no storage warning for a Python provider with no tenant claim", async () => {
+  const warning = "the storage tools need one";
+  const auth = { ...authBlock(), claims: undefined };
+  const root = createProject({ storage: POLICY_STORAGE, auth });
+  const validated = await inProject(root, () => SchemaValidate.run(["--local"]));
+  expect(validated.error).toBeUndefined();
+  expect(text(validated.output)).not.toContain(warning);
+  expect(text(await generate(root))).not.toContain(warning);
+
+  const fields = [{ name: "organizationId", type: "text" }];
+  writeSchema(root, { storage: POLICY_STORAGE, auth, entities: [item({ scopeBy: "organizationId", fields })] });
+  const scoped = await inProject(root, () => SchemaValidate.run(["--local"]));
+  expect(text(scoped.output)).toContain("has no tenant claim, but");
+  expect(text(scoped.output)).toContain("is tenant-scoped");
+  expect(text(scoped.output)).not.toContain(warning);
+});
+
+test.each([
+  // eslint-disable-next-line camelcase -- the claim name of the feature
+  ["nested", { app_metadata: { org_id: "org_1" } }],
+  ["namespaced", { "https://apso.test/org_id": "org_1" }],
+])("[511.20] reads the folder claim of bucket %s by its exact name or by its path", async (bucket, claims) => {
+  const mcp = await connectAs("user_a", claims);
+  const own = await mcp.call("upload_file", upload(Buffer.from("x"), { bucket, name: "org_1/a.bin" }));
+  expect(own.isError).toBe(false);
+  const other = await mcp.call("upload_file", upload(Buffer.from("x"), { bucket, name: "org_2/a.bin" }));
+  expect(other).toMatchObject(refusedFile(bucket, "upload"));
+});
+
+test("[511.21] sends no metadata request when a signed-in policy also permits the operation", async () => {
+  const file = put("both", "user_b/b.bin");
+  const mcp = await connectAs("user_a");
+  expect(await mcp.call("download_file", pick("both", file))).toMatchObject({ isError: false });
+  expect(requests).toHaveLength(1);
+});
+
+test("[511.22] uses only the folder policies whose claim has a valid value", async () => {
+  put("mixed", "user_a/a.pdf");
+  put("mixed", "org_1/b.pdf");
+  // eslint-disable-next-line camelcase -- the claim name of the feature
+  const mcp = await connectAs("user_a", { org_id: undefined });
+  expect(listedNames(await mcp.call("list_files", { bucket: "mixed" }))).toEqual(["user_a/a.pdf"]);
+});
+
+/** Answers a list request with pages, as the platform does: a cursor is valid only with its own filter and limit. */
+function pagedList(request: Recorded, response: http.ServerResponse): boolean {
+  const { query } = request;
+  const [filter, limit] = [query.get("filter") ?? "", Number(query.get("limit"))];
+  const bound = JSON.stringify([filter, limit]);
+  const [offset, binding] = query.has("cursor") ? JSON.parse(query.get("cursor")!) : [0, bound];
+  if (binding !== bound) return Boolean(json(response, 400, { message: "Invalid storage cursor" }));
+  const found = files.filter((f) => f.name.includes(filter));
+  const hasMore = found.length > offset + limit;
+  return Boolean(
+    json(response, 200, {
+      objects: found.slice(offset, offset + limit).map((f) => ({ id: f.objectId, name: f.name })),
+      count: found.length,
+      hasMore,
+      nextCursor: hasMore ? JSON.stringify([offset + limit, bound]) : null,
+    })
+  );
+}
+
+test("[511.23] tells a user with two folders nothing about the files of other folders", async () => {
+  put("mixed", "user_a/org_2/acme-");
+  put("mixed", "org_2/acme-1.pdf");
+  put("mixed", "org_2/acme-2.pdf");
+  override = pagedList;
+  const mcp = await connectAs("user_a");
+  const answers = [];
+  for (const filter of ["org_2/acme-", "org_2/none-"]) {
+    // eslint-disable-next-line no-await-in-loop -- the requests stay in sequence
+    const { json: page } = await mcp.call("list_files", { bucket: "mixed", limit: 2, filter });
+    answers.push([page.count, page.hasMore, page.nextCursor]);
+  }
+  expect(answers).toEqual([
+    [1, false, null],
+    [0, false, null],
+  ]);
+  expect(requests.map((r) => r.query.get("filter"))).toEqual(["user_a/", "org_1/", "user_a/", "org_1/"]);
+});
+
+test.each([1, 2, 3, 4, 50])("[511.24] gives each file of two folders one time with limit %d", async (limit) => {
+  const own = ["user_a/1", "user_a/2", "user_a/3", "org_1/1", "org_1/2", "org_1/3", "org_1/4"];
+  for (const name of [...own, "org_2/1"]) put("mixed", name);
+  override = pagedList;
+  const mcp = await connectAs("user_a");
+  const listed: string[] = [];
+  let cursor: string | null | undefined;
+  do {
+    // eslint-disable-next-line no-await-in-loop -- each page needs the cursor of the page before it
+    const page = await mcp.call("list_files", { bucket: "mixed", limit, ...(cursor ? { cursor } : {}) });
+    expect(page).toMatchObject({ isError: false });
+    expect(page.json.count).toBeLessThanOrEqual(limit);
+    expect(page.json.hasMore).toBe(page.json.nextCursor !== null);
+    listed.push(...listedNames(page));
+    cursor = page.json.nextCursor;
+  } while (cursor);
+  expect(listed).toEqual(own);
+});
+
+test("[511.26] keeps the page size of the caller in each folder", async () => {
+  for (let i = 0; i < 49; i++) put("mixed", "user_a/" + i);
+  for (let i = 0; i < 200; i++) put("mixed", "org_1/" + i);
+  override = pagedList;
+  const mcp = await connectAs("user_a");
+  const counts: number[] = [];
+  let cursor: string | null | undefined;
+  do {
+    // eslint-disable-next-line no-await-in-loop -- each page needs the cursor of the page before it
+    const page = await mcp.call("list_files", { bucket: "mixed", limit: 50, ...(cursor ? { cursor } : {}) });
+    counts.push(page.json.count);
+    cursor = page.json.nextCursor;
+  } while (cursor && counts.length < 10);
+  expect(counts).toEqual([49, 50, 50, 50, 50]);
+  expect(new Set(requests.map((r) => r.query.get("limit")))).toEqual(new Set(["50"]));
+});
+
+test.each(["x", "org_2/", "org_2/abc", "/", "user_a"])(
+  "[511.25] refuses the cursor %s, which is not a cursor of the user",
+  async (cursor) => {
+    const mcp = await connectAs("user_a");
+    expect(await mcp.call("list_files", { bucket: "mixed", cursor })).toMatchObject({
+      isError: true,
+      text: "cursor must be nextCursor of the previous page",
+    });
+    expect(requests).toEqual([]);
+  }
+);

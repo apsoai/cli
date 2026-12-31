@@ -1,6 +1,6 @@
 /**
  * The platform storage API in memory, for `apso test access` and for the
- * storage legs of scripts/auth-smoke.mjs (apsoai/cli#485, #512). It follows
+ * storage legs of scripts/auth-smoke.mjs (apsoai/cli#485, #511, #512). It follows
  * docs/storage-api-contract.md in apso-platform-server: it checks the
  * application token, the tenant and the grant of each request. It replaces the
  * platform only, never the service.
@@ -13,12 +13,11 @@ import { AddressInfo } from "net";
 const WORKSPACE = "11";
 const SERVICE = "22";
 const ENVIRONMENT = "staging";
-const BUCKET = "6264dc30-276a-4f36-bcec-355c27e69274";
 const TENANTS = ["default", "org_a", "org_b"];
-const GRANTS = ["upload", "write", "list", "download", "remove"];
+const GRANTS = ["upload", "write", "list", "download", "remove", "metadata"];
 const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 const BUCKET_PATH = new RegExp(
-  `^/workspaces/${WORKSPACE}/services/${SERVICE}/environments/${ENVIRONMENT}/tenants/([^/]+)/storage/buckets/${BUCKET}(/.*)$`
+  `^/workspaces/${WORKSPACE}/services/${SERVICE}/environments/${ENVIRONMENT}/tenants/([^/]+)/storage/buckets/([^/]+)(/.*)$`
 );
 
 export interface StubVersion {
@@ -41,13 +40,13 @@ export interface StorageStub {
   /** The storage grants of the service. Remove one to refuse its operation. */
   grants: Set<string>;
   /** Every request received. */
-  requests: { method?: string; url?: string }[];
+  requests: { method: string; url: string }[];
   /** Remove the files and restore the grants. The recorded requests stay. */
   reset(): void;
-  /** Store a new version of a file. */
-  put(tenant: string, name: string, bytes: Buffer, mimeType?: string): StubFile;
-  /** The stored file; undefined when it is absent. */
-  file(tenant: string, name: string): StubFile | undefined;
+  /** Store a new version of a file, in the first bucket if no bucket is named. */
+  put(tenant: string, name: string, bytes: Buffer, bucket?: string): StubFile;
+  /** The stored file; undefined when it is absent. Reads the first bucket if no bucket is named. */
+  file(tenant: string, name: string, bucket?: string): StubFile | undefined;
   close(): void;
 }
 
@@ -135,17 +134,23 @@ function addVersion(files: StubFile[], name: string, bytes: Buffer, mimeType: st
 
 /**
  * Start the stub on 127.0.0.1.
- * @param {string} bucket - The name of the bucket in .apsorc
+ * @param {string | string[]} buckets - The name of each bucket in .apsorc
+ * @param {string[]} tenants - The tenants that the stub accepts
  * @returns {Promise<StorageStub>} The running stub
  */
-export async function startStorageStub(bucket = "invoices"): Promise<StorageStub> {
+export async function startStorageStub(buckets: string | string[] = "invoices", tenants = TENANTS): Promise<StorageStub> {
   const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const names = Array.isArray(buckets) ? buckets : [buckets];
+  // Bucket name -> bucket ID.
+  const ids = new Map(names.map((name): [string, string] => [name, crypto.randomUUID()]));
+  // Tenant and bucket ID -> files.
   const stored = new Map<string, StubFile[]>();
+  const filesOf = (tenant: string, bucketId?: string) => stored.get(`${tenant}/${bucketId}`);
   const grants = new Set<string>();
   const requests: StorageStub["requests"] = [];
 
   const reset = () => {
-    for (const tenant of TENANTS) stored.set(tenant, []);
+    for (const tenant of tenants) for (const id of ids.values()) stored.set(`${tenant}/${id}`, []);
     for (const grant of GRANTS) grants.add(grant);
   };
   reset();
@@ -206,10 +211,10 @@ export async function startStorageStub(bucket = "invoices"): Promise<StorageStub
   /** The JSON body of a success, or a version with its bytes for a download. */
   const answer = (req: http.IncomingMessage, body: Buffer): object => {
     const url = new URL(req.url ?? "", "http://stub");
-    const [, encodedTenant, rest] = BUCKET_PATH.exec(url.pathname) ?? [];
+    const [, encodedTenant, bucketId, rest] = BUCKET_PATH.exec(url.pathname) ?? [];
     if (!encodedTenant) throw new Refusal(404, "Not found");
     const tenant = decodeURIComponent(encodedTenant);
-    const files = stored.get(tenant);
+    const files = filesOf(tenant, bucketId);
     if (tokenTenant(req.headers.authorization) !== tenant || !files) throw new Refusal(404, "Not found");
     const query = url.searchParams;
     const [, objectId, action] = /^\/objects(?:\/([^/]+)(\/.*)?)?$/.exec(rest) ?? [];
@@ -221,6 +226,11 @@ export async function startStorageStub(bucket = "invoices"): Promise<StorageStub
       need("list");
       const { items, ...counts } = page(files.filter((f) => f.name.includes(query.get("filter") ?? "")), query);
       return { objects: items.map((file) => objectOf(file)), ...counts };
+    }
+    if (route === "GET /objects/{id}") {
+      const file = find(files, objectId);
+      need("metadata");
+      return { object: objectOf(file) };
     }
     if (route === "DELETE /objects/{id}") {
       remove(files, objectId, query.get("version"));
@@ -242,7 +252,7 @@ export async function startStorageStub(bucket = "invoices"): Promise<StorageStub
   };
 
   const server = http.createServer(async (req, res) => {
-    requests.push({ method: req.method, url: req.url });
+    requests.push({ method: req.method ?? "", url: req.url ?? "" });
     const send = (status: number, type: string, bytes: Buffer) =>
       res.writeHead(status, { "content-type": type, "content-length": bytes.length }).end(bytes);
     const sendJson = (status: number, json: object) => send(status, "application/json", Buffer.from(JSON.stringify(json)));
@@ -270,16 +280,16 @@ export async function startStorageStub(bucket = "invoices"): Promise<StorageStub
         workspaceId: WORKSPACE,
         serviceId: SERVICE,
         environment: ENVIRONMENT,
-        buckets: { [bucket]: BUCKET },
+        buckets: Object.fromEntries(ids),
       }),
       APSO_STORAGE_SIGNING_KEY: privateKey.export({ type: "pkcs8", format: "pem" }) as string,
     },
     grants,
     requests,
     reset,
-    put: (tenant, name, bytes, mimeType = "application/octet-stream") =>
-      addVersion(stored.get(tenant)!, name, bytes, mimeType),
-    file: (tenant, name) => stored.get(tenant)?.find((f) => f.name === name),
+    put: (tenant, name, bytes, bucket = names[0]) =>
+      addVersion(filesOf(tenant, ids.get(bucket))!, name, bytes, "application/octet-stream"),
+    file: (tenant, name, bucket = names[0]) => filesOf(tenant, ids.get(bucket))?.find((f) => f.name === name),
     close: () => {
       server.closeAllConnections();
       server.close();

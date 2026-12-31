@@ -17,6 +17,7 @@ on:
       - "src/lib/templates/guards/**"
       - "src/lib/templates/rest/controller-rest.eta"
       - "src/lib/templates/python/auth.eta"
+      - "src/lib/templates/python/storage.eta"
       - "src/lib/templates/python/services/**"
       - "src/lib/templates/go/middleware/**"
       - "src/lib/templates/go/services/**"

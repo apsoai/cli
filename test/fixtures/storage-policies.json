@@ -1,0 +1,153 @@
+{
+  "buckets": [
+    {
+      "name": "invoices"
+    },
+    {
+      "name": "shared",
+      "policies": [
+        {
+          "operations": [
+            "upload",
+            "list",
+            "download",
+            "remove"
+          ],
+          "condition": {
+            "type": "signed-in"
+          }
+        }
+      ]
+    },
+    {
+      "name": "readonly",
+      "policies": [
+        {
+          "operations": [
+            "list",
+            "download"
+          ],
+          "condition": {
+            "type": "signed-in"
+          }
+        }
+      ]
+    },
+    {
+      "name": "own",
+      "policies": [
+        {
+          "operations": [
+            "upload",
+            "list",
+            "download",
+            "remove"
+          ],
+          "condition": {
+            "type": "folder",
+            "claim": "sub"
+          }
+        }
+      ]
+    },
+    {
+      "name": "team",
+      "policies": [
+        {
+          "operations": [
+            "upload",
+            "list",
+            "download",
+            "remove"
+          ],
+          "condition": {
+            "type": "folder",
+            "claim": "org_id"
+          }
+        }
+      ]
+    },
+    {
+      "name": "mixed",
+      "policies": [
+        {
+          "operations": [
+            "upload",
+            "list"
+          ],
+          "condition": {
+            "type": "folder",
+            "claim": "sub"
+          }
+        },
+        {
+          "operations": [
+            "list"
+          ],
+          "condition": {
+            "type": "folder",
+            "claim": "org_id"
+          }
+        },
+        {
+          "operations": [
+            "download"
+          ],
+          "condition": {
+            "type": "signed-in"
+          }
+        }
+      ]
+    },
+    {
+      "name": "nested",
+      "policies": [
+        {
+          "operations": [
+            "upload"
+          ],
+          "condition": {
+            "type": "folder",
+            "claim": "app_metadata.org_id"
+          }
+        }
+      ]
+    },
+    {
+      "name": "namespaced",
+      "policies": [
+        {
+          "operations": [
+            "upload"
+          ],
+          "condition": {
+            "type": "folder",
+            "claim": "https://apso.test/org_id"
+          }
+        }
+      ]
+    },
+    {
+      "name": "both",
+      "policies": [
+        {
+          "operations": [
+            "download"
+          ],
+          "condition": {
+            "type": "folder",
+            "claim": "sub"
+          }
+        },
+        {
+          "operations": [
+            "download"
+          ],
+          "condition": {
+            "type": "signed-in"
+          }
+        }
+      ]
+    }
+  ]
+}

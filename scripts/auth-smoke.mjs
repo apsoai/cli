@@ -58,9 +58,11 @@
  *     each file tool call
  *   - the storage tools of a service with buckets (apsoai/cli#485) work on /mcp
  *     in a new service, after a regeneration and in an existing service, and
- *     keep each user to the storage grants and, in Python, to the files of its
- *     tenant. The platform storage API is a local stub
+ *     keep each user to the storage grants. Each language uses the storage
+ *     tenant "default". The platform storage API is a local stub
  *     (src/lib/access/storage-stub.ts)
+ *   - the storage tools of a Python service enforce the storage policies of
+ *     .apsorc (apsoai/cli#511), and `apso test access` proves these rules
  *   - `apso generate` refuses a schema it cannot enforce
  *   - apso generate writes the access marker (.apso/manifest.json) and git
  *     does not ignore it
@@ -4547,7 +4549,7 @@ const INVOICE_TOOLS = ["create_invoice", "delete_invoice", "get_invoice", "list_
 /** The folders of a project that apso generate writes in. */
 const GENERATED_FOLDERS = { typescript: ["src"], python: ["app"], go: ["autogen", "cmd"] }[language];
 
-/** Each signed-in user can use the four file tools. A Python service does not read the policies. */
+/** Each signed-in user can use the four file tools. */
 const ALL_SIGNED_IN = [signedIn(...STORAGE_OPERATIONS)];
 
 /** The .apsorc content of the storage fixture, with or without its storage block. */
@@ -4605,8 +4607,8 @@ async function storageLifecycle(name, p, boot, project) {
   const newDb = `auth_smoke_${language}_storage_new_${process.pid}`;
   let server;
 
-  // A TypeScript or Go service uses one storage tenant for each user.
-  const storageTenant = language === "python" ? "org_a" : "default";
+  // TypeScript, Python and Go use one storage tenant for each user.
+  const storageTenant = "default";
   const permissions = ["upload", "write", "list", "download", "remove"].map((grant) => `storage:${grant}`);
   const user = (tenant) => ({ authorization: `Bearer ${mint({ ...p.claims(tenant), permissions })}` });
   const withClient = async (tenant, run) => {
@@ -4752,33 +4754,6 @@ async function storageLifecycle(name, p, boot, project) {
     complete("485.2");
   };
 
-  const otherTenant = async () => {
-    const secret = Buffer.from("only org_a can read this");
-    await upload(secret);
-    const file = stored();
-    const [{ id: versionId }] = file.versions;
-    /** One call as org_b, with the URLs that it requests from the stub. */
-    const asOther = async (tool, args) => {
-      const before = stub.requests.length;
-      const result = await use("org_b", tool, args);
-      return { ...result, tool, urls: stub.requests.slice(before).map((request) => request.url) };
-    };
-    const download = await asOther("download_file", adapter.download(file));
-    const removal = await asOther("delete_file", adapter.remove(file, versionId));
-    const listed = await asOther("list_files", adapter.list);
-    t.assert("[R6] [485.4] download_file for org_b is a 404", download.isError && download.text.includes("404"), download.text);
-    t.assert("[R6] [485.4] delete_file for org_b is a 404", removal.isError && removal.text.includes("404"), removal.text);
-    t.assert("[R6] [485.4] list_files for org_b has no file", !listed.isError && same(listed.json?.objects, []), listed.text);
-    const leaks = [download, removal, listed].filter(({ text }) => text.includes(secret.toString()) || text.includes(secret.toString("base64")));
-    t.assert("[R6] [485.4] no result has the content of the file", leaks.length === 0, JSON.stringify(leaks));
-    for (const { tool, urls } of [download, removal, listed]) {
-      t.assert(`[R6] [485.4] ${tool} sends a request for org_b`, urls.some((url) => url.includes("/tenants/org_b/")), urls.join(", "));
-      t.assert(`[R6] [485.4] ${tool} sends no request for org_a`, !urls.some((url) => url.includes("/tenants/org_a/")), urls.join(", "));
-    }
-    t.assert("[R6] [485.4] a.bin of org_a keeps its version", same(stored()?.versions.map((v) => v.id), [versionId]));
-    complete("485.4");
-  };
-
   const withoutGrant = async () => {
     await upload([1, 2, 3]);
     const file = stored();
@@ -4832,9 +4807,8 @@ async function storageLifecycle(name, p, boot, project) {
     await scenario("485.2", () => regenerated({ project: created, start: startCreated }));
     // When [485.2] stopped before its restart, the next scenarios still need a service.
     if (!isRunning(server)) await startWith(startCreated);
-    // The policies separate the users of a TypeScript or Go service: refer to the leg storage-policies.
-    const separate = language === "python" ? [["485.4", otherTenant]] : [];
-    for (const [id, run] of [...separate, ["485.5", withoutGrant], ["485.6", oneVersion]]) {
+    // Storage policies separate the users in all three languages: refer to the leg storage-policies.
+    for (const [id, run] of [["485.5", withoutGrant], ["485.6", oneVersion]]) {
       stub.reset();
       await scenario(id, run);
     }
@@ -4853,6 +4827,82 @@ cases["storage-lifecycle"] = {
   schema: lifecycleSchema(false),
   run: storageLifecycle,
 };
+
+// ---------- storage policies (apsoai/cli#511) ----------
+// The first generate has each bucket of features/511.feature, so the leg does
+// not generate again: a second generate would undo a mutation.
+
+const PYTHON_STORAGE = JSON.parse(fs.readFileSync(new URL("../test/fixtures/storage-policies.json", import.meta.url), "utf8"));
+
+/** Run a CLI command in the project; it does not block, so the servers of this script can answer. */
+const runCli = (args, cwd, env) =>
+  new Promise((resolve) => {
+    const child = spawn(process.execPath, [CLI, ...args], { cwd, env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+
+async function pythonStoragePolicies(name, p, boot, project) {
+  const t = checker(name);
+  const provider = authTypes.resolveJwtAuth(p.auth);
+  const issuer = await access.startIssuer(provider);
+  const stub = await access.startStorageStub(PYTHON_STORAGE.buckets.map((bucket) => bucket.name), ["default"]);
+  // Stands for the real platform: the command must not send it a request.
+  const platform = { requests: 0 };
+  const other = http.createServer((_req, res) => {
+    platform.requests += 1;
+    res.writeHead(500).end();
+  });
+  await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve));
+  const envFile = path.join(project, ".env");
+  const envBefore = fs.readFileSync(envFile, "utf8");
+  try {
+    const server = await boot({ APSO_API_KEY: KEY, ...stub.env, ...issuer.env });
+    await access.runStorageCases({
+      t,
+      buckets: PYTHON_STORAGE.buckets,
+      stub,
+      user: issuer.user,
+      mcp: (headers) => access.connectMcp(server.base, headers),
+      userIdClaim: provider.claims.userId,
+      note: (line) => console.log(`  ${line}`),
+    });
+
+    const config = { ...JSON.parse(stub.env.APSO_STORAGE_CONFIG), apiUrl: `http://127.0.0.1:${other.address().port}` };
+    fs.writeFileSync(envFile, `${envBefore.trimEnd()}\nAPSO_STORAGE_CONFIG='${JSON.stringify(config)}'\nAPSO_STORAGE_SIGNING_KEY=other\n`);
+    const db = `auth_smoke_python_storage_policies_access_${process.pid}`;
+    psql("postgres", `create database ${db}`);
+    try {
+      const own = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("APSO_") || k === "APSO_INTERNAL"));
+      const run = await runCli(["test", "access", "--json"], project, {
+        ...own,
+        DATABASE_URL: `${PG.replace(/^postgres(ql)?:/, "postgresql+asyncpg:")}/${db}`,
+        DATABASE_SYNC: "true",
+      });
+      const shown = `exit ${run.code}\n${run.stdout.slice(-3000)}\n${run.stderr.slice(-1000)}`;
+      const result = JSON.parse(run.stdout.trim().split("\n").at(-1) || "{}");
+      t.assert("[R21] [511.19] apso test access exits with code 0", run.code === 0, shown);
+      const passed = (id) => result.lines?.some((line) => line.id === id && line.result === "pass" && line.cases > 0) === true;
+      const enforced = (id) => access.RULES.find((rule) => rule.id === id).status.python === "enforced";
+      t.assert("[R36] [511.19] apso test access passes R36, which is enforced", passed("R36") && enforced("R36"), shown);
+      t.assert("[R37] [511.19] apso test access passes R37, which is enforced", passed("R37") && enforced("R37"), shown);
+      t.assert("[R38] [511.19] apso test access passes R38, which is enforced", passed("R38") && enforced("R38"), shown);
+      t.assert("[R21] [511.19] apso test access sends no request to the storage API of the project .env", platform.requests === 0, String(platform.requests));
+      t.assert("[R21] [511.19] complete", true);
+    } finally {
+      psql("postgres", `drop database if exists ${db} with (force)`);
+    }
+  } finally {
+    fs.writeFileSync(envFile, envBefore);
+    other.close();
+    stub.close();
+    issuer.close();
+  }
+  return t.failures;
+}
 
 // ---------- storage policies (apsoai/cli#512) ----------
 // No policy names "remove". The cases of src/lib/access/cases.ts follow from this list.
@@ -4911,6 +4961,12 @@ async function storagePolicies(name, p, boot) {
 
 if (language === "typescript")
   cases["storage-policies"] = { ...cases.jwt, schema: lifecycleSchema(true, STORAGE_POLICIES), run: storagePolicies };
+if (language === "python")
+  cases["storage-policies"] = {
+    ...cases.jwt,
+    schema: { entities: [DOCUMENT], relationships: [], storage: PYTHON_STORAGE },
+    run: pythonStoragePolicies,
+  };
 
 // AUTH_SMOKE_PROJECT: a directory to scaffold into once and reuse, so the
 // break-each-rule job does not install dependencies for every run.

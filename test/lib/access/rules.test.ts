@@ -14,7 +14,7 @@ describe("the storage policy rules (rules.json)", () => {
     for (const id of ids) {
       expect(RULES.find((rule) => rule.id === id)).toMatchObject({
         group: "Storage",
-        status: { typescript: "enforced", python: "pending", go: "enforced" },
+        status: { typescript: "enforced", python: "enforced", go: "enforced" },
         issue: "apsoai/cli#508",
       });
     }
@@ -31,7 +31,7 @@ describe("the storage policy rules (rules.json)", () => {
 
   it("[512.22] marks the storage policy rules as enforced for TypeScript", () => {
     expect(RULES.filter((rule) => ids.includes(rule.id)).map((rule) => rule.status)).toEqual(
-      ids.map(() => ({ typescript: "enforced", python: "pending", go: "enforced" }))
+      ids.map(() => ({ typescript: "enforced", python: "enforced", go: "enforced" }))
     );
   });
 });

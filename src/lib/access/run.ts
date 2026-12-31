@@ -19,13 +19,13 @@ import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
 import { SMOKE_KEY, Step, smokeTest } from "../verify";
-import { McpClient, buildModel, call, runAccessCases } from "./cases";
+import { McpClient, buildModel, call, runAccessCases, runStorageCases as runPythonStorageCases } from "./cases";
 import { CaseResult, Language, RULES, createReport } from "./report";
 import {
   accessRequestLogChecks,
   hasGeneratedRequestLogging,
 } from "./request-logs";
-import { StorageApi, runStorageCases, startStorageApi } from "./storage";
+import { StorageApi, runStorageCases as runGoStorageCases, startStorageApi } from "./storage";
 import { StorageStub, startStorageStub } from "./storage-stub";
 import { Issuer, sign, startIssuer } from "./tokens";
 
@@ -318,7 +318,6 @@ export async function accessTest(
   const notes: string[] = [];
   let issuer: Issuer | undefined;
   let stub: StorageStub | undefined;
-  // The storage tools of a TypeScript service use a local stub in place of the platform.
   const bucket = language === "typescript" ? typescriptStorageBucket(auth, storage) : undefined;
   // Every provider is a JWT provider. AUTH_JWT_ISSUER and AUTH_JWKS_URI point
   // the first listed one at the local issuer, so test users sign in through it.
@@ -335,17 +334,21 @@ export async function accessTest(
 
   const model = buildModel(entities, relationships, lang, providers.find((p) => p.permissionEntity) ?? providers[0]);
   const key = { "x-api-key": SMOKE_KEY };
-  // The Go service enforces the storage policies (R36 to R38). Its file tools
-  // need a storage API, so a local one takes the place of the platform.
-  const buckets = language === "go" ? hostedStorageBuckets(auth, storage) : [];
+  // The storage tools use a local stub in place of the platform, in the languages that enforce the policies.
+  let buckets: string[] = [];
+  if (language === "typescript" && bucket !== undefined) buckets = [bucket];
+  if (language === "python") buckets = hostedStorageBuckets(auth, storage);
+  // The Go service enforces the storage policies (R36 to R38) against its own local storage API.
+  const goBuckets = language === "go" ? hostedStorageBuckets(auth, storage) : [];
   let storageApi: StorageApi | undefined;
   let result;
   try {
-    if (bucket !== undefined) stub = await startStorageStub(bucket);
-    if (buckets.length > 0) storageApi = await startStorageApi(buckets);
+    if (buckets.length > 0) stub = await startStorageStub(buckets, ["default"]);
+    if (goBuckets.length > 0) storageApi = await startStorageApi(goBuckets);
     result = await smokeTest(projectDir, entities, relationships, {
       skipBuild,
       language,
+      // These values replace the values of the project .env, so no request goes to the platform.
       env: { ...issuer?.env, ...stub?.env, ...storageApi?.env },
       check: async (base, done, readStdout) => {
         if (
@@ -367,12 +370,22 @@ export async function accessTest(
           roles: issuer?.roles,
           badTokens: issuer?.badTokens(),
           mcp: (headers) => connectMcp(base, headers),
-          storage: stub && { policies: storage?.buckets[0].policies ?? [], stub },
+          storage: stub && language === "typescript" ? { policies: storage?.buckets[0].policies ?? [], stub } : undefined,
           log,
           warn: (line) => notes.push(`Warning (not a rule failure): ${line}`),
         });
-        if (storageApi && storage && issuer)
-          await runStorageCases({
+        if (issuer && stub && language === "python")
+          await runPythonStorageCases({
+            t: report.checker(language),
+            buckets: storage?.buckets ?? [],
+            stub,
+            user: issuer.user,
+            mcp: (headers) => connectMcp(base, headers),
+            userIdClaim: resolveJwtAuth(providers[0]).claims.userId,
+            note: (line) => notes.push(line),
+          });
+        if (storageApi && storage && issuer && language === "go")
+          await runGoStorageCases({
             api: storageApi,
             storage,
             t: report.checker(language),
