@@ -33,7 +33,7 @@ import {
 } from "../lib/utils/autogen-lock";
 import { installCoAuthorHook, installVerifyHook } from "../lib/utils/git-hooks";
 import { tenantClaimWarnings } from "../lib/guards";
-import { servesMcp } from "../lib/hosted-storage";
+import { hostedStorageBuckets, servesMcp } from "../lib/hosted-storage";
 import {
   JOSE_DEP,
   PYJWT_DEP,
@@ -220,7 +220,8 @@ export default class Generate extends BaseCommand {
         { exit: 1 }
       );
     }
-    for (const warning of tenantClaimWarnings(entities, auth)) this.warn(warning);
+    const storageTools = language === "python" && hostedStorageBuckets(auth, storage).length > 0;
+    for (const warning of tenantClaimWarnings(entities, auth, storageTools)) this.warn(warning);
 
     // Generate enums
     const enumFiles = await generator.generateEnums(entities, lowerCaseApiType);

@@ -910,27 +910,40 @@ export function relationScopes(
 /**
  * One warning per provider that maps no tenant claim while entities are
  * tenant-scoped: its users would get 403 on every one of those entities.
+ * Hosted storage tools also need the tenant, so `storageTools` adds one
+ * warning per such provider for them.
  */
 export function tenantClaimWarnings(
   entities: Entity[],
-  auth?: AuthConfig
+  auth?: AuthConfig,
+  storageTools = false
 ): string[] {
+  const unmapped = resolveJwtProviders(auth).filter(
+    (p) => !p.claims.workspaceId && !p.claims.organizationId
+  );
+  const storageWarnings = storageTools
+    ? unmapped.map(
+        (p) =>
+          `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but the storage tools need one. Each storage tool call with a token from this provider will get "No tenant in the auth context". Set auth.claims.organizationId to the claim that holds the tenant.`
+      )
+    : [];
   const scoped = getScopedEntities(entities)
     .filter((e) =>
       e.scopes.some((s) => s.contextKey !== "userId" && s.contextKey !== "email")
     )
     .map((e) => e.name);
-  if (scoped.length === 0) return [];
+  if (scoped.length === 0) return storageWarnings;
   const names =
     scoped.length > 2
       ? `${scoped[0]}, ${scoped[1]} and ${scoped.length - 2} more are`
       : `${scoped.join(" and ")} ${scoped.length === 1 ? "is" : "are"}`;
-  return resolveJwtProviders(auth)
-    .filter((p) => !p.claims.workspaceId && !p.claims.organizationId)
-    .map(
+  return [
+    ...unmapped.map(
       (p) =>
         `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but ${names} tenant-scoped. Tokens from this provider will get 403 "No tenant in the auth context" on ${scoped.length === 1 ? "that entity" : "those entities"}. Set auth.claims.organizationId to the claim that holds the tenant.`
-    );
+    ),
+    ...storageWarnings,
+  ];
 }
 
 /**

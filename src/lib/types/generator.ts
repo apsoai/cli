@@ -1,7 +1,7 @@
 import { Entity } from "./entity";
 import { AuthConfig } from "./auth";
-import { RelationshipMap, Relationship } from "./relationship";
 import { StorageConfig } from "../storage";
+import { RelationshipMap, Relationship } from "./relationship";
 
 /**
  * .apsorc `query` (TypeScript REST only): how the generated list routes read a
@@ -155,7 +155,7 @@ export interface GeneratorConfig {
    */
   http?: boolean;
 
-  /** Storage buckets; a Go service with sign-in gets hosted file tools for them. */
+  /** Storage buckets; a Python or Go service with sign-in gets hosted file tools for them. */
   storage?: StorageConfig;
 
   /**

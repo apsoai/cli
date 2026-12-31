@@ -308,6 +308,39 @@ The external MCP metadata and its 401 challenge list the scope names of the oper
 
 Python and Go services serve the same two addresses with the same rules, in their own MCP module.
 
+## Storage tools in Python
+
+A Python service serves file tools at `/mcp` when `.apsorc` has an `auth` block and one or more entries in `storage.buckets`. `apso generate` writes them to `app/autogen/storage.py`. With buckets and no `auth` block it writes no file tools and says so.
+
+| Tool | Result |
+|---|---|
+| `upload_file` | Stores a file of up to 1 MiB. Use the same `attemptId` only to retry the same upload. |
+| `list_files` | Lists the files, with the `id` and `versionId` that the other tools need. |
+| `download_file` | Returns one version of a file of up to 1 MiB, as Base64. |
+| `delete_file` | Deletes one version. The value `all` is refused. |
+| `create_file_link` | Creates a temporary link to one version. For platform operators only. |
+
+- These tools are not routes. The service sends each call to the Apso storage API with the token of the signed-in user. The tenant comes from that token. A caller cannot name a tenant, a service or a bucket ID.
+- A caller on `/mcp/internal` has no tenant, so the storage tools are not listed there and cannot be called there.
+- A token with no tenant claim gets `No tenant in the auth context`. `apso generate` and `apso schema validate` print a warning when the `auth` block maps no tenant claim.
+- An entity tool or a hand-written tool cannot have the name of a storage tool. `apso generate` refuses the entity. The service does not start with the hand-written tool.
+
+### What the platform must supply
+
+- `APSO_STORAGE_CONFIG` binds the service to its buckets. The platform writes it, and the service owner must not change it. It contains no credential. Without a valid value the service lists no storage tools.
+
+  ```json
+  {"apiUrl":"https://api.apso.dev","workspaceId":"1","serviceId":"2","environment":"staging","buckets":{"invoices":"<bucket UUID>"}}
+  ```
+
+- The storage API accepts an ES256 token with the string claims `serviceId` and `environmentId`. Other tokens get HTTP 401. The `jwt` provider accepts RS256 by default, so set `auth.jwt.algorithms` to a list that contains `ES256`.
+- The `STORAGE_APPLICATION_AUTH` setting of the platform must trust the token issuer, map the tenant claim to an equal tenant ID, and hold the grants. The grants (`upload`, `download`, `list` and `remove`) belong to the service environment, not to one user.
+- A bucket belongs to one tenant. The platform creates buckets for the tenant `default`. A user of a different tenant gets HTTP 404.
+
+### File links
+
+`create_file_link` needs a platform session of a workspace Owner or Admin. The MCP client sends that session token in the `x-apso-operator-token` header on each request, next to the user's own token. The service asks the platform on each tool list, and lists the tool only when the platform permits the operator. The platform checks the operator again when it creates the link. The service does not store the token, log it or send it to a route. The platform refuses this check for a service environment with two or more tenants, so the tool is not listed there.
+
 ## Storage tools in Go
 
 A Go service serves file tools at `/mcp` when `.apsorc` has an `auth` block and one or more entries in `storage.buckets` ([apsoai/cli#471](https://github.com/apsoai/cli/issues/471)). `apso generate` writes them to `autogen/routes/storage.go`. With buckets and no `auth` block it writes no file tools and prints a warning.
