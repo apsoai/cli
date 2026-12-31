@@ -456,12 +456,13 @@ describe("a service with auth.scopes true", () => {
     expect(await failed(service.call("/mcp", user({ scope: "openid storage:list" }), "list_files"))).toBe(false);
   });
 
-  test.each<[string, string, string | undefined]>([
+  const missingScopes: [string, string, string | undefined][] = [
     ["list_files", "no scope claim", undefined],
     ["upload_file", 'the scope "storage:upload"', "storage:upload"],
     ["upload_file", 'the scope "storage:write"', "storage:write"],
     ["delete_file", 'the scope "storage:list"', "storage:list"],
-  ])("[501.11] refuses %s for a token with each storage permission and %s", async (name, _label, scope) => {
+  ];
+  test.each(missingScopes)("[501.11] refuses %s for a token with each storage permission and %s", async (name, _label, scope) => {
     platform.put("report.bin", BYTES);
     const { isError, body } = await service.call("/mcp", user({ permissions: ALL, scope }), name, tool(name));
     expect([isError, body.status]).toEqual([true, 403]);
