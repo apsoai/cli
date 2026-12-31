@@ -218,6 +218,16 @@ export const storageApi = {
     });
   },
 
+  // Removes all versions of one file. An empty response has no "success", so the
+  // status alone does not confirm the removal.
+  async removeObject(target: StorageTarget, bucketId: string, objectId: string): Promise<void> {
+    const raw = await api.delete<{ success?: unknown }>(
+      `${bucketsPath(target)}/${uuidSegment(bucketId)}/objects/${uuidSegment(objectId)}`,
+      { ...requestOptions(target), params: { version: "all" } }
+    );
+    if (raw?.success !== true) throw unexpected();
+  },
+
   // Public access has its own approval route. The server refuses a PATCH with isPublic true.
   async setBucketAccess(target: StorageTarget, bucketId: string, isPublic: boolean): Promise<StorageBucket> {
     const path = `${bucketsPath(target)}/${encodeURIComponent(bucketId)}`;

@@ -188,7 +188,7 @@ its foreign key `ON DELETE` or `ON UPDATE` actions.
 | [projects](#apso-projects) | | List services in a workspace |
 | [config](#apso-config) | `get`, `set`, `reset` | View or modify CLI configuration |
 | [schema](#apso-schema) | `diff`, `push`, `pull`, `validate` | Manage schema sync with platform |
-| [storage](#apso-storage-create) | `create`, `list`, `access`, `download`, `link` | Manage storage buckets, their access and their files |
+| [storage](#apso-storage-create) | `create`, `list`, `access`, `download`, `link`, `rm` | Manage storage buckets, their access and their files |
 | [mcp serve](#mcp-server-ai-editor-integration) | | Start MCP server for AI editors |
 
 ## Command reference
@@ -524,6 +524,26 @@ apso storage link invoices 2026/january.pdf --expires 1h --json
 | `--env` | Environment to target (`production` or `staging`) | `production` |
 | `--tenant` | Tenant key that owns the bucket | `default` |
 | `--json` | Output as JSON | `false` |
+
+### `apso storage rm`
+
+Remove one file from a storage bucket of the linked service. The command removes the file and all its versions, and you cannot undo this. It does not remove a bucket. A workspace Owner or Admin with deploy access is necessary.
+
+```bash
+apso storage rm invoices 2026/january.pdf
+apso storage rm invoices 2026/january.pdf --yes
+apso storage rm invoices 2026/january.pdf --env staging --tenant acme
+apso storage rm invoices 2026/january.pdf --yes --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--yes`, `-y` | Skip the confirmation prompt | `false` |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+The file name must be the full, exact name. The command asks for a confirmation before it removes the file. With `--json`, or if the terminal is not interactive, add `--yes`.
 
 ## Global options
 
