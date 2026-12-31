@@ -178,11 +178,13 @@ describe("storage policy documentation (#513)", () => {
       "The platform records no uploader, so there is no `owner` policy condition."
     );
     expect(policiesSection).toMatch(
-      /go and python `list_files` return files from all permitted folders[^\n]*typescript `list_files` uses only the first `folder` policy with a valid claim/i
+      /typescript, go and python `list_files` return files from all permitted folders/i
     );
-    expect(policiesSection).toContain("`apso schema validate`");
-    expect(policiesSection).toContain("`apso generate`");
-    expect(policiesSection).toContain("list_files uses the first folder policy with a valid claim");
+    expect(policiesSection).toMatch(
+      /when multiple folders are permitted in typescript and no caller `prefix` is given, `@apso\/mcp` applies the caller `filter` locally[^\n]*`name\.includes\(filter\)`/i
+    );
+    expect(policiesSection).not.toContain("list_files uses the first folder policy with a valid claim");
+    expect(section(read(ACCESS_RULES), 2, "Storage tools in TypeScript")).toContain("`@apso/mcp` 0.8.1");
   });
 
   it("[513.4] documents refusal by default, tenant default, upgrade order and existing files in the upgrade guide", () => {

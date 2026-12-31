@@ -208,7 +208,7 @@ A TypeScript service with an `auth` block and exactly one [storage bucket](#stor
 To add the tools to an existing service:
 
 1. Declare the bucket in `.apsorc`.
-2. Run `apso generate`. It sets `@apso/mcp` to `^0.8.0` and adds the MCP endpoint if it is absent.
+2. Run `apso generate`. It sets `@apso/mcp` to `^0.8.1` and adds the MCP endpoint if it is absent.
 3. Run `npm install`.
 4. Deploy the service.
 

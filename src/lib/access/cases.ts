@@ -1757,18 +1757,23 @@ async function storageCases(ctx: AccessContext): Promise<void> {
     await refused(`[R38] ${tool}: a call with no valid claim value`, use(operation, invalid, `${NOT_A_FOLDER}/report.bin`));
   };
 
-  /** list_files gives the folder of the first policy whose claim has a valid value. */
+  /** list_files gives the files in every folder whose policy claim has a valid value. */
   const folderList = async (claims: string[]) => {
     const claimValues: Record<string, unknown> = { ...valid };
-    for (const claim of claims) {
-      const own = `${valid[claim]}/report.bin`;
+    for (let i = 0; i < claims.length; i += 1) {
+      const claim = claims[i];
+      const expected = claims.slice(i).map((name) => `${valid[name]}/report.bin`).sort();
       stub.reset();
-      for (const name of [own, `${valid[claim]}x/report.bin`, `apso-access-other/${own}`, "report.bin"])
-        stub.put(STORAGE_TENANT, name, FILE_BYTES);
+      for (const name of claims) {
+        stub.put(STORAGE_TENANT, `${valid[name]}/report.bin`, FILE_BYTES);
+        stub.put(STORAGE_TENANT, `${valid[name]}x/report.bin`, FILE_BYTES);
+        stub.put(STORAGE_TENANT, `apso-access-other/${valid[name]}/report.bin`, FILE_BYTES);
+      }
+      stub.put(STORAGE_TENANT, "report.bin", FILE_BYTES);
       const { json, error } = await use("list", claimValues);
-      const names = rowsOf(json?.objects).map((file) => file.name);
-      t.assert(`[R38] list_files gives only the files in the folder of the claim "${claim}"`, names.length === 1 && names[0] === own, error ?? names.join(", "));
-      // The next policy applies only when this claim has no valid value.
+      const names = rowsOf(json?.objects).map((file) => file.name).sort();
+      const matches = names.length === expected.length && names.every((name, index) => name === expected[index]);
+      t.assert(`[R38] list_files gives only the files in the permitted folders (from claim "${claim}")`, matches, error ?? names.join(", "));
       claimValues[claim] = NOT_A_FOLDER;
     }
     await refused("[R38] list_files: a call with no valid claim value", use("list", claimValues));

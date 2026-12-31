@@ -886,18 +886,89 @@ describe("storage policies", () => {
     await expectStopped(service.call("/mcp", userA(), "upload_file", file("user_b/b.txt", "upload_file")));
   });
 
-  test("[512.15] lists one folder when two folder policies permit list", async () => {
+  test("[512.15] lists files from all permitted folders when two folder policies permit list", async () => {
     const policies = [folder("org_id", "list"), folder("sub", "list")];
     const dir = project(policySchema(policies));
     const warning = "list_files uses the first folder policy with a valid claim";
     for (const { output, error } of [await tryGenerate(dir), await validate(dir)]) {
       expect(error).toBeUndefined();
-      expect(count(output, warning)).toBe(1);
+      expect(count(output, warning)).toBe(0);
     }
     const service = await serviceFor(policies);
     for (const name of ["user_a/a.txt", "org_1/b.txt", "org_2/c.txt"]) platform.put(name, name);
-    await expectFiles(service.call("/mcp", userA(), "list_files"), ["org_1/b.txt"]);
+    await expectFiles(service.call("/mcp", userA(), "list_files"), ["org_1/b.txt", "user_a/a.txt"]);
     await expectFiles(service.call("/mcp", person("user_a"), "list_files"), ["user_a/a.txt"]);
+  });
+
+  test("[520.1] lists only files from all permitted folders when two folder policies permit list", async () => {
+    const service = await serviceFor([folder("org_id", "list"), folder("sub", "list")]);
+    for (const name of ["org_1/b.txt", "user_a/a.txt", "user_b/d.txt", "org_2/c.txt", "org_1x/f.txt", "user_ab/e.txt", "root.txt"]) {
+      platform.put(name, name);
+    }
+    await expectFiles(service.call("/mcp", userA(), "list_files"), ["org_1/b.txt", "user_a/a.txt"]);
+    await expectFiles(service.call("/mcp", userB(), "list_files"), ["org_1/b.txt", "user_b/d.txt"]);
+  });
+
+  test("[520.2] refuses list_files when no folder policy claim is valid", async () => {
+    const service = await serviceFor([folder("org_id", "list"), folder("alt_id", "list")]);
+    for (const name of ["org_1/b.txt", "user_a/a.txt"]) platform.put(name, name);
+    const text = await expectStopped(service.call("/mcp", person("user_a", "a/b"), "list_files"));
+    expect(text).toContain("No folder policy of this bucket permits this call");
+    expect(platform.requests).toEqual([]);
+  });
+
+  test("[520.3] refuses list_files when the caller prefix is outside all permitted folders", async () => {
+    const service = await serviceFor([folder("org_id", "list"), folder("sub", "list")]);
+    for (const name of ["org_1/b.txt", "user_a/a.txt", "org_2/c.txt", "org_1x/f.txt", "user_ab/e.txt"]) platform.put(name, name);
+    for (const prefix of ["org_2", "org_1x", "user_ab"]) {
+      // eslint-disable-next-line no-await-in-loop -- one call at a time
+      const text = await expectStopped(service.call("/mcp", userA(), "list_files", { prefix }));
+      expect(text).toContain("prefix must be in one of the folders");
+      expect(platform.requests).toEqual([]);
+    }
+  });
+
+  test.each<[string, unknown, string]>([
+    ["sub", undefined, "user_a/a.txt"],
+    ["alt_id", "org_1", "org_1/b.txt"],
+  ])("[520.4] lists only the valid folder when one of two folder policy claims is absent (%s)", async (secondClaim, orgId, expected) => {
+    const service = await serviceFor([folder("org_id", "list"), folder(secondClaim, "list")]);
+    for (const name of ["org_1/b.txt", "user_a/a.txt", "org_2/c.txt"]) platform.put(name, name);
+    await expectFiles(service.call("/mcp", person("user_a", orgId), "list_files"), [expected]);
+  });
+
+  test("[520.6] lists all bucket files when a signed-in policy also permits list", async () => {
+    const service = await serviceFor([folder("org_id", "list"), folder("sub", "list"), signedIn("list")]);
+    const seeded = ["org_1/b.txt", "user_a/a.txt", "org_2/c.txt", "root.txt"];
+    for (const name of seeded) platform.put(name, name);
+    await expectFiles(service.call("/mcp", userA(), "list_files"), seeded);
+  });
+
+  test("[520.8] applies caller filter locally without sending it to the platform for multiple folders", async () => {
+    const service = await serviceFor([folder("org_id", "list"), folder("sub", "list")]);
+    for (const name of ["org_1/secret.txt", "user_a/other.txt", "org_2/secret.txt"]) platform.put(name, name);
+    await expectFiles(service.call("/mcp", userA(), "list_files", { filter: "secret" }), ["org_1/secret.txt"]);
+    const listRequests = platform.requests.filter((request) => new URL(request.url, platform.url).pathname.endsWith("/objects") && request.method === "GET");
+    expect(listRequests.length).toBeGreaterThan(0);
+    for (const request of listRequests) {
+      expect(new URL(request.url, platform.url).searchParams.has("filter")).toBe(false);
+    }
+  });
+
+  test("[520.10] lists only files inside a permitted caller prefix when two folder policies permit list", async () => {
+    const service = await serviceFor([folder("org_id", "list"), folder("sub", "list")]);
+    for (const name of ["org_1/b.txt", "org_1/sub/g.txt", "org_1x/f.txt", "user_a/a.txt"]) platform.put(name, name);
+    await expectFiles(service.call("/mcp", userA(), "list_files", { prefix: "org_1" }), ["org_1/b.txt", "org_1/sub/g.txt"]);
+    await expectFiles(service.call("/mcp", userA(), "list_files", { prefix: "org_1/sub" }), ["org_1/sub/g.txt"]);
+  });
+
+  test("[520.11] keeps single-folder list_files using prefix when one folder policy permits list", async () => {
+    const service = await serviceFor([folder("sub", "list")]);
+    for (const name of ["user_a/a.txt", "user_ab/b.txt", "org_1/c.txt"]) platform.put(name, name);
+    await expectFiles(service.call("/mcp", userA(), "list_files"), ["user_a/a.txt"]);
+    const listRequests = platform.requests.filter((request) => new URL(request.url, platform.url).pathname.endsWith("/objects") && request.method === "GET");
+    expect(listRequests).toHaveLength(1);
+    expect(new URL(listRequests[0].url, platform.url).searchParams.get("filter")).toBe("user_a/");
   });
 
   test("[512.16] requires the OAuth scope and the policy when auth.scopes is true", async () => {
@@ -962,7 +1033,7 @@ describe("storage policies", () => {
 
       const guard = path.join(dir, "src/autogen/guards/storage.ts");
       const source = fs.readFileSync(guard, "utf8");
-      const without = source.replace("      access: storageAccess,\n", "");
+      const without = source.replace("      access: (request) => storageAccess(request, multiPrefix),\n", "");
       expect(without).not.toBe(source);
       fs.writeFileSync(guard, without);
       compile(dir);
@@ -993,7 +1064,7 @@ describe("scaffold_api", () => {
     writeProject(dir, apsorc());
     await scaffoldApi(dir);
     const { dependencies } = JSON.parse(read(dir, "package.json"));
-    expect(dependencies["@apso/mcp"]).toBe("^0.8.0");
+    expect(dependencies["@apso/mcp"]).toBe("^0.8.1");
     expect(dependencies.jose).toBeDefined();
     expect(count(read(dir, "src/config/nest-app.config.ts"), "mountMcp(")).toBe(1);
 

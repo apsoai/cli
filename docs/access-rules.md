@@ -461,8 +461,8 @@ Under rule R38, a `folder` policy compares the first folder segment of the file 
 - A claim value is refused if it is absent, is not a string, is empty, is `.` or `..`, or contains `/` or `\`.
 - In TypeScript, a claim value is also refused if it contains `%`, a control character or a lone surrogate. Go and Python refuse `%` and control characters in file names.
 - If a `signed-in` policy permits `list`, all three languages return all files of the bucket.
-- If multiple `folder` policies permit `list`, Go and Python `list_files` return files from all permitted folders, and TypeScript `list_files` uses only the first `folder` policy with a valid claim.
-- For multiple TypeScript `folder` policies that permit `list`, `apso schema validate` and `apso generate` print a warning that contains `list_files uses the first folder policy with a valid claim`.
+- If multiple `folder` policies permit `list`, TypeScript, Go and Python `list_files` return files from all permitted folders.
+- When multiple folders are permitted in TypeScript and no caller `prefix` is given, `@apso/mcp` applies the caller `filter` locally and matches the full object name with `name.includes(filter)`.
 
 ### Bypasses, operator links and absent uploader tracking
 
@@ -541,7 +541,7 @@ For each `/mcp` request with this header, the service asks the platform if the o
 
 ## Storage tools in TypeScript
 
-A TypeScript service serves file tools when `.apsorc` has an `auth` block and exactly one entry in `storage.buckets` ([apsoai/cli#469](https://github.com/apsoai/cli/issues/469)). No entity needs `mcp`. `@apso/mcp` 0.8.0 supplies the tools. `apso generate` writes `src/autogen/guards/storage.ts`, which binds the tools to the caller and to the bucket. With no `auth` block, or with more than one bucket, it writes no storage tools and prints a warning. The rules are the same for a GraphQL service.
+A TypeScript service serves file tools when `.apsorc` has an `auth` block and exactly one entry in `storage.buckets` ([apsoai/cli#469](https://github.com/apsoai/cli/issues/469)). No entity needs `mcp`. `@apso/mcp` 0.8.1 supplies the tools. `apso generate` writes `src/autogen/guards/storage.ts`, which binds the tools to the caller and to the bucket. With no `auth` block, or with more than one bucket, it writes no storage tools and prints a warning. The rules are the same for a GraphQL service.
 
 | Tool | Address | OAuth scope, only with `"scopes": true` |
 |---|---|---|
