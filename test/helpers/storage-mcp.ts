@@ -336,6 +336,8 @@ export async function startPlatform() {
   const files: StoredFile[] = [];
   const requests: PlatformRequest[] = [];
   const operators = new Map<string, number>();
+  /** The status the platform answers when the key of the service environment has no storage grant. */
+  const grant: { refusal?: number } = {};
 
   const application = (request: PlatformRequest, tenant: string): boolean => {
     const [head, body, signature] = (request.token ?? "").split(".");
@@ -370,7 +372,8 @@ export async function startPlatform() {
       const known = found && files.find((file) => file.id === link[1])?.versions.some((item) => item.id === version);
       return known ? [200, { url: LINK, expiresIn }] : refuse(404);
     }
-    if (!application(request, tenant)) return refuse(401);
+    const refusal = application(request, tenant) ? grant.refusal : 401;
+    if (refusal) return refuse(refusal);
     if (!found) return refuse(404);
     if (rest === "/objects" && request.method === "GET") {
       const filter = url.searchParams.get("filter") ?? "";
@@ -431,12 +434,17 @@ export async function startPlatform() {
     requests,
     /** The status the link route gives an operator session. */
     operators,
+    /** Answer each correctly signed storage request with 403. */
+    denyGrant: () => {
+      grant.refusal = 403;
+    },
     put,
     links: () => requests.filter((request) => request.url.endsWith("/links")),
     reset: () => {
       files.length = 0;
       requests.length = 0;
       operators.clear();
+      grant.refusal = undefined;
     },
     close: () => server.close(),
   };
