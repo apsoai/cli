@@ -31,6 +31,12 @@ jobs:
         registry-url: 'https://npm.pkg.github.com'
         scope: '@mavric'
       
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.26.12"
+        cache: false
+
     - name: Setup Python
       uses: actions/setup-python@v5
       with:

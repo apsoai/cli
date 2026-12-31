@@ -1,4 +1,4 @@
-import { expect, describe, test, beforeAll, jest } from "@jest/globals";
+import { expect, describe, test, beforeAll, afterAll, jest } from "@jest/globals";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
@@ -2111,4 +2111,68 @@ test("Gin binds field shorthands before create and update reach the service", as
     const action = handler.split(`var input dto.Task${mode}`)[1].split(`h.service.${mode}`)[0];
     expect(action).toMatch(/ShouldBindJSON\(&input\); err != nil {\s*c\.JSON\(http\.StatusBadRequest,.*\s*return/);
   }
+});
+
+describe("Clerk membership roles in generated Go middleware (cli#443)", () => {
+  let dir: string;
+  const goVersion = "1.26.12";
+  const env: NodeJS.ProcessEnv = { ...process.env, GOFLAGS: "-mod=mod", GOPROXY: process.env.GOPROXY || "https://proxy.golang.org,direct" };
+  for (const key of Object.keys(env)) {
+    if (/^(APSO_API_KEY$|APSO_SERVICE_TOKEN_|AUTH_JWT_|AUTH_JWKS_URI|APSO_LOCAL$)/.test(key)) delete env[key];
+  }
+  const runGo = (args: string[]) => {
+    const result = spawnSync("go", args, { cwd: dir, env, encoding: "utf8", timeout: 120_000 });
+    if (result.error || result.status !== 0) {
+      throw new Error([result.error?.message, result.stdout, result.stderr].filter(Boolean).join("\n"));
+    }
+    return result.stdout;
+  };
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-clerk-"));
+    const entities: Entity[] = [{ name: "Invoice", fields: [], permissions: { delete: ["admin"] } }];
+    const generator = new GoGenerator(createConfig(entities));
+    const files = await generator.generateGuards(entities, {
+      provider: "clerk",
+      jwt: {
+        issuer: "https://clerk.example.test", audience: "api",
+        jwksUri: "https://clerk.example.test/.well-known/jwks.json",
+      },
+    });
+    for (const file of files) {
+      const full = path.join(dir, "autogen", file.path);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, file.content);
+    }
+    fs.writeFileSync(path.join(dir, "go.mod"), `module app\n\ngo ${goVersion}\n`);
+    fs.copyFileSync(path.join(__dirname, "../../fixtures/go-clerk-membership_test.go"),
+      path.join(dir, "autogen/middleware/clerk_membership_test.go"));
+    runGo(["mod", "tidy"]);
+  }, 150_000);
+
+  afterAll(() => {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const checkScenario = (number: number) => {
+    const name = `TestClerk_443_${number}`;
+    const output = runGo(["test", "-count=1", "-v", "-run", `^${name}$`, "./autogen/middleware"]);
+    expect(output).toContain(`--- PASS: ${name} `);
+  };
+  test("[443.1] allow admin delete with org:admin membership", () => checkScenario(1), 150_000);
+  test("[443.2] refuse admin delete with org:member membership", () => checkScenario(2), 150_000);
+  test("[443.3] refuse admin delete when membership access fails", () => checkScenario(3), 150_000);
+  test("[443.4] refuse an OAuth token with an incorrect audience before lookup", () => checkScenario(4), 150_000);
+  test("[443.5] refuse lookup when granted_orgs excludes org_id", () => checkScenario(5), 150_000);
+  test("[443.6] refuse mismatched IDs and multiple membership rows", () => checkScenario(6), 150_000);
+  test("[443.7] preserve the OAuth token member role without lookup", () => checkScenario(7), 150_000);
+  test("[443.8] install a compatible Go version before CI runtime tests", () => {
+    const workflow = fs.readFileSync(path.join(__dirname, "../../../.github/workflows/unitTests.yml"), "utf8");
+    const steps = workflow.split("\n    - ");
+    const setup = steps.findIndex((step) => step.includes("uses: actions/setup-go@"));
+    const tests = steps.findIndex((step) => step.includes("run: npm run test"));
+    expect(setup).toBeGreaterThan(-1);
+    expect(tests).toBeGreaterThan(setup);
+    expect(steps[setup]).toContain(`go-version: "${goVersion}"`);
+  });
 });
