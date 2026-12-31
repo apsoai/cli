@@ -320,22 +320,26 @@ A Python service serves file tools at `/mcp` when `.apsorc` has an `auth` block 
 | `delete_file` | Deletes one version. The value `all` is refused. |
 | `create_file_link` | Creates a temporary link to one version. For platform operators only. |
 
-- These tools are not routes. The service sends each call to the Apso storage API with the token of the signed-in user. The tenant comes from that token. A caller cannot name a tenant, a service or a bucket ID.
+- These tools are not routes. The service verifies the user with your sign-in provider and sends each call to the Apso storage API with its own token. The tenant comes from the verified token of the user. A caller cannot name a tenant, a service or a bucket ID.
 - A caller on `/mcp/internal` has no tenant, so the storage tools are not listed there and cannot be called there.
 - A token with no tenant claim gets `No tenant in the auth context`. `apso generate` and `apso schema validate` print a warning when the `auth` block maps no tenant claim.
 - An entity tool or a hand-written tool cannot have the name of a storage tool. `apso generate` refuses the entity. The service does not start with the hand-written tool.
 
 ### What the platform must supply
 
-- `APSO_STORAGE_CONFIG` binds the service to its buckets. The platform writes it, and the service owner must not change it. It contains no credential. Without a valid value the service lists no storage tools.
+The platform supplies two variables. The service reads them when it starts, so a new value needs a restart.
+
+- `APSO_STORAGE_CONFIG` binds the service to its buckets. The platform writes it, and the service owner must not change it. It contains no credential.
 
   ```json
   {"apiUrl":"https://api.apso.dev","workspaceId":"1","serviceId":"2","environment":"staging","buckets":{"invoices":"<bucket UUID>"}}
   ```
 
-- The storage API accepts an ES256 token with the string claims `serviceId` and `environmentId`. Other tokens get HTTP 401. The `jwt` provider accepts RS256 by default, so set `auth.jwt.algorithms` to a list that contains `ES256`.
-- The `STORAGE_APPLICATION_AUTH` setting of the platform must trust the token issuer, map the tenant claim to an equal tenant ID, and hold the grants. The grants (`upload`, `download`, `list` and `remove`) belong to the service environment, not to one user.
+- `APSO_STORAGE_SIGNING_KEY` is the P-256 private key of the service environment, in PKCS#8 PEM format. For each file request the service signs an ES256 token that expires after 60 seconds. It does not send the sign-in token of the user to the platform, so any sign-in provider is sufficient.
+- The platform holds the storage grants. The grants (`upload`, `download`, `list` and `remove`) belong to the service environment, not to one user.
 - A bucket belongs to one tenant. The platform creates buckets for the tenant `default`. A user of a different tenant gets HTTP 404.
+
+If a variable is absent or not valid, the service operates with no storage tools. One log line at the start names the variable and does not show its value.
 
 ### File links
 
