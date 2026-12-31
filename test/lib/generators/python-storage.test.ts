@@ -1,0 +1,1020 @@
+import { afterAll, afterEach, beforeAll, beforeEach, expect, jest, test } from "@jest/globals";
+import { ChildProcess, spawn, spawnSync } from "child_process";
+import * as crypto from "crypto";
+import * as fs from "fs";
+import * as http from "http";
+import type { AddressInfo } from "net";
+import * as os from "os";
+import * as path from "path";
+// eslint-disable-next-line node/no-missing-import -- SDK subpath export
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+// eslint-disable-next-line node/no-missing-import -- SDK subpath export
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import Generate from "../../../src/commands/generate";
+import SchemaValidate from "../../../src/commands/schema/validate";
+import { tenantClaimWarnings } from "../../../src/lib/guards";
+
+// apsoai/cli#470: hosted storage tools for Python services. Each scenario runs
+// the generated service under uvicorn and talks to /mcp with the MCP SDK client.
+
+jest.setTimeout(300_000);
+
+const MIB = 1024 * 1024;
+const INVOICES = "6264dc30-276a-4f36-bcec-355c27e69274";
+const PAYROLL = "0b9f3a52-7a0e-4d7e-8f0a-3f1b1f0f8a11";
+const API_KEY = "sk_storage_test";
+const STORAGE_TOOLS = ["delete_file", "download_file", "list_files", "upload_file"];
+const SCOPE = "/workspaces/1/services/2/environments/staging";
+
+// ---------- Python runtime ----------
+
+const REQUIREMENTS = [
+  "fastapi==0.170.8",
+  "uvicorn==0.58.0",
+  "sqlalchemy[asyncio]==2.1.10",
+  "httpx==0.29.0",
+  "PyJWT[crypto]==2.15.1",
+  "mcp==2.4.1",
+];
+const PROBE = [
+  "import cryptography, fastapi, greenlet, httpx, jwt, sqlalchemy, uvicorn",
+  "from importlib.metadata import version",
+  "major, minor = map(int, version('mcp').split('.')[:2])",
+  "assert major == 2 and minor >= 3",
+].join("\n");
+
+const works = (python: string) => spawnSync(python, ["-c", PROBE]).status === 0;
+
+/** PYTHON when it has the packages, else a virtual environment kept in the user's cache folder. */
+function pythonRuntime(): string {
+  if (process.env.PYTHON && works(process.env.PYTHON)) return process.env.PYTHON;
+  const base = process.env.PYTHON || "python3";
+  const cache = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "apso-cli-tests");
+  const hash = crypto.createHash("sha256").update(REQUIREMENTS.join("\n")).digest("hex").slice(0, 16);
+  const venv = path.join(cache, "python-storage-" + hash);
+  const bin = (dir: string) => path.join(dir, "bin", "python");
+  if (works(bin(venv))) return bin(venv);
+
+  const run = (command: string, args: string[]) => {
+    const result = spawnSync(command, args, { encoding: "utf8" });
+    if (result.status !== 0)
+      throw new Error(command + " " + args.join(" ") + " failed.\n" + (result.error?.message ?? result.stderr));
+  };
+  fs.mkdirSync(cache, { recursive: true });
+  // Build beside the final folder, so a second test run never sees half of one.
+  const building = fs.mkdtempSync(venv + "-");
+  if (spawnSync("uv", ["--version"]).status === 0) {
+    run("uv", ["venv", "--quiet", "--allow-existing", "--python", base, building]);
+    run("uv", ["pip", "install", "--quiet", "--python", bin(building), ...REQUIREMENTS]);
+  } else {
+    run(base, ["-m", "venv", building]);
+    run(bin(building), ["-m", "pip", "install", "--quiet", ...REQUIREMENTS]);
+  }
+  try {
+    fs.renameSync(building, venv);
+  } catch {
+    // Another run finished first, or a broken folder is in the way.
+    if (works(bin(venv))) fs.rmSync(building, { recursive: true, force: true });
+    else {
+      fs.rmSync(venv, { recursive: true, force: true });
+      fs.renameSync(building, venv);
+    }
+  }
+  if (!works(bin(venv))) throw new Error("The Python test runtime in " + venv + " does not work.");
+  return bin(venv);
+}
+
+// ---------- storage API stub, with the sign-in provider's keys ----------
+
+const keys = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+const base64url = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+
+interface Recorded {
+  method: string;
+  url: string;
+  path: string;
+  query: URLSearchParams;
+  headers: http.IncomingHttpHeaders;
+  body: Buffer;
+}
+interface StoredFile {
+  tenant: string;
+  objectId: string;
+  versionId: string;
+  name: string;
+  mimeType: string;
+  bytes: Buffer;
+}
+
+let base = "";
+let requests: Recorded[] = [];
+let files: StoredFile[] = [];
+let grants = new Set<string>();
+/** Operator session -> canAdminister. A session that is not here is unknown. */
+let operators = new Map<string, boolean>();
+/** Answers a request in place of the stub when it returns true. */
+let override: ((request: Recorded, response: http.ServerResponse) => boolean) | undefined;
+
+const issuer = () => base + "/auth";
+
+/** A signed-in user's ES256 token, in the shape the storage API accepts. */
+function userToken(tenant?: string, claims: Record<string, unknown> = {}): string {
+  const payload = {
+    iss: issuer(),
+    sub: "user_1",
+    exp: Math.floor(Date.now() / 1000) + 600,
+    serviceId: "2",
+    environmentId: "staging",
+    orgId: tenant,
+    ...claims,
+  };
+  const text = base64url({ alg: "ES256", typ: "JWT", kid: "k1" }) + "." + base64url(payload);
+  const signature = crypto.sign("sha256", Buffer.from(text), { key: keys.privateKey, dsaEncoding: "ieee-p1363" });
+  return text + "." + signature.toString("base64url");
+}
+
+/** The claims of a token this provider signed and that has not expired. */
+function verified(token: string): Record<string, unknown> | undefined {
+  const [header, payload, signature] = token.split(".");
+  const valid = crypto.verify(
+    "sha256",
+    Buffer.from(header + "." + payload),
+    { key: keys.publicKey, dsaEncoding: "ieee-p1363" },
+    Buffer.from(signature ?? "", "base64url")
+  );
+  const claims = valid && JSON.parse(Buffer.from(payload, "base64url").toString());
+  return claims && claims.exp > Date.now() / 1000 ? claims : undefined;
+}
+
+const json = (response: http.ServerResponse, status: number, body: unknown) =>
+  response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+
+/** The storage API: verifies the credential, service, environment, tenant, bucket and grant of each request. */
+// eslint-disable-next-line complexity -- one route per operation
+function storageApi(request: Recorded, response: http.ServerResponse): unknown {
+  const refuse = (status: number) => json(response, status, { message: "refused" });
+  const scope = /^\/workspaces\/(\d+)\/services\/(\d+)\/environments\/(\w+)\/(.*)$/.exec(request.path);
+  if (!scope) return refuse(404);
+  const [, workspace, service, environment, rest] = scope;
+  const [scheme, credential] = (request.headers.authorization ?? "").split(" ");
+
+  const target = /^tenants\/([^/]+)\/storage\/buckets\/([^/]+)\/objects(?:\/([^/]+)(\/.*)?)?$/.exec(rest);
+  const link = target?.[4] === "/links" && request.method === "POST";
+  if (rest === "storage/buckets" || link) {
+    const canAdminister = scheme === "Bearer" ? operators.get(credential) : undefined;
+    if (canAdminister === undefined) return refuse(401);
+    if (rest === "storage/buckets") return json(response, 200, { buckets: [], canAdminister });
+    if (!canAdminister) return refuse(403);
+    const { version, expiresIn } = JSON.parse(request.body.toString());
+    if (!files.some((f) => f.versionId === version && f.objectId === target![3])) return refuse(404);
+    return json(response, 200, { url: "https://apso.example/storage/links/opaque", expiresIn });
+  }
+
+  const claims = scheme === "ApsoApplication" ? verified(credential) : undefined;
+  if (!claims || workspace !== "1" || claims.serviceId !== service || claims.environmentId !== environment)
+    return refuse(401);
+  if (!target) return refuse(404);
+  const [, encodedTenant, bucket, objectId, action] = target;
+  const tenant = decodeURIComponent(encodedTenant);
+  if (claims.orgId !== tenant || bucket !== INVOICES || tenant !== "1") return refuse(404);
+  const own = files.filter((f) => f.tenant === tenant);
+
+  if (request.method === "GET" && !objectId) {
+    if (!grants.has("list")) return refuse(403);
+    return json(response, 200, {
+      objects: own.map((f) => ({ id: f.objectId, name: f.name, versionId: f.versionId })),
+      count: own.length,
+      hasMore: false,
+      nextCursor: null,
+    });
+  }
+  if (request.method === "POST" && !objectId) {
+    if (!grants.has("upload")) return refuse(403);
+    if (Number(request.headers["x-file-size"]) !== request.body.length) return refuse(400);
+    const file = {
+      tenant,
+      objectId: crypto.randomUUID(),
+      versionId: crypto.randomUUID(),
+      name: request.query.get("name")!,
+      mimeType: String(request.headers["x-file-content-type"]),
+      bytes: request.body,
+    };
+    files.push(file);
+    return json(response, 200, {
+      object: { id: file.objectId, versionId: file.versionId, name: file.name, size: file.bytes.length },
+    });
+  }
+  if (request.method === "GET") {
+    const file = own.find((f) => f.objectId === objectId && action === "/versions/" + f.versionId + "/download");
+    if (!file) return refuse(404);
+    if (!grants.has("download")) return refuse(403);
+    return response.writeHead(200, { "content-type": file.mimeType }).end(file.bytes);
+  }
+  if (request.method === "DELETE") {
+    const file = own.find((f) => f.objectId === objectId && f.versionId === request.query.get("version"));
+    if (!file) return refuse(404);
+    if (!grants.has("remove")) return refuse(403);
+    files.splice(files.indexOf(file), 1);
+    return json(response, 200, { success: true });
+  }
+  return refuse(405);
+}
+
+const stub = http.createServer((incoming, response) => {
+  const chunks: Buffer[] = [];
+  incoming.on("data", (chunk) => chunks.push(chunk));
+  incoming.on("end", () => {
+    const url = incoming.url ?? "";
+    if (url === "/jwks.json")
+      return json(response, 200, {
+        keys: [{ ...keys.publicKey.export({ format: "jwk" }), kid: "k1", alg: "ES256", use: "sig" }],
+      });
+    const [route, query] = url.split("?");
+    const request = {
+      method: incoming.method ?? "",
+      url,
+      path: route,
+      query: new URLSearchParams(query),
+      headers: incoming.headers,
+      body: Buffer.concat(chunks),
+    };
+    requests.push(request);
+    if (!override?.(request, response)) storageApi(request, response);
+  });
+});
+
+const store = (file: Partial<StoredFile> = {}): StoredFile => {
+  const stored = {
+    tenant: "1",
+    objectId: crypto.randomUUID(),
+    versionId: crypto.randomUUID(),
+    name: "a.bin",
+    mimeType: "application/octet-stream",
+    bytes: Buffer.from([0, 255, 128]),
+    ...file,
+  };
+  files.push(stored);
+  return stored;
+};
+
+// ---------- generated project ----------
+
+const STORAGE = { buckets: [{ name: "invoices", public: false, versioning: true }] };
+const item = (options = {}) => ({ name: "Item", fields: [{ name: "title", type: "text" }], ...options });
+const authBlock = (origin = base) => ({
+  provider: "jwt",
+  jwt: { issuer: origin + "/auth", jwksUri: origin + "/jwks.json", algorithms: ["ES256"] },
+  claims: { workspaceId: "orgId" },
+});
+
+const projects: string[] = [];
+
+function writeSchema(root: string, schema: Record<string, unknown>): void {
+  fs.writeFileSync(
+    path.join(root, ".apsorc"),
+    JSON.stringify({
+      version: 2,
+      rootFolder: "app",
+      language: "python",
+      apiType: "rest",
+      relationships: [],
+      auth: authBlock(),
+      storage: STORAGE,
+      entities: [item()],
+      ...schema,
+    })
+  );
+}
+
+function createProject(schema: Record<string, unknown> = {}): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "apso-storage-"));
+  projects.push(root);
+  fs.mkdirSync(path.join(root, "app"));
+  fs.writeFileSync(path.join(root, "app/__init__.py"), "");
+  fs.copyFileSync(path.join(__dirname, "../../fixtures/python/storage-mcp.py"), path.join(root, "app/main.py"));
+  fs.writeFileSync(
+    path.join(root, "app/database.py"),
+    [
+      "from sqlalchemy.orm import DeclarativeBase",
+      "",
+      "",
+      "class Base(DeclarativeBase):",
+      "    pass",
+      "",
+      "",
+      "async def get_db():",
+      "    yield None",
+      "",
+    ].join("\n")
+  );
+  fs.writeFileSync(
+    path.join(root, "pyproject.toml"),
+    '[project]\nname = "fixture"\ndependencies = [\n    "fastapi",\n]\n'
+  );
+  writeSchema(root, schema);
+  return root;
+}
+
+/** Runs a command in the project and returns what it printed and how it ended. */
+async function inProject(root: string, run: () => Promise<unknown>) {
+  const cwd = process.cwd();
+  // A command that fails sets this, and jest would then exit 1 with every test passed.
+  const { exitCode } = process;
+  let output = "";
+  const capture = (...args: unknown[]) => {
+    output += args.join(" ") + "\n";
+  };
+  const write = (chunk: unknown) => {
+    output += String(chunk);
+    return true;
+  };
+  const spies = [
+    jest.spyOn(console, "log").mockImplementation(capture),
+    jest.spyOn(console, "warn").mockImplementation(capture),
+    jest.spyOn(process.stdout, "write").mockImplementation(write as never),
+    jest.spyOn(process.stderr, "write").mockImplementation(write as never),
+  ];
+  let error: (Error & { oclif?: { exit?: number } }) | undefined;
+  try {
+    process.chdir(root);
+    await run();
+  } catch (error_) {
+    error = error_ as Error;
+  } finally {
+    process.chdir(cwd);
+    process.exitCode = exitCode;
+    for (const spy of spies) spy.mockRestore();
+  }
+  return { output, error };
+}
+
+async function generate(root: string): Promise<string> {
+  const { output, error } = await inProject(root, () => Generate.run(["--skip-format"]));
+  if (error) throw error;
+  return output;
+}
+
+/** The project's files by path, without the .apso folder (its manifest names the CLI version). */
+function projectFiles(root: string, dir = ""): Record<string, string> {
+  const found: Record<string, string> = {};
+  for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+    const relative = path.posix.join(dir, entry.name);
+    if ([".apso", ".apsorc", "__pycache__"].includes(entry.name)) continue;
+    if (entry.isDirectory()) Object.assign(found, projectFiles(root, relative));
+    else found[relative] = fs.readFileSync(path.join(root, relative), "utf8");
+  }
+  return found;
+}
+
+// ---------- running service ----------
+
+let python = "";
+const running = new Set<ChildProcess>();
+
+const binding = (changes: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    apiUrl: base,
+    workspaceId: "1",
+    serviceId: "2",
+    environment: "staging",
+    buckets: { invoices: INVOICES },
+    ...changes,
+  });
+
+interface Service {
+  url: string;
+  log: () => string;
+  stop: () => Promise<void>;
+}
+
+async function start(root: string, env: Record<string, string | undefined> = {}): Promise<Service> {
+  const child = spawn(python, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "0"], {
+    cwd: root,
+    env: {
+      PATH: process.env.PATH,
+      APSO_API_KEY: API_KEY,
+      APSO_STORAGE_CONFIG: binding(),
+      ...env,
+    },
+  });
+  running.add(child);
+  let log = "";
+  const exited = new Promise<void>((resolve) => {
+    child.on("close", () => {
+      running.delete(child);
+      resolve();
+    });
+  });
+  const url = await new Promise<string>((resolve, reject) => {
+    const read = (chunk: Buffer) => {
+      log += chunk.toString();
+      const listening = /Uvicorn running on (http:\/\/[\d.:]+)/.exec(log);
+      if (listening) resolve(listening[1]);
+    };
+    child.stdout.on("data", read);
+    child.stderr.on("data", read);
+    child.on("error", reject);
+    child.on("close", () => reject(new Error("The service stopped.\n" + log)));
+  });
+  return {
+    url,
+    log: () => log,
+    stop: async () => {
+      child.kill();
+      await exited;
+    },
+  };
+}
+
+interface ToolResult {
+  isError: boolean;
+  text: string;
+  /** The result's JSON; only read for a result that is not an error. */
+  json: any;
+}
+
+interface Connection {
+  tools: () => Promise<{ name: string; inputSchema: any; annotations?: any }[]>;
+  /** The names of the tools, sorted. */
+  names: () => Promise<string[]>;
+  call: (name: string, args?: Record<string, unknown>) => Promise<ToolResult>;
+}
+
+const clients: Client[] = [];
+
+async function connect(service: Service, headers: Record<string, string>, address = "/mcp"): Promise<Connection> {
+  const client = new Client({ name: "storage-test", version: "1" });
+  clients.push(client);
+  await client.connect(new StreamableHTTPClientTransport(new URL(service.url + address), { requestInit: { headers } }));
+  const tools = async () => {
+    const listed = await client.listTools();
+    return listed.tools;
+  };
+  return {
+    tools,
+    names: async () => {
+      const listed = await tools();
+      return listed.map((tool) => tool.name).sort();
+    },
+    call: async (name, args = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      const content = result.content as { type: string; text: string }[];
+      expect(content).toHaveLength(1);
+      const { text } = content[0];
+      return {
+        isError: result.isError === true,
+        text,
+        get json() {
+          return JSON.parse(text);
+        },
+      };
+    },
+  };
+}
+
+/** The sorted names of the tools these credentials list at /mcp. */
+const toolNames = async (from: Service, headers: Record<string, string>) => {
+  const mcp = await connect(from, headers);
+  return mcp.names();
+};
+
+const signedIn = (tenant?: string, operator?: string, claims?: Record<string, unknown>) => ({
+  authorization: "Bearer " + userToken(tenant, claims),
+  ...(operator ? { "x-apso-operator-token": operator } : {}),
+});
+
+const upload = (bytes: Buffer, changes: Record<string, unknown> = {}) => ({
+  bucket: "invoices",
+  name: "a.bin",
+  mimeType: "application/octet-stream",
+  contentBase64: bytes.toString("base64"),
+  attemptId: crypto.randomUUID(),
+  ...changes,
+});
+const selected = (file: StoredFile) => ({ bucket: "invoices", objectId: file.objectId, versionId: file.versionId });
+
+/** The Background's service: storage, sign-in, and no entity with mcp. */
+let project = "";
+let service: Service;
+
+beforeAll(async () => {
+  python = pythonRuntime();
+  await new Promise<void>((resolve) => {
+    stub.listen(0, "127.0.0.1", resolve);
+  });
+  base = "http://127.0.0.1:" + (stub.address() as AddressInfo).port;
+  project = createProject();
+  await generate(project);
+  service = await start(project);
+}, 600_000);
+
+beforeEach(() => {
+  requests = [];
+  files = [];
+  grants = new Set(["upload", "download", "list", "remove"]);
+  operators = new Map([["operator-1", true]]);
+  override = undefined;
+});
+
+afterEach(async () => {
+  await Promise.all(clients.splice(0).map((client) => client.close()));
+});
+
+afterAll(async () => {
+  for (const child of running) child.kill();
+  stub.closeAllConnections();
+  await new Promise((resolve) => {
+    stub.close(resolve);
+  });
+  for (const root of projects) fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("[470.1] uploads and downloads a file through hosted MCP", async () => {
+  grants = new Set(["upload", "download"]);
+  const headers = signedIn("1");
+  const mcp = await connect(service, headers);
+  const args = upload(Buffer.from([0, 255, 128]));
+
+  const uploaded = await mcp.call("upload_file", args);
+  expect(uploaded.isError).toBe(false);
+  const { id: objectId, versionId } = uploaded.json.object;
+  const downloaded = await mcp.call("download_file", { bucket: "invoices", objectId, versionId });
+  expect(downloaded.isError).toBe(false);
+  expect([...Buffer.from(downloaded.json.contentBase64, "base64")]).toEqual([0, 255, 128]);
+  expect(downloaded.json.mimeType).toBe("application/octet-stream");
+
+  const objects = SCOPE + "/tenants/1/storage/buckets/" + INVOICES + "/objects";
+  expect(requests.map((r) => r.method + " " + r.url)).toEqual([
+    "POST " + objects + "?name=a.bin",
+    "GET " + objects + "/" + objectId + "/versions/" + versionId + "/download",
+  ]);
+  expect(requests[0].headers).toMatchObject({
+    "content-type": "application/octet-stream",
+    "x-file-content-type": "application/octet-stream",
+    "x-file-size": "3",
+    "x-upload-attempt-id": args.attemptId,
+  });
+  for (const request of requests)
+    expect(request.headers.authorization).toBe(headers.authorization.replace("Bearer ", "ApsoApplication "));
+});
+
+test("[470.2] lists the storage tools when storage is enabled", async () => {
+  const mcp = await connect(service, { ...signedIn("1"), cookie: "session=private" });
+  const tools = await mcp.tools();
+  expect(tools.map((tool) => tool.name).sort()).toEqual(STORAGE_TOOLS);
+  for (const tool of tools) {
+    expect(tool.inputSchema.additionalProperties).toBe(false);
+    expect(tool.inputSchema.required).toContain("bucket");
+  }
+  const hints = tools.map((t) => [t.name, t.annotations.readOnlyHint, t.annotations.destructiveHint]);
+  expect(hints.sort()).toEqual([
+    ["delete_file", false, true],
+    ["download_file", true, false],
+    ["list_files", true, false],
+    ["upload_file", false, false],
+  ]);
+
+  const own = [store(), store({ name: "b.bin" })];
+  store({ tenant: "2" });
+  const listed = await mcp.call("list_files", { bucket: "invoices" });
+  expect(listed.json.objects.map((o: any) => [o.id, o.versionId])).toEqual(own.map((f) => [f.objectId, f.versionId]));
+  expect(requests[0].url).toMatch(/\/objects\?limit=50$/);
+  expect(requests[0].headers.cookie).toBeUndefined();
+
+  await mcp.call("list_files", { bucket: "invoices", limit: 2, cursor: "a+b", filter: "x&y" });
+  expect(Object.fromEntries(requests[1].query)).toEqual({ limit: "2", cursor: "a+b", filter: "x&y" });
+});
+
+test("[470.3] rejects a caller without the required storage grant", async () => {
+  const file = store();
+  const mcp = await connect(service, signedIn("1"));
+  const operations: [string, string, Record<string, unknown>][] = [
+    ["upload", "upload_file", upload(Buffer.from("x"))],
+    ["download", "download_file", selected(file)],
+    ["list", "list_files", { bucket: "invoices" }],
+    ["remove", "delete_file", selected(file)],
+  ];
+  for (const [grant, tool, args] of operations) {
+    grants = new Set(["upload", "download", "list", "remove"].filter((g) => g !== grant));
+    // eslint-disable-next-line no-await-in-loop -- the stub's grants change for each call
+    expect(await mcp.call(tool, args)).toMatchObject({ isError: true, text: "Storage returned HTTP 403." });
+  }
+  expect(requests).toHaveLength(4);
+  expect(files).toEqual([file]);
+});
+
+test("[470.4] rejects access to the files of another tenant", async () => {
+  const file = store();
+  const mcp = await connect(service, signedIn("2"));
+  for (const tool of ["download_file", "delete_file"])
+    // eslint-disable-next-line no-await-in-loop -- one call at a time
+    expect(await mcp.call(tool, selected(file))).toMatchObject({ isError: true, text: "Storage returned HTTP 404." });
+  expect(requests.map((r) => r.path.startsWith(SCOPE + "/tenants/2/"))).toEqual([true, true]);
+  const named = await mcp.call("list_files", { bucket: "invoices", tenant: "1" });
+  expect(named.isError).toBe(true);
+  expect(named.text).toContain("tenant");
+  expect(requests).toHaveLength(2);
+  expect(files).toEqual([file]);
+});
+
+test("[470.5] rejects access to another provisioned service", async () => {
+  const mcp = await connect(service, signedIn("1", undefined, { serviceId: "3" }));
+  expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({
+    isError: true,
+    text: "Storage returned HTTP 401.",
+  });
+  expect(requests).toHaveLength(1);
+  const undeclared = await mcp.call("list_files", { bucket: "payroll" });
+  expect(undeclared.isError).toBe(true);
+  expect(undeclared.text).toContain("bucket");
+  expect(requests).toHaveLength(1);
+});
+
+test("[470.6] omits create_file_link when the platform refuses the operator", async () => {
+  expect(await toolNames(service, signedIn("1"))).toEqual(STORAGE_TOOLS);
+  expect(requests).toEqual([]);
+
+  const mcp = await connect(service, signedIn("1", "operator-1"));
+  const answers: [number, unknown][] = [
+    [401, { canAdminister: true }],
+    [404, { canAdminister: true }],
+    [503, { canAdminister: true }],
+    [200, { canAdminister: false }],
+    [200, { canAdminister: "true" }],
+    [200, [true]],
+  ];
+  for (const [status, body] of answers) {
+    override = (_request, response) => Boolean(json(response, status, body));
+    // eslint-disable-next-line no-await-in-loop -- the stub's answer changes for each list
+    expect(await mcp.names()).toEqual(STORAGE_TOOLS);
+  }
+  expect(requests.map((r) => r.method + " " + r.url)).toEqual(
+    answers.map(() => "GET " + SCOPE + "/storage/buckets")
+  );
+});
+
+test("[470.7] creates a file link after platform authorization", async () => {
+  const file = store();
+  const mcp = await connect(service, signedIn("1", "operator-1"));
+  expect(await mcp.names()).toEqual(["create_file_link", ...STORAGE_TOOLS]);
+  requests = [];
+  const link = await mcp.call("create_file_link", { ...selected(file), expiresIn: 3600 });
+  expect(link.isError).toBe(false);
+  expect(link.json).toEqual({ url: "https://apso.example/storage/links/opaque", expiresIn: 3600 });
+  expect(requests).toHaveLength(1);
+  expect(requests[0].path).toBe(
+    SCOPE + "/tenants/1/storage/buckets/" + INVOICES + "/objects/" + file.objectId + "/links"
+  );
+  expect(requests[0].headers.authorization).toBe("Bearer operator-1");
+  expect(JSON.parse(requests[0].body.toString())).toEqual({ version: file.versionId, expiresIn: 3600 });
+});
+
+test("[470.8] refuses a link after the operator loses access", async () => {
+  const file = store();
+  const mcp = await connect(service, signedIn("1", "operator-1"));
+  expect(await mcp.names()).toContain("create_file_link");
+  operators.set("operator-1", false);
+  expect(await mcp.call("create_file_link", selected(file))).toMatchObject({
+    isError: true,
+    text: "Storage returned HTTP 403.",
+  });
+  requests = [];
+  const plain = await connect(service, signedIn("1"));
+  expect(await plain.call("create_file_link", selected(file))).toMatchObject({
+    isError: true,
+    text: "Unknown tool create_file_link",
+  });
+  expect(requests).toEqual([]);
+});
+
+test("[470.9] deletes only the selected file version", async () => {
+  const v1 = store();
+  const v2 = store({ objectId: v1.objectId, bytes: Buffer.from([7, 0, 200]) });
+  const mcp = await connect(service, signedIn("1"));
+  expect(await mcp.call("delete_file", selected(v1))).toMatchObject({ isError: false, text: '{"success": true}' });
+  expect(requests.map((r) => r.method + " " + r.url)).toEqual([
+    "DELETE " + SCOPE + "/tenants/1/storage/buckets/" + INVOICES + "/objects/" + v1.objectId + "?version=" + v1.versionId,
+  ]);
+  expect(await mcp.call("download_file", selected(v1))).toMatchObject({ isError: true });
+  const kept = await mcp.call("download_file", selected(v2));
+  expect([...Buffer.from(kept.json.contentBase64, "base64")]).toEqual([7, 0, 200]);
+});
+
+test("[470.10] rejects a delete without one explicit version", async () => {
+  const file = store();
+  const mcp = await connect(service, signedIn("1"));
+  const withoutVersion = { bucket: "invoices", objectId: file.objectId };
+  for (const args of [withoutVersion, { ...withoutVersion, versionId: "all" }]) {
+    // eslint-disable-next-line no-await-in-loop -- one call at a time
+    const result = await mcp.call("delete_file", args);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("versionId");
+  }
+  expect(requests).toEqual([]);
+  expect(files).toEqual([file]);
+});
+
+test("[470.11] retains storage tools after regeneration", async () => {
+  const root = createProject();
+  await generate(root);
+  const first = projectFiles(root);
+  await generate(root);
+  expect(projectFiles(root)).toEqual(first);
+  expect(first["app/main.py"].match(/^mount_mcp\(app\)$/gm)).toHaveLength(1);
+  expect(first["app/autogen/storage.py"]).toContain('"invoices"');
+  expect(first["pyproject.toml"]).toContain("mcp>=2.3,<3");
+  const restarted = await start(root);
+  expect(await toolNames(restarted, signedIn("1"))).toEqual(STORAGE_TOOLS);
+  await restarted.stop();
+});
+
+test("[470.12] preserves generated services without storage", async () => {
+  // A fixed issuer, so the digests do not depend on this run. The snapshot holds
+  // the output of the commit before storage; a template change updates it with -u.
+  const schema = {
+    auth: authBlock("https://issuer.example.com"),
+    entities: [item({ mcp: true }), { name: "Note", fields: [{ name: "body", type: "text" }] }],
+  };
+  const root = createProject({ ...schema, storage: undefined });
+  await generate(root);
+  const before = projectFiles(root);
+  expect(before).not.toHaveProperty(["app/autogen/storage.py"]);
+  const digests = Object.entries(before).map(([file, content]) => [
+    file,
+    crypto.createHash("sha256").update(content).digest("hex"),
+  ]);
+  expect(Object.fromEntries(digests)).toMatchSnapshot();
+
+  writeSchema(root, schema);
+  await generate(root);
+  expect(projectFiles(root)).toHaveProperty(["app/autogen/storage.py"]);
+  writeSchema(root, { ...schema, storage: undefined });
+  await generate(root);
+  expect(projectFiles(root)).toEqual(before);
+});
+
+test("[470.13] keeps operator sessions out of generated code and service configuration", async () => {
+  const root = createProject();
+  await generate(root);
+  const custom = await start(root, { TEST_CUSTOM_TOOL: "show_request" });
+  const file = store();
+  operators.set("operator-secret", true);
+  const headers = signedIn("1", "operator-secret");
+  const mcp = await connect(custom, headers);
+  expect(await mcp.call("create_file_link", selected(file))).toMatchObject({ isError: false });
+
+  const received = await mcp.call("show_request");
+  expect(received.json.headers.authorization).toBe(headers.authorization);
+  expect(received.json.headers).not.toHaveProperty("x-apso-operator-token");
+  expect(received.text).not.toContain("operator-secret");
+
+  expect(await toolNames(custom, signedIn("1"))).not.toContain("create_file_link");
+  const written = projectFiles(root);
+  expect(written).toHaveProperty(["pyproject.toml"]);
+  expect(JSON.stringify(written)).not.toContain("operator-secret");
+  await custom.stop();
+  expect(custom.log()).toContain('"mcpTool":"create_file_link"');
+  expect(custom.log()).not.toContain("operator-secret");
+  expect(custom.log()).not.toContain(headers.authorization.slice("Bearer ".length));
+});
+
+test("[470.14] omits storage tools for an API key caller", async () => {
+  const root = createProject({ entities: [item({ mcp: true })] });
+  await generate(root);
+  const mixed = await start(root);
+  const internal = await connect(mixed, { "x-api-key": API_KEY, "x-apso-operator-token": "operator-1" }, "/mcp/internal");
+  expect(await internal.names()).toEqual(["create_item", "delete_item", "get_item", "list_items", "update_item"]);
+  expect(await internal.call("list_files", { bucket: "invoices" })).toMatchObject({
+    isError: true,
+    text: "Unknown tool list_files",
+  });
+  expect(requests).toEqual([]);
+  // The same service gives a signed-in user both kinds of tool.
+  expect(await toolNames(mixed, signedIn("1"))).toEqual(expect.arrayContaining(["list_items", "list_files"]));
+  await mixed.stop();
+});
+
+test("[470.15] omits storage tools when the storage binding is absent or invalid", async () => {
+  const root = createProject({ entities: [item({ mcp: ["read"] })] });
+  await generate(root);
+  for (const config of [undefined, "{private", binding({ apiUrl: "http://example.org" })]) {
+    // eslint-disable-next-line no-await-in-loop -- one service at a time
+    const unbound = await start(root, { APSO_STORAGE_CONFIG: config });
+    // eslint-disable-next-line no-await-in-loop
+    const mcp = await connect(unbound, signedIn("1", "operator-1"));
+    // eslint-disable-next-line no-await-in-loop
+    expect([config, await mcp.names()]).toEqual([config, ["get_item", "list_items"]]);
+    // eslint-disable-next-line no-await-in-loop
+    expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({ text: "Unknown tool list_files" });
+    // eslint-disable-next-line no-await-in-loop
+    await unbound.stop();
+    expect(unbound.log().match(/APSO_STORAGE_CONFIG/g) ?? []).toHaveLength(config ? 1 : 0);
+    expect(unbound.log()).not.toContain("private");
+  }
+  expect(requests).toEqual([]);
+});
+
+test("the storage binding accepts only the values the platform writes", () => {
+  const values = {
+    accepted: [
+      binding(),
+      binding({ apiUrl: "https://api.example.org/" }),
+      binding({ apiUrl: "http://localhost:3000" }),
+      binding({ apiUrl: "http://[::1]:3000" }),
+    ],
+    refused: [
+      "[]",
+      binding({ apiUrl: "ftp://localhost" }),
+      binding({ apiUrl: "https://user:pw@example.org" }),
+      binding({ apiUrl: "https://example.org/base" }),
+      binding({ apiUrl: "https://example.org/?q=1" }),
+      binding({ apiUrl: "https://example.org#a" }),
+      binding({ apiUrl: "https://example.org:port" }),
+      binding({ apiUrl: "https:///" }),
+      binding({ workspaceId: 1 }),
+      binding({ workspaceId: "1\n" }),
+      binding({ serviceId: "0" }),
+      binding({ environment: "dev" }),
+      binding({ buckets: [INVOICES] }),
+      binding({ buckets: { invoices: INVOICES.toUpperCase() } }),
+    ],
+  };
+  const script = [
+    "import json, sys",
+    "from app.autogen.storage import _read_binding",
+    "values = json.loads(sys.argv[1])",
+    "assert [v for v in values['accepted'] if _read_binding(v) is None] == []",
+    "assert [v for v in values['refused'] if _read_binding(v) is not None] == []",
+  ].join("\n");
+  const result = spawnSync(python, ["-c", script, JSON.stringify(values)], { cwd: project, encoding: "utf8" });
+  expect(result.status === 0 ? "" : result.stderr).toBe("");
+});
+
+test("[470.16] rejects an entity tool that has a storage tool name", async () => {
+  const root = createProject({ entities: [item({ name: "File", mcp: true })] });
+  const before = projectFiles(root);
+  const generated = await inProject(root, () => Generate.run(["--skip-format"]));
+  expect(generated.error?.oclif?.exit).toBe(1);
+  expect(projectFiles(root)).toEqual(before);
+  const checked = await inProject(root, () => SchemaValidate.run(["--local"]));
+  expect(checked.error).toBeDefined();
+  for (const text of [generated.error!.message, checked.output])
+    for (const name of ["File", "list_files", "delete_file"]) expect(text).toContain(name);
+});
+
+test("[470.17] limits a file transfer to 1 MiB", async () => {
+  const mcp = await connect(service, signedIn("1"));
+  const bytes = crypto.randomBytes(MIB);
+  expect(await mcp.call("upload_file", upload(bytes))).toMatchObject({ isError: false });
+  expect(files[0].bytes.equals(bytes)).toBe(true);
+  const largest = await mcp.call("download_file", selected(files[0]));
+  expect(Buffer.from(largest.json.contentBase64, "base64").equals(bytes)).toBe(true);
+
+  requests = [];
+  const tooLarge = await mcp.call("upload_file", upload(Buffer.alloc(MIB + 1)));
+  expect(tooLarge.isError).toBe(true);
+  expect(tooLarge.text).toContain("1 MiB");
+  expect(requests).toEqual([]);
+  const refused = await mcp.call("download_file", selected(store({ bytes: Buffer.alloc(MIB + 1) })));
+  expect(refused.isError).toBe(true);
+  expect(refused.text).toContain("1 MiB");
+});
+
+test("[470.18] generates no storage tools without an auth block", async () => {
+  // File would clash with list_files, but no storage tool exists here.
+  const root = createProject({ auth: undefined, entities: [item({ name: "File" })] });
+  const output = await generate(root);
+  expect(output).toMatch(/storage tools need an auth block/i);
+  const written = projectFiles(root);
+  expect(written).toHaveProperty(["app/autogen/auth.py"]);
+  expect(written).not.toHaveProperty(["app/autogen/storage.py"]);
+  expect(written).not.toHaveProperty(["app/autogen/mcp.py"]);
+  expect(written["app/main.py"]).not.toContain("mount_mcp(app)");
+});
+
+test("[470.19] rejects a storage call without a tenant claim", async () => {
+  const mcp = await connect(service, signedIn());
+  expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({
+    isError: true,
+    text: "No tenant in the auth context",
+  });
+  expect(requests).toEqual([]);
+});
+
+test("[470.20] stops startup when a custom route uses a storage tool name", async () => {
+  for (const config of [binding(), undefined])
+    // eslint-disable-next-line no-await-in-loop -- one service at a time
+    await expect(start(project, { TEST_CUSTOM_TOOL: "upload_file", APSO_STORAGE_CONFIG: config })).rejects.toThrow(
+      /RuntimeError: .*GET \/custom.*upload_file/
+    );
+});
+
+test("[470.21] returns a storage failure without private data", async () => {
+  const headers = signedIn("1");
+  const mcp = await connect(service, headers);
+  const logged = service.log().length;
+  const failures: [string, (response: http.ServerResponse) => unknown][] = [
+    ["Storage returned HTTP 302.", (r) => r.writeHead(302, { location: base + "/private-location" }).end("private-body")],
+    ["Storage returned HTTP 503.", (r) => json(r, 503, { message: "private-body", code: "private code" })],
+    ["Storage returned HTTP 503.", (r) => json(r, 503, { code: "TOO_LONG", message: "private-body".repeat(2000) })],
+    ["Storage returned HTTP 201.", (r) => json(r, 201, { message: "private-body" })],
+    ["Storage request failed.", (r) => r.destroy()],
+    ["Storage request failed.", (r) => r.writeHead(200).end("private-body")],
+  ];
+  for (const [text, answer] of failures) {
+    requests = [];
+    override = (_request, response) => {
+      answer(response);
+      return true;
+    };
+    // eslint-disable-next-line no-await-in-loop -- the stub's answer changes for each call
+    const result = await mcp.call("list_files", { bucket: "invoices", filter: "private-query" });
+    expect(result).toMatchObject({ isError: true, text });
+    expect(requests).toHaveLength(1);
+  }
+  override = (_request, response) => Boolean(json(response, 403, { code: "STORAGE_DISABLED", message: "private-body" }));
+  expect(await mcp.call("upload_file", upload(Buffer.from("x")))).toMatchObject({
+    isError: true,
+    text: "Storage returned HTTP 403 (STORAGE_DISABLED).",
+  });
+  const log = service.log().slice(logged);
+  expect(log).toContain('"mcpTool":"list_files"');
+  expect(log).not.toContain("private");
+  expect(log).not.toContain(headers.authorization.slice("Bearer ".length));
+});
+
+test("[470.22] rejects invalid tool arguments before a storage request", async () => {
+  const file = store();
+  const mcp = await connect(service, signedIn("1", "operator-1"));
+  const content = Buffer.from("x");
+  const invalid: [string, string, Record<string, unknown>][] = [
+    ["limit", "list_files", { bucket: "invoices", limit: true }],
+    ["limit", "list_files", { bucket: "invoices", limit: 1001 }],
+    ["cursor", "list_files", { bucket: "invoices", cursor: 7 }],
+    ["expiresIn", "create_file_link", { ...selected(file), expiresIn: 0 }],
+    ["expiresIn", "create_file_link", { ...selected(file), expiresIn: true }],
+    ["objectId", "create_file_link", { ...selected(file), objectId: "ABCDEF00-276A-4F36-BCEC-355C27E69274" }],
+    ["attemptId", "upload_file", upload(content, { attemptId: "1" })],
+    ["mimeType", "upload_file", upload(content, { mimeType: "text/plain\r\nx-private: 1" })],
+    ["mimeType", "upload_file", upload(content, { mimeType: "text/plain\n" })],
+    ["mimeType", "upload_file", upload(content, { mimeType: "text/plain; charset=utf-8" })],
+    ["contentBase64", "upload_file", upload(content, { contentBase64: "eA==\n" })],
+    ...["", "a/../b", "./a", "a//b", "a\\b", "a%2Fb", "a\u0000b", "a\u0085b"].map(
+      (name): [string, string, Record<string, unknown>] => ["name", "upload_file", upload(content, { name })]
+    ),
+  ];
+  for (const [argument, tool, args] of invalid) {
+    // eslint-disable-next-line no-await-in-loop -- one call at a time
+    const result = await mcp.call(tool, args);
+    expect([argument, result.isError, result.text.startsWith(argument + " ")]).toEqual([argument, true, true]);
+  }
+  expect(requests).toEqual([]);
+});
+
+test("[470.23] uses only the buckets that .apsorc declares", async () => {
+  const both = await start(project, {
+    APSO_STORAGE_CONFIG: binding({ buckets: { payroll: PAYROLL, invoices: INVOICES } }),
+  });
+  const mcp = await connect(both, signedIn("1", "operator-1"));
+  const tools = await mcp.tools();
+  expect(tools).toHaveLength(5);
+  for (const tool of tools) expect(tool.inputSchema.properties.bucket.enum).toEqual(["invoices"]);
+  await both.stop();
+
+  const other = await start(project, { APSO_STORAGE_CONFIG: binding({ buckets: { payroll: PAYROLL } }) });
+  expect(await toolNames(other, signedIn("1", "operator-1"))).toEqual([]);
+  await other.stop();
+});
+
+test("[470.24] keeps a tenant value in one path segment", async () => {
+  const mcp = await connect(service, signedIn("1/storage?x"));
+  await mcp.call("list_files", { bucket: "invoices" });
+  expect(requests).toHaveLength(1);
+  expect(requests[0].path).toContain("/tenants/1%2Fstorage%3Fx/storage/");
+  requests = [];
+  for (const tenant of ["..", "."]) {
+    // eslint-disable-next-line no-await-in-loop -- one caller at a time
+    const dots = await connect(service, signedIn(tenant));
+    // eslint-disable-next-line no-await-in-loop
+    expect(await dots.call("list_files", { bucket: "invoices" })).toMatchObject({ isError: true });
+  }
+  expect(requests).toEqual([]);
+});
+
+test("removing storage takes /mcp out of a service with no other tool", async () => {
+  const root = createProject();
+  await generate(root);
+  writeSchema(root, { storage: { buckets: [] } });
+  await generate(root);
+  const written = projectFiles(root);
+  expect(written["app/main.py"]).not.toContain("mount_mcp");
+  expect(written).not.toHaveProperty(["app/autogen/mcp.py"]);
+  expect(written).not.toHaveProperty(["app/autogen/storage.py"]);
+});
+
+test("a provider with no tenant claim is warned about when storage tools are generated", () => {
+  const auth = { provider: "jwt", jwt: { issuer: "https://issuer.example.com" } } as never;
+  expect(tenantClaimWarnings([], auth)).toEqual([]);
+  expect(tenantClaimWarnings([], auth, true)).toEqual([expect.stringMatching(/no tenant claim.*storage tools/)]);
+  expect(tenantClaimWarnings([], authBlock("https://issuer.example.com") as never, true)).toEqual([]);
+});

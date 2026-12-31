@@ -361,7 +361,7 @@ Feature: Hosted storage tools for generated TypeScript services
 
     Examples:
       | language | warnings                                                             |
-      | python   | no storage warning                                                   |
+      | python   | the one warning that the storage tools need an auth block            |
       | go       | the one warning that the storage tools need an auth block            |
 
   @api @regression @edge-case

@@ -65,7 +65,7 @@ export function typescriptStorageBucket(auth?: AuthConfig, storage?: StorageConf
  * Tell if a service needs its MCP endpoint, wiring and library.
  * @param {string} language - The language of the service.
  * @param {object} config - The entities, auth and storage of .apsorc.
- * @returns {boolean} True when an entity has mcp or, in Go and TypeScript, when the storage tools are on.
+ * @returns {boolean} True when an entity has mcp or the storage tools are on.
  */
 export function servesMcp(
   language: string,
@@ -73,8 +73,9 @@ export function servesMcp(
 ): boolean {
   return (
     config.entities.some((entity) => entity.mcp) ||
-    (language === "go" && hostedStorageBuckets(config.auth, config.storage).length > 0) ||
-    (language === "typescript" && typescriptStorageBucket(config.auth, config.storage) !== undefined)
+    (language === "typescript"
+      ? typescriptStorageBucket(config.auth, config.storage) !== undefined
+      : hostedStorageBuckets(config.auth, config.storage).length > 0)
   );
 }
 

@@ -146,17 +146,16 @@ test("a storage tool name is refused also with agent role lists and with http fa
 });
 
 test.each([
-  ["python", "app/main.py", "app = FastAPI()\napp.include_router(autogen_router)\n", 0],
-  ["go", "cmd/main.go", "package main\n\nfunc main() {\n\troutes.RegisterAllRoutes(api, db)\n}\n", 1],
-])("[469.28] gives no TypeScript storage message for %s", async (language, main, text, warnings) => {
+  ["python", "app/main.py", "app = FastAPI()\napp.include_router(autogen_router)\n"],
+  ["go", "cmd/main.go", "package main\n\nfunc main() {\n\troutes.RegisterAllRoutes(api, db)\n}\n"],
+])("[469.28] gives no TypeScript storage message for %s", async (language, main, text) => {
   const rootFolder = language === "python" ? "app" : ".";
   writeProject(dir, apsorc({ language, rootFolder, auth: undefined, entities: [FILE] }));
   fs.mkdirSync(path.join(dir, path.dirname(main)), { recursive: true });
   fs.writeFileSync(path.join(dir, main), text);
   const output = await generate(dir, language);
-  expect(count(output, NEEDS_AUTH)).toBe(warnings);
+  expect(count(output, NEEDS_AUTH)).toBe(1);
   for (const other of [ONE_BUCKET, NO_TENANT, NO_PERMISSIONS]) expect(output).not.toContain(other);
-  if (warnings === 0) expect(output).not.toContain("storage tools");
 });
 
 test("[469.29] generates the storage tools for a GraphQL service", async () => {
