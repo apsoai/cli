@@ -173,6 +173,11 @@ Feature: Storage policies in generated Go services
     Then the result has only the names "user_a/1.bin" and "org_1/2.bin"
     When "user_a" calls list_files with bucket "mixed" and filter "2.bin"
     Then the result has only the name "org_1/2.bin"
+    When bucket "mixed" also has the file "user_b/3.txt"
+    And "user_a" calls list_files with bucket "mixed", limit 1 and the filters "user_b/3" and "user_b/9"
+    Then each result has no file
+    And the two results have the same hasMore and nextCursor
+    And the stub receives no filter
     When a user with the subject "user_a" and no "app_metadata.org_id" claim calls list_files with bucket "mixed"
     Then the result has only the name "user_a/1.bin"
 

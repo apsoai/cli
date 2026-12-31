@@ -822,9 +822,13 @@ func (s *storageBinding) call(ctx context.Context, name string, tool storageTool
 				query.Set(argument, mcpString(value))
 			}
 		}
-		// The platform finds the filter at any position in a name, so filterPage checks each file again.
-		if len(access.folders) == 1 {
-			query.Set("filter", access.folders[0]+"/")
+		if !access.all {
+			// The platform applies a filter to the whole bucket. With the filter of the user, hasMore and
+			// nextCursor would tell which names other folders have. filterPage applies that filter.
+			query.Del("filter")
+			if len(access.folders) == 1 {
+				query.Set("filter", access.folders[0]+"/")
+			}
 		}
 		request.url = objects
 		if len(query) > 0 {

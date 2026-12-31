@@ -4422,6 +4422,17 @@ async function goStoragePolicies(name, p, boot, project) {
     for (const each of ["user_a/1.bin", "org_1/2.bin", "user_b/3.bin", "org_2/4.bin"]) put("mixed", each);
     lists("[R38] [510.13] the list has the folders of the two policies", await use("list_files", { bucket: "mixed" }), ["user_a/1.bin", "org_1/2.bin"]);
     lists("[R38] [510.13] a filter selects in the two folders", await use("list_files", { bucket: "mixed", filter: "2.bin" }), ["org_1/2.bin"]);
+    // hasMore and nextCursor must not tell the user that a file of another folder matches the filter.
+    put("mixed", "user_b/3.txt");
+    const [match, noMatch] = [
+      await use("list_files", { bucket: "mixed", limit: 1, filter: "user_b/3" }),
+      await use("list_files", { bucket: "mixed", limit: 1, filter: "user_b/9" }),
+    ];
+    lists("[R38] [510.13] a filter for a file of another folder gives no file", match, []);
+    lists("[R38] [510.13] a filter for an absent file gives no file", noMatch, []);
+    t.assert("[R38] [510.13] the two results are the same", match.text === noMatch.text, show([match.text, noMatch.text]));
+    const filters = [match, noMatch].flatMap((result) => result.requests.map((r) => new URL(r.url, stub.url).searchParams.get("filter")));
+    t.assert("[R38] [510.13] the platform does not receive the filter", same(filters, [null, null]), show(filters));
     lists("[R38] [510.13] one absent claim keeps the folder of the other policy", await use("list_files", { bucket: "mixed" }, user("user_a")), ["user_a/1.bin"]);
 
     // The tenant.
