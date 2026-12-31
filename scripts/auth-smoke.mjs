@@ -89,7 +89,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -99,6 +99,12 @@ import access from "../dist/lib/access/index.js";
 import authTypes from "../dist/lib/types/auth.js";
 import parser from "../dist/lib/apsorc-parser.js";
 import { mutate } from "./access-mutations.mjs";
+import {
+  CLERK_MOCK_ORIGIN_ENV,
+  DEFAULT_CLERK_SECRET,
+  createClerkMembershipHandler,
+  mintClerkOAuthToken,
+} from "./fixtures/clerk-oauth.mjs";
 
 const language = process.argv[2];
 const only = process.argv.slice(3);
@@ -2663,12 +2669,190 @@ PLATFORM = {
   APSO_SERVICE_ID: SERVICE_ID,
 };
 // "no-auth" is a service generated with no auth block at all.
+async function clerkOAuthCase(name, p, boot) {
+  const t = checker(name);
+  const mock = createClerkMembershipHandler({ secretKey: DEFAULT_CLERK_SECRET, mode: "admin" });
+  const mockServer = http.createServer((req, res) => {
+    const result = mock.handleRequest({
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization,
+    });
+    res.writeHead(result.status, { "content-type": "application/json" });
+    res.end(JSON.stringify(result.body));
+  });
+  const mockPort = await freePort();
+  await new Promise((resolve) => mockServer.listen(mockPort, "127.0.0.1", resolve));
+  const mockUrl = `http://127.0.0.1:${mockPort}`;
+  const mockFetchUrl = pathToFileURL(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "clerk-mock-fetch.mjs")
+  ).href;
+  const nodeOptions = [process.env.NODE_OPTIONS, `--import=${mockFetchUrl}`].filter(Boolean).join(" ");
+
+  try {
+    const { base } = await boot({
+      APSO_API_KEY: KEY,
+      CLERK_SECRET_KEY: DEFAULT_CLERK_SECRET,
+      [CLERK_MOCK_ORIGIN_ENV]: mockUrl,
+      NODE_OPTIONS: nodeOptions,
+    });
+    const invoicesUrl = base + route("Invoices");
+    const org = await call("POST", base + ORGS, { headers: key(KEY), body: { name: "Acme" } });
+    if (!t.expect("[R2] seed organization for clerk-oauth", org, 200, 201)) return t.failures;
+    const inv1 = await call("POST", invoicesUrl, { headers: key(KEY), body: { total: 100, organizationId: org.json.id } });
+    const inv2 = await call("POST", invoicesUrl, { headers: key(KEY), body: { total: 100, organizationId: org.json.id } });
+    if (
+      !t.expect("[R2] seed first invoice for clerk-oauth", inv1, 200, 201) ||
+      !t.expect("[R2] seed second invoice for clerk-oauth", inv2, 200, 201)
+    ) {
+      return t.failures;
+    }
+    const id1 = inv1.json.id;
+    const id2 = inv2.json.id;
+    const issuer = p.auth.jwt.issuer;
+    const bearer = (extra = {}) => ({
+      authorization: `Bearer ${mintClerkOAuthToken(
+        {
+          iss: issuer,
+          sub: "user_2abc",
+          azp: "http://localhost:3000",
+          org_id: "org_1",
+          aud: `${base}/mcp`,
+          ...extra,
+        },
+        { key: signing.privateKey }
+      )}`,
+    });
+    const mcpText = (result) => result.content?.[0]?.text ?? "";
+    const tryMcp = async (headers, toolName, args) => {
+      const client = new Client({ name: "auth-smoke", version: "1" });
+      try {
+        await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers } }));
+        return { connected: true, result: await client.callTool({ name: toolName, arguments: args }) };
+      } catch (error) {
+        return { connected: false, error };
+      } finally {
+        await client.close().catch(() => {});
+      }
+    };
+    const recordedCallsMatch = (status) => {
+      const calls = mock.getCalls();
+      return (
+        calls.length > 0 &&
+        calls.every(
+          (entry) =>
+            entry.authorization === `Bearer ${DEFAULT_CLERK_SECRET}` &&
+            entry.organizationId === "org_1" &&
+            entry.userId === "user_2abc" &&
+            entry.status === status
+        )
+      );
+    };
+    const hasInvoiceIds = (list) => list.some((row) => row.id === id1) && list.some((row) => row.id === id2);
+    const refusalMessage = (res, expected) => res.connected && res.result.isError === true && mcpText(res.result).includes(expected);
+    const refusalAuthOrTool = (res) =>
+      (!res.connected && (res.error?.code === 401 || /\b401\b/.test(String(res.error)))) ||
+      (res.connected && res.result.isError === true);
+
+    // Run refusal cases before org:admin deletes the seeded invoices.
+    mock.resetCalls();
+    mock.setMode("member");
+    const memberHeaders = bearer();
+    t.expect("[R11] roleless Clerk OAuth org:member GET /Invoices is refused", await call("GET", invoicesUrl, { headers: memberHeaders }), 403);
+    t.expect("[R11] roleless Clerk OAuth org:member DELETE /Invoices/:id is refused", await call("DELETE", `${invoicesUrl}/${id1}`, { headers: memberHeaders }), 403);
+    const memberListMcp = await tryMcp(memberHeaders, "list_invoices", {});
+    t.assert("[R23] roleless Clerk OAuth org:member MCP list_invoices lacks invoice:read", refusalMessage(memberListMcp, "invoice:read"), JSON.stringify(memberListMcp));
+    const memberDeleteMcp = await tryMcp(memberHeaders, "delete_invoice", { id: id1 });
+    t.assert("[R23] roleless Clerk OAuth org:member MCP delete_invoice lacks invoice:delete", refusalMessage(memberDeleteMcp, "invoice:delete"), JSON.stringify(memberDeleteMcp));
+    t.assert("[R11] roleless Clerk OAuth org:member hits Clerk membership API with status 200", recordedCallsMatch(200), JSON.stringify(mock.getCalls()));
+    t.expect("[R11] first invoice still exists after org:member refusal", await call("GET", `${invoicesUrl}/${id1}`, { headers: key(KEY) }), 200);
+
+    mock.resetCalls();
+    mock.setMode("admin");
+    const wrongAudHeaders = bearer({ aud: "https://other.example" });
+    t.expect("[R2] roleless Clerk OAuth wrong aud GET /Invoices is refused", await call("GET", invoicesUrl, { headers: wrongAudHeaders }), 403);
+    t.expect("[R2] roleless Clerk OAuth wrong aud DELETE /Invoices/:id is refused", await call("DELETE", `${invoicesUrl}/${id1}`, { headers: wrongAudHeaders }), 403);
+    const wrongAudListMcp = await tryMcp(wrongAudHeaders, "list_invoices", {});
+    t.assert("[R23] roleless Clerk OAuth wrong aud MCP list_invoices is refused", refusalAuthOrTool(wrongAudListMcp), JSON.stringify(wrongAudListMcp));
+    const wrongAudDeleteMcp = await tryMcp(wrongAudHeaders, "delete_invoice", { id: id1 });
+    t.assert("[R23] roleless Clerk OAuth wrong aud MCP delete_invoice is refused", refusalAuthOrTool(wrongAudDeleteMcp), JSON.stringify(wrongAudDeleteMcp));
+    t.assert("[R2] roleless Clerk OAuth wrong aud makes 0 Clerk membership calls", mock.getCalls().length === 0, JSON.stringify(mock.getCalls()));
+    t.expect("[R2] first invoice still exists after wrong aud refusal", await call("GET", `${invoicesUrl}/${id1}`, { headers: key(KEY) }), 200);
+
+    mock.resetCalls();
+    mock.setMode("unavailable");
+    const unavailableHeaders = bearer();
+    t.expect("[R11] roleless Clerk OAuth unavailable GET /Invoices is refused", await call("GET", invoicesUrl, { headers: unavailableHeaders }), 403);
+    t.expect("[R11] roleless Clerk OAuth unavailable DELETE /Invoices/:id is refused", await call("DELETE", `${invoicesUrl}/${id1}`, { headers: unavailableHeaders }), 403);
+    const unavailableListMcp = await tryMcp(unavailableHeaders, "list_invoices", {});
+    t.assert("[R23] roleless Clerk OAuth unavailable MCP list_invoices lacks invoice:read", refusalMessage(unavailableListMcp, "invoice:read"), JSON.stringify(unavailableListMcp));
+    const unavailableDeleteMcp = await tryMcp(unavailableHeaders, "delete_invoice", { id: id1 });
+    t.assert("[R23] roleless Clerk OAuth unavailable MCP delete_invoice lacks invoice:delete", refusalMessage(unavailableDeleteMcp, "invoice:delete"), JSON.stringify(unavailableDeleteMcp));
+    t.assert("[R11] roleless Clerk OAuth unavailable hits Clerk membership API with status 503", recordedCallsMatch(503), JSON.stringify(mock.getCalls()));
+    t.expect("[R11] first invoice still exists after unavailable refusal", await call("GET", `${invoicesUrl}/${id1}`, { headers: key(KEY) }), 200);
+
+    mock.resetCalls();
+    mock.setMode("admin");
+    const excludedOrgHeaders = bearer({ granted_orgs: [{ id: "org_2" }] });
+    t.expect("[R11] roleless Clerk OAuth excluded granted_orgs GET /Invoices is refused", await call("GET", invoicesUrl, { headers: excludedOrgHeaders }), 403);
+    t.expect("[R11] roleless Clerk OAuth excluded granted_orgs DELETE /Invoices/:id is refused", await call("DELETE", `${invoicesUrl}/${id1}`, { headers: excludedOrgHeaders }), 403);
+    const excludedOrgListMcp = await tryMcp(excludedOrgHeaders, "list_invoices", {});
+    t.assert("[R23] roleless Clerk OAuth excluded granted_orgs MCP list_invoices lacks invoice:read", refusalMessage(excludedOrgListMcp, "invoice:read"), JSON.stringify(excludedOrgListMcp));
+    const excludedOrgDeleteMcp = await tryMcp(excludedOrgHeaders, "delete_invoice", { id: id1 });
+    t.assert("[R23] roleless Clerk OAuth excluded granted_orgs MCP delete_invoice lacks invoice:delete", refusalMessage(excludedOrgDeleteMcp, "invoice:delete"), JSON.stringify(excludedOrgDeleteMcp));
+    t.assert("[R11] roleless Clerk OAuth excluded granted_orgs makes 0 Clerk membership calls", mock.getCalls().length === 0, JSON.stringify(mock.getCalls()));
+    t.expect("[R11] first invoice still exists after excluded granted_orgs refusal", await call("GET", `${invoicesUrl}/${id1}`, { headers: key(KEY) }), 200);
+
+    mock.resetCalls();
+    mock.setMode("admin");
+    const adminHeaders = bearer();
+    const adminList = await call("GET", invoicesUrl, { headers: adminHeaders });
+    t.assert("[R11] roleless Clerk OAuth org:admin GET /Invoices returns both seeded invoices", adminList.status === 200 && hasInvoiceIds(rows(adminList.json)), `${adminList.status} ${adminList.text.slice(0, 300)}`);
+    const adminListMcp = await tryMcp(adminHeaders, "list_invoices", {});
+    let adminMcpRows = [];
+    if (adminListMcp.connected && !adminListMcp.result.isError) {
+      try {
+        adminMcpRows = rows(JSON.parse(mcpText(adminListMcp.result)));
+      } catch {
+        adminMcpRows = [];
+      }
+    }
+    t.assert("[R23] roleless Clerk OAuth org:admin MCP list_invoices returns both seeded invoices", adminListMcp.connected && adminListMcp.result.isError !== true && hasInvoiceIds(adminMcpRows), JSON.stringify(adminListMcp));
+    t.expect("[R11] roleless Clerk OAuth org:admin DELETE first invoice succeeds", await call("DELETE", `${invoicesUrl}/${id1}`, { headers: adminHeaders }), 200, 204);
+    t.expect("[R11] first invoice is deleted after org:admin REST DELETE", await call("GET", `${invoicesUrl}/${id1}`, { headers: key(KEY) }), 404);
+    const adminDeleteMcp = await tryMcp(adminHeaders, "delete_invoice", { id: id2 });
+    t.assert("[R23] roleless Clerk OAuth org:admin MCP delete_invoice removes second invoice", adminDeleteMcp.connected && adminDeleteMcp.result.isError !== true, JSON.stringify(adminDeleteMcp));
+    t.expect("[R23] second invoice is deleted after org:admin MCP delete_invoice", await call("GET", `${invoicesUrl}/${id2}`, { headers: key(KEY) }), 404);
+    t.assert("[R11] roleless Clerk OAuth org:admin hits Clerk membership API with status 200", recordedCallsMatch(200), JSON.stringify(mock.getCalls()));
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+  return t.failures;
+}
+
 const cases = { "no-auth": {}, ...providers(`http://127.0.0.1:${jwksPort}`) };
 cases["postgrest-access"] = { ...cases.jwt, run: postgrestAccessCase };
 if (language === "typescript") {
   cases["oauth-scopes"] = { ...cases.jwt, auth: { ...cases.jwt.auth, scopes: true }, run: oauthScopesCase };
   cases["oauth-scopes-off"] = { ...cases.jwt, run: oauthScopesCase };
   cases["scoped-repository"] = { ...cases.jwt, run: scopedRepositoryCase };
+  const clerkAuth = cases.clerk.auth;
+  cases["clerk-oauth"] = {
+    ...cases.clerk,
+    schema: {
+      entities: entities(clerkAuth).map((entity) =>
+        entity.name === "Invoice"
+          ? {
+              ...entity,
+              permissions: { read: ["admin"], delete: ["admin"] },
+              mcp: { read: true, create: true, update: ["admin"], delete: true },
+            }
+          : entity
+      ),
+      relationships: relationships(clerkAuth),
+    },
+    run: clerkOAuthCase,
+  };
 }
 if (language === "python") {
   cases["custom-scope"] = { ...cases.jwt, run: pythonCustomScopeCase };
