@@ -8,13 +8,22 @@ import { setClaim } from "../../../src/lib/access/tokens";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 
 describe("the storage policy rules (rules.json)", () => {
-  it("[509.11] lists the storage policy rules as pending for each language", () => {
+  it("[509.11] lists the storage policy rules with their status for each language", () => {
     for (const id of ["R36", "R37", "R38"]) {
       expect(RULES.find((rule) => rule.id === id)).toMatchObject({
         group: "Storage",
-        status: { typescript: "pending", python: "pending", go: "pending" },
+        status: { typescript: "pending", python: "pending", go: "enforced" },
         issue: "apsoai/cli#508",
       });
+    }
+  });
+
+  it("[510.20] lists the storage policy rules as enforced for Go, each with a Go removal", () => {
+    const source = fs.readFileSync(path.join(__dirname, "../../../scripts/access-mutations.mjs"), "utf8");
+    const entries = source.split("\n  {\n").filter((entry) => entry.includes('legs: ["storage-policies"]') && entry.includes("    go: ["));
+    for (const id of ["R36", "R37", "R38"]) {
+      expect(RULES.find((rule) => rule.id === id)?.status.go).toBe("enforced");
+      expect(entries.filter((entry) => entry.includes(`rules: ["${id}"]`))).toHaveLength(1);
     }
   });
 });
@@ -27,7 +36,7 @@ const code = (source: string) =>
     .filter((line) => !/^\s*(?:\/\/|\/\*|\*)/.test(line))
     .join("\n");
 // Where cases are written.
-const SUITE = ["scripts/auth-smoke.mjs", "src/lib/access/cases.ts"];
+const SUITE = ["scripts/auth-smoke.mjs", "src/lib/access/cases.ts", "src/lib/access/storage.ts"];
 const tagged = SUITE.flatMap((file) =>
   [...read(file).matchAll(/["'`]\[(R\d+(?:,\s*R\d+)*)]/g)].flatMap((m) => m[1].split(/,\s*/))
 );

@@ -24,7 +24,7 @@ const TS = {
   services: "src/autogen/*/*.service.ts",
 };
 const PY = { auth: "app/autogen/auth.py", permission: "app/autogen/permissions.py", services: "app/autogen/services/*.py" };
-const GO = { auth: "autogen/middleware/auth.go", permission: "autogen/middleware/permission.go", services: "autogen/services/*.go" };
+const GO = { auth: "autogen/middleware/auth.go", permission: "autogen/middleware/permission.go", services: "autogen/services/*.go", storage: "autogen/routes/storage.go" };
 
 export const MUTATIONS = [
   {
@@ -395,6 +395,27 @@ export const MUTATIONS = [
     legs: ["jwt"],
     python: [["app/autogen/mcp.py", /\{b"authorization"\} if suffix else/, "set() if suffix else"]],
     go: [["autogen/routes/mcp.go", /serve\(mcpInternal, internalIssuer != "", "Authorization"\)/, 'serve(mcpInternal, internalIssuer != "")']],
+  },
+  {
+    id: "storage-policy-required",
+    removes: "the refusal of a file tool call that no policy of the bucket permits",
+    rules: ["R36"],
+    legs: ["storage-policies"],
+    go: [[GO.storage, /return storageAccess\{\}, storageRefusal\(bucket, operation\)/, "return storageAccess{all: true}, nil"]],
+  },
+  {
+    id: "storage-signed-in",
+    removes: "the permission that a signed-in policy gives",
+    rules: ["R37"],
+    legs: ["storage-policies"],
+    go: [[GO.storage, /if policy\.signedIn \{/, "if policy.signedIn && false {"]],
+  },
+  {
+    id: "storage-folder",
+    removes: "the comparison of a file name with the folder of the user",
+    rules: ["R38"],
+    legs: ["storage-policies"],
+    go: [[GO.storage, /if strings\.HasPrefix\(name, folder\+"\/"\) \{/, 'if folder != "" {']],
   },
 ];
 

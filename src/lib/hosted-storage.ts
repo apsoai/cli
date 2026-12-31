@@ -1,4 +1,4 @@
-import { getScopedEntities, mcpOperations, mcpToolNames } from "./guards";
+import { mcpOperations, mcpToolNames } from "./guards";
 import { StorageConfig } from "./storage";
 import { AuthConfig, Entity, ResolvedJwtAuth, resolveJwtProviders } from "./types";
 import { snakeCase } from "./utils/casing";
@@ -139,25 +139,17 @@ function typescriptWarnings(providers: ResolvedJwtAuth[], buckets: number): stri
 /**
  * Tell why storage in .apsorc gives no storage tools, or gives tools that refuse some users.
  * @param {string} language - The language of the service.
- * @param {object} config - The entities, auth and storage of .apsorc.
+ * @param {object} config - The auth and storage of .apsorc.
  * @returns {string[]} The warnings.
  */
 export function storageToolWarnings(
   language: string,
-  { entities = [], auth, storage }: HostedConfig
+  { auth, storage }: HostedConfig
 ): string[] {
   if (!storage?.buckets.length) return [];
   const providers = signInProviders(auth);
   if (!providers) return [];
   if (providers.length === 0)
     return ["The storage tools need an auth block with a sign-in provider in .apsorc, so none were generated."];
-  if (language === "typescript") return typescriptWarnings(providers, storage.buckets.length);
-  const scoped = getScopedEntities(entities).map((entity) => entity.name);
-  if (scoped.length === 0) return [];
-  return providers
-    .filter((p) => !p.claims.workspaceId && !p.claims.organizationId)
-    .map(
-      (p) =>
-        `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but ${scoped.join(", ")} ${scoped.length === 1 ? "has" : "have"} scopeBy. Each storage tool call with a token from this provider gets "No tenant in the auth context". Set auth.claims.organizationId to the claim that holds the tenant.`
-    );
+  return language === "typescript" ? typescriptWarnings(providers, storage.buckets.length) : [];
 }

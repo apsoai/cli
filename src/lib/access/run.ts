@@ -13,6 +13,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { AuthConfig, authProviders, resolveJwtAuth } from "../types/auth";
 import { mcpScopeConfig } from "../guards";
+import { hostedStorageBuckets } from "../hosted-storage";
+import { StorageConfig } from "../storage";
 import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
@@ -23,6 +25,7 @@ import {
   accessRequestLogChecks,
   hasGeneratedRequestLogging,
 } from "./request-logs";
+import { StorageApi, runStorageCases, startStorageApi } from "./storage";
 import { Issuer, sign, startIssuer } from "./tokens";
 
 export const GATEWAY_RULES = ["R15", "R16", "R17", "R18", "R19", "R20"] as const;
@@ -92,7 +95,7 @@ export interface DeployedAccessOptions {
 }
 
 export interface AccessOptions {
-  storage?: import("../storage").StorageConfig;
+  storage?: StorageConfig;
   skipBuild?: boolean;
   language?: TargetLanguage;
   auth?: AuthConfig;
@@ -303,7 +306,7 @@ export async function accessTest(
   projectDir: string,
   entities: Entity[],
   relationships: RelationshipMap,
-  { skipBuild = false, language = "typescript", auth, rootFolder, apiType, log, deployed }: AccessOptions = {}
+  { skipBuild = false, language = "typescript", auth, rootFolder, apiType, storage, log, deployed }: AccessOptions = {}
 ): Promise<AccessResult> {
   const lang = language as Language;
   if (deployed) {
@@ -328,12 +331,17 @@ export async function accessTest(
 
   const model = buildModel(entities, relationships, lang, providers.find((p) => p.permissionEntity) ?? providers[0]);
   const key = { "x-api-key": SMOKE_KEY };
+  // The Go service enforces the storage policies (R36 to R38). Its file tools
+  // need a storage API, so a local one takes the place of the platform.
+  const buckets = language === "go" ? hostedStorageBuckets(auth, storage) : [];
+  let storageApi: StorageApi | undefined;
   let result;
   try {
+    if (buckets.length > 0) storageApi = await startStorageApi(buckets);
     result = await smokeTest(projectDir, entities, relationships, {
       skipBuild,
       language,
-      env: issuer?.env,
+      env: { ...issuer?.env, ...storageApi?.env },
       check: async (base, done, readStdout) => {
         if (
           rootFolder && apiType?.toLowerCase() === "rest" &&
@@ -357,9 +365,19 @@ export async function accessTest(
           log,
           warn: (line) => notes.push(`Warning (not a rule failure): ${line}`),
         });
+        if (storageApi && storage && issuer)
+          await runStorageCases({
+            api: storageApi,
+            storage,
+            t: report.checker(language),
+            user: issuer.user,
+            userIdClaim: resolveJwtAuth(providers[0]).claims.userId,
+            mcp: (headers) => connectMcp(base, headers),
+          });
       },
     });
   } finally {
+    storageApi?.close();
     issuer?.close();
   }
   const ran = result.steps.some((s) => s.name === "start" && s.ok);

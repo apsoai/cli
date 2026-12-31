@@ -11,7 +11,8 @@ const WORKSPACE = "11";
 const SERVICE = "22";
 const ENVIRONMENT = "staging";
 const BUCKET = "6264dc30-276a-4f36-bcec-355c27e69274";
-const TENANTS = ["org_a", "org_b"];
+// A Go service sends each request to "default". The other languages send the tenant of the user.
+const TENANTS = ["org_a", "org_b", "default"];
 const GRANTS = ["upload", "write", "list", "download", "remove"];
 const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 const BUCKET_PATH = new RegExp(

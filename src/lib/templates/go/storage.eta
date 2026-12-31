@@ -14,10 +14,16 @@ package routes
 //
 // Without a valid value for both, the service runs with no storage tools.
 //
-// Each request has the tenant of the caller in its path and in a token that
-// expires after 60 seconds. The platform checks the service, the tenant and
-// the grant on each request, so this file has no grant rules. A caller cannot
-// name a tenant, a service or a bucket ID.
+// Each request has the tenant "default" in its path and in a token that expires
+// after 60 seconds, so users of all organizations use the same buckets. The
+// platform checks the service, the tenant and the grant on each request, so
+// this file has no grant rules. A caller cannot name a tenant, a service or a
+// bucket ID.
+//
+// The storage policies of .apsorc decide what a user can do in a bucket. A call
+// that no policy permits is refused before a request to the platform. The one
+// exception is a download or a delete with a folder policy: these tools receive
+// an object ID, so the service first asks the platform for the file name.
 //
 // create_file_link acts for a platform operator, who sends a platform session
 // in the x-apso-operator-token header on each request. The session is not
@@ -37,6 +43,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,14 +57,30 @@ import (
 )
 
 // storageDeclaredBuckets are the buckets in .apsorc. The service uses no other.
-var storageDeclaredBuckets = []string{<%~ it.buckets.map((name) => JSON.stringify(name)).join(", ") %>}
+var storageDeclaredBuckets = []string{<%~ it.buckets.map(({ name }) => JSON.stringify(name)).join(", ") %>}
 
-// storageTenantRequired is true when an entity in .apsorc has scopeBy. All
-// users of a tenant share its files, so a caller with no tenant is then
-// refused, also when the scope is a user ID or an email. With no scopeBy the
-// service has no tenants, and its files belong to the tenant "default", which
-// is the platform's tenant for a token without one.
-const storageTenantRequired = <%= it.tenantRequired %>
+// storagePolicy permits its operations to each signed-in user, or to a user in
+// the folder that the claim names. With neither it permits nothing.
+type storagePolicy struct {
+	operations []string
+	signedIn   bool
+	claim      string
+}
+
+// storagePolicies are the policies of each bucket in .apsorc. A bucket with no
+// policy refuses each call.
+var storagePolicies = map[string][]storagePolicy{
+<% it.buckets.forEach(({ name, policies = [] }) => { -%>
+	<%~ JSON.stringify(name) %>: {
+<% policies.forEach(({ operations, condition }) => { -%>
+		{operations: []string{<%~ operations.map((operation) => JSON.stringify(operation)).join(", ") %>}, <%~ condition.type === "folder" ? `claim: ${JSON.stringify(condition.claim)}` : "signedIn: true" %>},
+<% }) -%>
+	},
+<% }) -%>
+}
+
+// storageTenant is the tenant of each storage request.
+const storageTenant = "default"
 
 const (
 	storageOperatorHeader  = "X-Apso-Operator-Token"
@@ -76,7 +99,6 @@ const storageUUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 var (
 	storageUUIDPattern   = regexp.MustCompile("^" + storageUUID + "$")
 	storageIDPattern     = regexp.MustCompile("^[1-9][0-9]*$")
-	storageTenantPattern = regexp.MustCompile("^[A-Za-z0-9_-]{1,128}$")
 	storageMimePattern   = regexp.MustCompile("^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$")
 	storageCodePattern   = regexp.MustCompile("^[A-Z_]{1,64}$")
 	storageURLPattern    = regexp.MustCompile("^[!-~]+$")
@@ -223,35 +245,141 @@ func storageOperator(ctx context.Context) (operator string, ok bool) {
 	return operator, ok
 }
 
-// storageCaller returns the user AuthMiddleware verified and the user's tenant.
-func storageCaller(ctx context.Context) (userID, tenant string, err error) {
+// storageCaller returns the user AuthMiddleware verified.
+func storageCaller(ctx context.Context) (*middleware.AuthContext, error) {
 	a, ok := middleware.FromContext(ctx)
 	if !ok || a == nil || a.UserID == "" || a.ServiceID != "" {
-		return "", "", storageError("The storage tools need a signed-in user.")
+		return nil, storageError("The storage tools need a signed-in user.")
 	}
-	tenant = a.WorkspaceID
-	if tenant == "" {
-		if storageTenantRequired {
-			return "", "", storageError("No tenant in the auth context")
+	return a, nil
+}
+
+// ---------- policies ----------
+
+// storageAccess is the part of a bucket that a user can use for one operation:
+// all files, or the files in some folders.
+type storageAccess struct {
+	all     bool
+	folders []string
+}
+
+// storageAccessFor combines the policies of the bucket that name the operation.
+// It returns a refusal when none of them permits a file to a user with these
+// claims.
+func storageAccessFor(bucket, operation string, claims map[string]interface{}) (storageAccess, error) {
+	access := storageAccess{}
+	for _, policy := range storagePolicies[bucket] {
+		if !slices.Contains(policy.operations, operation) {
+			continue
 		}
-		tenant = "default"
+		if policy.signedIn {
+			return storageAccess{all: true}, nil
+		}
+		// An absent claim does not cancel the folder of another policy.
+		if folder := storageFolder(claims, policy.claim); folder != "" && !slices.Contains(access.folders, folder) {
+			access.folders = append(access.folders, folder)
+		}
 	}
-	if !storageTenantPattern.MatchString(tenant) {
-		return "", "", storageError("The tenant in the auth context is not valid")
+	if len(access.folders) == 0 {
+		return storageAccess{}, storageRefusal(bucket, operation)
 	}
-	return a.UserID, tenant, nil
+	return access, nil
+}
+
+// storageRefusal names no file and no claim value.
+func storageRefusal(bucket, operation string) error {
+	return storageError("The storage policies of bucket \"" + bucket + "\" do not permit " + operation + " for this user.")
+}
+
+// storageFolder is the folder that a claim names, or "" when the value cannot be
+// one folder. The claim is found as middleware does it: by exact name (Auth0
+// namespaced URLs contain dots), else by dotted path into nested objects.
+func storageFolder(claims map[string]interface{}, path string) string {
+	value, ok := claims[path]
+	if !ok {
+		value = claims
+		for _, part := range strings.Split(path, ".") {
+			// A failed assertion gives a nil map, and thus no value.
+			object, _ := value.(map[string]interface{})
+			value = object[part]
+		}
+	}
+	folder, _ := value.(string)
+	if folder == "." || folder == ".." || strings.ContainsAny(folder, "/\\") {
+		return ""
+	}
+	return folder
+}
+
+// permits reports whether the user can use the file with this name.
+func (a storageAccess) permits(name string) bool {
+	if a.all {
+		return true
+	}
+	if !storageFileName(name) {
+		return false
+	}
+	for _, folder := range a.folders {
+		if strings.HasPrefix(name, folder+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// storageObjectName reads the name of an object from the platform. ok is false
+// when the object has no text name.
+func storageObjectName(raw json.RawMessage) (name string, ok bool) {
+	var object map[string]json.RawMessage
+	var text *string
+	if json.Unmarshal(raw, &object) != nil || json.Unmarshal(object["name"], &text) != nil || text == nil {
+		return "", false
+	}
+	return *text, true
+}
+
+// filterPage removes the files of a list_files response that the user cannot
+// use and those whose name does not contain filter. The other fields stay as
+// the platform sent them. A response that it cannot check is an error.
+func (a storageAccess) filterPage(content, filter string) (string, error) {
+	var page map[string]json.RawMessage
+	var objects []json.RawMessage
+	if json.Unmarshal([]byte(content), &page) != nil || json.Unmarshal(page["objects"], &objects) != nil || objects == nil {
+		return "", errStorageFailed
+	}
+	permitted := []json.RawMessage{}
+	for _, object := range objects {
+		name, ok := storageObjectName(object)
+		if !ok {
+			return "", errStorageFailed
+		}
+		if a.permits(name) && strings.Contains(name, filter) {
+			permitted = append(permitted, object)
+		}
+	}
+	list, err := json.Marshal(permitted)
+	if err != nil {
+		return "", errStorageFailed
+	}
+	page["objects"] = list
+	page["count"] = json.RawMessage(strconv.Itoa(len(permitted)))
+	result, err := json.Marshal(page)
+	if err != nil {
+		return "", errStorageFailed
+	}
+	return string(result), nil
 }
 
 // applicationToken identifies this service, the caller and the tenant to the
 // platform for one tool call.
-func (s *storageBinding) applicationToken(userID, tenant string) (string, error) {
+func (s *storageBinding) applicationToken(userID string) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
 		"iss":           "apso:service:" + s.serviceID + ":" + s.environment,
 		"aud":           "apso-storage",
 		"sub":           userID,
 		"serviceId":     s.serviceID,
 		"environmentId": s.environment,
-		"tenantId":      tenant,
+		"tenantId":      storageTenant,
 		"exp":           time.Now().Add(60 * time.Second).Unix(),
 	}).SignedString(s.key)
 }
@@ -348,18 +476,17 @@ func storageFailure(resp *http.Response) error {
 }
 
 // permitsLinks asks the platform whether the operator can create file links
-// for the caller's tenant. The answer is not kept: each request asks again.
+// for the tenant of this service. The answer is not kept: each request asks again.
 func (s *storageBinding) permitsLinks(ctx context.Context, operator string) bool {
 	if s == nil || operator == "" {
 		return false
 	}
-	_, tenant, err := storageCaller(ctx)
-	if err != nil {
+	if _, err := storageCaller(ctx); err != nil {
 		return false
 	}
-	_, err = storageRequest{
+	_, err := storageRequest{
 		method:        http.MethodGet,
-		url:           s.root + "/tenants/" + url.PathEscape(tenant) + "/storage/buckets",
+		url:           s.root + "/tenants/" + storageTenant + "/storage/buckets",
 		authorization: "Bearer " + operator,
 		headers:       map[string]string{"X-Workspace-Id": s.workspaceID},
 		timeout:       storageOperatorTimeout,
@@ -486,6 +613,8 @@ func (s *storageBinding) argument(name string) storageArgument {
 
 type storageTool struct {
 	description string
+	// operation is the policy operation of a tool for users.
+	operation   string
 	required    []string
 	optional    []string
 	readOnly    bool
@@ -496,21 +625,25 @@ type storageTool struct {
 var storageTools = map[string]storageTool{
 	"upload_file": {
 		description: "Upload a file of up to 1 MiB. Returns the file's id and versionId.",
+		operation:   "upload",
 		required:    []string{"bucket", "name", "mimeType", "contentBase64", "attemptId"},
 	},
 	"list_files": {
-		description: "List files with their id and versionId.",
+		description: "List files with their id and versionId. A page can have fewer files than limit when hasMore is true.",
+		operation:   "list",
 		required:    []string{"bucket"},
 		optional:    []string{"limit", "cursor", "filter"},
 		readOnly:    true,
 	},
 	"download_file": {
 		description: "Read one version of a file of up to 1 MiB, as Base64.",
+		operation:   "download",
 		required:    []string{"bucket", "objectId", "versionId"},
 		readOnly:    true,
 	},
 	"delete_file": {
 		description: "Delete one version of a file. This cannot be undone.",
+		operation:   "remove",
 		required:    []string{"bucket", "objectId", "versionId"},
 		destructive: true,
 	},
@@ -601,7 +734,7 @@ func (s *storageBinding) parse(tool storageTool, raw json.RawMessage) (map[strin
 // call runs one tool for the caller in ctx and returns the text of its result.
 // Its errors are safe to show the caller.
 func (s *storageBinding) call(ctx context.Context, name string, tool storageTool, raw json.RawMessage) (string, error) {
-	userID, tenant, err := storageCaller(ctx)
+	caller, err := storageCaller(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -610,7 +743,8 @@ func (s *storageBinding) call(ctx context.Context, name string, tool storageTool
 		return "", err
 	}
 	text := func(argument string) string { return args[argument].(string) }
-	objects := s.root + "/tenants/" + url.PathEscape(tenant) + "/storage/buckets/" + url.PathEscape(s.buckets[text("bucket")]) + "/objects"
+	bucket := text("bucket")
+	objects := s.root + "/tenants/" + storageTenant + "/storage/buckets/" + url.PathEscape(s.buckets[bucket]) + "/objects"
 
 	if name == "create_file_link" {
 		operator, _ := storageOperator(ctx)
@@ -635,11 +769,39 @@ func (s *storageBinding) call(ctx context.Context, name string, tool storageTool
 		}.sendJSON(ctx)
 	}
 
-	token, err := s.applicationToken(userID, tenant)
+	access, err := storageAccessFor(bucket, tool.operation, caller.Claims)
+	if err != nil {
+		return "", err
+	}
+	if name == "upload_file" && !access.permits(text("name")) {
+		return "", storageRefusal(bucket, tool.operation)
+	}
+
+	token, err := s.applicationToken(caller.UserID)
 	if err != nil {
 		return "", errStorageFailed
 	}
 	request := storageRequest{method: http.MethodGet, authorization: "ApsoApplication " + token, timeout: storageTimeout}
+	if (name == "download_file" || name == "delete_file") && !access.all {
+		// The name comes from the platform, because a caller could send an incorrect one.
+		lookup := request
+		lookup.url = objects + "/" + url.PathEscape(text("objectId"))
+		content, err := lookup.sendJSON(ctx)
+		if err != nil {
+			return "", err
+		}
+		var found map[string]json.RawMessage
+		if json.Unmarshal([]byte(content), &found) != nil {
+			return "", errStorageFailed
+		}
+		fileName, ok := storageObjectName(found["object"])
+		if !ok {
+			return "", errStorageFailed
+		}
+		if !access.permits(fileName) {
+			return "", storageRefusal(bucket, tool.operation)
+		}
+	}
 	query := url.Values{}
 	switch name {
 	case "upload_file":
@@ -660,9 +822,21 @@ func (s *storageBinding) call(ctx context.Context, name string, tool storageTool
 				query.Set(argument, mcpString(value))
 			}
 		}
+		// The platform finds the filter at any position in a name, so filterPage checks each file again.
+		if len(access.folders) == 1 {
+			query.Set("filter", access.folders[0]+"/")
+		}
 		request.url = objects
 		if len(query) > 0 {
 			request.url += "?" + query.Encode()
+		}
+		if !access.all {
+			content, err := request.sendJSON(ctx)
+			if err != nil {
+				return "", err
+			}
+			filter, _ := args["filter"].(string)
+			return access.filterPage(content, filter)
 		}
 	case "download_file":
 		request.url = objects + "/" + url.PathEscape(text("objectId")) + "/versions/" + url.PathEscape(text("versionId")) + "/download"

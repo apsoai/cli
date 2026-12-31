@@ -82,6 +82,8 @@ export interface Caller {
   /** The tenant claim; leave out for a token with no tenant. */
   tenant?: string;
   roles?: string[];
+  /** More claims by name or dotted path, such as the claim of a storage folder policy. */
+  claims?: Record<string, unknown>;
 }
 
 export interface Issuer {
@@ -120,7 +122,7 @@ export async function startIssuer(auth: ResolvedJwtAuth, scope?: string): Promis
   // A Better Auth service with no audience set expects the origin of its issuer as the audience.
   const audience = auth.audience ?? (auth.provider === "better-auth" ? new URL(issuer).origin : undefined);
 
-  const claims = ({ tenant, roles }: Caller = {}): Record<string, unknown> => {
+  const claims = ({ tenant, roles, claims: more = {} }: Caller = {}): Record<string, unknown> => {
     const payload: Record<string, unknown> = {
       iss: issuer,
       aud: audience,
@@ -136,6 +138,7 @@ export async function startIssuer(auth: ResolvedJwtAuth, scope?: string): Promis
     // Clerk's role claim (o.rol) is one role, not a list.
     if (roles && roles.length > 0)
       setClaim(payload, auth.claims.roles, auth.provider === "clerk" ? roles[0] : roles);
+    for (const [name, value] of Object.entries(more)) setClaim(payload, name, value);
     return payload;
   };
   const valid = claims({ tenant: "1" });

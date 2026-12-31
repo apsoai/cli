@@ -1466,8 +1466,7 @@ ${modelRefs}
       files.push({
         path: "routes/storage.go",
         content: await this.renderTemplate("./storage", {
-          buckets,
-          tenantRequired: entities.some((entity) => entity.scopeBy),
+          buckets: this.config.storage?.buckets,
         }),
       });
     const scopedEntities = auth ? entities
