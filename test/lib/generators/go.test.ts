@@ -1689,15 +1689,32 @@ const goBuild = (files: Map<string, string>, testPackage?: string) => {
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  test.each<[string, "hosted" | "local", string[]]>([
-    ["[495.1] answers a signed-in request with a public Host header on a hosted service", "hosted", ["495.1"]],
-    ["[495.2] answers a signed-in request with a localhost Host header in local development", "local", ["495.2"]],
-    ["[495.3] refuses a hosted request that has no valid credential", "hosted", ["495.3_no_credential", "495.3_other_key", "495.3_API_key"]],
-    ["[495.4] keeps the localhost protection when the service is not hosted", "local", ["495.4"]],
-    ["[495.5] answers an API key on the internal address of a hosted service", "hosted", ["495.5"]],
-    ["[495.11] refuses a hosted internal request that has no valid API key", "hosted", ["495.11_no_credential", "495.11_incorrect_key", "495.11_user_token"]],
-  ])("%s", (_name, mode, cases) => {
+  const expectPassed = (mode: "hosted" | "local", cases: string[]) => {
     for (const name of cases) expect(results[mode]).toContain(`--- PASS: TestMCPHost/${name} (`);
+  };
+
+  test("[495.1] answers a signed-in request with a public Host header on a hosted service", () => {
+    expectPassed("hosted", ["495.1"]);
+  });
+
+  test("[495.2] answers a signed-in request with a localhost Host header in local development", () => {
+    expectPassed("local", ["495.2"]);
+  });
+
+  test("[495.3] refuses a hosted request that has no valid credential", () => {
+    expectPassed("hosted", ["495.3_no_credential", "495.3_other_key", "495.3_API_key"]);
+  });
+
+  test("[495.4] keeps the localhost protection when the service is not hosted", () => {
+    expectPassed("local", ["495.4"]);
+  });
+
+  test("[495.5] answers an API key on the internal address of a hosted service", () => {
+    expectPassed("hosted", ["495.5"]);
+  });
+
+  test("[495.11] refuses a hosted internal request that has no valid API key", () => {
+    expectPassed("hosted", ["495.11_no_credential", "495.11_incorrect_key", "495.11_user_token"]);
   });
 
   test("[495.7] keeps the pinned version after go mod tidy and a second generation", async () => {
