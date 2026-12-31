@@ -33,7 +33,7 @@ import os
 import re
 import time
 import unicodedata
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
 import httpx
@@ -316,19 +316,19 @@ _OPERATIONS = {
 }
 
 
-def _permitted_folders(bucket: str, operation: str, claims: Dict[str, Any]) -> Optional[Set[str]]:
+def _permitted_folders(bucket: str, operation: str, claims: Dict[str, Any]) -> Optional[List[str]]:
     """The folders whose files this user can use, or None for all files. Raises when no policy permits the call."""
     conditions = [policy["condition"] for policy in _POLICIES[bucket] if operation in policy["operations"]]
     if not conditions:
         raise StorageError(f'No storage policy of bucket "{bucket}" permits the operation "{operation}".')
     if any(condition["type"] == "signed-in" for condition in conditions):
         return None
-    folders = set()
+    folders: List[str] = []
     for condition in conditions:
         folder = _claim(claims, condition["claim"])
         # Only text is a folder: a number is not converted.
-        if isinstance(folder, str) and folder not in ("", ".", "..") and not re.search(r"[/\\]", folder):
-            folders.add(folder)
+        if isinstance(folder, str) and folder not in ("", ".", "..", *folders) and not re.search(r"[/\\]", folder):
+            folders.append(folder)
     if not folders:
         raise StorageError(
             f'The storage policies of bucket "{bucket}" do not permit the operation "{operation}" for this user.'
@@ -336,7 +336,7 @@ def _permitted_folders(bucket: str, operation: str, claims: Dict[str, Any]) -> O
     return folders
 
 
-def _in_folders(name: str, folders: Set[str]) -> bool:
+def _in_folders(name: str, folders: List[str]) -> bool:
     """True when the first folder of the file name is one of the folders."""
     first, *rest = name.split("/")
     return bool(rest) and first in folders and not any(part in (".", "..") for part in rest)
@@ -411,7 +411,7 @@ def _object_name(item: Any) -> str:
     return name
 
 
-def _permitted_page(body: bytes, folders: Set[str], text: str) -> Dict[str, Any]:
+def _permitted_page(body: bytes, folders: List[str], text: str) -> Dict[str, Any]:
     """
     A list response with only the files that the user can use. The platform
     finds the filter text at any position in a name, and its count includes the
@@ -429,6 +429,46 @@ def _permitted_page(body: bytes, folders: Set[str], text: str) -> Dict[str, Any]
         "hasMore": page.get("hasMore"),
         "nextCursor": page.get("nextCursor"),
     }
+
+
+async def _list_folders(
+    fetch: Callable[[Dict[str, Any]], Awaitable[bytes]], folders: List[str], args: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    One page of the files in the folders. Each platform request has one folder
+    as its filter, never the text of the caller: hasMore of a request with that
+    text would tell the caller if a file in a different folder matches it.
+
+    With two or more folders, the cursor is "<limit>/<folder>/<platform cursor>".
+    The platform accepts its cursor only with the limit and filter it came from.
+    """
+    text = args["filter"] or ""
+    size, cursor, rest = args["limit"], args["cursor"], folders
+    if len(folders) > 1 and cursor is not None:
+        sent = re.fullmatch(r"([1-9][0-9]{0,3})/([^/]+)/(.*)", cursor, re.DOTALL)
+        if not sent or int(sent[1]) > size or sent[2] not in folders:
+            raise StorageError("cursor must be nextCursor of the previous page")
+        size, cursor, rest = int(sent[1]), sent[3] or None, folders[folders.index(sent[2]) :]
+
+    objects: List[Any] = []
+    following = None
+    for folder in rest:
+        if size == 0:
+            # The page is full, so the next page starts with this folder.
+            following = f"{args['limit']}/{folder}/"
+            break
+        params = {"limit": size, "filter": f"{folder}/"}
+        if cursor is not None:
+            params["cursor"] = cursor
+        page = _permitted_page(await fetch(params), [folder], text)
+        if len(folders) == 1:
+            return page
+        objects += page["objects"]
+        if page["hasMore"]:
+            following = f"{size}/{folder}/{page['nextCursor']}"
+            break
+        size, cursor = args["limit"] - len(objects), None
+    return {"objects": objects, "count": len(objects), "hasMore": following is not None, "nextCursor": following}
 
 
 async def _run(binding: _Binding, request: Request, name: str, sent: Dict[str, Any], operator: str) -> Any:
@@ -473,12 +513,13 @@ async def _run(binding: _Binding, request: Request, name: str, sent: Dict[str, A
         }
         body, _ = await _send("POST", objects, user(), headers, params={"name": args["name"]}, content=content)
     elif name == "list_files":
-        params = {key: args[key] for key in ("limit", "cursor", "filter") if args[key] is not None}
-        if folders is not None and len(folders) == 1:
-            params["filter"] = f"{next(iter(folders))}/"
-        body, _ = await _send("GET", objects, user(), params=params)
+
+        async def fetch(params: Dict[str, Any]) -> bytes:
+            return (await _send("GET", objects, user(), params=params))[0]
+
         if folders is not None:
-            return _permitted_page(body, folders, args["filter"] or "")
+            return await _list_folders(fetch, folders, args)
+        body = await fetch({key: args[key] for key in ("limit", "cursor", "filter") if args[key] is not None})
     elif name == "download_file":
         url = f"{objects}/{args['objectId']}/versions/{args['versionId']}/download"
         body, mime_type = await _send("GET", url, user(), limit=MAX_FILE_BYTES)

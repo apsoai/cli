@@ -186,7 +186,7 @@ Feature: Storage policies in generated Python services
     Then the result has only the files "user_a/a.pdf" and "org_1/b.pdf"
     When "user_a" calls list_files with bucket "mixed" and filter "b.pdf"
     Then the result has only the file "org_1/b.pdf"
-    And the last list request has the query value "filter" equal to "b.pdf"
+    And each list request has the query value "filter" equal to "user_a/" or "org_1/"
     When "user_a" calls download_file with the objectId and versionId of "user_b/c.pdf"
     Then the tool result is not an error
     When "user_a" calls upload_file with bucket "mixed" and name "org_1/x.pdf"
@@ -282,3 +282,43 @@ Feature: Storage policies in generated Python services
     And a token of "user_a" has no claim "org_id"
     When "user_a" calls list_files with bucket "mixed" and that token
     Then the result has only the file "user_a/a.pdf"
+
+  @e2e @critical @negative @security
+  Scenario: [511.23] Tell a user with two folders nothing about the files of other folders
+    Given bucket "mixed" has a "folder" policy on claim "sub" and on claim "org_id" with operation "list"
+    And bucket "mixed" has the files "user_a/org_2/acme-", "org_2/acme-1.pdf" and "org_2/acme-2.pdf"
+    When "user_a" calls list_files with bucket "mixed", limit 2 and filter "org_2/acme-"
+    Then the result has count 1, hasMore false and nextCursor null
+    When "user_a" calls list_files with bucket "mixed", limit 2 and filter "org_2/none-"
+    Then the result has count 0, hasMore false and nextCursor null
+    And no list request has the filter of the caller
+
+  @e2e @regression @positive @edge-case
+  Scenario Outline: [511.24] Give each file of two folders one time
+    Given bucket "mixed" has 3 files in "user_a/", 4 files in "org_1/" and 1 file in "org_2/"
+    And the platform accepts a cursor only with the filter and the limit of its page
+    When "user_a" calls list_files with bucket "mixed" and limit <limit> until hasMore is false
+    Then the pages have each of the 7 files in "user_a/" and "org_1/" one time
+    And no page has more than <limit> files
+
+    Examples:
+      | limit |
+      | 1     |
+      | 2     |
+      | 3     |
+      | 4     |
+      | 50    |
+
+  @e2e @negative @security @edge-case
+  Scenario Outline: [511.25] Refuse a cursor that is not a cursor of the user
+    When "user_a" calls list_files with bucket "mixed" and cursor "<cursor>"
+    Then the tool result is an error that says "cursor must be nextCursor of the previous page"
+    And the stub receives no request
+
+    Examples:
+      | cursor     |
+      | x          |
+      | 50/org_2/  |
+      | 51/user_a/ |
+      | 0/user_a/  |
+      | 50/user_a  |

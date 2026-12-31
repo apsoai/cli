@@ -1505,9 +1505,9 @@ test("[511.13] permits a call when one of the policies of the bucket permits it"
   const other = put("mixed", "user_b/c.pdf");
   const mcp = await connectAs("user_a");
   expect(listedNames(await mcp.call("list_files", { bucket: "mixed" }))).toEqual(["user_a/a.pdf", "org_1/b.pdf"]);
-  expect(requests[0].query.has("filter")).toBe(false);
+  expect(requests.map((r) => r.query.get("filter"))).toEqual(["user_a/", "org_1/"]);
   expect(listedNames(await mcp.call("list_files", { bucket: "mixed", filter: "b.pdf" }))).toEqual(["org_1/b.pdf"]);
-  expect(requests[1].query.get("filter")).toBe("b.pdf");
+  expect(requests.slice(2).map((r) => r.query.get("filter"))).toEqual(["user_a/", "org_1/"]);
   expect(await mcp.call("download_file", pick("mixed", other))).toMatchObject({ isError: false });
   const uploaded = await mcp.call("upload_file", upload(Buffer.from("x"), { bucket: "mixed", name: "org_1/x.pdf" }));
   expect(uploaded).toMatchObject(refusedFile("mixed", "upload"));
@@ -1623,3 +1623,72 @@ test("[511.22] uses only the folder policies whose claim has a valid value", asy
   const mcp = await connectAs("user_a", { org_id: undefined });
   expect(listedNames(await mcp.call("list_files", { bucket: "mixed" }))).toEqual(["user_a/a.pdf"]);
 });
+
+/** Answers a list request with pages, as the platform does: a cursor is valid only with its own filter and limit. */
+function pagedList(request: Recorded, response: http.ServerResponse): boolean {
+  const { query } = request;
+  const [filter, limit] = [query.get("filter") ?? "", Number(query.get("limit"))];
+  const bound = JSON.stringify([filter, limit]);
+  const [offset, binding] = query.has("cursor") ? JSON.parse(query.get("cursor")!) : [0, bound];
+  if (binding !== bound) return Boolean(json(response, 400, { message: "Invalid storage cursor" }));
+  const found = files.filter((f) => f.name.includes(filter));
+  const hasMore = found.length > offset + limit;
+  return Boolean(
+    json(response, 200, {
+      objects: found.slice(offset, offset + limit).map((f) => ({ id: f.objectId, name: f.name })),
+      count: found.length,
+      hasMore,
+      nextCursor: hasMore ? JSON.stringify([offset + limit, bound]) : null,
+    })
+  );
+}
+
+test("[511.23] tells a user with two folders nothing about the files of other folders", async () => {
+  put("mixed", "user_a/org_2/acme-");
+  put("mixed", "org_2/acme-1.pdf");
+  put("mixed", "org_2/acme-2.pdf");
+  override = pagedList;
+  const mcp = await connectAs("user_a");
+  const answers = [];
+  for (const filter of ["org_2/acme-", "org_2/none-"]) {
+    // eslint-disable-next-line no-await-in-loop -- the requests stay in sequence
+    const { json: page } = await mcp.call("list_files", { bucket: "mixed", limit: 2, filter });
+    answers.push([page.count, page.hasMore, page.nextCursor]);
+  }
+  expect(answers).toEqual([
+    [1, false, null],
+    [0, false, null],
+  ]);
+  expect(requests.map((r) => r.query.get("filter"))).toEqual(["user_a/", "org_1/", "user_a/", "org_1/"]);
+});
+
+test.each([1, 2, 3, 4, 50])("[511.24] gives each file of two folders one time with limit %d", async (limit) => {
+  const own = ["user_a/1", "user_a/2", "user_a/3", "org_1/1", "org_1/2", "org_1/3", "org_1/4"];
+  for (const name of [...own, "org_2/1"]) put("mixed", name);
+  override = pagedList;
+  const mcp = await connectAs("user_a");
+  const listed: string[] = [];
+  let cursor: string | null | undefined;
+  do {
+    // eslint-disable-next-line no-await-in-loop -- each page needs the cursor of the page before it
+    const page = await mcp.call("list_files", { bucket: "mixed", limit, ...(cursor ? { cursor } : {}) });
+    expect(page).toMatchObject({ isError: false });
+    expect(page.json.count).toBeLessThanOrEqual(limit);
+    expect(page.json.hasMore).toBe(page.json.nextCursor !== null);
+    listed.push(...listedNames(page));
+    cursor = page.json.nextCursor;
+  } while (cursor);
+  expect(listed).toEqual(own);
+});
+
+test.each(["x", "50/org_2/", "51/user_a/", "0/user_a/", "50/user_a"])(
+  "[511.25] refuses the cursor %s, which is not a cursor of the user",
+  async (cursor) => {
+    const mcp = await connectAs("user_a");
+    expect(await mcp.call("list_files", { bucket: "mixed", cursor })).toMatchObject({
+      isError: true,
+      text: "cursor must be nextCursor of the previous page",
+    });
+    expect(requests).toEqual([]);
+  }
+);
