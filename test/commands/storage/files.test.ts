@@ -527,10 +527,10 @@ describe("apso storage download and link (#467)", () => {
     expect(localFiles()).toEqual([]);
   });
 
-  it.each<[NodeJS.Signals, number]>([
+  it.each([
     ["SIGINT", 130],
     ["SIGTERM", 143],
-  ])("[467.16] removes the partial file when the user stops the command with %s", async (signal, code) => {
+  ] as [NodeJS.Signals, number][])("[467.16] removes the partial file when the user stops the command with %s", async (signal, code) => {
     await serve((_req, res) => sendTwoBytes(res));
     const before = process.listenerCount(signal);
     const running = get();
