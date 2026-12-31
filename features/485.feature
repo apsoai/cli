@@ -9,13 +9,15 @@ Feature: Lifecycle checks for hosted storage tools in generated services
     And the stub examines the application token of each request
     And the stub examines the tenant of each request
     And the stub examines the grant of each request
-    And the stub keeps the files of "org_a" and "org_b" separate
+    And the stub keeps the files of "default", "org_a" and "org_b" separate
     And APSO_STORAGE_CONFIG has the stub address
     And APSO_STORAGE_CONFIG has the environment "staging"
     And APSO_STORAGE_CONFIG has the bucket "invoices"
     And APSO_STORAGE_SIGNING_KEY has an ES256 private key
     And the stub has the public key for that private key
     And each .apsorc has the entity and the storage block of "test/apsorc-json/storage-valid.json"
+    And the storage block of a TypeScript .apsorc has a "signed-in" policy with the four operations
+    And a TypeScript service uses the storage tenant "default" in place of the tenant of the user
     And each .apsorc has a "jwt" auth block
     And the entity "Invoice" has the mcp value true
     And the entity "Invoice" has the scopeBy value "organizationId"
@@ -113,7 +115,6 @@ Feature: Lifecycle checks for hosted storage tools in generated services
 
     Examples:
       | language   |
-      | typescript |
       | python     |
       | go         |
 

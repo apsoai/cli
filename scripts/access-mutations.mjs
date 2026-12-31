@@ -20,6 +20,7 @@ const TS = {
   scope: "src/autogen/guards/scope.guard.ts",
   permission: "src/autogen/guards/permission.guard.ts",
   relations: "src/autogen/guards/relations.interceptor.ts",
+  storage: "src/autogen/guards/storage.ts",
   controllers: "src/autogen/*/*.controller.ts",
   services: "src/autogen/*/*.service.ts",
 };
@@ -395,6 +396,27 @@ export const MUTATIONS = [
     legs: ["jwt"],
     python: [["app/autogen/mcp.py", /\{b"authorization"\} if suffix else/, "set() if suffix else"]],
     go: [["autogen/routes/mcp.go", /serve\(mcpInternal, internalIssuer != "", "Authorization"\)/, 'serve(mcpInternal, internalIssuer != "")']],
+  },
+  {
+    id: "storage-no-policy",
+    removes: "the refusal of a file tool operation that no storage policy names",
+    rules: ["R36"],
+    legs: ["storage-policies"],
+    typescript: [[TS.storage, /if \(policies\.length === 0\) \{/, "if (policies.length === 0) {\n    return { allow: true };"]],
+  },
+  {
+    id: "storage-signed-in",
+    removes: "the signed-in condition of a storage policy (it permits nobody)",
+    rules: ["R37"],
+    legs: ["storage-policies"],
+    typescript: [[TS.storage, /policy\.condition\.type === ["']signed-in["']/, "false"]],
+  },
+  {
+    id: "storage-folder",
+    removes: "the check that a file name is in a folder of the user",
+    rules: ["R38"],
+    legs: ["storage-policies"],
+    typescript: [[TS.storage, /const \[folder, \.\.\.rest\] = request\.name\.split\(["']\/["']\);/, "return { allow: true };\n  $&"]],
   },
 ];
 

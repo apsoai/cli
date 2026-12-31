@@ -6,6 +6,7 @@ Feature: One storage access rule for generated TypeScript, Python and Go service
 
   Background:
     Given .apsorc declares bucket "invoices" with public false and versioning true
+    And bucket "invoices" has a "signed-in" policy with operations "upload", "list", "download" and "remove"
     And the .apsorc has language "typescript" and a "jwt" auth block that maps a tenant claim
     And a local platform fixture has workspace "10", service "20" and environment "staging"
     And APSO_STORAGE_CONFIG has the fixture address, those IDs and the bucket UUID
@@ -41,20 +42,6 @@ Feature: One storage access rule for generated TypeScript, Python and Go service
     And the output contains "Production validation: pass"
     And the output shows "pass" for each of the 4 steps
     And the platform fixture has no file
-
-  @e2e @critical @security
-  Scenario Outline: [501.4] Refuse a user token that has no tenant
-    Given a user token has no tenant claim and no permissions claim
-    When an MCP client calls <tool> on "/mcp" with that token
-    Then the tool result is an error with status 403
-    And the platform fixture receives no storage request
-
-    Examples:
-      | tool          |
-      | upload_file   |
-      | list_files    |
-      | download_file |
-      | delete_file   |
 
   @e2e @critical @security
   Scenario Outline: [501.5] Refuse a file tool call from a service API key

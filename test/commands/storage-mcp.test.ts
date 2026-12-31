@@ -13,6 +13,7 @@ import {
   Json,
   PROJECT,
   Platform,
+  SIGNED_IN,
   Service,
   ToolResult,
   apsorc,
@@ -26,10 +27,17 @@ import {
   startIssuer,
   startPlatform,
   startService,
+  storageWith,
+  tryGenerate,
+  validate,
   writeProject,
 } from "../helpers/storage-mcp";
+import { buildModel, connectMcp, createReport, runAccessCases, startIssuer as startAccessIssuer, startStorageStub } from "../../src/lib/access";
+import { parseApsorcV2 } from "../../src/lib/apsorc-parser";
+import type { StorageOperation, StoragePolicy } from "../../src/lib/storage";
+import { resolveJwtAuth } from "../../src/lib/types/auth";
 
-// apsoai/cli#469, #500 and #501: the storage tools of a generated TypeScript service, over hosted MCP.
+// apsoai/cli#469, #500, #501 and #512: the storage tools of a generated TypeScript service, over hosted MCP.
 jest.setTimeout(180_000);
 
 const OPERATOR = "operator-session-fixture";
@@ -78,7 +86,7 @@ async function start(dir: string, over?: Record<string, string | undefined>, pre
 
 /** A signed-in user of tenant "default", with no permissions claim and no scope claim. */
 const user = (claims: Json = {}) => issuer.user({ tenant: "default", ...claims });
-/** A user of tenant "org_1" with each storage permission. The tenant has the bucket in the tests of #500. */
+/** A user with the tenant claim "org_1" and each storage permission. The storage tenant is always "default". */
 const member = (claims: Json = {}) => user({ tenant: "org_1", permissions: ALL, ...claims });
 const status = async (service: Service, address: string, method = "GET", headers: Record<string, string> = {}) => {
   const response = await fetch(service.url + address, { method, headers });
@@ -113,9 +121,8 @@ const projectRequests = async (from: Service, at?: string) => {
   await from.settle();
   return from.seen.filter((item) => (!at || item.at === at) && item.method === "GET" && item.url.startsWith("/Projects"));
 };
-/** The bucket is of tenant "org_1", and the platform authorizes the operator session. */
+/** The platform authorizes the operator session. */
 const prepareLinks = () => {
-  platform.own("org_1");
   platform.operators.set(OPERATOR, 200);
 };
 /** The sign-in metadata that an MCP client reads. */
@@ -232,54 +239,22 @@ describe("a service with storage and entity tools", () => {
     expect(body.objects.map((object: Json) => [object.name, object.versionId])).toEqual([["a.txt", a], ["b.txt", b]]);
   });
 
-  test("[469.4] refuses another tenant and ignores a scope in the arguments", async () => {
+  test("[469.4] ignores a scope in the arguments", async () => {
     platform.put("private.txt", "private");
-    const other = user({ tenant: "t2" });
-    for (const name of ["download_file", "delete_file"]) {
-      // eslint-disable-next-line no-await-in-loop -- one call at a time
-      const { isError, body } = await service.call("/mcp", other, name, { name: "private.txt" });
-      expect([isError, body.status ?? body.error]).toEqual([true, 404]);
-    }
+    const scope = { tenant: "t2", workspace: "11", service: "21", environment: "production", bucket: "other" };
+    expect(await failed(service.call("/mcp", user(), "download_file", { name: "private.txt", ...scope }))).toBe(false);
+    expect(await failed(service.call("/mcp", user(), "list_files", scope))).toBe(false);
     expect(platform.requests.length).toBeGreaterThanOrEqual(2);
-    const onlyT2 = () => {
-      for (const request of platform.requests) {
-        expect(request.url).toContain(`/workspaces/10/services/20/environments/staging/tenants/t2/storage/buckets/${BUCKET_ID}/`);
-        expect(request.claims).toMatchObject({ tenantId: "t2", serviceId: "20", environmentId: "staging" });
-      }
-    };
-    onlyT2();
-    expect(names()).toEqual(["private.txt"]);
-
-    platform.requests.length = 0;
-    const scope = { tenant: "default", workspace: "11", service: "21", environment: "production", bucket: "other" };
-    const { isError } = await service.call("/mcp", other, "download_file", { name: "private.txt", ...scope });
-    expect(isError).toBe(true);
-    await service.call("/mcp", other, "list_files", scope);
-    expect(platform.requests.length).toBe(2);
-    onlyT2();
+    for (const request of platform.requests) {
+      expect(request.url).toContain(`/workspaces/10/services/20/environments/staging/tenants/default/storage/buckets/${BUCKET_ID}/`);
+      expect(request.claims).toMatchObject({ tenantId: "default", serviceId: "20", environmentId: "staging" });
+    }
   });
 
   test("[469.8] deletes only the selected version", async () => {
     const [older, current] = platform.put("report.bin", "old", "new");
     expect(await failed(service.call("/mcp", user(), "delete_file", { name: "report.bin", version: older }))).toBe(false);
     expect(platform.files.map((file) => file.versions.map((version) => version.id))).toEqual([[current]]);
-  });
-
-  test.each<[string, Json, string | undefined]>([
-    ["the number 7 as tenant claim", { tenant: 7 }, "/tenants/7/"],
-    ["no tenant claim", { tenant: undefined }, undefined],
-    ["an empty tenant claim", { tenant: "" }, undefined],
-    ['tenant claim ".."', { tenant: ".." }, undefined],
-    ['tenant claim "a/b"', { tenant: "a/b" }, undefined],
-    ["a tenant claim of 129 letters", { tenant: "a".repeat(129) }, undefined],
-  ])("[469.20] sends only a valid tenant to the platform: %s", async (_label, claims, part) => {
-    const { isError, body } = await service.call("/mcp", user(claims), "list_files");
-    if (part) {
-      expect(platform.requests.map((request) => request.url.includes(part))).toEqual([true]);
-      return;
-    }
-    expect([isError, body.status]).toEqual([true, 403]);
-    expect(platform.requests).toEqual([]);
   });
 
   test("[501.1] uploads, lists and downloads a file with a plain user token", async () => {
@@ -317,13 +292,6 @@ describe("a service with storage and entity tools", () => {
     expect(platform.files).toEqual([]);
   });
 
-  test.each(FILE_TOOLS)("[501.4] refuses %s for a user token that has no tenant", async (name) => {
-    platform.put("report.bin", BYTES);
-    const { isError, body } = await service.call("/mcp", user({ tenant: undefined }), name, tool(name));
-    expect([isError, body.status]).toEqual([true, 403]);
-    expect(platform.requests).toEqual([]);
-  });
-
   test.each(FILE_TOOLS)("[501.5] refuses %s for a service API key", async (name) => {
     platform.put("report.bin", BYTES);
     const { isError, body } = await service.call("/mcp/internal", KEY, name, tool(name));
@@ -349,7 +317,7 @@ describe("a service with storage and entity tools", () => {
   describe("file links", () => {
     beforeEach(prepareLinks);
 
-    test("[500.1] creates and fetches a link for a file of the tenant of the user", async () => {
+    test("[500.1] creates and fetches a link for an uploaded file", async () => {
       expect(await failed(service.call("/mcp", member(), "upload_file", tool("upload_file")))).toBe(false);
       platform.requests.length = 0;
       const link = await expectLink(service.call("/mcp", { ...member(), ...SESSION }, LINK_TOOL, REPORT));
@@ -357,10 +325,10 @@ describe("a service with storage and entity tools", () => {
       const sent = platform.links();
       expect(sent).toHaveLength(1);
       expect(sent[0].headers.authorization).toBe("Bearer " + OPERATOR);
-      expect(sent[0].url).toContain("/tenants/org_1/");
+      expect(sent[0].url).toContain("/tenants/default/");
       const [list] = platform.requests;
       expect([list.method, new URL(list.url, platform.url).pathname.endsWith("/objects")]).toEqual(["GET", true]);
-      expect(list.claims).toMatchObject({ tenantId: "org_1", sub: "user_1" });
+      expect(list.claims).toMatchObject({ tenantId: "default", sub: "user_1" });
 
       expect(await fetchLink(link)).toEqual({ status: 200, bytes: BYTES });
     });
@@ -387,26 +355,6 @@ describe("a service with storage and entity tools", () => {
       expect(platform.issued.size).toBe(0);
     });
 
-    test("[500.5] refuses a link for a file of a different tenant", async () => {
-      platform.put("report.bin", BYTES);
-      const other = { ...user({ tenant: "t2", permissions: ALL }), ...SESSION };
-      await expectRefused(service.call("/mcp", other, LINK_TOOL, REPORT), 404);
-      const onlyT2 = () => {
-        expect(platform.requests.length).toBeGreaterThan(0);
-        for (const request of platform.requests) {
-          expect(request.url).toContain("/tenants/t2/");
-          expect(request.claims).toMatchObject({ tenantId: "t2" });
-        }
-      };
-      onlyT2();
-      expect(platform.links()).toEqual([]);
-
-      platform.requests.length = 0;
-      await expectRefused(service.call("/mcp", other, LINK_TOOL, { ...REPORT, tenant: "org_1" }), 404);
-      onlyT2();
-      expect(platform.issued.size).toBe(0);
-    });
-
     test.each([
       ["no operator session", {}],
       ["the operator session in the X-Apso-Operator-Token header", SESSION],
@@ -418,15 +366,6 @@ describe("a service with storage and entity tools", () => {
       await expectNoStorage(service, caller);
     });
 
-    test("[500.8] refuses each storage tool for a user token with no tenant claim", async () => {
-      const caller = { ...member({ tenant: undefined }), ...SESSION };
-      for (const name of [...FILE_TOOLS, LINK_TOOL]) {
-        // eslint-disable-next-line no-await-in-loop -- one call at a time
-        await expectRefused(service.call("/mcp", caller, name, tool(name)), 403);
-      }
-      expect(platform.requests).toEqual([]);
-    });
-
     test.each([
       ["no permissions claim", undefined],
       ["each storage permission except storage:download", ALL.filter((permission) => permission !== "storage:download")],
@@ -435,7 +374,7 @@ describe("a service with storage and entity tools", () => {
       await expectLink(service.call("/mcp", { ...member({ permissions }), ...SESSION }, LINK_TOOL, REPORT));
       const sent = platform.links();
       expect(sent.map((request) => request.headers.authorization)).toEqual(["Bearer " + OPERATOR]);
-      expect(sent[0].url).toContain("/tenants/org_1/");
+      expect(sent[0].url).toContain("/tenants/default/");
     });
 
     test("[500.10] keeps the operator session out of project files, configuration and log lines", async () => {
@@ -745,6 +684,303 @@ describe("file links with other settings", () => {
   });
 });
 
+const signedIn = (...operations: StorageOperation[]): StoragePolicy => ({ operations, condition: { type: "signed-in" } });
+const folder = (claim: string, ...operations: StorageOperation[]): StoragePolicy => ({ operations, condition: { type: "folder", claim } });
+
+const expectPermitted = async (result: Promise<ToolResult>): Promise<any> => {
+  const { isError, body, text } = await result;
+  if (isError) throw new Error(text);
+  return body;
+};
+/** Expect status 403 and no request to the platform. */
+const expectStopped = async (result: Promise<ToolResult>): Promise<string> => {
+  const before = platform.requests.length;
+  const { isError, body, text } = await result;
+  expect([isError, body?.status]).toEqual([true, 403]);
+  expect(platform.requests.length).toBe(before);
+  return text;
+};
+const expectBytes = async (result: Promise<ToolResult>) => {
+  const body = await expectPermitted(result);
+  expect(Buffer.from(body.content, "base64")).toEqual(BYTES);
+};
+
+describe("storage policies", () => {
+  const policySchema = (policies?: StoragePolicy[], over: Json = {}) => apsorc({ storage: storageWith(policies), ...over });
+
+  // The tests with the same schema use the same project, and one service operates at a time.
+  const built = new Map<string, string>();
+  let current: { key: string; service: Service } | undefined;
+  const serviceFor = async (policies?: StoragePolicy[], over: Json = {}): Promise<Service> => {
+    const schema = policySchema(policies, over);
+    const key = JSON.stringify(schema);
+    if (current?.key === key) return current.service;
+    let dir = built.get(key);
+    if (!dir) {
+      dir = project(schema);
+      await build(dir);
+      built.set(key, dir);
+    }
+    const service = await start(dir, undefined, current?.service);
+    current = { key, service };
+    return service;
+  };
+  afterAll(stopServices);
+
+  const person = (sub: string, organization?: unknown, claims: Json = {}) => issuer.user({ sub, tenant: "org_1", "org_id": organization, ...claims });
+  const userA = () => person("user_a", "org_1");
+  const userB = () => person("user_b", "org_1");
+  const userC = () => person("user_c", "org_2", { tenant: "org_2" });
+  const scoped = (scope: string) => person("user_a", "org_1", { scope });
+  const NO_POLICY = "No storage policy of this bucket permits the operation";
+  const file = (name: string, tool: string): Json => (tool === "upload_file" ? { name, content: BYTES.toString("base64") } : { name });
+
+  /** Expect list_files to give exactly these files, each with a versionId. */
+  const expectFiles = async (result: Promise<ToolResult>, expected: string[]) => {
+    const { objects } = await expectPermitted(result);
+    expect(objects.map((object: Json) => object.name).sort()).toEqual([...expected].sort());
+    for (const object of objects) expect(typeof object.versionId).toBe("string");
+  };
+
+  test.each(FILE_TOOLS)("[512.1] refuses %s for a bucket with no policy", async (name) => {
+    const service = await serviceFor();
+    platform.put("report.bin", BYTES);
+    expect(await expectStopped(service.call("/mcp", userA(), name, tool(name)))).toContain(NO_POLICY);
+    expect(platform.requests).toEqual([]);
+  });
+
+  test("[512.3] permits each file tool with a policy for any signed-in user", async () => {
+    const service = await serviceFor([SIGNED_IN]);
+    await expectPermitted(service.call("/mcp", userA(), "upload_file", file("report.bin", "upload_file")));
+    await expectFiles(service.call("/mcp", userC(), "list_files"), ["report.bin"]);
+    await expectBytes(service.call("/mcp", userC(), "download_file", REPORT));
+    await expectPermitted(service.call("/mcp", userC(), "delete_file", REPORT));
+    expect(platform.files).toEqual([]);
+  });
+
+  test("[512.4] refuses an operation that no policy of the bucket names", async () => {
+    const service = await serviceFor([signedIn("list", "download")]);
+    platform.put("report.bin", BYTES);
+    for (const name of ["upload_file", "delete_file"])
+      // eslint-disable-next-line no-await-in-loop -- one call at a time
+      expect(await expectStopped(service.call("/mcp", userA(), name, file("report.bin", name)))).toContain(NO_POLICY);
+    expect(platform.requests).toEqual([]);
+    await expectBytes(service.call("/mcp", userA(), "download_file", REPORT));
+  });
+
+  const OWN_FOLDER = [folder("sub", "upload", "list", "download", "remove")];
+  test('[512.5] permits user A to use its own folder with a folder policy on "sub"', async () => {
+    const service = await serviceFor(OWN_FOLDER);
+    const name = "user_a/report.bin";
+    await expectPermitted(service.call("/mcp", userA(), "upload_file", file(name, "upload_file")));
+    await expectFiles(service.call("/mcp", userA(), "list_files"), [name]);
+    await expectBytes(service.call("/mcp", userA(), "download_file", { name }));
+    await expectPermitted(service.call("/mcp", userA(), "delete_file", { name }));
+    expect(platform.files).toEqual([]);
+  });
+
+  test.each(["upload_file", "download_file", "delete_file"])("[512.6] refuses user A for a file in the folder of user B: %s", async (name) => {
+    const service = await serviceFor(OWN_FOLDER);
+    const versions = platform.put("user_b/report.bin", "initial");
+    const text = await expectStopped(service.call("/mcp", userA(), name, file("user_b/report.bin", name)));
+    for (const part of ["user_a", "user_b"]) expect(text).not.toContain(part);
+    expect(platform.requests).toEqual([]);
+    expect(platform.files.map((item) => [item.name, item.versions.map((version) => version.id)])).toEqual([["user_b/report.bin", versions]]);
+  });
+
+  test.each(["user_a/../user_b/x", "user_a/./x", "../user_a/x", "/x", "/user_a/x", "user_a", "user_ab/x", "USER_A/x"])(
+    "[512.7] refuses a file name that is not in the folder of the user: %s",
+    async (name) => {
+      const service = await serviceFor([folder("sub", "upload", "download", "remove")]);
+      for (const toolName of ["upload_file", "download_file", "delete_file"])
+        // eslint-disable-next-line no-await-in-loop -- one call at a time
+        await expectStopped(service.call("/mcp", userA(), toolName, file(name, toolName)));
+      expect(platform.requests).toEqual([]);
+    }
+  );
+
+  test.each<[string, unknown]>([
+    ["no value", undefined],
+    ["the empty text", ""],
+    ["the number 7", 7],
+    ['the list ["org_1"]', ["org_1"]],
+    ['the text "."', "."],
+    ['the text ".."', ".."],
+    ['the text "a/b"', "a/b"],
+    ['the text "a\\b"', "a\\b"],
+    ['the text "a%b"', "a%b"],
+    ["U+0085", "\u0085"],
+    ["a lone surrogate", "\uD800"],
+  ])("[512.8] refuses a folder policy call when the claim has no valid value: %s", async (_label, value) => {
+    const service = await serviceFor([folder("org_id", "upload", "list")]);
+    const caller = person("user_a", value);
+    // The name has the claim value as its first folder, so only the check of the value can refuse it.
+    await expectStopped(service.call("/mcp", caller, "upload_file", file(`${value}/report.bin`, "upload_file")));
+    await expectStopped(service.call("/mcp", caller, "upload_file", file("org_1/report.bin", "upload_file")));
+    await expectStopped(service.call("/mcp", caller, "list_files"));
+    expect(platform.requests).toEqual([]);
+  });
+
+  test("[512.9] limits list_files to the folder of the user", async () => {
+    const service = await serviceFor([folder("sub", "list")]);
+    for (const name of ["user_a/a.txt", "user_a/sub/e.txt", "user_b/b.txt", "user_ab/c.txt", "x/user_a/d.txt"]) platform.put(name, name);
+    await expectFiles(service.call("/mcp", userA(), "list_files"), ["user_a/a.txt", "user_a/sub/e.txt"]);
+    await expectFiles(service.call("/mcp", userA(), "list_files", { prefix: "user_a/sub" }), ["user_a/sub/e.txt"]);
+    await expectStopped(service.call("/mcp", userA(), "list_files", { prefix: "user_b" }));
+    await expectStopped(service.call("/mcp", userA(), "list_files", { prefix: "user_ab" }));
+  });
+
+  const SHARED_FOLDER = [folder("org_id", "upload", "list", "download")];
+  test("[512.10] shares one folder between two users of one organization", async () => {
+    const service = await serviceFor(SHARED_FOLDER);
+    const name = "org_1/report.bin";
+    await expectPermitted(service.call("/mcp", userA(), "upload_file", file(name, "upload_file")));
+    await expectFiles(service.call("/mcp", userB(), "list_files"), [name]);
+    await expectBytes(service.call("/mcp", userB(), "download_file", { name }));
+  });
+
+  test("[512.11] refuses a user of another organization for the folder of an organization", async () => {
+    const service = await serviceFor(SHARED_FOLDER);
+    platform.put("org_1/report.bin", BYTES);
+    for (const name of ["download_file", "upload_file"])
+      // eslint-disable-next-line no-await-in-loop -- one call at a time
+      await expectStopped(service.call("/mcp", userC(), name, file("org_1/report.bin", name)));
+    expect(platform.requests).toEqual([]);
+    await expectFiles(service.call("/mcp", userC(), "list_files"), []);
+  });
+
+  const LIST_ONLY = [signedIn("list")];
+  test.each<[string, unknown]>([
+    ['the text "org_1"', "org_1"],
+    ['the text "a/b"', "a/b"],
+    ["the number 7", 7],
+    ["no value", undefined],
+  ])('[512.12] uses tenant "default" for each tenant claim: %s', async (_label, tenant) => {
+    const service = await serviceFor(LIST_ONLY);
+    await expectPermitted(service.call("/mcp", person("user_a", "org_1", { tenant }), "list_files"));
+    expect(platform.requests.length).toBeGreaterThan(0);
+    for (const request of platform.requests) {
+      expect(request.url).toContain("/tenants/default/");
+      expect(request.claims).toMatchObject({ tenantId: "default" });
+    }
+  });
+
+  test.each<[string, Json]>([
+    ["app_metadata.org_id", { "app_metadata": { "org_id": "org_1" } }],
+    ["https://example.com/org_id", { "https://example.com/org_id": "org_1" }],
+  ])("[512.13] reads the policy claim by the claim name rules of the sign-in provider: %s", async (claim, payload) => {
+    const service = await serviceFor([folder(claim, "upload")]);
+    await expectPermitted(service.call("/mcp", person("user_a", undefined, payload), "upload_file", file("org_1/report.bin", "upload_file")));
+    expect(names()).toEqual(["org_1/report.bin"]);
+  });
+
+  test("[512.14] permits a call when one of the policies permits it", async () => {
+    const service = await serviceFor([signedIn("list", "download"), folder("sub", "list", "upload")]);
+    platform.put("user_a/a.txt", "a");
+    platform.put("user_b/b.txt", "b");
+    await expectFiles(service.call("/mcp", userA(), "list_files"), ["user_a/a.txt", "user_b/b.txt"]);
+    await expectPermitted(service.call("/mcp", userA(), "download_file", { name: "user_b/b.txt" }));
+    await expectStopped(service.call("/mcp", userA(), "upload_file", file("user_b/b.txt", "upload_file")));
+  });
+
+  test("[512.15] lists one folder when two folder policies permit list", async () => {
+    const policies = [folder("org_id", "list"), folder("sub", "list")];
+    const dir = project(policySchema(policies));
+    const warning = "list_files uses the first folder policy with a valid claim";
+    for (const { output, error } of [await tryGenerate(dir), await validate(dir)]) {
+      expect(error).toBeUndefined();
+      expect(count(output, warning)).toBe(1);
+    }
+    const service = await serviceFor(policies);
+    for (const name of ["user_a/a.txt", "org_1/b.txt", "org_2/c.txt"]) platform.put(name, name);
+    await expectFiles(service.call("/mcp", userA(), "list_files"), ["org_1/b.txt"]);
+    await expectFiles(service.call("/mcp", person("user_a"), "list_files"), ["user_a/a.txt"]);
+  });
+
+  test("[512.16] requires the OAuth scope and the policy when auth.scopes is true", async () => {
+    const service = await serviceFor(LIST_ONLY, { auth: { ...AUTH, scopes: true } });
+    await expectStopped(service.call("/mcp", scoped("openid"), "list_files"));
+    expect(await expectStopped(service.call("/mcp", scoped("openid storage:download"), "download_file", REPORT))).toContain(NO_POLICY);
+    expect(platform.requests).toEqual([]);
+    await expectPermitted(service.call("/mcp", scoped("openid storage:list"), "list_files"));
+  });
+
+  test("[512.17] keeps create_file_link available to an operator", async () => {
+    const service = await serviceFor();
+    platform.put("report.bin", BYTES);
+    prepareLinks();
+    await expectLink(service.call("/mcp", { ...userA(), ...SESSION }, LINK_TOOL, REPORT));
+    expect(platform.links()).toHaveLength(1);
+    expect(platform.links()[0].url).toContain("/tenants/default/");
+    await expectRefused(service.call("/mcp", userA(), LINK_TOOL, REPORT), 401);
+  });
+
+  test("[512.18] returns 401 for a request with no token", async () => {
+    const service = await serviceFor(LIST_ONLY);
+    expect(await service.callStatus("/mcp", {}, "list_files")).toBe(401);
+    expect(platform.requests).toEqual([]);
+  });
+
+  test.each(FILE_TOOLS)("[512.19] refuses a file tool call from a service API key: %s", async (name) => {
+    const service = await serviceFor([SIGNED_IN]);
+    platform.put("report.bin", BYTES);
+    await expectStopped(service.call("/mcp/internal", KEY, name, tool(name)));
+    expect(platform.requests).toEqual([]);
+  });
+
+  test("[512.21] proves the storage rules with the access suite", async () => {
+    const schema = policySchema([signedIn("download"), folder("sub", "upload", "list")]);
+    const dir = project(schema);
+    await build(dir);
+    const { entities, relationshipMap } = parseApsorcV2(schema as any);
+    const stub = await startStorageStub("invoices");
+    const accessIssuer = await startAccessIssuer(resolveJwtAuth(AUTH as any));
+    /** The result of each storage rule, as apso test access reports it. */
+    const results = async (previous?: Service) => {
+      const service = await start(dir, { ...accessIssuer.env, ...stub.env }, previous);
+      const report = createReport("typescript", () => null);
+      await runAccessCases({
+        base: service.url,
+        model: buildModel(entities, relationshipMap, "typescript"),
+        t: report.checker("typescript"),
+        key: KEY,
+        user: accessIssuer.user,
+        mcp: (headers) => connectMcp(service.url, headers),
+        storage: { policies: schema.storage.buckets[0].policies, stub },
+      });
+      expect(report.problems()).toEqual([]);
+      const rows = Object.fromEntries(report.rows((rule) => rule.group === "Storage").map((row) => [row.id, row.result]));
+      return { service, rows };
+    };
+    try {
+      const { service, rows } = await results(current?.service);
+      current = { key: "access suite", service };
+      expect(rows).toEqual({ R36: "pass", R37: "pass", R38: "pass" });
+
+      const guard = path.join(dir, "src/autogen/guards/storage.ts");
+      const source = fs.readFileSync(guard, "utf8");
+      const without = source.replace("      access: storageAccess,\n", "");
+      expect(without).not.toBe(source);
+      fs.writeFileSync(guard, without);
+      compile(dir);
+      const open = await results(service);
+      expect(open.rows).toMatchObject({ R36: "FAIL", R38: "FAIL" });
+    } finally {
+      stub.close();
+      accessIssuer.close();
+    }
+  });
+
+  test("[512.23] permits the folder of each folder policy that names the operation", async () => {
+    const service = await serviceFor([folder("org_id", "upload", "download"), folder("sub", "upload", "download")]);
+    for (const name of ["org_1/report.bin", "user_a/report.bin"])
+      // eslint-disable-next-line no-await-in-loop -- one call at a time
+      await expectPermitted(service.call("/mcp", userA(), "upload_file", file(name, "upload_file")));
+    await expectStopped(service.call("/mcp", userA(), "upload_file", file("org_2/report.bin", "upload_file")));
+    expect(names().sort()).toEqual(["org_1/report.bin", "user_a/report.bin"]);
+  });
+});
+
 describe("scaffold_api", () => {
   let dir: string;
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -754,7 +990,7 @@ describe("scaffold_api", () => {
     writeProject(dir, apsorc());
     await scaffoldApi(dir);
     const { dependencies } = JSON.parse(read(dir, "package.json"));
-    expect(dependencies["@apso/mcp"]).toBe("^0.7.0");
+    expect(dependencies["@apso/mcp"]).toBe("^0.8.0");
     expect(dependencies.jose).toBeDefined();
     expect(count(read(dir, "src/config/nest-app.config.ts"), "mountMcp(")).toBe(1);
 
