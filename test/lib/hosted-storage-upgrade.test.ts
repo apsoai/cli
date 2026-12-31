@@ -8,7 +8,7 @@ import { MCP_STORAGE_DEP, PYTHON_MCP_DEP } from "../../src/lib/utils/crud-deps";
  * The @apso/cli version that releases hosted storage, or null before that release.
  * The pull request from release/storage to main is the source of this value.
  */
-const STORAGE_RELEASE_VERSION: string | null = null;
+const STORAGE_RELEASE_VERSION: string | null = "2.3.0";
 
 // The last @apso/mcp version without the hosted storage tools.
 const MCP_BEFORE_STORAGE = "0.5.0";
