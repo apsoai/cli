@@ -224,9 +224,6 @@ export interface ServiceGenerationOptions extends EntityGenerationOptions {
    * every query to the caller's tenant
    */
   auth?: AuthConfig;
-
-  /** Use Core types when .apsorc explicitly selects PostgREST alone. */
-  postgrestOnly?: boolean;
 }
 
 /**

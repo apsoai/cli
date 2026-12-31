@@ -1,7 +1,6 @@
 import { spawnSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
-import type { QueryConfig } from "../types/generator";
 
 /**
  * Minimum runtime versions for generated TypeScript services. The parser
@@ -10,17 +9,11 @@ import type { QueryConfig } from "../types/generator";
  * these minimums in older projects.
  */
 export const APSO_CRUD_DEPS: Record<string, string> = {
-  "@apso/crud": "^1.5.0",
+  "@apso/crud": "^1.7.1",
   "@apso/crud-core": "^1.3.2",
-  "@apso/crud-request": "^1.0.4",
   "@apso/crud-typeorm": "^1.5.3",
   "@apso/postgrest-request": "^1.2.4",
 };
-
-export function isPostgrestOnly(query?: QueryConfig): boolean {
-  const dialects = query?.dialects;
-  return dialects !== undefined && dialects.length > 0 && dialects.every((dialect) => dialect === "postgrest");
-}
 
 /**
  * Declare the @apso/crud runtime packages in the project's package.json, and
@@ -32,13 +25,10 @@ export function isPostgrestOnly(query?: QueryConfig): boolean {
  * hand-written code may still import them.
  *
  * @param {string} projectDir - Directory holding the project's package.json.
- * @param {boolean} [postgrestOnly] - Apply the legacy version floor only to an existing entry.
  * @returns {string[]} Names added or raised (empty when nothing changed or no package.json).
  */
-export function ensureCrudDeps(projectDir: string, postgrestOnly = false): string[] {
-  // CRUD declares its own legacy parser dependency.
-  const declaredOnly = postgrestOnly ? "@apso/crud-request" : undefined;
-  return addMissingDeps(projectDir, APSO_CRUD_DEPS, true, declaredOnly);
+export function ensureCrudDeps(projectDir: string): string[] {
+  return addMissingDeps(projectDir, APSO_CRUD_DEPS, true);
 }
 
 /** The first x.y.z in a version range, as numbers; undefined for a range with none (file:, a tag). */
@@ -59,15 +49,9 @@ export function startsBelow(declared: string, wanted: string): boolean {
  * @param {string} projectDir - Directory holding the project's package.json.
  * @param {Record<string, string>} deps - Package names and version ranges.
  * @param {boolean} [raise] - Also replace a declared range that starts below the given one.
- * @param {string} [declaredOnly] - Apply changes to this package only if the manifest declares it.
  * @returns {string[]} Names added or raised (empty when nothing changed or no package.json).
  */
-export function addMissingDeps(
-  projectDir: string,
-  deps: Record<string, string>,
-  raise?: boolean,
-  declaredOnly?: string
-): string[] {
+export function addMissingDeps(projectDir: string, deps: Record<string, string>, raise?: boolean): string[] {
   const pkgPath = path.join(projectDir, "package.json");
   if (!fs.existsSync(pkgPath)) return [];
 
@@ -75,9 +59,7 @@ export function addMissingDeps(
   const pkg = JSON.parse(raw);
   const declared = { ...pkg.devDependencies, ...pkg.dependencies };
   const missing = Object.keys(deps).filter(
-    (name) =>
-      (name !== declaredOnly || Object.prototype.hasOwnProperty.call(declared, name)) &&
-      (!declared[name] || (raise && startsBelow(declared[name], deps[name])))
+    (name) => !declared[name] || (raise && startsBelow(declared[name], deps[name]))
   );
   if (missing.length === 0) return [];
 
@@ -114,7 +96,7 @@ export const TS_GRAPHQL_DEPS: Record<string, string> = {
 };
 
 /** MCP library with both audiences and OAuth scopes in its 401 challenge. */
-export const MCP_DEP: Record<string, string> = { "@apso/mcp": "0.5.0" };
+export const MCP_DEP: Record<string, string> = { "@apso/mcp": "^0.5.0" };
 
 const SWAGGER_SETUP = "SwaggerModule.setup('_docs', app, document);";
 

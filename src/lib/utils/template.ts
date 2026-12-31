@@ -22,7 +22,7 @@ export const TEMPLATE_REPOS: Record<TargetLanguage, string> = {
  * Python and Go use their template repositories' main branches.
  */
 export const TEMPLATE_REFS: Record<TargetLanguage, string> = {
-  typescript: "v2.1.4",
+  typescript: "v2.1.6",
   python: "main",
   go: "main",
 };

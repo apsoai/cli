@@ -59,7 +59,7 @@ describe("apso mcp serve over stdio", () => {
     }
   }, 120_000);
 
-  test("scaffold_api imports the Core request type for PostgREST-only projects", async () => {
+  test("scaffold_api imports the CRUD request type for PostgREST-only projects", async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "apso-mcp-serve-"));
     const transport = new StdioClientTransport({
       command: process.execPath,
@@ -81,7 +81,7 @@ describe("apso mcp serve over stdio", () => {
       const result = await client.callTool({ name: "scaffold_api", arguments: {} });
       expect(result.isError).toBeFalsy();
       const service = fs.readFileSync(path.join(cwd, "src/autogen/Widget/Widget.service.ts"), "utf8");
-      expect(service).toContain("import type { ParsedRequestParams } from '@apso/crud-core';");
+      expect(service).toContain("import type { ParsedRequestParams } from '@apso/crud';");
       expect(service).not.toContain("@apso/crud-request");
     } finally {
       await client.close();
