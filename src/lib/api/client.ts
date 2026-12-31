@@ -233,6 +233,12 @@ function buildUrl(
   return url.toString();
 }
 
+// A Buffer goes out byte for byte. Each other body goes out as JSON.
+function encodeBody(body: unknown): string | Buffer | undefined {
+  if (Buffer.isBuffer(body)) return body;
+  return body ? JSON.stringify(body) : undefined;
+}
+
 /**
  * Refresh the access token using the refresh token
  */
@@ -370,7 +376,7 @@ export async function apiRequest<T>(
         response = await fetch(url, {
           method,
           headers: requestHeaders,
-          body: body ? JSON.stringify(body) : undefined,
+          body: encodeBody(body),
           signal: controller.signal,
         });
       } finally {

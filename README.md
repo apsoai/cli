@@ -188,7 +188,7 @@ its foreign key `ON DELETE` or `ON UPDATE` actions.
 | [projects](#apso-projects) | | List services in a workspace |
 | [config](#apso-config) | `get`, `set`, `reset` | View or modify CLI configuration |
 | [schema](#apso-schema) | `diff`, `push`, `pull`, `validate` | Manage schema sync with platform |
-| [storage](#apso-storage-create) | `create`, `list`, `access`, `download`, `link`, `rm` | Manage storage buckets, their access and their files |
+| [storage](#apso-storage-create) | `create`, `list`, `access`, `upload`, `files`, `download`, `link`, `rm` | Manage storage buckets, their access and their files |
 | [mcp serve](#mcp-server-ai-editor-integration) | | Start MCP server for AI editors |
 
 ## Command reference
@@ -487,6 +487,42 @@ apso storage access invoices --private --json
 | `--json` | Output as JSON | `false` |
 
 Use one of `--public` and `--private`. The command asks for a confirmation before it changes a bucket to public access. If the terminal is not interactive, `--public` also needs `--yes`. A change to private access needs no confirmation.
+
+### `apso storage upload`
+
+Upload one local file to a storage bucket of the linked service. Only a workspace Owner or Admin with deploy access can use this command. The command uses your Apso login and needs no storage provider key.
+
+```bash
+apso storage upload invoices reports/january.pdf
+apso storage upload invoices reports/january.pdf --env staging --tenant acme
+apso storage upload invoices reports/january.pdf --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+The name in the bucket is the last part of the local path. The name cannot contain `%`, a backslash or a control character. If the bucket has a file with that name, the upload makes a new version of the file. The platform server accepts files of up to about 4.5 MB.
+
+If an upload does not complete, run the same command again. The CLI continues the same attempt, so the server does not store a duplicate version. For this purpose, the CLI keeps a random identifier in `~/.apso/storage-uploads/` until the upload is complete.
+
+### `apso storage files`
+
+List all the files of a storage bucket with their size in bytes and the time of their last change. Only a workspace Owner or Admin with deploy access can use this command.
+
+```bash
+apso storage files invoices
+apso storage files invoices --env staging --tenant acme
+apso storage files invoices --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
 
 ### `apso storage download`
 

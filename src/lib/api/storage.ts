@@ -32,6 +32,22 @@ export interface StorageObject {
   size: number | null;
 }
 
+/** One row of a bucket's file list. A null value is unknown to the server. */
+export interface StorageFile {
+  name: string;
+  size: number | null;
+  mimeType: string | null;
+  modifiedAt: string | null;
+  versionId: string | null;
+}
+
+/** The bytes to upload, with the name and the type that the server stores. */
+export interface UploadFile {
+  name: string;
+  contentType: string;
+  bytes: Buffer;
+}
+
 /** The platform server behind each web app origin. */
 const PLATFORM_SERVERS: Record<string, string> = {
   "https://app.apso.cloud": "https://api.apso.dev",
@@ -110,21 +126,67 @@ function adaptBucket(raw: Record<string, any> | null | undefined): StorageBucket
   };
 }
 
-// encodeURIComponent keeps "..", which would select a different route.
-const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+export const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
+// encodeURIComponent keeps "..", which would select a different route.
 function uuidSegment(id: unknown): string {
   if (typeof id !== "string" || !UUID.test(id)) throw unexpected();
   return encodeURIComponent(id);
 }
 
+const isSize = (size: unknown): boolean => size === null || (Number.isSafeInteger(size) && Number(size) >= 0);
+
 function adaptObject(raw: Record<string, any>): StorageObject {
   const size = raw.size ?? null;
-  if (size !== null && !(Number.isSafeInteger(size) && size >= 0)) throw unexpected();
+  if (!isSize(size)) throw unexpected();
   uuidSegment(raw.id);
   uuidSegment(raw.versionId);
   return { id: raw.id, name: raw.name, versionId: raw.versionId, size };
 }
+
+function adaptFile(raw: Record<string, any> | null | undefined): StorageFile {
+  if (
+    typeof raw?.name !== "string" ||
+    !isSize(raw.size) ||
+    [raw.mimeType, raw.modifiedAt, raw.versionId].some((value) => value !== null && typeof value !== "string")
+  ) {
+    throw unexpected();
+  }
+  const { name, size, mimeType, modifiedAt, versionId } = raw;
+  return { name, size, mimeType, modifiedAt, versionId };
+}
+
+const objectsPath = (target: StorageTarget, bucketId: string) =>
+  `${bucketsPath(target)}/${uuidSegment(bucketId)}/objects`;
+
+// Requests the next page only when the caller asks for it.
+async function* objectPages(
+  target: StorageTarget,
+  bucketId: string,
+  filter?: string
+): AsyncGenerator<Record<string, any>[]> {
+  const path = objectsPath(target, bucketId);
+  const used = new Set<string>();
+  let cursor: string | undefined;
+  for (;;) {
+    // Each page needs the cursor of the page before it.
+    // eslint-disable-next-line no-await-in-loop
+    const raw = await api.get<{ objects?: Record<string, any>[]; hasMore?: boolean; nextCursor?: unknown }>(path, {
+      ...requestOptions(target),
+      params: { filter, limit: 1000, cursor },
+    });
+    if (!Array.isArray(raw?.objects)) throw unexpected();
+    yield raw.objects;
+    if (!raw.hasMore) return;
+    const next = raw.nextCursor;
+    if (typeof next !== "string" || !next || used.has(next)) throw unexpected();
+    used.add(next);
+    cursor = next;
+  }
+}
+
+// The default of 30 seconds stops a slow upload.
+const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 
 const LINK_PATH = "/storage/links/";
 
@@ -152,25 +214,45 @@ export const storageApi = {
   // The server's filter matches a part of the name, so read each page until the
   // name is equal.
   async findObject(target: StorageTarget, bucketId: string, name: string): Promise<StorageObject | null> {
-    const path = `${bucketsPath(target)}/${uuidSegment(bucketId)}/objects`;
-    const used = new Set<string>();
-    let cursor: string | undefined;
-    for (;;) {
-      // Each page needs the cursor of the page before it.
-      // eslint-disable-next-line no-await-in-loop
-      const raw = await api.get<{ objects?: Record<string, any>[]; hasMore?: boolean; nextCursor?: unknown }>(path, {
-        ...requestOptions(target),
-        params: { filter: name, limit: 1000, cursor },
-      });
-      if (!Array.isArray(raw?.objects)) throw unexpected();
-      const found = raw.objects.find((object) => object?.name === name);
+    for await (const objects of objectPages(target, bucketId, name)) {
+      const found = objects.find((object) => object?.name === name);
       if (found) return adaptObject(found);
-      if (!raw.hasMore) return null;
-      const next = raw.nextCursor;
-      if (typeof next !== "string" || !next || used.has(next)) throw unexpected();
-      used.add(next);
-      cursor = next;
     }
+    return null;
+  },
+
+  async listObjects(target: StorageTarget, bucketId: string): Promise<StorageFile[]> {
+    const files: StorageFile[] = [];
+    for await (const objects of objectPages(target, bucketId)) {
+      files.push(...objects.map((object) => adaptFile(object)));
+    }
+    return files;
+  },
+
+  // The server returns the same version for each request with the same attemptId.
+  async uploadObject(
+    target: StorageTarget,
+    bucketId: string,
+    file: UploadFile,
+    attemptId: string
+  ): Promise<StorageObject> {
+    const options = requestOptions(target);
+    const raw = await api.post<{ object?: Record<string, any> }>(objectsPath(target, bucketId), file.bytes, {
+      ...options,
+      params: { name: file.name },
+      timeout: UPLOAD_TIMEOUT_MS,
+      headers: {
+        ...options.headers,
+        "Content-Type": "application/octet-stream",
+        "X-File-Content-Type": file.contentType,
+        "X-File-Size": String(file.bytes.length),
+        "X-Upload-Attempt-Id": attemptId,
+      },
+    });
+    if (!raw?.object) throw unexpected();
+    const object = adaptObject(raw.object);
+    if (object.name !== file.name || object.size !== file.bytes.length) throw unexpected();
+    return object;
   },
 
   // The link is a secret: no error from this method contains it.
