@@ -188,7 +188,7 @@ its foreign key `ON DELETE` or `ON UPDATE` actions.
 | [projects](#apso-projects) | | List services in a workspace |
 | [config](#apso-config) | `get`, `set`, `reset` | View or modify CLI configuration |
 | [schema](#apso-schema) | `diff`, `push`, `pull`, `validate` | Manage schema sync with platform |
-| [storage](#apso-storage-create) | `create`, `list` | Create and list storage buckets |
+| [storage](#apso-storage-create) | `create`, `list`, `download`, `link` | Manage storage buckets and their files |
 | [mcp serve](#mcp-server-ai-editor-integration) | | Start MCP server for AI editors |
 
 ## Command reference
@@ -464,6 +464,43 @@ apso storage list --json
 |--------|-------------|---------|
 | `--env` | Environment to target (`production` or `staging`) | `production` |
 | `--tenant` | Tenant key that owns the buckets | `default` |
+| `--json` | Output as JSON | `false` |
+
+### `apso storage download`
+
+Download a stored file of the linked service. Only a workspace Owner or Admin with deploy access can use this command.
+
+```bash
+apso storage download invoices 2026/january.pdf
+apso storage download invoices 2026/january.pdf --out copy.pdf --yes
+apso storage download invoices 2026/january.pdf --env staging --tenant acme --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--out` | Local path to write | The text after the last `/` of the file name, in the current directory |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--yes`, `-y` | Replace an existing local file without a prompt | `false` |
+| `--json` | Output as JSON | `false` |
+
+If the local file exists, the command asks before it replaces the file. With `--json`, or without a terminal, add `--yes`. The existing file stays until the download is complete. If the download fails, the command removes the partial file.
+
+### `apso storage link`
+
+Create an expiring link for a stored file. Only a workspace Owner or Admin with deploy access can use this command. Each person who has the link can download the file until the link expires.
+
+```bash
+apso storage link invoices 2026/january.pdf --expires 1h
+apso storage link invoices 2026/january.pdf --expires 7d --env staging --tenant acme
+apso storage link invoices 2026/january.pdf --expires 1h --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--expires` | Lifetime of the link (`15m`, `1h`, `1d` or `7d`) | Required |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
 | `--json` | Output as JSON | `false` |
 
 ## Global options
