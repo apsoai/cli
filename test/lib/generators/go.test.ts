@@ -1,13 +1,16 @@
-import { expect, describe, test, beforeAll, jest } from "@jest/globals";
+import { expect, describe, test, beforeAll, afterAll, jest } from "@jest/globals";
 import * as crypto from "crypto";
 import * as fs from "fs";
+import * as http from "http";
+import type { AddressInfo } from "net";
 import * as os from "os";
 import * as path from "path";
-import { execFileSync, spawnSync } from "child_process";
+import { execFile, execFileSync, spawnSync } from "child_process";
 import Generate from "../../../src/commands/generate";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { GeneratorConfig, Entity, Relationship } from "../../../src/lib/types";
 import { generateAll, generateAllFrom } from "../../helpers/generate-all";
+import { GO_MAIN } from "../../helpers/go-main";
 import { ApiType, parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 import { schemaModel, tableName } from "../../../src/lib/ddl";
 import { snakeCase } from "../../../src/lib/utils/casing";
@@ -1593,6 +1596,134 @@ const goBuild = (files: Map<string, string>, testPackage?: string) => {
   },
   120_000
 );
+
+// A Go project from the generate command, with its modules resolved (apsoai/cli#495).
+(spawnSync("go", ["version"]).status === 0 ? describe : describe.skip)("the MCP endpoint of a deployed Go service", () => {
+  const cwd = process.cwd();
+  let dir: string;
+  let jwks: http.Server;
+  let env: NodeJS.ProcessEnv;
+  const results: Record<"hosted" | "local", string> = { hosted: "", local: "" };
+  const goMod = () => fs.readFileSync(path.join(dir, "go.mod")).toString();
+
+  const generate = async () => {
+    const log = jest.spyOn(console, "log").mockReturnValue();
+    process.chdir(dir);
+    try {
+      await Generate.run(["--language", "go"]);
+    } finally {
+      process.chdir(cwd);
+      log.mockRestore();
+    }
+  };
+  // Asynchronous, so the JWKS server in this process can answer.
+  const go = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+    new Promise<{ ok: boolean; output: string }>((resolve) => {
+      execFile("go", args, { cwd: dir, env: { ...env, ...extra } }, (error, stdout, stderr) =>
+        resolve({ ok: !error, output: stdout + stderr })
+      );
+    });
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-go-mcp-host-"));
+    fs.mkdirSync(path.join(dir, "cmd"));
+    fs.writeFileSync(path.join(dir, "cmd", "main.go"), GO_MAIN);
+    fs.writeFileSync(path.join(dir, "go.mod"), "module app\n\ngo 1.25.0\n");
+    fs.writeFileSync(path.join(dir, ".apsorc"), JSON.stringify({
+      version: 2,
+      rootFolder: ".",
+      language: "go",
+      apiType: "Rest",
+      auth: { provider: "jwt", jwt: { issuer: "https://issuer.example.com/", audience: "api" }, claims: { organizationId: "orgId" } },
+      entities: [{ name: "LineItem", mcp: true, fields: [{ name: "total", type: "integer" }] }],
+      relationships: [],
+    }));
+
+    const [trusted, other] = [0, 1].map(() => crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }));
+    const segment = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const token = (key: crypto.KeyObject) => {
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      const claims = { iss: "https://issuer.example.com/", aud: "api", sub: "user_1", orgId: "org_a", exp };
+      const text = `${segment({ alg: "RS256", typ: "JWT", kid: "k1" })}.${segment(claims)}`;
+      return `${text}.${crypto.sign("RSA-SHA256", Buffer.from(text), key).toString("base64url")}`;
+    };
+    const keys = [{ ...trusted.publicKey.export({ format: "jwk" }), kid: "k1", alg: "RS256", use: "sig" }];
+    jwks = http.createServer((_, res) => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ keys }));
+    });
+    await new Promise<void>((resolve) => {
+      jwks.listen(0, "127.0.0.1", resolve);
+    });
+
+    env = {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(([name]) => !/^(APSO_|AUTH_|AWS_LAMBDA_|MCP_)/.test(name))
+      ),
+      GOFLAGS: "-mod=mod",
+      GOPROXY: process.env.GOPROXY || "https://proxy.golang.org,direct",
+      APSO_API_KEY: "fixture-service-key",
+      AUTH_JWKS_URI: `http://127.0.0.1:${(jwks.address() as AddressInfo).port}/jwks`,
+      TEST_USER_TOKEN: token(trusted.privateKey),
+      TEST_FORGED_TOKEN: token(other.privateKey),
+    };
+
+    await generate();
+    // Outside autogen/, where a second generation refuses a file it did not write.
+    fs.mkdirSync(path.join(dir, "mcphost"));
+    fs.copyFileSync(
+      path.join(__dirname, "../../fixtures/go-mcp-host_test.go"),
+      path.join(dir, "mcphost", "host_test.go")
+    );
+    const tidy = await go(["mod", "tidy"]);
+    if (!tidy.ok) throw new Error(tidy.output);
+    const args = ["test", "-count=1", "-v", "-run", "TestMCPHost", "./mcphost"];
+    const hosted = await go(args, { AWS_LAMBDA_FUNCTION_NAME: "my-service" });
+    const local = await go(args);
+    results.hosted = hosted.output;
+    results.local = local.output;
+  }, 300_000);
+
+  afterAll(() => {
+    jwks?.close();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const expectPassed = (mode: "hosted" | "local", cases: string[]) => {
+    for (const name of cases) expect(results[mode]).toContain(`--- PASS: TestMCPHost/${name} (`);
+  };
+
+  test("[495.1] answers a signed-in request with a public Host header on a hosted service", () => {
+    expectPassed("hosted", ["495.1"]);
+  });
+
+  test("[495.2] answers a signed-in request with a localhost Host header in local development", () => {
+    expectPassed("local", ["495.2"]);
+  });
+
+  test("[495.3] refuses a hosted request that has no valid credential", () => {
+    expectPassed("hosted", ["495.3_no_credential", "495.3_other_key", "495.3_API_key"]);
+  });
+
+  test("[495.4] keeps the localhost protection when the service is not hosted", () => {
+    expectPassed("local", ["495.4"]);
+  });
+
+  test("[495.5] answers an API key on the internal address of a hosted service", () => {
+    expectPassed("hosted", ["495.5"]);
+  });
+
+  test("[495.11] refuses a hosted internal request that has no valid API key", () => {
+    expectPassed("hosted", ["495.11_no_credential", "495.11_incorrect_key", "495.11_user_token"]);
+  });
+
+  test("[495.7] keeps the pinned version after go mod tidy and a second generation", async () => {
+    const tidied = goMod();
+    expect(tidied.split("github.com/modelcontextprotocol/go-sdk v1.9.1")).toHaveLength(2);
+    await generate();
+    expect(goMod()).toBe(tidied);
+  });
+});
 
 // apiType "Graphql" (apsoai/cli#318): a GraphQL endpoint at POST /api/graphql
 // whose resolvers call the generated services and the shared access check.
