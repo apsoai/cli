@@ -1,0 +1,160 @@
+# Add hosted storage tools to an existing service
+
+Use this guide if you have a deployed service without hosted storage tools. After the upgrade, signed-in users of your app can upload, list, download and delete files through the MCP endpoint of the service.
+
+## Required versions
+
+| Language | Minimum @apso/cli | Minimum shared package |
+| --- | --- | --- |
+| TypeScript | Not released | `@apso/mcp` Not released |
+| Python | Not released | No shared Apso package. `apso generate` adds the public library `mcp>=2.3,<3`. |
+| Go | Not released | No shared Apso package. The generated code uses `github.com/modelcontextprotocol/go-sdk`. |
+
+The hosted storage tools are not available while a cell says `Not released`.
+
+If you installed the CLI with npm, update it with this command:
+
+```bash
+npm install -g @apso/cli@latest
+```
+
+If you installed the CLI with Homebrew, update it with this command:
+
+```bash
+brew upgrade apso
+```
+
+Show the installed version:
+
+```bash
+apso --version
+```
+
+Compare the result with the table. Continue only if your version is equal to or later than the minimum version.
+
+## Before you start
+
+- The service needs an `auth` block with a sign-in provider in `.apsorc`. Without it, the CLI generates no storage tools. An API key alone is not sufficient.
+- A workspace Owner or Admin with deploy access must do the bucket and deploy steps.
+- Storage must be on in the dashboard for staging and for production. If Storage is off, a staging deploy that declares a private bucket fails.
+
+## Add the storage declaration
+
+Add the `storage` property to your existing `.apsorc`. Keep the other properties.
+
+```json
+{
+  "storage": {
+    "buckets": [
+      { "name": "invoices", "public": false }
+    ]
+  }
+}
+```
+
+This guide uses the bucket name `invoices`. If you use a different name, change it in each command.
+
+## Regenerate the service
+
+1. Validate the schema:
+
+   ```bash
+   apso schema validate --local
+   ```
+
+2. Generate the code:
+
+   ```bash
+   apso generate
+   ```
+
+3. If the command stops because `.apso/autogen.lock` is absent, commit the project. After that commit, run this command:
+
+   ```bash
+   apso generate --adopt
+   ```
+
+4. Install the dependencies of the service:
+   - For TypeScript, run `npm install`.
+   - For Go, run `go mod tidy`.
+   - For Python, install the project again in its virtual environment.
+5. Examine the changes.
+6. Commit the changes.
+
+## Redeploy the service
+
+A service reads its bucket configuration only when it starts. Thus, the bucket must exist before the deploy.
+
+1. Create the staging bucket. The command succeeds if the private bucket exists.
+
+   ```bash
+   apso storage create invoices --env staging
+   ```
+
+2. Push the schema. A staging deploy reads the bucket declarations from the stored schema.
+
+   ```bash
+   apso schema push
+   ```
+
+3. Deploy to staging:
+
+   ```bash
+   apso deploy --env staging
+   ```
+
+4. Do the procedure in [Verify the storage tools](#verify-the-storage-tools) on staging.
+5. Create the production bucket. A production deploy creates no bucket.
+
+   ```bash
+   apso storage create invoices --env production
+   ```
+
+6. Deploy to production:
+
+   ```bash
+   apso deploy --env production
+   ```
+
+`apso deploy` uploads the local code to the connected repository. A separate `git push` is not necessary.
+
+## Verify the storage tools
+
+You must be a signed-in user of the app. An API key at `/mcp/internal` does not get the four tools.
+
+`apso deploy` prints the endpoint of the service. The argument names are different between languages. The input schema in the tool list gives the correct names.
+
+1. Connect an MCP client to `<endpoint>/mcp`.
+2. Sign in as a user of the app.
+3. List the tools.
+4. Make sure that `upload_file`, `list_files`, `download_file` and `delete_file` are in the list.
+5. Call `upload_file` with a small test file.
+6. Record the version ID from the result.
+7. Call `list_files`.
+8. Find the test file in the result.
+9. Call `download_file` for the test file.
+10. Compare the downloaded bytes with the uploaded bytes.
+11. Call `delete_file` with the recorded version ID. This call deletes only the uploaded version.
+
+If the four tools are absent, do these steps:
+
+1. Examine the `auth` block in `.apsorc`.
+2. Make sure that the bucket name in `.apsorc` is the same as the name of the created bucket.
+3. Make sure that Storage is on in the dashboard for that environment.
+4. Deploy the service again.
+
+`create_file_link` is not one of the four tools. Its absence is not a failure.
+
+## Existing files
+
+Files that you uploaded before the redeployment stay available. The platform keeps the files outside the service, and a deploy does not change or delete a bucket.
+
+To see the files in a bucket, run this command:
+
+```bash
+apso storage files invoices --env staging
+```
+
+## Services without storage
+
+A service without a `storage` declaration does not change. The storage release adds no storage file, tool or bucket to such a service.

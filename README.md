@@ -720,6 +720,8 @@ Only `buckets`, `name`, `public`, and `versioning` are permitted at their respec
 Provider credentials never belong in `.apsorc`.
 The CLI cannot find a credential in a valid bucket name.
 
+To add storage tools to a deployed service, see [Add hosted storage tools to an existing service](docs/hosted-storage-upgrade.md).
+
 Validate the declaration with `apso schema validate --local`.
 Code generation preserves the declaration and makes no provider request.
 Declaration removal never requests data deletion for buckets, objects, or versions.
