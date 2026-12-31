@@ -201,39 +201,53 @@ async function withStorageAccess(
   }
 }
 
-test.each<[[string, string], [string, string], Record<string, unknown>]>([
-  [["org_id", "sub"], ["same", "same"], { allow: true, prefix: "same/" }],
-  [["sub", "sub"], ["same", "org_1"], { allow: true, prefix: "same/" }],
-  [["org_id", "sub"], ["user_a", "org_1"], { allow: true, prefixes: ["org_1/", "user_a/"] }],
-])("[520.5] returns each permitted folder once in policy order from the access hook (%j)", async ([firstClaim, secondClaim], [subValue, orgValue], expected) => {
+test("[520.5] returns each permitted folder once in policy order from the access hook", async () => {
   const manifest = path.join(path.dirname(require.resolve("@apso/mcp")), "..", "package.json");
   expect(JSON.parse(fs.readFileSync(manifest).toString()).version).toBe("0.8.1");
-  await withStorageAccess([folder(firstClaim, "list"), folder(secondClaim, "list")], (access) => {
-    const decision = access({ operation: "list", claims: { claims: { sub: subValue, "org_id": orgValue } } });
-    expect(decision).toStrictEqual(expected);
-  });
+  const cases: [[string, string], [string, string], Record<string, unknown>][] = [
+    [["org_id", "sub"], ["same", "same"], { allow: true, prefix: "same/" }],
+    [["sub", "sub"], ["same", "org_1"], { allow: true, prefix: "same/" }],
+    [["org_id", "sub"], ["user_a", "org_1"], { allow: true, prefixes: ["org_1/", "user_a/"] }],
+  ];
+  for (const [[firstClaim, secondClaim], [subValue, orgValue], expected] of cases) {
+    // eslint-disable-next-line no-await-in-loop -- isolate each generated fixture
+    await withStorageAccess([folder(firstClaim, "list"), folder(secondClaim, "list")], (access) => {
+      const decision = access({ operation: "list", claims: { claims: { sub: subValue, "org_id": orgValue } } });
+      expect(decision).toStrictEqual(expected);
+    });
+  }
 });
 
-test.each<[string, string, boolean]>([
-  ["^0.8.0", "^0.8.1", true],
-  ["0.8.0", "^0.8.1", true],
-  ["^0.9.0", "^0.9.0", false],
-])("[520.7] generates a TypeScript storage service with @apso/mcp %s -> %s and no first-folder warning", async (declared, expected, expectHint) => {
+test("[520.7] generates a TypeScript storage service with @apso/mcp ^0.8.1 and no first-folder warning", async () => {
   const policies = [folder("org_id", "list"), folder("sub", "list")];
-  writeProject(dir, apsorc({ storage: storageWith(policies) }), {
-    bootstrap: WIRED_BOOTSTRAP,
-    dependencies: { ...APSO_CRUD_DEPS, ...LOGGING_DEP, ...JOSE_DEP, "@apso/mcp": declared },
-  });
-  const generated = await tryGenerate(dir);
-  expect(generated.error).toBeUndefined();
-  expect(mcpVersion()).toBe(expected);
-  expect(generated.output).not.toContain(FIRST_FOLDER);
-  if (expectHint) expect(generated.output).toContain("Run npm install");
-  else expect(generated.output).not.toContain("Run npm install");
+  const cases: [string, string, boolean][] = [
+    ["^0.8.0", "^0.8.1", true],
+    ["0.8.0", "^0.8.1", true],
+    ["^0.9.0", "^0.9.0", false],
+  ];
+  for (const [declared, expected, expectHint] of cases) {
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-storage-mcp-"));
+    try {
+      writeProject(projectDir, apsorc({ storage: storageWith(policies) }), {
+        bootstrap: WIRED_BOOTSTRAP,
+        dependencies: { ...APSO_CRUD_DEPS, ...LOGGING_DEP, ...JOSE_DEP, "@apso/mcp": declared },
+      });
+      // eslint-disable-next-line no-await-in-loop -- isolate each generated fixture
+      const generated = await tryGenerate(projectDir);
+      expect(generated.error).toBeUndefined();
+      expect(JSON.parse(read(projectDir, "package.json")).dependencies["@apso/mcp"]).toBe(expected);
+      expect(generated.output).not.toContain(FIRST_FOLDER);
+      if (expectHint) expect(generated.output).toContain("Run npm install");
+      else expect(generated.output).not.toContain("Run npm install");
 
-  const validated = await validate(dir);
-  expect(validated.error).toBeUndefined();
-  expect(validated.output).not.toContain(FIRST_FOLDER);
+      // eslint-disable-next-line no-await-in-loop -- validate after generate
+      const validated = await validate(projectDir);
+      expect(validated.error).toBeUndefined();
+      expect(validated.output).not.toContain(FIRST_FOLDER);
+    } finally {
+      fs.rmSync(projectDir, { recursive: true, force: true });
+    }
+  }
 });
 
 test("[520.9] fails closed for multi-folder list_files when installed @apso/mcp is below 0.8.1", async () => {

@@ -928,13 +928,18 @@ describe("storage policies", () => {
     }
   });
 
-  test.each<[string, unknown, string]>([
-    ["sub", undefined, "user_a/a.txt"],
-    ["alt_id", "org_1", "org_1/b.txt"],
-  ])("[520.4] lists only the valid folder when one of two folder policy claims is absent (%s)", async (secondClaim, orgId, expected) => {
-    const service = await serviceFor([folder("org_id", "list"), folder(secondClaim, "list")]);
+  test("[520.4] lists only the valid folder when one of two folder policy claims is absent", async () => {
     for (const name of ["org_1/b.txt", "user_a/a.txt", "org_2/c.txt"]) platform.put(name, name);
-    await expectFiles(service.call("/mcp", person("user_a", orgId), "list_files"), [expected]);
+    const cases: [string, unknown, string][] = [
+      ["sub", undefined, "user_a/a.txt"],
+      ["alt_id", "org_1", "org_1/b.txt"],
+    ];
+    for (const [secondClaim, orgId, expected] of cases) {
+      // eslint-disable-next-line no-await-in-loop -- one service operates at a time
+      const service = await serviceFor([folder("org_id", "list"), folder(secondClaim, "list")]);
+      // eslint-disable-next-line no-await-in-loop -- one call at a time
+      await expectFiles(service.call("/mcp", person("user_a", orgId), "list_files"), [expected]);
+    }
   });
 
   test("[520.6] lists all bucket files when a signed-in policy also permits list", async () => {
