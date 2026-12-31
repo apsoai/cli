@@ -75,7 +75,7 @@ Add to your MCP configuration:
 | Resource | URI | Description |
 |----------|-----|-------------|
 | Schema reference | `apso://schema-guide` | Schema design guidelines and examples |
-| Current schema | `apso://current-schema` | Your project's current `.apsorc` |
+| Current schema | `apso://current-schema` | The validated `.apsorc` of your project, as JSON without comments |
 
 ## Connect
 
@@ -206,6 +206,7 @@ APSO_TOKEN=<token> apso init --name my-app --language python
 |--------|-------------|---------|
 | `-n, --name` | Project name | _(prompted)_ |
 | `-l, --language` | Target language (`typescript`, `python`, `go`) | _(prompted)_ |
+| `--schema` | Use this `.apsorc` as the schema of the new project. The file must be plain JSON without comments | _(template schema)_ |
 
 `apso init` registers every new service with Apso, so it needs a login. Run `apso login` first, or set `APSO_TOKEN` for CI and scripts. A headless run (CI, an agent, no TTY) also needs an active workspace: run `apso use <slug>` first. `apso init` lets you create a new project or clone an existing one from the platform. It writes the service's `serviceName`, `serviceId` and `workspaceId` into `.apsorc`, and `apso link` does the same.
 
@@ -287,7 +288,7 @@ apso deploy --no-wait
 | Option | Description | Default |
 |--------|-------------|---------|
 | `-y, --yes` | Skip confirmation prompt | `false` |
-| `--skip-migrate` | Skip local migration validation | `false` |
+| `--skip-migrate` | Skip local migration validation. A deploy that pushes code still checks the `storage` declaration | `false` |
 | `--no-wait` | Trigger deploy without waiting for completion | `false` |
 
 If schema changes are detected, `apso deploy` shows the migration SQL and asks for confirmation before proceeding. If the migration fails locally, the deploy is blocked.
@@ -508,3 +509,42 @@ env DEBUG=* ./bin/run generate
 ## License
 
 MIT
+
+## Storage declarations
+
+The optional `storage` block declares bucket metadata in `.apsorc`.
+
+```json
+{
+  "storage": {
+    "buckets": [
+      { "name": "invoices", "public": false, "versioning": true }
+    ]
+  }
+}
+```
+
+Each bucket requires a unique `name` with 1 to 80 Unicode code points and at least one non-whitespace character.
+The CLI preserves the exact name.
+The optional `public` flag defaults to false.
+The optional `versioning` flag accepts a boolean.
+If `versioning` is absent, the CLI makes no versioning request.
+Only `buckets`, `name`, `public`, and `versioning` are permitted at their respective levels.
+Provider credentials never belong in `.apsorc`.
+The CLI cannot find a credential in a valid bucket name.
+
+Validate the declaration with `apso schema validate --local`.
+Code generation preserves the declaration and makes no provider request.
+Declaration removal never requests data deletion for buckets, objects, or versions.
+These declarations do not perform provider operations.
+
+If you run a command in a subdirectory of your home directory, the CLI does not use `~/.apsorc` as the project file.
+The CLI ignores storage from `~/.apsorc`.
+Commands such as `apso generate` continue to merge the other properties of `~/.apsorc`.
+If your project is in the home directory, run its commands from the home directory.
+
+`apso init --schema` requires plain JSON without comments, because it writes the service identity into the new `.apsorc`.
+
+If the remote schema omits storage, `apso schema pull` retains local storage and reports this action.
+An explicit remote empty `buckets` array replaces the local declaration with that empty array.
+A subsequent `apso schema push` publishes the retained declaration on the platform.

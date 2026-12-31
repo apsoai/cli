@@ -6,7 +6,7 @@ import BaseCommand from "../lib/base-command";
 import { readApsorcFile } from "../lib/apsorc-parser";
 import { writePlannedMigration } from "../lib/ddl/migration-file";
 import { openQuestions, Plan, planWithAnswers, Question } from "../lib/plan";
-import { Baseline, baselineFile, resolveBaseline } from "../lib/plan/baseline";
+import { Baseline, baselineFile, readSavedPlan, resolveBaseline } from "../lib/plan/baseline";
 import { describeQuestion, optionLabel, splitDefaults, sqlHint } from "../lib/plan/prompts";
 import {
   cliBinPath,
@@ -112,11 +112,9 @@ export default class Migrate extends BaseCommand {
     }
     this.say(`Comparing with ${baseline.source}.`);
 
-    const previous: Plan | undefined = fs.existsSync(planPath)
-      ? JSON.parse(fs.readFileSync(planPath).toString())
-      : undefined;
     let plan: Plan;
     try {
+      const previous = fs.existsSync(planPath) ? readSavedPlan(planPath) : undefined;
       plan = planWithAnswers(baseline.schema, apsorc, previous, flags.answer);
     } catch (error) {
       this.fail((error as Error).message);
@@ -151,6 +149,19 @@ export default class Migrate extends BaseCommand {
 
     const written = writePlannedMigration(cwd, baseline.schema, flags.name, planPath);
     if (!written.ok) this.fail(written.steps.map((s) => s.output).filter(Boolean).join("\n"));
+    if (!written.needed && written.schemaUpdated) {
+      const update = { schemaUpdated: true, backup: written.backup };
+      this.say(`Updated .apsorc with the nullable answers. The initial file is in ${written.backup}.`);
+      if (!flags["skip-generate"]) {
+        this.say("Regenerating code for updated .apsorc...");
+        const language = apsorc.language ?? "typescript";
+        const gen = await run(process.execPath, [cliBin, "generate", "--language", language], cwd);
+        if (!gen.ok) this.fail(`apso generate failed:\n${gen.output.trim().split("\n").slice(-15).join("\n")}`, update);
+      }
+      this.say("The database already matches the updated .apsorc. No migration is necessary.");
+      this.out("up-to-date", update);
+      return;
+    }
     if (!written.needed) {
       this.say("The database already matches .apsorc. Nothing to migrate.");
       this.out("up-to-date", {});

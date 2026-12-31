@@ -38,6 +38,7 @@
     "debug": "^4.3.4",
     "eta": "^2.0.0",
     "inquirer": "^8.2.7",
+    "jsonc-parser": "^3.3.1",
     "ora": "^5.4.1",
     "pg": "^8.21.0",
     "pg-connection-string": "^2.14.0",
