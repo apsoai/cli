@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import inquirer from "inquirer";
 
 jest.mock("../../../src/lib/telemetry/telemetry");
 
+import StorageAccess from "../../../src/commands/storage/access";
 import StorageCreate from "../../../src/commands/storage/create";
 import StorageList from "../../../src/commands/storage/list";
 
@@ -13,7 +15,8 @@ const APP = "https://app.apso.cloud";
 const SERVER = "https://api.apso.dev";
 const BUCKET_PATH =
   "/workspaces/42/services/100/environments/production/tenants/default/storage/buckets";
-const STORAGE_PATH = /\/storage\/buckets$/;
+const APPROVAL_PATH = BUCKET_PATH + "/id-invoices/public-read-approval";
+const STORAGE_PATH = /\/storage\/buckets(\/|$)/;
 
 type RawBucket = {
   id: string;
@@ -33,6 +36,8 @@ type Result = { error: (Error & { oclif?: { exit?: number } }) | null; stdout: s
 const realFetch = global.fetch;
 let savedEnv: NodeJS.ProcessEnv;
 let savedExitCode: typeof process.exitCode;
+let savedStdinTty: PropertyDescriptor | undefined;
+let savedStdoutTty: PropertyDescriptor | undefined;
 let dir: string;
 let calls: Call[];
 // The service id that the platform returns for the linked slug.
@@ -56,6 +61,18 @@ const bucket = (name: string, isPublic = false, archivedAt: string | null = null
 const linkPath = () => path.join(dir, ".apso", "link.json");
 const storageCalls = () => calls.filter((c) => STORAGE_PATH.test(c.path));
 const posts = () => storageCalls().filter((c) => c.method === "POST");
+const patches = () => storageCalls().filter((c) => c.method === "PATCH");
+
+const setTty = (stream: NodeJS.ReadStream | NodeJS.WriteStream, value: boolean) =>
+  Object.defineProperty(stream, "isTTY", { value, configurable: true });
+
+const restoreTty = (
+  stream: NodeJS.ReadStream | NodeJS.WriteStream,
+  descriptor: PropertyDescriptor | undefined
+) => {
+  if (descriptor) Object.defineProperty(stream, "isTTY", descriptor);
+  else delete (stream as { isTTY?: boolean }).isTTY;
+};
 
 const signIn = (expiresAt = "2099-01-01T00:00:00.000Z") =>
   fs.writeFileSync(
@@ -79,7 +96,27 @@ const bucketStore = (...names: string[]) => {
   };
 };
 
-async function run(command: typeof StorageCreate | typeof StorageList, args: string[]): Promise<Result> {
+// A platform server that holds one bucket and changes its access.
+const accessStore = (stored: RawBucket) => (call: Call): Response => {
+  if (call.method === "GET") return json(200, { buckets: [bucket("reports"), stored] });
+  if (call.method === "POST" && call.path.endsWith(`/${stored.id}/public-read-approval`)) {
+    stored.isPublic = true;
+    return json(200, { bucket: stored });
+  }
+  if (call.method === "PATCH" && call.path.endsWith(`/${stored.id}`)) {
+    stored.isPublic = (call.body as { isPublic: boolean }).isPublic;
+    return json(200, { bucket: stored });
+  }
+  return json(400, { message: "Unexpected access request" });
+};
+
+// Lists the private bucket "invoices" and answers each access change with one response.
+const answerChange = (answer: () => Response) => (call: Call): Response =>
+  call.method === "GET" ? json(200, { buckets: [bucket("invoices")] }) : answer();
+
+type StorageCommand = typeof StorageAccess | typeof StorageCreate | typeof StorageList;
+
+async function run(command: StorageCommand, args: string[]): Promise<Result> {
   const lines: string[] = [];
   const log = jest.spyOn(command.prototype, "log").mockImplementation((line) => {
     lines.push(String(line));
@@ -96,6 +133,10 @@ async function run(command: typeof StorageCreate | typeof StorageList, args: str
 
 const create = (...args: string[]) => run(StorageCreate, ["invoices", ...args]);
 const list = (...args: string[]) => run(StorageList, args);
+const access = (...args: string[]) => run(StorageAccess, ["invoices", ...args]);
+
+const mockPrompt = (ok: boolean) =>
+  jest.spyOn(inquirer, "prompt").mockImplementation((async () => ({ ok })) as unknown as typeof inquirer.prompt);
 
 const expectLinkRefusal = async () => {
   for (const command of [list, create]) {
@@ -114,8 +155,12 @@ describe("apso storage (#465)", () => {
     // oclif sets process.exitCode for each error, which would fail the jest run.
     savedExitCode = process.exitCode;
     for (const key of Object.keys(process.env)) {
-      if (/^APSO_|R2|CLOUDFLARE/.test(key)) delete process.env[key];
+      if (key === "CI" || /^APSO_|R2|CLOUDFLARE/.test(key)) delete process.env[key];
     }
+    savedStdinTty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    savedStdoutTty = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    setTty(process.stdin, true);
+    setTty(process.stdout, true);
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-storage-"));
     process.env.APSO_CONFIG_DIR = dir;
     process.env.APSO_CACHE_DIR = path.join(dir, "cache");
@@ -162,6 +207,8 @@ describe("apso storage (#465)", () => {
     jest.restoreAllMocks();
     process.env = savedEnv;
     process.exitCode = savedExitCode;
+    restoreTty(process.stdin, savedStdinTty);
+    restoreTty(process.stdout, savedStdoutTty);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -552,4 +599,202 @@ describe("apso storage (#465)", () => {
       await expectLinkRefusal();
     }
   );
+
+  describe("access (#478)", () => {
+    let prompt: ReturnType<typeof mockPrompt>;
+
+    beforeEach(() => {
+      storage = accessStore(bucket("invoices"));
+      prompt = mockPrompt(true);
+    });
+
+    it("[478.1] changes a bucket to public access after confirmation", async () => {
+      const { error, stdout } = await access("--public");
+      expect(error).toBeNull();
+      expect(prompt).toHaveBeenCalledTimes(1);
+      const [question] = prompt.mock.calls[0][0] as unknown as { message: string; default: boolean }[];
+      expect(question.default).toBe(false);
+      for (const text of ["bucket setting", "invoices", "my-api", "production", "default", "public read access"]) {
+        expect(question.message).toContain(text);
+      }
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0]).toMatchObject({ origin: SERVER, path: APPROVAL_PATH });
+      expect(posts()[0].headers.Authorization).toBe("Bearer token-1");
+      expect(posts()[0].body).toEqual({});
+      expect(patches()).toHaveLength(0);
+      for (const text of ["bucket setting", "invoices", "public"]) expect(stdout).toContain(text);
+    });
+
+    it("[478.2] changes a bucket to public access with --yes and no prompt", async () => {
+      setTty(process.stdin, false);
+      const { error } = await access("--public", "--yes");
+      expect(error).toBeNull();
+      expect(prompt).not.toHaveBeenCalled();
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0]).toMatchObject({ origin: SERVER, path: APPROVAL_PATH });
+    });
+
+    it("[478.3] changes a bucket to private access without confirmation", async () => {
+      storage = accessStore(bucket("invoices", true));
+      setTty(process.stdin, false);
+      const { error, stdout } = await access("--private");
+      expect(error).toBeNull();
+      expect(prompt).not.toHaveBeenCalled();
+      expect(patches()).toHaveLength(1);
+      expect(patches()[0]).toMatchObject({ origin: SERVER, path: BUCKET_PATH + "/id-invoices" });
+      expect(patches()[0].body).toEqual({ isPublic: false });
+      expect(posts()).toHaveLength(0);
+      for (const text of ["bucket setting", "invoices", "private"]) expect(stdout).toContain(text);
+    });
+
+    it.each([
+      [["--public", "--yes"], true],
+      [["--private"], false],
+    ])("[478.4] prints the bucket setting for %j as JSON", async (flags, isPublic) => {
+      const { error, stdout } = await access(...flags, "--json");
+      expect(error).toBeNull();
+      expect(JSON.parse(stdout)).toEqual({
+        service: "my-api",
+        environment: "production",
+        tenant: "default",
+        bucket: { id: "id-invoices", name: "invoices", isPublic, archivedAt: null },
+      });
+    });
+
+    it("[478.5] selects the environment and the tenant with flags", async () => {
+      const { error, stdout } = await access("--public", "--yes", "--env", "staging", "--tenant", "acme");
+      expect(error).toBeNull();
+      expect(storageCalls().map((c) => c.method)).toEqual(["GET", "POST"]);
+      for (const call of storageCalls()) {
+        expect(call.path).toContain("/environments/staging/tenants/acme/storage/buckets");
+      }
+      expect(stdout).toContain("staging");
+      expect(stdout).toContain("acme");
+    });
+
+    it("[478.6] keeps the bucket setting when the user declines the prompt", async () => {
+      prompt = mockPrompt(false);
+      const { error, stdout } = await access("--public");
+      expect(error).toBeNull();
+      expect(prompt).toHaveBeenCalledTimes(1);
+      expect(stdout).toContain("Cancelled.");
+      expect(posts()).toHaveLength(0);
+      expect(patches()).toHaveLength(0);
+    });
+
+    it.each<[string, () => void]>([
+      ["stdin.isTTY=false", () => setTty(process.stdin, false)],
+      ["stdout.isTTY=false", () => setTty(process.stdout, false)],
+      ["CI=true", () => { process.env.CI = "true"; }],
+      ["APSO_NONINTERACTIVE=1", () => { process.env.APSO_NONINTERACTIVE = "1"; }],
+    ])("[478.7] refuses a public access change without --yes when %s", async (_condition, apply) => {
+      apply();
+      const { error } = await access("--public");
+      expect(error?.oclif?.exit).toBe(2);
+      expect(error?.message).toContain("Running non-interactively");
+      expect(error?.message).toContain("--yes");
+      expect(prompt).not.toHaveBeenCalled();
+      expect(posts()).toHaveLength(0);
+    });
+
+    it("[478.8] refuses an access change when the user is not a workspace Owner or Admin", async () => {
+      storage = () => json(403, { statusCode: 403, message: "Forbidden" });
+      for (const { error } of [await access("--public", "--yes"), await access("--private")]) {
+        expect(error?.oclif?.exit).toBeGreaterThan(0);
+        expect(error?.message).toContain("Owner or Admin");
+      }
+      expect(posts()).toHaveLength(0);
+      expect(patches()).toHaveLength(0);
+    });
+
+    it("[478.9] reports a failure when the server denies the public approval", async () => {
+      storage = answerChange(() => json(403, { statusCode: 403, message: "Forbidden" }));
+      const { error, stdout } = await access("--public", "--yes", "--json");
+      expect(error?.oclif?.exit).toBeGreaterThan(0);
+      expect(error?.message).toContain("Owner or Admin");
+      expect(posts().map((c) => c.path)).toEqual([APPROVAL_PATH]);
+      expect(stdout).toBe("");
+    });
+
+    it("[478.10] refuses a change when the bucket name does not exist", async () => {
+      for (const flag of ["--public", "--private"]) {
+        // eslint-disable-next-line no-await-in-loop
+        const { error } = await run(StorageAccess, ["Invoices", flag]);
+        expect(error?.oclif?.exit).toBeGreaterThan(0);
+        expect(error?.message).toContain("Invoices");
+        expect(error?.message).toContain("apso storage list");
+      }
+      expect(prompt).not.toHaveBeenCalled();
+      expect(posts()).toHaveLength(0);
+      expect(patches()).toHaveLength(0);
+    });
+
+    it("[478.11] refuses a change when the login is expired", async () => {
+      storage = () => json(401, { message: "Unauthorized" });
+      for (const { error } of [await access("--public", "--yes"), await access("--private")]) {
+        expect(error).not.toBeNull();
+        expect(error?.message).toContain("apso login");
+      }
+      expect(calls.filter((c) => c.path === "/api/auth/cli/refresh").map((c) => c.origin)).toContain(APP);
+      expect(posts()).toHaveLength(0);
+      expect(patches()).toHaveLength(0);
+    });
+
+    it.each([
+      ["[478.12] refuses the command when both --public and --private are present", ["--public", "--private", "--yes"]],
+      ["[478.13] refuses the command when --public and --private are both absent", ["--yes"]],
+    ])("%s", async (_name, flags) => {
+      const { error } = await access(...flags);
+      expect(error?.oclif?.exit).toBeGreaterThan(0);
+      expect(error?.message).toContain("--public");
+      expect(error?.message).toContain("--private");
+      expect(storageCalls()).toHaveLength(0);
+    });
+
+    it("[478.14] refuses a change when the bucket is archived", async () => {
+      storage = accessStore(bucket("invoices", false, "2026-12-01T00:00:00.000Z"));
+      for (const { error } of [await access("--public"), await access("--private")]) {
+        expect(error?.oclif?.exit).toBeGreaterThan(0);
+        expect(error?.message).toContain("invoices");
+        expect(error?.message).toContain("archived");
+      }
+      expect(prompt).not.toHaveBeenCalled();
+      expect(posts()).toHaveLength(0);
+      expect(patches()).toHaveLength(0);
+    });
+
+    it("[478.15] sends a change one time when the server reports a storage failure", async () => {
+      storage = answerChange(() => json(503, { statusCode: 503, message: "Storage unavailable" }));
+      for (const { error, stdout } of [await access("--public", "--yes"), await access("--private")]) {
+        expect(error).not.toBeNull();
+        expect(error?.message).toContain("Storage unavailable");
+        expect(stdout).not.toContain("bucket setting");
+      }
+      expect(posts()).toHaveLength(1);
+      expect(patches()).toHaveLength(1);
+    });
+
+    it.each([
+      [["--public", "--yes"], "id-invoices", false],
+      [["--public", "--yes"], "id-other", true],
+      [["--private"], "id-invoices", true],
+      [["--private"], "id-other", false],
+    ])("[478.16] reports a failure when %j gets the bucket %s with isPublic %s", async (flags, id, isPublic) => {
+      storage = answerChange(() => json(200, { bucket: { ...bucket("invoices", isPublic), id } }));
+      const { error, stdout } = await access(...flags, "--json");
+      expect(error).not.toBeNull();
+      expect(error?.message).toContain("unexpected");
+      expect(stdout).toBe("");
+      expect(posts().length + patches().length).toBe(1);
+    });
+
+    it("[478.17] sends the approval when the bucket already has public access", async () => {
+      storage = accessStore(bucket("invoices", true));
+      const { error, stdout } = await access("--public", "--yes");
+      expect(error).toBeNull();
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0]).toMatchObject({ origin: SERVER, path: APPROVAL_PATH });
+      for (const text of ["bucket setting", "invoices", "public"]) expect(stdout).toContain(text);
+    });
+  });
 });
