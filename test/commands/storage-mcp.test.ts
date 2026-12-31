@@ -357,11 +357,11 @@ describe("a service with storage and entity tools", () => {
       expect(platform.issued.size).toBe(0);
     });
 
-    test.each<[string, Record<string, string>]>([
+    test.each([
       ["no operator session", {}],
       ["the operator session in the X-Apso-Operator-Token header", SESSION],
       ["the operator session in the Authorization header", { authorization: "Bearer " + OPERATOR }],
-    ])("[500.6] gives a caller with only the service API key no storage tool: %s", async (_label, session) => {
+    ] as [string, Record<string, string>][])("[500.6] gives a caller with only the service API key no storage tool: %s", async (_label, session) => {
       platform.put("report.bin", BYTES);
       const caller = { ...KEY, ...session };
       expect(await service.tools("/mcp/internal", caller)).not.toContain(LINK_TOOL);
@@ -437,11 +437,11 @@ describe("a service with storage and entity tools", () => {
       expect(await fetchLink(link)).toEqual({ status: 200, bytes: Buffer.from("old") });
     });
 
-    test.each<[string, Record<string, string>]>([
+    test.each([
       ["no user token", {}],
       ["a user token that is not valid", { authorization: "Bearer not.a.token" }],
       ["only the service API key", KEY],
-    ])("[500.17] refuses an operator session without a verified user: %s", (_label, credential) => expectNoUser(service, credential));
+    ] as [string, Record<string, string>][])("[500.17] refuses an operator session without a verified user: %s", (_label, credential) => expectNoUser(service, credential));
   });
 
   describe("behind the platform gateway", () => {
@@ -638,11 +638,11 @@ describe("file links with other settings", () => {
     });
     afterAll(() => service?.stop());
 
-    test.each<[string, string[], string, boolean]>([
+    test.each([
       ["permission without scope", ["storage:download"], "openid", false],
       ["scope without permission", ALL.filter((item) => item !== "storage:download"), "openid storage:download", false],
       ["permission and scope", ["storage:download"], "openid storage:download", true],
-    ])("[500.16] needs the download permission as an OAuth scope: %s", async (_label, permissions, scope, allowed) => {
+    ] as [string, string[], string, boolean][])("[500.16] needs the download permission as an OAuth scope: %s", async (_label, permissions, scope, allowed) => {
       platform.put("report.bin", BYTES);
       const result = service.call("/mcp", { ...member(permissions, { scope }), ...SESSION }, LINK_TOOL, REPORT);
       if (allowed) {
