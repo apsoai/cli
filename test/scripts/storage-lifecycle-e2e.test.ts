@@ -64,18 +64,22 @@ function runLeg(language: string, dir: string): Promise<Run> {
         // The group has ended.
       }
     };
-    let kill: NodeJS.Timeout | undefined;
-    const stop = setTimeout(() => {
-      output += "\nThe run did not end in 10 minutes.";
-      signal("SIGTERM");
-      kill = setTimeout(() => signal("SIGKILL"), 5000);
-    }, RUN_LIMIT);
+    let stopped = false;
     const finish = (code: number | null) => {
       clearTimeout(stop);
-      clearTimeout(kill);
       const checks = fs.existsSync(results) ? (JSON.parse(fs.readFileSync(results).toString()) as { results: Check[] }).results : [];
       resolve({ code, output, checks });
     };
+    const stop = setTimeout(() => {
+      stopped = true;
+      output += "\nThe run did not end in 10 minutes.";
+      signal("SIGTERM");
+      // The run can end before the services of its group, so the group always gets the second signal.
+      setTimeout(() => {
+        signal("SIGKILL");
+        finish(null);
+      }, 5000);
+    }, RUN_LIMIT);
     const collect = (chunk: Buffer) => {
       output += chunk;
     };
@@ -85,7 +89,9 @@ function runLeg(language: string, dir: string): Promise<Run> {
       output += error.message;
       finish(null);
     });
-    child.on("close", finish);
+    child.on("close", (code) => {
+      if (!stopped) finish(code);
+    });
   });
 }
 

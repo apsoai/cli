@@ -28,13 +28,11 @@ class Refusal extends Error {
 
 /**
  * Start the stub on 127.0.0.1.
- * @param {object} trust - Who signs the application tokens
- * @param {crypto.KeyObject} trust.publicKey - The ES256 public key
- * @param {string} trust.issuer - The iss claim
- * @param {string} trust.tenantClaim - The path of the tenant claim, such as "app_metadata.org_id"
+ * @param {(authorization?: string) => object | undefined} readClaims - The claims of a valid
+ *   application token in an Authorization header; undefined when the token is not valid
  * @returns {Promise<object>} The stub: its APSO_STORAGE_CONFIG value and its state
  */
-export async function startStorageStub({ publicKey, issuer, tenantClaim }) {
+export async function startStorageStub(readClaims) {
   const stored = new Map();
   const grants = new Set();
   const requests = [];
@@ -53,22 +51,14 @@ export async function startStorageStub({ publicKey, issuer, tenantClaim }) {
 
   /** The tenant of a valid application token. */
   const tokenTenant = (authorization) => {
+    let claims;
     try {
-      const [head, body, signature] = /^ApsoApplication (\S+)$/.exec(authorization)[1].split(".");
-      const decode = (part) => JSON.parse(Buffer.from(part, "base64url").toString());
-      const claims = decode(body);
-      const valid =
-        decode(head).alg === "ES256" &&
-        crypto.verify("sha256", Buffer.from(`${head}.${body}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(signature, "base64url")) &&
-        claims.iss === issuer &&
-        claims.exp * 1000 > Date.now() &&
-        claims.serviceId === SERVICE &&
-        claims.environmentId === ENVIRONMENT;
-      if (valid) return tenantClaim.split(".").reduce((value, key) => value?.[key], claims);
+      claims = readClaims(authorization);
     } catch {
-      // Refused below.
+      // A token that is not readable is not valid.
     }
-    throw new Refusal(401, "Invalid application token");
+    if (!claims) throw new Refusal(401, "Invalid application token");
+    return claims.tenantId;
   };
 
   const versionOf = (file, version) => ({ id: version.id, objectId: file.id, size: version.bytes.length, mimeType: version.mimeType, createdAt: version.createdAt });

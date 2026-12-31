@@ -80,8 +80,8 @@
  *
  * Usage: node scripts/auth-smoke.mjs <typescript|python|go> [provider...]
  * APSO_CRUD_TARBALL, APSO_CRUD_CORE_TARBALL, APSO_CRUD_REQUEST_TARBALL,
- * APSO_CRUD_TYPEORM_TARBALL, APSO_POSTGREST_REQUEST_TARBALL, APSO_MCP_TARBALL,
- * APSO_SDK_TARBALL and APSO_LOGGING_TARBALL test unreleased builds of those libraries (npm
+ * APSO_CRUD_TYPEORM_TARBALL, APSO_POSTGREST_REQUEST_TARBALL, APSO_MCP_TARBALL
+ * and APSO_LOGGING_TARBALL test unreleased builds of those libraries (npm
  * pack output) in the TypeScript service.
  * Needs: `npm run build` first; psql; AUTH_SMOKE_DATABASE_URL pointing at a
  * Postgres server whose user can create databases, e.g.
@@ -126,7 +126,6 @@ const TARBALLS = {
   "@apso/crud-typeorm": "APSO_CRUD_TYPEORM_TARBALL",
   "@apso/postgrest-request": "APSO_POSTGREST_REQUEST_TARBALL",
   "@apso/mcp": "APSO_MCP_TARBALL",
-  "@apso/sdk": "APSO_SDK_TARBALL",
   "@apso/logging": "APSO_LOGGING_TARBALL",
 };
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "run");
@@ -184,13 +183,10 @@ const signing = keyPair();
 const impostor = keyPair();
 const edSigning = crypto.generateKeyPairSync("ed25519");
 const edImpostor = crypto.generateKeyPairSync("ed25519");
-// The storage API accepts ES256 only, and a Python service sends it the user's token.
-const ecSigning = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
 const JWKS = {
   keys: [
     { ...signing.publicKey.export({ format: "jwk" }), kid: "k1", alg: "RS256", use: "sig" },
     { ...edSigning.publicKey.export({ format: "jwk" }), kid: "k2", alg: "EdDSA", use: "sig" },
-    { ...ecSigning.publicKey.export({ format: "jwk" }), kid: "k3", alg: "ES256", use: "sig" },
   ],
 };
 
@@ -4261,25 +4257,18 @@ const INVOICE_TOOLS = ["create_invoice", "delete_invoice", "get_invoice", "list_
 /** The folders of a project that apso generate writes in. */
 const GENERATED_FOLDERS = { typescript: ["src"], python: ["app"], go: ["autogen", "cmd"] }[language];
 
-/** The .apsorc entities of the storage fixture, with or without its storage block. */
+/** The .apsorc content of the storage fixture, with or without its storage block. */
 function lifecycleSchema(withStorage) {
   const { entities: [invoice], relationships: links, storage } = JSON.parse(fs.readFileSync(STORAGE_FIXTURE, "utf8"));
   const scoped = { ...invoice, mcp: true, scopeBy: "organizationId", fields: [...invoice.fields, { name: "organizationId", type: "text" }] };
-  return { entities: [scoped], relationships: links, storage: withStorage ? storage : undefined };
+  return { language, entities: [scoped], relationships: links, storage: withStorage ? storage : undefined };
 }
 
 /**
- * How a language differs: the arguments and the result of its tools, and who
- * signs the application token. `file` is a file of the stub.
+ * How a language differs: the arguments of its file tools and the result field
+ * with the file content. `file` is a file of the stub.
  */
-function storageAdapter(p) {
-  // The service signs its own token with the key that the platform issues.
-  const issued = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const signsItself = {
-    trust: { publicKey: issued.publicKey, issuer: "apso:service:22:staging", tenantClaim: "tenantId" },
-    env: { APSO_STORAGE_SIGNING_KEY: issued.privateKey.export({ type: "pkcs8", format: "pem" }) },
-    claims: {},
-  };
+function storageAdapter() {
   const mimeType = "application/octet-stream";
   // The tools of the Python and Go templates.
   const byId = {
@@ -4289,31 +4278,23 @@ function storageAdapter(p) {
     content: "contentBase64",
     remove: (file, versionId) => ({ bucket: "invoices", objectId: file.id, versionId }),
   };
-  return {
-    // The tools of @apso/mcp. The token signer is not verified until apsoai/cli#469 merges.
-    typescript: {
-      ...signsItself,
-      upload: (name, bytes) => ({ name, content: bytes.toString("base64"), contentType: mimeType }),
-      list: {},
-      download: (file) => ({ name: file.name }),
-      content: "content",
-      remove: (file, version) => ({ name: file.name, version }),
-    },
-    // The service sends the user's token as the application token.
-    python: {
-      ...byId,
-      trust: { publicKey: ecSigning.publicKey, issuer: p.auth.jwt.issuer, tenantClaim: p.auth.claims.workspaceId },
-      env: {},
-      claims: { serviceId: "22", environmentId: "staging" },
-    },
-    go: { ...byId, ...signsItself },
-  }[language];
+  // The tools of @apso/mcp.
+  const byName = {
+    upload: (name, bytes) => ({ name, content: bytes.toString("base64"), contentType: mimeType }),
+    list: {},
+    download: (file) => ({ name: file.name }),
+    content: "content",
+    remove: (file, version) => ({ name: file.name, version }),
+  };
+  return language === "typescript" ? byName : byId;
 }
+
+const isRunning = (server) => Boolean(server?.child) && server.child.exitCode === null && server.child.signalCode === null;
 
 /** Stop a service and wait until its process has ended. */
 async function stop(server) {
-  const { child } = server ?? {};
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (!isRunning(server)) return;
+  const { child } = server;
   const ended = new Promise((resolve) => child.once("exit", resolve));
   child.kill();
   const force = setTimeout(() => child.kill("SIGKILL"), 5000);
@@ -4323,14 +4304,18 @@ async function stop(server) {
 
 async function storageLifecycle(name, p, boot, project) {
   const t = checker(name);
-  const adapter = storageAdapter(p);
-  const stub = await startStorageStub(adapter.trust);
-  const env = { APSO_API_KEY: KEY, APSO_STORAGE_CONFIG: stub.config, ...adapter.env };
+  const adapter = storageAdapter();
+  // The service signs its application tokens with the key that the platform issues.
+  const issued = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const stub = await startStorageStub((authorization) => applicationClaims(authorization, issued.publicKey));
+  const env = { APSO_API_KEY: KEY, APSO_STORAGE_CONFIG: stub.config, APSO_STORAGE_SIGNING_KEY: issued.privateKey.export({ type: "pkcs8", format: "pem" }) };
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "apso-storage-new-"));
   const newDb = `auth_smoke_${language}_storage_new_${process.pid}`;
   let server;
 
-  const user = (tenant) => ({ authorization: `Bearer ${mint({ ...p.claims(tenant), ...adapter.claims }, p.signWith)}` });
+  // Only the TypeScript service reads the storage permissions of the user.
+  const permissions = ["upload", "write", "list", "download", "remove"].map((grant) => `storage:${grant}`);
+  const user = (tenant) => ({ authorization: `Bearer ${mint({ ...p.claims(tenant), permissions })}` });
   const withClient = async (tenant, run) => {
     const client = await mcpClient(`${server.base}/mcp`, user(tenant));
     try {
@@ -4407,6 +4392,7 @@ async function storageLifecycle(name, p, boot, project) {
     await stop(server);
     generate(project, p.auth, lifecycleSchema(true));
     server = await boot(env);
+    stub.reset();
     const names = await toolNames("org_a");
     t.assert("[R21] [485.3] /mcp has the storage tools", hasStorageTools(names), names.join(", "));
     t.assert("[R21] [485.3] /mcp keeps list_invoices", names.includes("list_invoices"), names.join(", "));
@@ -4443,17 +4429,24 @@ async function storageLifecycle(name, p, boot, project) {
     await upload(secret);
     const file = stored();
     const [{ id: versionId }] = file.versions;
-    const before = stub.requests.length;
-    const download = await use("org_b", "download_file", adapter.download(file));
-    const removal = await use("org_b", "delete_file", adapter.remove(file, versionId));
-    const listed = await use("org_b", "list_files", adapter.list);
+    /** One call as org_b, with the URLs that it requests from the stub. */
+    const asOther = async (tool, args) => {
+      const before = stub.requests.length;
+      const result = await use("org_b", tool, args);
+      return { ...result, tool, urls: stub.requests.slice(before).map((request) => request.url) };
+    };
+    const download = await asOther("download_file", adapter.download(file));
+    const removal = await asOther("delete_file", adapter.remove(file, versionId));
+    const listed = await asOther("list_files", adapter.list);
     t.assert("[R6] [485.4] download_file for org_b is a 404", download.isError && download.text.includes("404"), download.text);
     t.assert("[R6] [485.4] delete_file for org_b is a 404", removal.isError && removal.text.includes("404"), removal.text);
     t.assert("[R6] [485.4] list_files for org_b has no file", !listed.isError && same(listed.json?.objects, []), listed.text);
     const leaks = [download, removal, listed].filter(({ text }) => text.includes(secret.toString()) || text.includes(secret.toString("base64")));
     t.assert("[R6] [485.4] no result has the content of the file", leaks.length === 0, JSON.stringify(leaks));
-    const urls = stub.requests.slice(before).map((request) => request.url);
-    t.assert("[R6] [485.4] no request names org_a", !urls.some((url) => url.includes("/tenants/org_a/")), urls.join(", "));
+    for (const { tool, urls } of [download, removal, listed]) {
+      t.assert(`[R6] [485.4] ${tool} sends a request for org_b`, urls.some((url) => url.includes("/tenants/org_b/")), urls.join(", "));
+      t.assert(`[R6] [485.4] ${tool} sends no request for org_a`, !urls.some((url) => url.includes("/tenants/org_a/")), urls.join(", "));
+    }
     t.assert("[R6] [485.4] a.bin of org_a keeps its version", same(stored()?.versions.map((v) => v.id), [versionId]));
     complete("485.4");
   };
@@ -4505,6 +4498,8 @@ async function storageLifecycle(name, p, boot, project) {
     await scenario("485.1", newService);
     stub.reset();
     await scenario("485.2", () => regenerated({ project: created, start: startCreated }));
+    // When [485.2] stopped before its restart, the next scenarios still need a service.
+    if (!isRunning(server)) await startWith(startCreated);
     for (const [id, run] of [["485.4", otherTenant], ["485.5", withoutGrant], ["485.6", oneVersion]]) {
       stub.reset();
       await scenario(id, run);
@@ -4512,17 +4507,15 @@ async function storageLifecycle(name, p, boot, project) {
   } finally {
     if (t.failures.length > 0 && server.log) console.log(server.log().slice(-2000));
     await stop(server);
-    psql("postgres", `drop database if exists ${newDb} with (force)`);
-    fs.rmSync(folder, { recursive: true, force: true });
     stub.close();
+    fs.rmSync(folder, { recursive: true, force: true });
+    psql("postgres", `drop database if exists ${newDb} with (force)`);
   }
   return t.failures;
 }
 
 cases["storage-lifecycle"] = {
   ...cases.jwt,
-  auth: { ...cases.jwt.auth, jwt: { ...cases.jwt.auth.jwt, algorithms: ["ES256"] } },
-  signWith: { alg: "ES256", key: ecSigning.privateKey, kid: "k3" },
   schema: lifecycleSchema(false),
   run: storageLifecycle,
 };
