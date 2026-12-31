@@ -13,7 +13,7 @@ export const STORAGE_TOOL_NAMES = [
   "create_file_link",
 ];
 
-/** The permission a signed-in user of a TypeScript service needs for each storage grant. */
+/** The OAuth scope names of the storage grants. A TypeScript service checks them only when auth.scopes is true. */
 export const STORAGE_PERMISSIONS = ["upload", "write", "list", "download", "remove"].map(
   (grant) => `storage:${grant}`
 );
@@ -128,18 +128,12 @@ function typescriptWarnings(providers: ResolvedJwtAuth[], buckets: number): stri
     return [
       `The hosted storage tools of a TypeScript service need exactly one bucket in storage.buckets, and .apsorc declares ${buckets}, so none were generated.`,
     ];
-  return providers.flatMap(({ provider, issuer, claims }) => [
-    ...(claims.workspaceId || claims.organizationId
-      ? []
-      : [
-          `auth provider "${provider}" (${issuer}) maps no tenant claim. The storage tools refuse tokens without a tenant. Set auth.claims.organizationId to the claim that holds the tenant.`,
-        ]),
-    ...(claims.permissions
-      ? []
-      : [
-          `auth provider "${provider}" (${issuer}) maps no permissions claim. The storage tools need auth.claims.permissions: set it to the claim that holds the list of permission names, for example "storage:upload".`,
-        ]),
-  ]);
+  return providers
+    .filter(({ claims }) => !claims.workspaceId && !claims.organizationId)
+    .map(
+      ({ provider, issuer }) =>
+        `auth provider "${provider}" (${issuer}) maps no tenant claim. The storage tools refuse tokens without a tenant. Set auth.claims.organizationId to the claim that holds the tenant.`
+    );
 }
 
 /**

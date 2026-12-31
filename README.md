@@ -212,7 +212,7 @@ To add the tools to an existing service:
 3. Run `npm install`.
 4. Deploy the service.
 
-- A user needs `storage:upload` and `storage:write` to upload, `storage:download` to download, `storage:list` to list and `storage:remove` to delete. These names must be in the permissions claim of the token, and that claim must be an array. A `RolePermission` row gives no storage permission.
+- Each signed-in user of a tenant can use and permanently delete all files of that tenant. The user needs no storage permission. With `"scopes": true` in the `auth` block, the token also needs the [storage scopes](docs/hosted-storage-upgrade.md#token-claims) of the tool.
 - The tenant comes from the token. The platform supplies the bucket of the tenant `default`, so a user of a different tenant gets status 404.
 - The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. On your own machine, give the PEM key with real line breaks, not with `\n` text.
 - `create_file_link` is at `/mcp/internal` only. It needs the service API key and a platform session.

@@ -31,7 +31,6 @@ const base: Record<string, { apsorc: Json; files: Record<string, string> }> = JS
 const NEEDS_AUTH = "The storage tools need an auth block";
 const ONE_BUCKET = "need exactly one bucket";
 const NO_TENANT = "The storage tools refuse tokens without a tenant";
-const NO_PERMISSIONS = "The storage tools need auth.claims.permissions";
 const STORAGE_FILE = "src/autogen/guards/storage.ts";
 const CONFIG = "src/config/nest-app.config.ts";
 
@@ -111,9 +110,15 @@ test("[469.18] selects no bucket when .apsorc declares two", async () => {
   await expectWarning(apsorc({ storage, auth: undefined }), NEEDS_AUTH);
 });
 
-test("[469.25] warns when the sign-in provider maps no permissions claim", async () => {
-  writeProject(dir, apsorc());
-  await expectWarning(apsorc({ auth: { provider: "clerk", jwt: { issuer: "https://clerk.example.com" } } }), NO_PERMISSIONS);
+test("[501.8] gives no warning when the sign-in provider maps no permissions claim", async () => {
+  // The "clerk" provider maps a tenant claim and no permissions claim.
+  writeProject(dir, apsorc({ auth: { provider: "clerk", jwt: { issuer: "https://clerk.example.com" } } }));
+  for (const { output, error } of [await tryGenerate(dir), await validate(dir)]) {
+    expect(error).toBeUndefined();
+    expect(output).not.toContain("auth.claims.permissions");
+    expect(output).not.toContain("storage tools");
+  }
+  expect(exists(STORAGE_FILE)).toBe(true);
 });
 
 test("[469.26] refuses an entity tool with the name of a storage tool", async () => {
@@ -155,7 +160,7 @@ test.each([
   fs.writeFileSync(path.join(dir, main), text);
   const output = await generate(dir, language);
   expect(count(output, NEEDS_AUTH)).toBe(1);
-  for (const other of [ONE_BUCKET, NO_TENANT, NO_PERMISSIONS]) expect(output).not.toContain(other);
+  for (const other of [ONE_BUCKET, NO_TENANT]) expect(output).not.toContain(other);
 });
 
 test("[469.29] generates the storage tools for a GraphQL service", async () => {
