@@ -1,7 +1,8 @@
 import { Errors, Flags } from "@oclif/core";
 import type { Command } from "@oclif/core";
 import { ApiClientError } from "./api/client";
-import type { StorageTarget } from "./api/storage";
+import { storageApi } from "./api/storage";
+import type { StorageObject, StorageTarget } from "./api/storage";
 import { projectLink } from "./config";
 import { asEnv, linkedService } from "./environments";
 
@@ -88,4 +89,21 @@ export async function storageRequest<T>(
     }
     throw error;
   }
+}
+
+// Finds an active bucket and a file in it by their exact names.
+export async function findStoredFile(
+  cmd: Command,
+  target: LinkedStorageTarget,
+  bucketName: string,
+  fileName: string
+): Promise<{ bucketId: string; object: StorageObject }> {
+  const buckets = await storageRequest(cmd, target, () => storageApi.listBuckets(target));
+  const bucket = buckets.find((b) => b.name === bucketName && b.archivedAt === null);
+  if (!bucket) {
+    cmd.error(`Bucket "${bucketName}" does not exist. Run 'apso storage list' to see the buckets.`);
+  }
+  const object = await storageRequest(cmd, target, () => storageApi.findObject(target, bucket.id, fileName));
+  if (!object) cmd.error(`File "${fileName}" does not exist in bucket "${bucketName}".`);
+  return { bucketId: bucket.id, object };
 }

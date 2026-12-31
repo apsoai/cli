@@ -121,7 +121,7 @@
         "description": "Manage a service's environments (production, staging)"
       },
       "storage": {
-        "description": "Create and list storage buckets for the linked service"
+        "description": "Manage storage buckets and files for the linked service"
       }
     },
     "update": {
