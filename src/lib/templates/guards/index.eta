@@ -33,4 +33,7 @@ export * from './scope.guard';
 export * from './scoped-repository';
 export * from './request-context';
 <% } %>
+<% if (it.storage) { %>
+export * from './storage';
+<% } %>
 export * from './guards.module';

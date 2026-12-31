@@ -1,0 +1,159 @@
+<%~ includeFile('../header.eta') %>
+
+import { MCP_STORAGE } from '@apso/mcp';
+import type { McpStorage, McpStorageCaller, McpStorageGrant } from '@apso/mcp';
+import { SignJWT, importPKCS8 } from 'jose';
+import type { AuthContext } from './auth.guard';
+import type { ServiceCaller } from './key.guard';
+
+/**
+ * The hosted file tools of @apso/mcp, bound to the bucket in .apsorc.
+ *
+ * - The workspace, service, environment and bucket ID come from
+ *   APSO_STORAGE_CONFIG, which the Apso platform sets. No tool argument
+ *   changes them.
+ * - A user on /mcp uses the tenant and the "storage:..." permissions of the
+ *   verified token.
+ * - A service caller on /mcp/internal can call create_file_link only. The
+ *   platform authorizes the operator session of each such call.
+ * - The service signs one application token for each storage request with
+ *   APSO_STORAGE_SIGNING_KEY. It never logs a token, the key or a link.
+ *
+ * If a variable is absent or not valid, the service starts without the tools.
+ */
+
+/** The bucket in storage.buckets of .apsorc. */
+const BUCKET = <%~ JSON.stringify(it.storageBucket) %>;
+const GRANTS: McpStorageGrant[] = ['upload', 'write', 'list', 'download', 'remove'];
+const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
+const TOKEN_SECONDS = 60;
+
+/** What the check on /mcp/internal returns: the service caller, and the tool of the current call. */
+type InternalCaller = ServiceCaller & { mcpTool?: () => unknown };
+
+type Binding = Pick<McpStorage, 'baseURL' | 'workspace' | 'service' | 'environment' | 'bucket'>;
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** The value as a safe URL path segment, else undefined. */
+const segment = (value: unknown): string | undefined =>
+  typeof value === 'string' && SEGMENT.test(value) ? value : undefined;
+
+/** The origin of the platform API. The URL parser hides a path such as "/..", so the text must be the origin itself. */
+function platformOrigin(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const { origin, protocol, hostname } = new URL(value);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+    if (protocol !== 'https:' && !(protocol === 'http:' && local)) return undefined;
+    return value === origin || value === `${origin}/` ? origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readBinding(): Binding | undefined {
+  let config: unknown;
+  try {
+    config = JSON.parse(process.env.APSO_STORAGE_CONFIG ?? '');
+  } catch {
+    // The parser error can contain a part of the value, so it is not logged.
+    return undefined;
+  }
+  if (!isObject(config) || !isObject(config.buckets)) return undefined;
+  const baseURL = platformOrigin(config.apiUrl);
+  const workspace = segment(config.workspaceId);
+  const service = segment(config.serviceId);
+  const environment = segment(config.environment);
+  const bucket = Object.prototype.hasOwnProperty.call(config.buckets, BUCKET)
+    ? segment(config.buckets[BUCKET])
+    : undefined;
+  if (!baseURL || !workspace || !service || !environment || !bucket) return undefined;
+  return { baseURL, workspace, service, environment, bucket };
+}
+
+/** Returns a function that signs the application token of one storage request. Throws when the key is not valid. */
+async function createSigner({ service, environment }: Binding) {
+  const key = await importPKCS8(process.env.APSO_STORAGE_SIGNING_KEY ?? '', 'ES256');
+  const sign = (subject: string, tenantId: string): Promise<string> => {
+    const now = Math.floor(Date.now() / 1000);
+    return new SignJWT({ serviceId: service, environmentId: environment, tenantId })
+      .setProtectedHeader({ alg: 'ES256' })
+      .setIssuer(`apso:service:${service}:${environment}`)
+      .setAudience('apso-storage')
+      .setSubject(subject)
+      .setIssuedAt(now)
+      .setExpirationTime(now + TOKEN_SECONDS)
+      .sign(key);
+  };
+  // The import accepts a key of a different type, so sign one token as a test.
+  await sign('startup', 'startup');
+  return sign;
+}
+
+/** A service caller has a serviceId and no userId. Each other value is a signed-in user. */
+function serviceCaller(claims: unknown): InternalCaller | undefined {
+  return isObject(claims) && typeof claims.serviceId === 'string' && !claims.userId
+    ? (claims as unknown as InternalCaller)
+    : undefined;
+}
+
+/** The tenant and the storage grants of the verified caller. Undefined refuses the call. */
+function storageCaller(claims: unknown): McpStorageCaller | undefined {
+  const service = serviceCaller(claims);
+  if (service) {
+    // An API key alone reads and changes no file. APSO_STORAGE_CONFIG has the buckets of tenant "default".
+    return service.mcpTool?.() === 'create_file_link' ? { tenant: 'default', grants: ['download'] } : undefined;
+  }
+  if (!isObject(claims)) return undefined;
+  const auth = claims as unknown as AuthContext;
+  // Never supply a tenant that the token does not contain.
+  if (!auth.workspaceId) return undefined;
+  const permissions = new Set(auth.permissions);
+<% if (it.scopesSupported) { %>
+  // auth.scopes in .apsorc: the token also needs each grant in its OAuth scope claim.
+  const claim = auth.claims?.scope;
+  const scopes = new Set(typeof claim === 'string' ? claim.split(' ') : []);
+  const grants = GRANTS.filter((grant) => permissions.has(`storage:${grant}`) && scopes.has(`storage:${grant}`));
+<% } else { %>
+  const grants = GRANTS.filter((grant) => permissions.has(`storage:${grant}`));
+<% } %>
+  return { tenant: auth.workspaceId, grants };
+}
+
+/** Who the application token names: the user, or the service caller by its key. */
+function subjectOf(claims: unknown): string | undefined {
+  const service = serviceCaller(claims);
+  if (service) return service.serviceId ? `service:${service.serviceId}` : undefined;
+  return (claims as AuthContext | undefined)?.userId;
+}
+
+function unavailable(variable: string): undefined {
+  console.warn(`[apso] WARNING: ${variable} is absent or not valid, so this service has no storage tools.`);
+  return undefined;
+}
+
+/** @apso/mcp reads this under its MCP_STORAGE token. Undefined gives no storage tool. */
+export const McpStorageProvider = {
+  provide: MCP_STORAGE,
+  useFactory: async (): Promise<McpStorage | undefined> => {
+    const binding = readBinding();
+    if (!binding) return unavailable('APSO_STORAGE_CONFIG');
+    let sign: Awaited<ReturnType<typeof createSigner>>;
+    try {
+      sign = await createSigner(binding);
+    } catch {
+      return unavailable('APSO_STORAGE_SIGNING_KEY');
+    }
+    return {
+      ...binding,
+      caller: storageCaller,
+      applicationToken: (caller, claims) => {
+        const subject = subjectOf(claims);
+        if (!subject || !caller.tenant) throw new Error('The storage caller has no ID or no tenant');
+        return sign(subject, caller.tenant);
+      },
+    };
+  },
+};

@@ -1,0 +1,196 @@
+{
+  "mcp and auth": {
+    "apsorc": {
+      "version": 2,
+      "rootFolder": "src",
+      "language": "typescript",
+      "apiType": "Rest",
+      "entities": [
+        {
+          "name": "Project",
+          "created_at": true,
+          "updated_at": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ],
+          "mcp": true
+        }
+      ],
+      "relationships": [],
+      "auth": {
+        "provider": "jwt",
+        "jwt": {
+          "issuer": "https://issuer.example.com/",
+          "audience": "api"
+        },
+        "claims": {
+          "workspaceId": "tenant"
+        }
+      }
+    },
+    "files": {
+      "package.json": "ee1cd0533bd26b4dc5344ee791e7b9bae1d0284ce828784e43a4b1d2b1a18519",
+      "src/autogen/Project/Project.controller.spec.ts": "ffedfb5be67d014779065ac64325a330cdac0c4141a486ac090695210c5dec55",
+      "src/autogen/Project/Project.controller.ts": "aafcbabd3a53141c5972f295df840a8dcf6a4455e18e177fd3c3621a4d1c0cdd",
+      "src/autogen/Project/Project.entity.ts": "9ca451e70a73b82c56ccb11803398636e65193c734ac908d2c81ce81c8a8373c",
+      "src/autogen/Project/Project.module.ts": "01f84426fa572efeabf6a876c443408c84c8de3714d99a5c09a4e948ddf78641",
+      "src/autogen/Project/Project.service.spec.ts": "7ed73e04561d68c3bc096d283e60733bef3c16fc36735ab147492b3a8a395469",
+      "src/autogen/Project/Project.service.ts": "7c64550ad5b3a526b9dcbd71a0770df693d8bae958e5897a0a24223c05aa4e71",
+      "src/autogen/Project/dtos/Project.dto.ts": "ff387829c4b344f5eb00bb3c4d5881f287360862e755ef863f16fa0800ec7a36",
+      "src/autogen/guards/auth.guard.ts": "55a9a8cf94638b901f06bdbf2340d4496c1a3024cea7fec7ed50b026b02f6baf",
+      "src/autogen/guards/guards.module.ts": "c475b5641e8a34e036c70a7d06d38e92b7fd34d4c5e562f660257e841cc70e65",
+      "src/autogen/guards/index.ts": "d796a2b2486baa3712ad5cdcc31bbbb2303042af18638fa3d5cf99c1e839618f",
+      "src/autogen/guards/key.guard.ts": "f02872bf27ca6aee00197e2c96c6e284fa524a486cef8982174279da1f1d352c",
+      "src/autogen/guards/permission.guard.ts": "7c92853e1a882f130e285eac568d045fe46f773c5ab87b838ff2933c8352f69c",
+      "src/autogen/guards/request.ts": "ba546ec2afb5fda51280f0989d38a077dc959007c86d47bf891e7439832900f3",
+      "src/autogen/index.ts": "a84857415ced318026622e0cdb77c6869489db5002888516b36a3095dc16e878",
+      "src/config/nest-app.config.ts": "32fc81f7584b255511e8c1d724f0e4625d38e208ca5a24a149a4a85eaaac18dc"
+    }
+  },
+  "mcp, auth and scopes": {
+    "apsorc": {
+      "version": 2,
+      "rootFolder": "src",
+      "language": "typescript",
+      "apiType": "Rest",
+      "entities": [
+        {
+          "name": "Project",
+          "created_at": true,
+          "updated_at": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ],
+          "mcp": true
+        }
+      ],
+      "relationships": [],
+      "auth": {
+        "provider": "jwt",
+        "jwt": {
+          "issuer": "https://issuer.example.com/",
+          "audience": "api"
+        },
+        "claims": {
+          "workspaceId": "tenant"
+        },
+        "scopes": true
+      }
+    },
+    "files": {
+      "package.json": "ee1cd0533bd26b4dc5344ee791e7b9bae1d0284ce828784e43a4b1d2b1a18519",
+      "src/autogen/Project/Project.controller.spec.ts": "ffedfb5be67d014779065ac64325a330cdac0c4141a486ac090695210c5dec55",
+      "src/autogen/Project/Project.controller.ts": "aafcbabd3a53141c5972f295df840a8dcf6a4455e18e177fd3c3621a4d1c0cdd",
+      "src/autogen/Project/Project.entity.ts": "9ca451e70a73b82c56ccb11803398636e65193c734ac908d2c81ce81c8a8373c",
+      "src/autogen/Project/Project.module.ts": "01f84426fa572efeabf6a876c443408c84c8de3714d99a5c09a4e948ddf78641",
+      "src/autogen/Project/Project.service.spec.ts": "7ed73e04561d68c3bc096d283e60733bef3c16fc36735ab147492b3a8a395469",
+      "src/autogen/Project/Project.service.ts": "7c64550ad5b3a526b9dcbd71a0770df693d8bae958e5897a0a24223c05aa4e71",
+      "src/autogen/Project/dtos/Project.dto.ts": "ff387829c4b344f5eb00bb3c4d5881f287360862e755ef863f16fa0800ec7a36",
+      "src/autogen/guards/auth.guard.ts": "8bc88641a42361585a35ae22943a6ce5782828efaa1c1fcb48fd92afff4339d6",
+      "src/autogen/guards/guards.module.ts": "c475b5641e8a34e036c70a7d06d38e92b7fd34d4c5e562f660257e841cc70e65",
+      "src/autogen/guards/index.ts": "d796a2b2486baa3712ad5cdcc31bbbb2303042af18638fa3d5cf99c1e839618f",
+      "src/autogen/guards/key.guard.ts": "f02872bf27ca6aee00197e2c96c6e284fa524a486cef8982174279da1f1d352c",
+      "src/autogen/guards/permission.guard.ts": "4698ca0b879b9aab41cca4c4c61ff055c930ed94ee8fe8950199c79e2e01ba24",
+      "src/autogen/guards/request.ts": "ba546ec2afb5fda51280f0989d38a077dc959007c86d47bf891e7439832900f3",
+      "src/autogen/index.ts": "a84857415ced318026622e0cdb77c6869489db5002888516b36a3095dc16e878",
+      "src/config/nest-app.config.ts": "32fc81f7584b255511e8c1d724f0e4625d38e208ca5a24a149a4a85eaaac18dc"
+    }
+  },
+  "mcp only": {
+    "apsorc": {
+      "version": 2,
+      "rootFolder": "src",
+      "language": "typescript",
+      "apiType": "Rest",
+      "entities": [
+        {
+          "name": "Project",
+          "created_at": true,
+          "updated_at": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ],
+          "mcp": true
+        }
+      ],
+      "relationships": []
+    },
+    "files": {
+      "package.json": "ee1cd0533bd26b4dc5344ee791e7b9bae1d0284ce828784e43a4b1d2b1a18519",
+      "src/autogen/Project/Project.controller.spec.ts": "ffedfb5be67d014779065ac64325a330cdac0c4141a486ac090695210c5dec55",
+      "src/autogen/Project/Project.controller.ts": "ef273febc2f6ce7b28cdcd952360b88d757b9b22e7c0cc790a3c8c0823b63de9",
+      "src/autogen/Project/Project.entity.ts": "9ca451e70a73b82c56ccb11803398636e65193c734ac908d2c81ce81c8a8373c",
+      "src/autogen/Project/Project.module.ts": "01f84426fa572efeabf6a876c443408c84c8de3714d99a5c09a4e948ddf78641",
+      "src/autogen/Project/Project.service.spec.ts": "7ed73e04561d68c3bc096d283e60733bef3c16fc36735ab147492b3a8a395469",
+      "src/autogen/Project/Project.service.ts": "7c64550ad5b3a526b9dcbd71a0770df693d8bae958e5897a0a24223c05aa4e71",
+      "src/autogen/Project/dtos/Project.dto.ts": "ff387829c4b344f5eb00bb3c4d5881f287360862e755ef863f16fa0800ec7a36",
+      "src/autogen/guards/guards.module.ts": "4fd7e26f6105a0b195bf78c750de3f7c3512fe2a531689ab55bab667ba2d322c",
+      "src/autogen/guards/index.ts": "ca477b5156c3899ee054a8f49af218766c0df7f1338ab08f60214e1004ff0842",
+      "src/autogen/guards/key.guard.ts": "87e6fef0a4324e06b2d6b13f6c9698e690274c7e6703b27a16f80def2fe2bbb9",
+      "src/autogen/guards/request.ts": "ba546ec2afb5fda51280f0989d38a077dc959007c86d47bf891e7439832900f3",
+      "src/autogen/index.ts": "3ef4c35e6c828828b741a3af0262ad3ca16e7b28a5a44fe83954f88d00702be7",
+      "src/config/nest-app.config.ts": "32fc81f7584b255511e8c1d724f0e4625d38e208ca5a24a149a4a85eaaac18dc"
+    }
+  },
+  "mcp and auth in a GraphQL service": {
+    "apsorc": {
+      "version": 2,
+      "rootFolder": "src",
+      "language": "typescript",
+      "apiType": "graphql",
+      "entities": [
+        {
+          "name": "Project",
+          "created_at": true,
+          "updated_at": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ],
+          "mcp": true
+        }
+      ],
+      "relationships": [],
+      "auth": {
+        "provider": "jwt",
+        "jwt": {
+          "issuer": "https://issuer.example.com/",
+          "audience": "api"
+        },
+        "claims": {
+          "workspaceId": "tenant"
+        }
+      }
+    },
+    "files": {
+      "package.json": "29b0331de80d33260cf215a3fcf35e8a83b45663ff7326be1421bb098530747d",
+      "src/autogen/Project/Project.entity.ts": "fa4a24009e431db5336d980f770c39d87d2165ac5c4be09152ecca795c073ff7",
+      "src/autogen/Project/Project.module.ts": "25688e31a3178386902fb45c40bf0531dcf2b29827b11509f534be8f909dd5c2",
+      "src/autogen/Project/dtos/Project.dto.ts": "6f6bd16383c1c5c2ca1865621d9b9ad791dfbbb746cf822a11a0c96a9f2151e7",
+      "src/autogen/guards/auth.guard.ts": "55a9a8cf94638b901f06bdbf2340d4496c1a3024cea7fec7ed50b026b02f6baf",
+      "src/autogen/guards/graphql-operations.ts": "cd241ffa3b6b5b4ebcc2fae2e060e239481539471420a1607d8200a484968b8c",
+      "src/autogen/guards/graphql-scoped-service.ts": "4a65b3f7689dca26a344ff8ebb75a979d53c741cd12db85c7892d2148582ad2a",
+      "src/autogen/guards/guards.module.ts": "e6d55f7f54d43da8228bd04dad94813ea063e19673810cb3dff71de35aeea53b",
+      "src/autogen/guards/index.ts": "d796a2b2486baa3712ad5cdcc31bbbb2303042af18638fa3d5cf99c1e839618f",
+      "src/autogen/guards/key.guard.ts": "c73054948a15f4dcd0628046f77a460449a5d1b67d384c22e43ac0b69c5db128",
+      "src/autogen/guards/permission.guard.ts": "6393696e8c07978803630fbd1e74c93938c11ab8ecc634d7467b2c019be704ed",
+      "src/autogen/guards/request-context.ts": "7cb05531362d9ec35ec0001109f4d10046ede85fd7cc58c6cd692272f25bd55d",
+      "src/autogen/guards/request.ts": "5d69b77ad094eddf2e916f76a40d1b4a48faea24fc074e58643821734aaa0ef6",
+      "src/autogen/guards/scope.guard.ts": "512dd38ec34d51853614949303c5f8bc5528c9d6cf21986417ca41bda82977f1",
+      "src/autogen/guards/scoped-repository.ts": "83a6a305a4a9ec1b2de3610b090b24a7e6fb8af60538574fc1d7bd04923e7431",
+      "src/autogen/index.ts": "f7e14f2814ff4f32365b44ee0a5213ad56fdf2a213b176ea825d02201a224bdc",
+      "src/config/nest-app.config.ts": "32fc81f7584b255511e8c1d724f0e4625d38e208ca5a24a149a4a85eaaac18dc"
+    }
+  }
+}

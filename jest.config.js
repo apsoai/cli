@@ -10,6 +10,8 @@ module.exports = {
     "**/test/**/*.spec.ts",
     "**/test/**/*.test.ts"
   ],
+  // The storage-mcp suite generates services below tmp/, with their own spec files.
+  testPathIgnorePatterns: ["<rootDir>/tmp/", "/node_modules/"],
   transform: {
     '^.+\\.tsx?$': 'ts-jest',
   },

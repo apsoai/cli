@@ -33,7 +33,7 @@ import {
 } from "../lib/utils/autogen-lock";
 import { installCoAuthorHook, installVerifyHook } from "../lib/utils/git-hooks";
 import { tenantClaimWarnings } from "../lib/guards";
-import { servesMcp } from "../lib/hosted-storage";
+import { servesMcp, typescriptStorageBucket } from "../lib/hosted-storage";
 import {
   JOSE_DEP,
   PYJWT_DEP,
@@ -509,9 +509,11 @@ export default class Generate extends BaseCommand {
       }
     }
 
-    // Entities that opt in to MCP need the library and its endpoint.
-    if (language === "typescript" && entities.some((entity) => entity.mcp)) {
-      const wired = ensureMcpWiring(process.cwd(), rootFolder);
+    // Entities that opt in to MCP, and the storage tools, need the library and its endpoint.
+    const storageTools =
+      language === "typescript" && typescriptStorageBucket(auth, storage) !== undefined;
+    if (language === "typescript" && servesMcp(language, generatorConfig)) {
+      const wired = ensureMcpWiring(process.cwd(), rootFolder, { storage: storageTools });
       if (wired.length > 0)
         console.log(
           `[apso] Set up MCP tools at /mcp/internal for API keys, and at /mcp for signed-in users when .apsorc has an auth block (updated ${wired.join(", ")}). Run npm install before building.`
@@ -666,6 +668,7 @@ export default class Generate extends BaseCommand {
     const compilation = await checkCompilation(projectDir, language, {
       graphql: lowerCaseApiType === "graphql",
       mcp: servesMcp(language, generatorConfig),
+      storage: storageTools,
     });
     if (compilation.status === "skipped") {
       this.logToStderr(`[apso] Warning: Skipped compilation. ${compilation.reason}`);

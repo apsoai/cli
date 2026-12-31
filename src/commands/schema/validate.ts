@@ -125,7 +125,8 @@ export async function localSchemaCheck(): Promise<LocalSchemaCheck> {
   const parsed = parseApsorc();
   result.parsed = parsed;
   result.warnings.push(...tenantClaimWarnings(parsed.entities, parsed.auth));
-  if (parsed.language === "go") result.warnings.push(...storageToolWarnings(parsed));
+  const language = parsed.language ?? "typescript";
+  if (language !== "python") result.warnings.push(...storageToolWarnings(language, parsed));
 
   const schema = apsorcToServiceSchema(parsed);
   let fields = 0;

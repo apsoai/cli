@@ -18,6 +18,9 @@ import { AuthGuard } from './auth.guard';
 <% if (it.permissionGuard) { %>
 import { PermissionGuard } from './permission.guard';
 <% } %>
+<% if (it.storage) { %>
+import { McpStorageProvider } from './storage';
+<% } %>
 
 <% /* Import all entities for ScopeGuard (from sibling autogen folders) */ %>
 <% if (it.scopedEntities && it.scopedEntities.length > 0) { %>
@@ -92,6 +95,9 @@ import { <%= entity.name %> } from '../<%= entity.name %>/<%= entity.name %>.ent
 <% } %>
 <% if (it.mcpAuth) { %>
     McpAuthProvider,
+<% } %>
+<% if (it.storage) { %>
+    McpStorageProvider,
 <% } %>
 <% if (it.permissionGuard) { %>
     PermissionGuard,

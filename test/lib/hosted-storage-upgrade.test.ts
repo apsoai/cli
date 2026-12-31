@@ -2,7 +2,7 @@ import { describe, expect, it } from "@jest/globals";
 import * as fs from "fs";
 import * as path from "path";
 import { parseStorage } from "../../src/lib/storage";
-import { MCP_DEP, PYTHON_MCP_DEP } from "../../src/lib/utils/crud-deps";
+import { MCP_STORAGE_DEP, PYTHON_MCP_DEP } from "../../src/lib/utils/crud-deps";
 
 /**
  * The @apso/cli version that releases hosted storage, or null before that release.
@@ -32,7 +32,7 @@ interface CheckInput {
 
 const realInput: CheckInput = {
   cliVersion: STORAGE_RELEASE_VERSION,
-  mcpVersion: MCP_DEP["@apso/mcp"].replace(/^\D+/, ""),
+  mcpVersion: MCP_STORAGE_DEP["@apso/mcp"].replace(/^\D+/, ""),
   pythonMcpDep: PYTHON_MCP_DEP,
   baseBranch: process.env.GITHUB_BASE_REF,
 };
@@ -107,7 +107,7 @@ function guideProblems(guide: string, input: CheckInput): string[] {
       );
     if (!mcpReleased)
       problems.push(
-        `Set MCP_DEP to the storage release and the @apso/mcp version in ${GUIDE} before the release to main`
+        `Set MCP_STORAGE_DEP to the storage release and the @apso/mcp version in ${GUIDE} before the release to main`
       );
   }
   return problems;
@@ -291,7 +291,7 @@ describe("hosted storage upgrade guide (#486)", () => {
       }
     );
     expect(noMcp).toHaveLength(1);
-    expect(noMcp[0]).toContain("MCP_DEP");
+    expect(noMcp[0]).toContain("MCP_STORAGE_DEP");
     expect(noMcp[0]).toContain(GUIDE);
 
     expect(

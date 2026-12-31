@@ -6,7 +6,7 @@ Use this guide if you have a deployed service without hosted storage tools. Afte
 
 | Language | Minimum @apso/cli | Minimum shared package |
 | --- | --- | --- |
-| TypeScript | Not released | `@apso/mcp` Not released |
+| TypeScript | Not released | `@apso/mcp` 0.6.0 |
 | Python | Not released | No shared Apso package. `apso generate` adds the public library `mcp>=2.3,<3`. |
 | Go | Not released | No shared Apso package. The generated code uses `github.com/modelcontextprotocol/go-sdk`. |
 
@@ -35,6 +35,7 @@ Compare the result with the table. Continue only if your version is equal to or 
 ## Before you start
 
 - The service needs an `auth` block with a sign-in provider in `.apsorc`. Without it, the CLI generates no storage tools. An API key alone is not sufficient.
+- A TypeScript service needs exactly one bucket in `storage.buckets`. Its users need the storage permissions in their token. See [Storage tools in TypeScript](access-rules.md#storage-tools-in-typescript).
 - A workspace Owner or Admin with deploy access must do the bucket and deploy steps.
 - Storage must be on in the dashboard for staging and for production. If Storage is off, a staging deploy that declares a private bucket fails.
 
@@ -120,7 +121,7 @@ A service reads its bucket configuration only when it starts. Thus, the bucket m
 
 ## Verify the storage tools
 
-You must be a signed-in user of the app. An API key at `/mcp/internal` does not get the four tools.
+You must be a signed-in user of the app. An API key at `/mcp/internal` cannot use the four tools.
 
 `apso deploy` prints the endpoint of the service. The argument names are different between languages. The input schema in the tool list gives the correct names.
 

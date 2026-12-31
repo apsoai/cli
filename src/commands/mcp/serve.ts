@@ -37,7 +37,14 @@ import {
   searchExistingIssues,
   fileIssue,
 } from "../../lib/doctor/runner";
-import { isPostgrestOnly, writeAccessManifest } from "../../lib/utils/crud-deps";
+import {
+  JOSE_DEP,
+  addMissingDeps,
+  ensureMcpWiring,
+  isPostgrestOnly,
+  writeAccessManifest,
+} from "../../lib/utils/crud-deps";
+import { typescriptStorageBucket } from "../../lib/hosted-storage";
 import { createFile } from "../../lib/utils/file-system";
 import { registerSchemaTools } from "../../lib/mcp-schema-tools";
 import { registerStorageTools } from "../../lib/mcp-storage-tools";
@@ -535,6 +542,12 @@ export default class McpServe extends BaseCommand {
             // eslint-disable-next-line no-await-in-loop
             await createFile(fullPath, file.content);
             filesGenerated.push(file.path);
+          }
+
+          // The storage tools need the library and the endpoint, as apso generate adds them.
+          if (lang === "typescript" && typescriptStorageBucket(auth, storage) !== undefined) {
+            ensureMcpWiring(process.cwd(), rootFolder, { storage: true });
+            addMissingDeps(process.cwd(), JOSE_DEP);
           }
 
           const elapsed = (performance.now() - totalStart).toFixed(0);
