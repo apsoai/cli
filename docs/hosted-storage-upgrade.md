@@ -10,7 +10,7 @@ Use this guide if you have a deployed service without hosted storage tools. Afte
 | Python | 2.3.0 | No shared Apso package. `apso generate` adds the public library `mcp>=2.3,<3`. |
 | Go | 2.3.0 | No shared Apso package. `apso generate` requires `github.com/modelcontextprotocol/go-sdk` at `v1.9.1` or later in `go.mod`. |
 
-The hosted storage tools are not available while a cell says `Not released`.
+`@apso/cli` `2.3.0` is the release that enforces storage policy rules R36 to R38. The hosted storage tools are not available while a cell says `Not released`.
 
 If you installed the CLI with npm, update it with this command:
 
@@ -42,7 +42,7 @@ Compare the result with the table. Continue only if your version is equal to or 
 
 ## Token claims
 
-The service verifies the token of the user and takes the tenant from it. The platform then checks the storage grant of the service. The user needs no storage permission.
+The service verifies the token of the user and always sends tenant `default`. The platform then checks the storage grant of the service. The user needs no storage permission.
 
 | Tool | `storage:` permission | Scopes when `auth.scopes` is `true` (TypeScript) |
 | --- | --- | --- |
@@ -51,12 +51,12 @@ The service verifies the token of the user and takes the tenant from it. The pla
 | `download_file` | None in TypeScript, Python or Go | `storage:download` |
 | `delete_file` | None in TypeScript, Python or Go | `storage:remove` |
 
-- TypeScript and Python need a tenant claim in the token. They refuse a storage tool call from a token without a tenant.
-- Go needs a tenant claim when an entity has `scopeBy`. If no entity has `scopeBy`, Go uses the tenant `default`.
+- TypeScript, Python and Go need no tenant claim for storage tools.
+- The service always sends tenant `default`.
 - A `storage:` name in the `permissions` claim has no effect. It does not give access, and its absence does not remove access.
-- `auth.scopes` is off by default, and only TypeScript supports it. The scopes must be in the space-separated `scope` claim of the token.
+- `auth.scopes` is off by default, and only TypeScript supports it. The scopes must be in the space-separated `scope` claim of the token. When `auth.scopes` is `true`, a call needs both a matching bucket policy and the tool scopes. Python and Go do not support `auth.scopes`; use bucket `policies` instead.
 
-**Caution:** Each user of a tenant can permanently delete all files of that tenant. In a TypeScript service, you can set `auth.scopes` to `true` to limit what each token can do.
+**Caution:** If a bucket policy permits `remove` for `signed-in`, each signed-in user can permanently delete all files of that bucket. Use a `folder` policy to separate files by user or organization. In a TypeScript service, you can also set `auth.scopes` to `true` to limit what each token can do (both the bucket policy and the tool scope must pass).
 
 ## Add the storage declaration
 
@@ -73,6 +73,70 @@ Add the `storage` property to your existing `.apsorc`. Keep the other properties
 ```
 
 This guide uses the bucket name `invoices`. If you use a different name, change it in each command.
+
+## Add policies to existing buckets
+
+A bucket with no policy refuses each file tool call from an application user.
+
+**Caution:** Add `policies` to each bucket before you run `apso generate` and deploy with `@apso/cli` 2.3.0. Without `policies`, every file tool call from an application user fails in production.
+
+See [Storage policies](access-rules.md#storage-policies) for the policy format and examples.
+
+```json
+{
+  "storage": {
+    "buckets": [
+      {
+        "name": "invoices",
+        "public": false,
+        "policies": [
+          {
+            "operations": ["upload", "list", "download", "remove"],
+            "condition": {
+              "type": "folder",
+              "claim": "sub"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Do these steps in this order:
+
+1. Validate the schema:
+
+   ```bash
+   apso schema validate --local
+   ```
+
+2. Generate the code:
+
+   ```bash
+   apso generate
+   ```
+
+3. Push the schema:
+
+   ```bash
+   apso schema push
+   ```
+
+4. Deploy to staging:
+
+   ```bash
+   apso deploy --env staging
+   ```
+
+5. Deploy to production:
+
+   ```bash
+   apso deploy --env production
+   ```
+
+If the bucket does not exist yet, create it before the deploy as shown in [Redeploy the service](#redeploy-the-service).
 
 ## Regenerate the service
 
@@ -142,7 +206,7 @@ A service reads its bucket configuration only when it starts. Thus, the bucket m
 
 ## Verify the storage tools
 
-You must be a signed-in user of the app. In a TypeScript service, the token of the test user must have the tenant `default`, until the platform supplies buckets for other tenants. A user of a different tenant gets status 404. An API key at `/mcp/internal` cannot use the four tools.
+You must be a signed-in user of the app. The bucket must have a policy that permits `upload`, `list`, `download` and `remove`. The service always sends tenant `default`. An API key at `/mcp/internal` cannot use the four tools.
 
 `apso deploy` prints the endpoint of the service. The argument names are different between languages. The input schema in the tool list gives the correct names. The TypeScript tools take no `bucket` argument. If you use `scripts/storage-validate.mjs` of the CLI repository, do not set `APSO_STORAGE_VALIDATE_BUCKET` for a TypeScript service.
 
@@ -169,7 +233,7 @@ If the four tools are absent, do these steps:
 
 ## Existing files
 
-Files that you uploaded before the redeployment stay available. The platform keeps the files outside the service, and a deploy does not change or delete a bucket.
+Files that you uploaded before the redeployment stay available. The platform keeps the files outside the service, and a deploy does not change or delete a bucket. Files in tenant `default` stay stored, and files stored under other tenants are not accessed by the tools. Under a `folder` policy, existing files without a matching first folder prefix are refused until you move them or add a policy that permits them.
 
 To see the files in a bucket, run this command:
 

@@ -302,11 +302,173 @@ The generated guard holds both checks (`authenticate` and `authenticateInternal`
 
 Select one sign-in provider for each service. Define the operation scopes at that provider. Set `"scopes": true` in the `auth` block. Run `apso generate`. The default is off.
 
-The guard checks the user's permission first. It then requires the operation name, such as `invoice:read`, in the token's space-separated `scope` claim. The scope can only limit the user's access. Each hand-written tool needs a permission from `@Permission` or a matching schema operation. A [storage tool](#storage-tools-in-typescript) has no user permission check: the user needs a tenant, and the token needs the storage scopes of the tool. A missing scope returns HTTP 403 with `insufficient_scope` and the scope name. A call through `/mcp` returns the same information as a tool error (R34).
+The guard checks the user's permission first. It then requires the operation name, such as `invoice:read`, in the token's space-separated `scope` claim. The scope can only limit the user's access. Each hand-written tool needs a permission from `@Permission` or a matching schema operation. A [storage tool](#storage-tools-in-typescript) has no user permission check: a [bucket policy](#storage-policies) must permit the operation, and the token needs the storage scopes of the tool. A missing scope returns HTTP 403 with `insufficient_scope` and the scope name. A call through `/mcp` returns the same information as a tool error (R34).
 
 The external MCP metadata and its 401 challenge list the scope names of the operations that `mcp` opts in, and the five storage scope names when the service has [storage tools](#storage-tools-in-typescript). They omit `offline_access` (R35). A provider that omits the MCP audience from its tokens applies this limit only to tool calls through `/mcp`.
 
 Python and Go services serve the same two addresses with the same rules, in their own MCP module.
+
+## Storage policies
+
+TypeScript, Python and Go enforce rules R36 to R38.
+
+A bucket with no policy refuses each file tool call from an application user. An absent or empty `policies` list refuses `upload_file`, `list_files`, `download_file` and `delete_file` from an application user. A call refused because no policy permits the operation sends no request to the platform storage API. One exception applies: for `download_file` and `delete_file` with a `folder` policy, Go and Python first send a GET request for the object metadata to read the file name, because those tools receive an object ID. TypeScript receives the file name directly and sends no request on refusal.
+
+The service always sends tenant `default`. It never sends the tenant or organization claim of the user in the storage path or application token, and a token with no tenant claim works.
+
+Each policy in `storage.buckets[].policies` permits only `operations` (one or more of `upload`, `list`, `download` and `remove`) and `condition`. Multiple policies combine with OR, so one policy that permits the call is sufficient.
+
+### Policy pattern: `signed-in`
+
+The `signed-in` condition accepts no other field. It permits the listed operations to any user with a verified token:
+
+```json
+{
+  "version": 2,
+  "rootFolder": "src",
+  "language": "typescript",
+  "entities": [
+    {
+      "name": "Invoice",
+      "created_at": true,
+      "updated_at": true,
+      "fields": [
+        {
+          "name": "title",
+          "type": "text"
+        }
+      ]
+    }
+  ],
+  "relationships": [],
+  "storage": {
+    "buckets": [
+      {
+        "name": "invoices",
+        "public": false,
+        "versioning": true,
+        "policies": [
+          {
+            "operations": ["upload", "list", "download", "remove"],
+            "condition": {
+              "type": "signed-in"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Caution:** Users of different organizations share the same buckets under tenant `default`. A `signed-in` policy permits read, write and delete across organizations. Use a `folder` policy to separate files by user or organization.
+
+### Policy pattern: `folder` with claim `sub`
+
+To isolate files per user, match the first folder segment to the `sub` claim:
+
+```json
+{
+  "version": 2,
+  "rootFolder": "src",
+  "language": "typescript",
+  "entities": [
+    {
+      "name": "Invoice",
+      "created_at": true,
+      "updated_at": true,
+      "fields": [
+        {
+          "name": "title",
+          "type": "text"
+        }
+      ]
+    }
+  ],
+  "relationships": [],
+  "storage": {
+    "buckets": [
+      {
+        "name": "invoices",
+        "public": false,
+        "versioning": true,
+        "policies": [
+          {
+            "operations": ["upload", "list", "download", "remove"],
+            "condition": {
+              "type": "folder",
+              "claim": "sub"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### Policy pattern: `folder` with claim `org_id`
+
+To isolate files per organization, match the first folder segment to the `org_id` claim:
+
+```json
+{
+  "version": 2,
+  "rootFolder": "src",
+  "language": "typescript",
+  "entities": [
+    {
+      "name": "Invoice",
+      "created_at": true,
+      "updated_at": true,
+      "fields": [
+        {
+          "name": "title",
+          "type": "text"
+        }
+      ]
+    }
+  ],
+  "relationships": [],
+  "storage": {
+    "buckets": [
+      {
+        "name": "invoices",
+        "public": false,
+        "versioning": true,
+        "policies": [
+          {
+            "operations": ["upload", "list", "download", "remove"],
+            "condition": {
+              "type": "folder",
+              "claim": "org_id"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The claim name in a `folder` policy, such as `org_id`, must match the claim that your sign-in issuer puts in the verified token. Not every issuer sends `org_id` by default.
+
+### Folder matching and `list_files`
+
+Under rule R38, a `folder` policy compares the first folder segment of the file name (before the first `/`) with the claim value:
+
+- A file name without a `/` or with an empty first folder or a `.` or `..` segment is refused.
+- A claim value is refused if it is absent, is not a string, is empty, is `.` or `..`, or contains `/` or `\`.
+- In TypeScript, a claim value is also refused if it contains `%`, a control character or a lone surrogate. Go and Python refuse `%` and control characters in file names.
+- If a `signed-in` policy permits `list`, all three languages return all files of the bucket.
+- If multiple `folder` policies permit `list`, Go and Python `list_files` return files from all permitted folders, and TypeScript `list_files` uses only the first `folder` policy with a valid claim.
+- For multiple TypeScript `folder` policies that permit `list`, `apso schema validate` and `apso generate` print a warning that contains `list_files uses the first folder policy with a valid claim`.
+
+### Bypasses, operator links and absent uploader tracking
+
+- Hand-written code that uses the storage API or SDK with `APSO_STORAGE_SIGNING_KEY` skips the policies.
+- `create_file_link` is an operator tool. It requires `X-Apso-Operator-Token` (`x-apso-operator-token`) next to the user token, skips the policies (works on a bucket with no policy), uses tenant `default` and returns a link that skips checks until it expires.
+- The platform records no uploader, so there is no `owner` policy condition. `apso schema validate --local` rejects `"type": "owner"`.
 
 ## Storage tools in Python
 
@@ -320,9 +482,9 @@ A Python service serves file tools at `/mcp` when `.apsorc` has an `auth` block 
 | `delete_file` | Deletes one version. The value `all` is refused. |
 | `create_file_link` | Creates a temporary link to one version. For platform operators only. |
 
-- These tools are not routes. The service verifies the user with your sign-in provider and sends each call to the Apso storage API with its own token. The tenant comes from the verified token of the user. A caller cannot name a tenant, a service or a bucket ID.
-- A caller on `/mcp/internal` has no tenant, so the storage tools are not listed there and cannot be called there.
-- A token with no tenant claim gets `No tenant in the auth context`. `apso generate` and `apso schema validate` print a warning when the `auth` block maps no tenant claim.
+- These tools are not routes. The service verifies the user with your sign-in provider and sends each call to the Apso storage API with its own token. The service always sends tenant `default`. A caller cannot name a tenant, a service or a bucket ID.
+- A caller on `/mcp/internal` is a service caller rather than a signed-in user, so the storage tools are not listed there and cannot be called there.
+- A token with no tenant claim works. A bucket policy must permit each file tool call. See [Storage policies](#storage-policies).
 - An entity tool or a hand-written tool cannot have the name of a storage tool. `apso generate` refuses the entity. The service does not start with the hand-written tool.
 
 ### What the platform must supply
@@ -337,7 +499,7 @@ The platform supplies two variables. The service reads them when it starts, so a
 
 - `APSO_STORAGE_SIGNING_KEY` is the P-256 private key of the service environment, in PKCS#8 PEM format. For each file request the service signs an ES256 token that expires after 60 seconds. It does not send the sign-in token of the user to the platform, so any sign-in provider is sufficient.
 - The platform holds the storage grants. The grants (`upload`, `download`, `list` and `remove`) belong to the service environment, not to one user.
-- A bucket belongs to one tenant. The platform creates buckets for the tenant `default`. A user of a different tenant gets HTTP 404.
+- The platform creates buckets for tenant `default`, and the service always sends tenant `default`.
 
 If a variable is absent or not valid, the service operates with no storage tools. One log line at the start names the variable and does not show its value.
 
@@ -350,9 +512,9 @@ If a variable is absent or not valid, the service operates with no storage tools
 A Go service serves file tools at `/mcp` when `.apsorc` has an `auth` block and one or more entries in `storage.buckets` ([apsoai/cli#471](https://github.com/apsoai/cli/issues/471)). `apso generate` writes them to `autogen/routes/storage.go`. With buckets and no `auth` block it writes no file tools and prints a warning.
 
 - These tools are not routes. The service sends each call to the Apso storage API. The platform checks the service, the tenant and the storage grant again for each request.
-- The tenant comes from the verified token of the user. A caller cannot name a tenant, a workspace, a service, an environment or a bucket ID.
-- If an entity has `scopeBy`, a user with no tenant gets `No tenant in the auth context`. If no entity has `scopeBy`, the service uses the tenant `default`.
-- A caller at `/mcp/internal` has no tenant, so that address has no storage tool.
+- The service always sends tenant `default`. A caller cannot name a tenant, a workspace, a service, an environment or a bucket ID.
+- A token with no tenant claim works. A bucket policy must permit each file tool call. See [Storage policies](#storage-policies).
+- A caller at `/mcp/internal` is a service caller rather than a signed-in user, so that address has no storage tool.
 - An entity tool or a tool from `RegisterMCPTool` cannot have the name of a storage tool. `apso generate` refuses the entity. The service does not start with the hand-written tool.
 
 ### Storage configuration
@@ -369,7 +531,7 @@ The platform supplies two variables. The service reads them when it starts, so a
 
 If a variable is absent or not valid, the service operates with no storage tools. One log line at the start names the variable and does not show its value.
 
-The platform writes the buckets of the tenant `default` in `APSO_STORAGE_CONFIG`. The service always sends the tenant of the caller. If the bucket belongs to a different tenant, the platform answers HTTP 404.
+The platform writes the buckets of tenant `default` in `APSO_STORAGE_CONFIG`, and the service always sends tenant `default`.
 
 ### File links
 
@@ -390,9 +552,9 @@ A TypeScript service serves file tools when `.apsorc` has an `auth` block and ex
 | `create_file_link` | `/mcp` | `storage:download`. The request also needs an [operator session](#file-links-in-typescript). |
 
 - These tools are not routes. The service sends each call to the Apso storage API with an application token that expires after 60 seconds.
-- The tenant comes from the verified token of the user. A token without a tenant gets status 403. The service never uses a default tenant for a user, which is different from Go.
-- The access rule is the same in TypeScript, Python and Go: a verified user with a tenant needs no storage permission ([apsoai/cli#501](https://github.com/apsoai/cli/issues/501)). The platform checks the storage grant of the service for each request. A `storage:` name in the `permissions` claim or in a `RolePermission` row has no effect.
-- Each user of a tenant can use all files of that tenant, and can permanently delete them.
+- The service always sends tenant `default`. A token with no tenant claim works.
+- The access rule is the same in TypeScript, Python and Go: a signed-in user needs no storage permission, and a [bucket policy](#storage-policies) must permit the operation ([apsoai/cli#501](https://github.com/apsoai/cli/issues/501)). The platform checks the storage grant of the service for each request. A `storage:` name in the `permissions` claim or in a `RolePermission` row has no effect.
+- Users of different organizations share the same buckets under tenant `default`. If a bucket policy permits `remove` for `signed-in`, each signed-in user can permanently delete all files of that bucket.
 - With `"scopes": true` in the `auth` block, the token also needs the scopes of the tool in its space-separated `scope` claim. The sign-in metadata then lists the five names. Python and Go do not support this setting.
 - `/mcp/internal` lists the four file tools, but each call to them there gets status 403. An API key alone cannot read, list, change or delete a file.
 - `upload_file` and `download_file` have a limit of 1 MiB for each file. A larger file gets status 413.
@@ -400,7 +562,7 @@ A TypeScript service serves file tools when `.apsorc` has an `auth` block and ex
 - An entity tool or a hand-written tool cannot have the name of a storage tool. `apso generate` refuses the entity. The service does not start with the hand-written tool.
 - With `"guards": false` in `.apsorc`, your application must import `GuardsModule`. Without it, the service has no storage tool.
 
-The two variables are the same as in Go. Refer to [Storage configuration](#storage-configuration). TypeScript uses only the bucket that `.apsorc` declares, and each bucket ID and other ID must have 1 to 128 letters, digits, `_` or `-`. `apiUrl` must be an origin without a path. The platform writes the bucket of the tenant `default`, so a user of a different tenant gets status 404.
+The two variables are the same as in Go. Refer to [Storage configuration](#storage-configuration). TypeScript uses only the bucket that `.apsorc` declares, and each bucket ID and other ID must have 1 to 128 letters, digits, `_` or `-`. `apiUrl` must be an origin without a path. The platform writes the bucket of tenant `default`, and the service always sends tenant `default`.
 
 ### File links in TypeScript
 
@@ -411,7 +573,7 @@ The two variables are the same as in Go. Refer to [Storage configuration](#stora
 
 These rules apply:
 
-- The tenant of the link comes from the user token. The operator session does not change it.
+- The link uses tenant `default`. The policies do not apply to `create_file_link`, and the link skips checks until it expires.
 - The tool list shows the tool only when the request has the header. A call without the header gets status 401.
 - The service does not ask the platform before it lists the tool, which is different from Go. The platform checks the operator session for each link. If it refuses, the result is an error with no link.
 - `@apso/mcp` removes the header from each request to `/mcp` and `/mcp/internal` before the token check and before a route runs. The service sends the session only to the platform. It does not store it or log it.

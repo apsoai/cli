@@ -202,10 +202,10 @@ describe("claims for the storage tools (#501)", () => {
     ]);
 
     for (const statement of [
-      "TypeScript and Python need a tenant claim in the token.",
-      "Go needs a tenant claim when an entity has `scopeBy`.",
+      "TypeScript, Python and Go need no tenant claim for storage tools.",
+      "The service always sends tenant `default`.",
       "A `storage:` name in the `permissions` claim has no effect.",
-      "Each user of a tenant can permanently delete all files of that tenant.",
+      "If a bucket policy permits `remove` for `signed-in`, each signed-in user can permanently delete all files of that bucket.",
     ])
       expect(claims).toContain(statement);
 
