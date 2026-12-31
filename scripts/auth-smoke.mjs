@@ -51,6 +51,10 @@
  *     keeps each tenant to its own rows through scoped() and ScopedQuery,
  *     and scoped() on an entity with no scopeBy stops the service at start-up
  *     (apsoai/cli#314)
+ *   - the storage tools of a service with buckets (apsoai/cli#485) work on /mcp
+ *     in a new service, after a regeneration and in an existing service, and
+ *     keep each user to the files of its tenant and to the storage grants. The
+ *     platform storage API is a local stub (scripts/storage-stub.mjs)
  *   - `apso generate` refuses a schema it cannot enforce
  *   - apso generate writes the access marker (.apso/manifest.json) and git
  *     does not ignore it
@@ -76,8 +80,8 @@
  *
  * Usage: node scripts/auth-smoke.mjs <typescript|python|go> [provider...]
  * APSO_CRUD_TARBALL, APSO_CRUD_CORE_TARBALL, APSO_CRUD_REQUEST_TARBALL,
- * APSO_CRUD_TYPEORM_TARBALL, APSO_POSTGREST_REQUEST_TARBALL, APSO_MCP_TARBALL
- * and APSO_LOGGING_TARBALL test unreleased builds of those libraries (npm
+ * APSO_CRUD_TYPEORM_TARBALL, APSO_POSTGREST_REQUEST_TARBALL, APSO_MCP_TARBALL,
+ * APSO_SDK_TARBALL and APSO_LOGGING_TARBALL test unreleased builds of those libraries (npm
  * pack output) in the TypeScript service.
  * Needs: `npm run build` first; psql; AUTH_SMOKE_DATABASE_URL pointing at a
  * Postgres server whose user can create databases, e.g.
@@ -101,6 +105,7 @@ import access from "../dist/lib/access/index.js";
 import authTypes from "../dist/lib/types/auth.js";
 import parser from "../dist/lib/apsorc-parser.js";
 import { mutate } from "./access-mutations.mjs";
+import { startStorageStub } from "./storage-stub.mjs";
 
 const language = process.argv[2];
 const only = process.argv.slice(3);
@@ -121,6 +126,7 @@ const TARBALLS = {
   "@apso/crud-typeorm": "APSO_CRUD_TYPEORM_TARBALL",
   "@apso/postgrest-request": "APSO_POSTGREST_REQUEST_TARBALL",
   "@apso/mcp": "APSO_MCP_TARBALL",
+  "@apso/sdk": "APSO_SDK_TARBALL",
   "@apso/logging": "APSO_LOGGING_TARBALL",
 };
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "run");
@@ -178,10 +184,13 @@ const signing = keyPair();
 const impostor = keyPair();
 const edSigning = crypto.generateKeyPairSync("ed25519");
 const edImpostor = crypto.generateKeyPairSync("ed25519");
+// The storage API accepts ES256 only, and a Python service sends it the user's token.
+const ecSigning = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
 const JWKS = {
   keys: [
     { ...signing.publicKey.export({ format: "jwk" }), kid: "k1", alg: "RS256", use: "sig" },
     { ...edSigning.publicKey.export({ format: "jwk" }), kid: "k2", alg: "EdDSA", use: "sig" },
+    { ...ecSigning.publicKey.export({ format: "jwk" }), kid: "k3", alg: "ES256", use: "sig" },
   ],
 };
 
@@ -794,6 +803,12 @@ router = APIRouter()
 `;
 const GO_SCOPED_FIXTURE = "cmd/scoped_reports.go";
 const GO_SCOPED_HOOK = "\n\tregisterScopedReports(api, db)";
+
+/** Take the development key and the local flag out of .env: the cases set the key source themselves. */
+function removeApsoEnv(project) {
+  const envPath = path.join(project, ".env");
+  fs.writeFileSync(envPath, fs.readFileSync(envPath, "utf8").replace(/^APSO_.*\n/gm, ""));
+}
 
 /** What the last apso generate printed. */
 let lastGenerateOutput = "";
@@ -4236,6 +4251,282 @@ if (language === "go") {
   cases["graphql-no-entity"] = { schema: graphql({ http: false, entities: entities(), relationships: relationships() }), run: graphqlNoEntityCase };
 }
 
+// ---------- storage tools over the life of a service (apsoai/cli#485) ----------
+// Two projects: an existing service that adds a bucket, and a service that has
+// one from its first generate. The scenarios are in features/485.feature.
+
+const STORAGE_FIXTURE = new URL("../test/apsorc-json/storage-valid.json", import.meta.url);
+const STORAGE_TOOLS = ["delete_file", "download_file", "list_files", "upload_file"];
+const INVOICE_TOOLS = ["create_invoice", "delete_invoice", "get_invoice", "list_invoices", "update_invoice"];
+/** The folders of a project that apso generate writes in. */
+const GENERATED_FOLDERS = { typescript: ["src"], python: ["app"], go: ["autogen", "cmd"] }[language];
+
+/** The .apsorc entities of the storage fixture, with or without its storage block. */
+function lifecycleSchema(withStorage) {
+  const { entities: [invoice], relationships: links, storage } = JSON.parse(fs.readFileSync(STORAGE_FIXTURE, "utf8"));
+  const scoped = { ...invoice, mcp: true, scopeBy: "organizationId", fields: [...invoice.fields, { name: "organizationId", type: "text" }] };
+  return { entities: [scoped], relationships: links, storage: withStorage ? storage : undefined };
+}
+
+/**
+ * How a language differs: the arguments and the result of its tools, and who
+ * signs the application token. `file` is a file of the stub.
+ */
+function storageAdapter(p) {
+  // The service signs its own token with the key that the platform issues.
+  const issued = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const signsItself = {
+    trust: { publicKey: issued.publicKey, issuer: "apso:service:22:staging", tenantClaim: "tenantId" },
+    env: { APSO_STORAGE_SIGNING_KEY: issued.privateKey.export({ type: "pkcs8", format: "pem" }) },
+    claims: {},
+  };
+  const mimeType = "application/octet-stream";
+  // The tools of the Python and Go templates.
+  const byId = {
+    upload: (name, bytes) => ({ bucket: "invoices", name, mimeType, contentBase64: bytes.toString("base64"), attemptId: crypto.randomUUID() }),
+    list: { bucket: "invoices" },
+    download: (file) => ({ bucket: "invoices", objectId: file.id, versionId: file.versions.at(-1).id }),
+    content: "contentBase64",
+    remove: (file, versionId) => ({ bucket: "invoices", objectId: file.id, versionId }),
+  };
+  return {
+    // The tools of @apso/mcp. The token signer is not verified until apsoai/cli#469 merges.
+    typescript: {
+      ...signsItself,
+      upload: (name, bytes) => ({ name, content: bytes.toString("base64"), contentType: mimeType }),
+      list: {},
+      download: (file) => ({ name: file.name }),
+      content: "content",
+      remove: (file, version) => ({ name: file.name, version }),
+    },
+    // The service sends the user's token as the application token.
+    python: {
+      ...byId,
+      trust: { publicKey: ecSigning.publicKey, issuer: p.auth.jwt.issuer, tenantClaim: p.auth.claims.workspaceId },
+      env: {},
+      claims: { serviceId: "22", environmentId: "staging" },
+    },
+    go: { ...byId, ...signsItself },
+  }[language];
+}
+
+/** Stop a service and wait until its process has ended. */
+async function stop(server) {
+  const { child } = server ?? {};
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const ended = new Promise((resolve) => child.once("exit", resolve));
+  child.kill();
+  const force = setTimeout(() => child.kill("SIGKILL"), 5000);
+  await ended;
+  clearTimeout(force);
+}
+
+async function storageLifecycle(name, p, boot, project) {
+  const t = checker(name);
+  const adapter = storageAdapter(p);
+  const stub = await startStorageStub(adapter.trust);
+  const env = { APSO_API_KEY: KEY, APSO_STORAGE_CONFIG: stub.config, ...adapter.env };
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "apso-storage-new-"));
+  const newDb = `auth_smoke_${language}_storage_new_${process.pid}`;
+  let server;
+
+  const user = (tenant) => ({ authorization: `Bearer ${mint({ ...p.claims(tenant), ...adapter.claims }, p.signWith)}` });
+  const withClient = async (tenant, run) => {
+    const client = await mcpClient(`${server.base}/mcp`, user(tenant));
+    try {
+      return await run(client);
+    } finally {
+      await client.close();
+    }
+  };
+  const toolNames = (tenant) => withClient(tenant, async (client) => (await client.listTools()).tools.map((tool) => tool.name).sort());
+  /** One tool call: whether it is an error, its text and its JSON. */
+  const use = (tenant, tool, args) =>
+    withClient(tenant, async (client) => {
+      const result = await client.callTool({ name: tool, arguments: args });
+      const text = result.content?.[0]?.text ?? "";
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = undefined;
+      }
+      return { isError: result.isError === true, text, json };
+    });
+  const upload = async (bytes) => {
+    const result = await use("org_a", "upload_file", adapter.upload("a.bin", Buffer.from(bytes)));
+    if (result.isError) throw new Error(`upload_file failed: ${result.text}`);
+    return result;
+  };
+  const stored = () => stub.file("org_a", "a.bin");
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const hasBytes = (version, bytes) => version !== undefined && version.bytes.equals(Buffer.from(bytes));
+  const hasStorageTools = (names) => STORAGE_TOOLS.every((tool) => names.includes(tool));
+  const downloads = (label, result, bytes) =>
+    t.assert(label, !result.isError && result.json?.[adapter.content] === Buffer.from(bytes).toString("base64"), result.text);
+
+  const complete = (id) => t.assert(`[R21] [${id}] complete`, true);
+  /** Run the checks of one scenario. A throw fails that scenario only. */
+  const scenario = async (id, run) => {
+    try {
+      await run();
+    } catch (error) {
+      t.assert(`[R21] [${id}] the checks stopped`, false, error.message);
+    }
+  };
+  /** Start a service. When it does not start, each scenario that uses it fails. */
+  const startWith = async (run) => {
+    try {
+      server = await run();
+    } catch (error) {
+      server = {
+        get base() {
+          throw error;
+        },
+      };
+    }
+  };
+
+  const withoutStorage = async () => {
+    const files = GENERATED_FOLDERS.flatMap((dir) => fs.readdirSync(path.join(project, dir), { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.join(entry.parentPath, entry.name));
+    const named = files.filter((file) => STORAGE_TOOLS.some((tool) => fs.readFileSync(file, "utf8").includes(tool)));
+    t.assert("[R21] [485.7] no generated file has a storage tool", files.length > 0 && named.length === 0, named.join(", "));
+    const names = await toolNames("org_a");
+    t.assert("[R21] [485.7] /mcp has the Invoice tools only", same(names, INVOICE_TOOLS), names.join(", "));
+    const listed = await use("org_a", "list_invoices", {});
+    t.assert("[R23] [485.7] a user can call list_invoices", !listed.isError, listed.text);
+    t.assert("[R21] [485.7] the storage API gets no request", stub.requests.length === 0, JSON.stringify(stub.requests));
+    complete("485.7");
+  };
+
+  const addedStorage = async () => {
+    const before = await toolNames("org_a");
+    t.assert("[R21] [485.3] the service has no storage tool before", !before.some((tool) => STORAGE_TOOLS.includes(tool)), before.join(", "));
+    await stop(server);
+    generate(project, p.auth, lifecycleSchema(true));
+    server = await boot(env);
+    const names = await toolNames("org_a");
+    t.assert("[R21] [485.3] /mcp has the storage tools", hasStorageTools(names), names.join(", "));
+    t.assert("[R21] [485.3] /mcp keeps list_invoices", names.includes("list_invoices"), names.join(", "));
+    await upload([0, 255, 16, 128]);
+    t.assert("[R6] [485.3] the storage API has the bytes for org_a", hasBytes(stored()?.versions[0], [0, 255, 16, 128]));
+    complete("485.3");
+  };
+
+  const newService = async () => {
+    const names = await toolNames("org_a");
+    t.assert("[R21] [485.1] /mcp has the storage tools", hasStorageTools(names), names.join(", "));
+    await upload([0, 255, 16, 128]);
+    t.assert("[R6] [485.1] the storage API has the bytes for org_a", hasBytes(stored()?.versions[0], [0, 255, 16, 128]));
+    const listed = await use("org_a", "list_files", adapter.list);
+    t.assert("[R6] [485.1] list_files has a.bin", !listed.isError && listed.json?.objects?.some((file) => file.name === "a.bin") === true, listed.text);
+    complete("485.1");
+  };
+
+  const regenerated = async (restart) => {
+    await upload([0, 255, 16, 128]);
+    const { pid } = server.child;
+    await stop(server);
+    generate(restart.project, p.auth, lifecycleSchema(true));
+    server = await restart.start();
+    t.assert("[R21] [485.2] a new process serves the regenerated project", server.child.pid !== pid, `pid ${pid}`);
+    const names = await toolNames("org_a");
+    t.assert("[R21] [485.2] /mcp has the storage tools", hasStorageTools(names), names.join(", "));
+    downloads("[R6] [485.2] download_file gives the same bytes", await use("org_a", "download_file", adapter.download(stored())), [0, 255, 16, 128]);
+    complete("485.2");
+  };
+
+  const otherTenant = async () => {
+    const secret = Buffer.from("only org_a can read this");
+    await upload(secret);
+    const file = stored();
+    const [{ id: versionId }] = file.versions;
+    const before = stub.requests.length;
+    const download = await use("org_b", "download_file", adapter.download(file));
+    const removal = await use("org_b", "delete_file", adapter.remove(file, versionId));
+    const listed = await use("org_b", "list_files", adapter.list);
+    t.assert("[R6] [485.4] download_file for org_b is a 404", download.isError && download.text.includes("404"), download.text);
+    t.assert("[R6] [485.4] delete_file for org_b is a 404", removal.isError && removal.text.includes("404"), removal.text);
+    t.assert("[R6] [485.4] list_files for org_b has no file", !listed.isError && same(listed.json?.objects, []), listed.text);
+    const leaks = [download, removal, listed].filter(({ text }) => text.includes(secret.toString()) || text.includes(secret.toString("base64")));
+    t.assert("[R6] [485.4] no result has the content of the file", leaks.length === 0, JSON.stringify(leaks));
+    const urls = stub.requests.slice(before).map((request) => request.url);
+    t.assert("[R6] [485.4] no request names org_a", !urls.some((url) => url.includes("/tenants/org_a/")), urls.join(", "));
+    t.assert("[R6] [485.4] a.bin of org_a keeps its version", same(stored()?.versions.map((v) => v.id), [versionId]));
+    complete("485.4");
+  };
+
+  const withoutGrant = async () => {
+    await upload([1, 2, 3]);
+    const file = stored();
+    const [{ id: versionId }] = file.versions;
+    stub.grants.delete("remove");
+    const removal = await use("org_a", "delete_file", adapter.remove(file, versionId));
+    t.assert("[R11] [485.5] delete_file without the remove grant is a 403", removal.isError && removal.text.includes("403"), removal.text);
+    t.assert("[R11] [485.5] a.bin keeps its version", same(stored()?.versions.map((v) => v.id), [versionId]));
+    const download = await use("org_a", "download_file", adapter.download(file));
+    t.assert("[R11] [485.5] download_file still works", !download.isError, download.text);
+    complete("485.5");
+  };
+
+  const oneVersion = async () => {
+    await upload([1]);
+    await upload([2]);
+    const file = stored();
+    const [first, second] = file.versions.map((v) => v.id);
+    if (!second) throw new Error("The second upload did not add a version");
+    const removal = await use("org_a", "delete_file", adapter.remove(file, first));
+    t.assert("[R6] [485.6] delete_file with the first version is not an error", !removal.isError, removal.text);
+    t.assert("[R6] [485.6] the second version remains", same(stored()?.versions.map((v) => v.id), [second]));
+    downloads("[R6] [485.6] download_file gives the second version", await use("org_a", "download_file", adapter.download(stored())), [2]);
+    complete("485.6");
+  };
+
+  try {
+    // An existing service, first with no storage.
+    await startWith(() => boot(env));
+    await scenario("485.7", withoutStorage);
+    await scenario("485.3", addedStorage);
+    await stop(server);
+
+    // A service that has storage from its first generate.
+    stub.reset();
+    let created;
+    const startCreated = () => start(created, newDb, env);
+    await startWith(() => {
+      created = scaffold(folder);
+      removeApsoEnv(created);
+      psql("postgres", `create database ${newDb}`);
+      generate(created, p.auth, lifecycleSchema(true), true);
+      return startCreated();
+    });
+    await scenario("485.1", newService);
+    stub.reset();
+    await scenario("485.2", () => regenerated({ project: created, start: startCreated }));
+    for (const [id, run] of [["485.4", otherTenant], ["485.5", withoutGrant], ["485.6", oneVersion]]) {
+      stub.reset();
+      await scenario(id, run);
+    }
+  } finally {
+    if (t.failures.length > 0 && server.log) console.log(server.log().slice(-2000));
+    await stop(server);
+    psql("postgres", `drop database if exists ${newDb} with (force)`);
+    fs.rmSync(folder, { recursive: true, force: true });
+    stub.close();
+  }
+  return t.failures;
+}
+
+cases["storage-lifecycle"] = {
+  ...cases.jwt,
+  auth: { ...cases.jwt.auth, jwt: { ...cases.jwt.auth.jwt, algorithms: ["ES256"] } },
+  signWith: { alg: "ES256", key: ecSigning.privateKey, kid: "k3" },
+  schema: lifecycleSchema(false),
+  run: storageLifecycle,
+};
+
 // AUTH_SMOKE_PROJECT: a directory to scaffold into once and reuse, so the
 // break-each-rule job does not install dependencies for every run.
 const reuse = process.env.AUTH_SMOKE_PROJECT;
@@ -4251,11 +4542,10 @@ try {
     // cases below set the service's key source themselves, so take it out
     // (the TypeScript service reads .env).
     const t = checker("init");
-    const envPath = path.join(project, ".env");
-    const env = fs.readFileSync(envPath, "utf8");
+    const env = fs.readFileSync(path.join(project, ".env"), "utf8");
     t.assert("[R14] apso init writes a development key and the local flag to .env", /^APSO_API_KEY=apso_dev_\w{32,}$/m.test(env) && /^APSO_LOCAL=1$/m.test(env));
     t.assert("[R14] .env is git-ignored in the scaffold", spawnSync("git", ["check-ignore", "-q", ".env"], { cwd: project }).status === 0);
-    fs.writeFileSync(envPath, env.replace(/^APSO_.*\n/gm, ""));
+    removeApsoEnv(project);
     failures.push(...t.failures);
   }
   if (only.length === 0 || only.includes("generate")) {
@@ -4292,7 +4582,7 @@ try {
         failures.push(...t.failures);
       }
       const f = p.run ? await p.run(name, p, boot, project) : p.auth ? await jwtCase(name, p, boot, project) : await keyCase(name, boot, project, db);
-      if (f.length > 0) console.log(server.log().slice(-2000));
+      if (f.length > 0) console.log(server?.log().slice(-2000));
       failures.push(...f);
     } catch (e) {
       console.log(`  FAIL ${e.message}`);
