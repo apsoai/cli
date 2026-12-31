@@ -11,12 +11,12 @@ Feature: Hosted storage tools for generated TypeScript services
     And bucket "invoices" of tenant "default" in the fixture has a fixed bucket UUID
     And APSO_STORAGE_CONFIG has the fixture address, those IDs and that bucket UUID
     And APSO_STORAGE_SIGNING_KEY has the ES256 private key that the fixture trusts
+    And a plain user token has tenant "default", no permissions claim and no scope claim
 
   @e2e @smoke @positive
   Scenario: [469.1] Upload and download a file through hosted MCP
     Given I run "apso generate --language typescript --skip-format"
-    And a user token for tenant "default" has permissions "storage:upload", "storage:write" and "storage:download"
-    When an MCP client calls upload_file on "/mcp" with name "report.bin" and bytes 00 FF 10
+    When an MCP client calls upload_file on "/mcp" with the plain user token, name "report.bin" and bytes 00 FF 10
     Then the platform fixture stores "report.bin" with bytes 00 FF 10 in bucket "invoices" of tenant "default"
     And the upload request has an "ApsoApplication" ES256 token with a lifetime of 60 seconds, issuer "apso:service:20:staging" and audience "apso-storage"
     And that token has serviceId "20", environmentId "staging", tenantId "default" and the user ID as sub
@@ -27,30 +27,13 @@ Feature: Hosted storage tools for generated TypeScript services
   @e2e @regression @positive
   Scenario: [469.2] List files in the provisioned bucket through hosted MCP
     Given bucket "invoices" of tenant "default" contains "a.txt" and "b.txt"
-    And a user token for tenant "default" has permission "storage:list"
-    When an MCP client calls list_files on "/mcp"
+    When an MCP client calls list_files on "/mcp" with the plain user token
     Then the tool result contains "a.txt" and "b.txt" with a versionId for each file
-
-  @e2e @critical @security
-  Scenario Outline: [469.3] Reject a caller without the required storage grant
-    Given a user token for tenant "default" has each storage permission except "<permission>"
-    And a RolePermission row gives "<permission>" to the role of that user
-    When an MCP client calls <tool> on "/mcp"
-    Then the tool result is an error with status 403
-    And the platform fixture receives no storage request
-
-    Examples:
-      | tool          | permission       |
-      | upload_file   | storage:upload   |
-      | upload_file   | storage:write    |
-      | download_file | storage:download |
-      | list_files    | storage:list     |
-      | delete_file   | storage:remove   |
 
   @e2e @critical @security
   Scenario: [469.4] Reject access to another tenant or provisioned service
     Given bucket "invoices" of tenant "default" contains "private.txt"
-    And a user token for tenant "t2" has each storage permission
+    And a user token has tenant "t2" and no permissions claim
     When an MCP client calls download_file and delete_file with name "private.txt"
     Then each tool result is an error with status 404
     And each storage request path contains "/tenants/t2/" and each application token has tenantId "t2"
@@ -61,8 +44,7 @@ Feature: Hosted storage tools for generated TypeScript services
   @e2e @regression @edge-case
   Scenario: [469.8] Delete only the selected file version
     Given bucket "invoices" of tenant "default" contains "report.bin" at two versions
-    And a user token for tenant "default" has permission "storage:remove"
-    When an MCP client calls delete_file for "report.bin" with the older version
+    When an MCP client calls delete_file for "report.bin" with the older version and the plain user token
     Then the platform fixture has the current version of "report.bin"
     And the platform fixture does not have the older version of "report.bin"
 
@@ -158,7 +140,7 @@ Feature: Hosted storage tools for generated TypeScript services
     Then the response status is 401
     When an MCP client lists the tools on "/mcp" with only the service API key
     Then the response status is 401
-    When a user token for tenant "default" lists the tools on "/mcp"
+    When the plain user token lists the tools on "/mcp"
     Then the tool list contains upload_file, download_file, list_files and delete_file
     When a user token whose aud is MCP_RESOURCE_URL calls GET "/Projects"
     Then the response status is 403
@@ -191,16 +173,12 @@ Feature: Hosted storage tools for generated TypeScript services
     Given the auth block has scopes true and no entity has mcp
     When an MCP client reads "/.well-known/oauth-protected-resource/mcp"
     Then scopes_supported contains "storage:upload", "storage:write", "storage:list", "storage:download" and "storage:remove"
-    When a user token has "storage:list" in permissions and not in scope
+    When an MCP client calls list_files on "/mcp" with the plain user token
+    Then the tool result is an error with status 403
+    When a user token has a scope claim that is a JSON array with "storage:list"
     And an MCP client calls list_files on "/mcp" with that token
     Then the tool result is an error with status 403
-    When a user token has "storage:list" in scope and not in permissions
-    And an MCP client calls list_files on "/mcp" with that token
-    Then the tool result is an error with status 403
-    When a user token has "storage:list" in permissions and a scope claim that is a JSON array with "storage:list"
-    And an MCP client calls list_files on "/mcp" with that token
-    Then the tool result is an error with status 403
-    When a user token has "storage:list" in permissions and in a space-separated scope claim
+    When a user token has "storage:list" in a space-separated scope claim
     And an MCP client calls list_files on "/mcp" with that token
     Then the tool result is not an error
     When the service is generated again with scopes false and starts
@@ -209,7 +187,7 @@ Feature: Hosted storage tools for generated TypeScript services
 
   @e2e @critical @edge-case @security
   Scenario Outline: [469.20] Send only a valid tenant to the platform
-    Given a user token has <tenant> and each storage permission
+    Given a user token has <tenant> and no permissions claim
     When an MCP client calls list_files on "/mcp"
     Then <result>
 
@@ -242,14 +220,6 @@ Feature: Hosted storage tools for generated TypeScript services
     Then the health route returns 200
     And a POST request to "/mcp" and a POST request to "/mcp/internal" each return 404
 
-  @api @regression @negative
-  Scenario: [469.25] Warn when the sign-in provider maps no permissions claim
-    Given the auth block has provider "clerk" and no permissions claim
-    When I run "apso generate --language typescript --skip-format"
-    Then the command succeeds
-    And the output says that storage tools need auth.claims.permissions
-    When I run "apso schema validate --local"
-    Then the output contains the same warning
 
   @api @critical @negative
   Scenario: [469.26] Reject an entity tool that has a storage tool name
@@ -269,7 +239,7 @@ Feature: Hosted storage tools for generated TypeScript services
     Given the .apsorc has language "<language>", no auth block and entity "File" with mcp true
     When I run "apso generate --language <language> --skip-format"
     Then the command succeeds
-    And the output has <warnings> and no warning about exactly one bucket, a tenant claim or a permissions claim
+    And the output has <warnings> and no warning about exactly one bucket or a tenant claim
 
     Examples:
       | language | warnings                                                             |

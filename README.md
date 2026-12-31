@@ -212,11 +212,11 @@ To add the tools to an existing service:
 3. Run `npm install`.
 4. Deploy the service.
 
-- A user needs `storage:upload` and `storage:write` to upload, `storage:download` to download, `storage:list` to list and `storage:remove` to delete. These names must be in the permissions claim of the token, and that claim must be an array. A `RolePermission` row gives no storage permission.
+- Each signed-in user of a tenant can use and permanently delete all files of that tenant. The user needs no storage permission. With `"scopes": true` in the `auth` block, the token also needs the [storage scopes](docs/hosted-storage-upgrade.md#token-claims) of the tool.
 - The tenant comes from the token. The platform supplies the bucket of the tenant `default`, so a user of a different tenant gets status 404.
 - The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. On your own machine, give the PEM key with real line breaks, not with `\n` text.
 - `upload_file` and `download_file` have a limit of 1 MiB for each file.
-- `create_file_link` is at `/mcp`. It needs a user token with `storage:download` and the platform session of an operator in the `X-Apso-Operator-Token` header.
+- `create_file_link` is at `/mcp`. It needs the token of a signed-in user and the platform session of an operator in the `X-Apso-Operator-Token` header. The user needs no storage permission. With `"scopes": true`, the token also needs the scope `storage:download`.
 
 See [Storage tools in TypeScript](docs/access-rules.md#storage-tools-in-typescript) for the rules and the limits.
 

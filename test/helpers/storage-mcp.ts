@@ -339,6 +339,8 @@ export async function startPlatform() {
   const issued = new Map<string, Buffer>();
   const requests: PlatformRequest[] = [];
   const operators = new Map<string, number>();
+  /** The status the platform answers when the key of the service environment has no storage grant. */
+  const grant: { refusal?: number } = {};
 
   const application = (request: PlatformRequest, tenant: string): boolean => {
     const [head, body, signature] = (request.token ?? "").split(".");
@@ -376,7 +378,8 @@ export async function startPlatform() {
       issued.set(address, known.bytes);
       return [200, { url: address, expiresIn }];
     }
-    if (!application(request, tenant)) return refuse(401);
+    const refusal = application(request, tenant) ? grant.refusal : 401;
+    if (refusal) return refuse(refusal);
     if (!found) return refuse(404);
     if (rest === "/objects" && request.method === "GET") {
       const filter = url.searchParams.get("filter") ?? "";
@@ -450,6 +453,10 @@ export async function startPlatform() {
     own: (tenant: string) => {
       owner = tenant;
     },
+    /** Answer each correctly signed storage request with 403. */
+    denyGrant: () => {
+      grant.refusal = 403;
+    },
     put,
     links: () => requests.filter((request) => request.url.endsWith("/links")),
     reset: () => {
@@ -458,6 +465,7 @@ export async function startPlatform() {
       operators.clear();
       issued.clear();
       owner = "default";
+      grant.refusal = undefined;
     },
     close: () => server.close(),
   };

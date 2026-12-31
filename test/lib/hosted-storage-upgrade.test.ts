@@ -181,6 +181,51 @@ function commandFile(words: string[]): string | undefined {
   return undefined;
 }
 
+describe("claims for the storage tools (#501)", () => {
+  it("[501.9] states the necessary claims for each tool", () => {
+    const claims = section(realGuide(), "Token claims");
+    const [header = [], , ...rows] = claims
+      .split("\n")
+      .filter((line) => line.startsWith("|"))
+      .map((line) => cellsOf(line));
+    expect(header.map((cell) => plain(cell))).toEqual([
+      "Tool",
+      "storage: permission",
+      "Scopes when auth.scopes is true (TypeScript)",
+    ]);
+    const none = "None in TypeScript, Python or Go";
+    expect(rows.map((row) => row.map((cell) => plain(cell)))).toEqual([
+      ["upload_file", none, "storage:upload and storage:write"],
+      ["list_files", none, "storage:list"],
+      ["download_file", none, "storage:download"],
+      ["delete_file", none, "storage:remove"],
+    ]);
+
+    for (const statement of [
+      "TypeScript and Python need a tenant claim in the token.",
+      "Go needs a tenant claim when an entity has `scopeBy`.",
+      "A `storage:` name in the `permissions` claim has no effect.",
+      "Each user of a tenant can permanently delete all files of that tenant.",
+    ])
+      expect(claims).toContain(statement);
+
+    const guide = realGuide();
+    expect(guide).toContain("The TypeScript tools take no `bucket` argument.");
+    expect(guide).toContain(
+      "do not set `APSO_STORAGE_VALIDATE_BUCKET` for a TypeScript service"
+    );
+    const regenerate = section(guide, "Regenerate the service");
+    expect(regenerate).toMatch(
+      /new TypeScript project with no `\.apso\/autogen\.lock`.*exit with code 2/
+    );
+    expectInOrder(regenerate, [
+      "commit the project",
+      "apso generate --adopt",
+      "`--adopt` writes over generated files that differ",
+    ]);
+  });
+});
+
 describe("hosted storage upgrade guide (#486)", () => {
   it("[486.1] shows the required CLI and package versions for each language", () => {
     const { columns, rows } = versionTable(realGuide());

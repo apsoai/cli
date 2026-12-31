@@ -116,13 +116,19 @@ Feature: File links for the tenant of the user in generated TypeScript services
     And the platform fixture receives no storage request
 
   @e2e @critical @security
-  Scenario: [500.9] Refuse a file link for a user without the download permission
+  Scenario Outline: [500.9] Create a file link for a user without the download permission
     Given bucket "invoices" of tenant "org_1" contains "report.bin"
     And the platform fixture authorizes the operator session
-    And a user token for tenant "org_1" has each storage permission except "storage:download"
+    And a user token for tenant "org_1" has <permissions>
     When that user calls create_file_link for "report.bin" on "/mcp" with the operator session
-    Then the tool result is an error with status 403
-    And the platform fixture receives no storage request
+    Then the tool result contains the link that the platform fixture issued
+    And the platform fixture receives 1 link request with "Bearer" and the operator session
+    And the link request path contains "/tenants/org_1/"
+
+    Examples:
+      | permissions                                       |
+      | no permissions claim                              |
+      | each storage permission except "storage:download" |
 
   @e2e @critical @security
   Scenario: [500.10] Keep the operator session out of project files, configuration and log lines
@@ -199,7 +205,7 @@ Feature: File links for the tenant of the user in generated TypeScript services
     Then the response body has the bytes of the older version
 
   @e2e @critical @security
-  Scenario Outline: [500.16] Require the download permission as an OAuth scope when auth.scopes is true
+  Scenario Outline: [500.16] Require only the download scope when auth.scopes is true
     Given the auth block has scopes true
     And bucket "invoices" of tenant "org_1" contains "report.bin"
     And the platform fixture authorizes the operator session
@@ -210,7 +216,7 @@ Feature: File links for the tenant of the user in generated TypeScript services
     Examples:
       | permissions                              | scope                   | result                                                                              |
       | "storage:download" in permissions        | openid                  | the tool result has status 403 and the platform fixture receives no storage request |
-      | no "storage:download" in permissions     | openid storage:download | the tool result has status 403 and the platform fixture receives no storage request |
+      | no permissions claim                     | openid storage:download | the tool result contains the link that the platform fixture issued                  |
       | "storage:download" in permissions        | openid storage:download | the tool result contains the link that the platform fixture issued                  |
 
   @e2e @critical @security

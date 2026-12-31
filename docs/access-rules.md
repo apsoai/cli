@@ -302,9 +302,9 @@ The generated guard holds both checks (`authenticate` and `authenticateInternal`
 
 Select one sign-in provider for each service. Define the operation scopes at that provider. Set `"scopes": true` in the `auth` block. Run `apso generate`. The default is off.
 
-The guard checks the user's permission first. It then requires the operation name, such as `invoice:read`, in the token's space-separated `scope` claim. The scope can only limit the user's access. Each hand-written tool needs a permission from `@Permission` or a matching schema operation. A missing scope returns HTTP 403 with `insufficient_scope` and the scope name. A call through `/mcp` returns the same information as a tool error (R34).
+The guard checks the user's permission first. It then requires the operation name, such as `invoice:read`, in the token's space-separated `scope` claim. The scope can only limit the user's access. Each hand-written tool needs a permission from `@Permission` or a matching schema operation. A [storage tool](#storage-tools-in-typescript) has no user permission check: the user needs a tenant, and the token needs the storage scopes of the tool. A missing scope returns HTTP 403 with `insufficient_scope` and the scope name. A call through `/mcp` returns the same information as a tool error (R34).
 
-The external MCP metadata and its 401 challenge list the scope names of the operations that `mcp` opts in, and the five storage permission names when the service has [storage tools](#storage-tools-in-typescript). They omit `offline_access` (R35). A provider that omits the MCP audience from its tokens applies this limit only to tool calls through `/mcp`.
+The external MCP metadata and its 401 challenge list the scope names of the operations that `mcp` opts in, and the five storage scope names when the service has [storage tools](#storage-tools-in-typescript). They omit `offline_access` (R35). A provider that omits the MCP audience from its tokens applies this limit only to tool calls through `/mcp`.
 
 Python and Go services serve the same two addresses with the same rules, in their own MCP module.
 
@@ -381,7 +381,7 @@ For each `/mcp` request with this header, the service asks the platform if the o
 
 A TypeScript service serves file tools when `.apsorc` has an `auth` block and exactly one entry in `storage.buckets` ([apsoai/cli#469](https://github.com/apsoai/cli/issues/469)). No entity needs `mcp`. `@apso/mcp` 0.7.0 supplies the tools. `apso generate` writes `src/autogen/guards/storage.ts`, which binds the tools to the caller and to the bucket. With no `auth` block, or with more than one bucket, it writes no storage tools and prints a warning. The rules are the same for a GraphQL service.
 
-| Tool | Address | Permission of the user |
+| Tool | Address | OAuth scope, only with `"scopes": true` |
 |---|---|---|
 | `upload_file` | `/mcp` | `storage:upload` and `storage:write` |
 | `download_file` | `/mcp` | `storage:download` |
@@ -391,9 +391,9 @@ A TypeScript service serves file tools when `.apsorc` has an `auth` block and ex
 
 - These tools are not routes. The service sends each call to the Apso storage API with an application token that expires after 60 seconds.
 - The tenant comes from the verified token of the user. A token without a tenant gets status 403. The service never uses a default tenant for a user, which is different from Go.
-- The permissions come from the `permissions` claim of the token only. `auth.claims.permissions` must name a claim that is an array of permission names. The service does not divide a string at its spaces. A `RolePermission` row gives no storage permission.
-- In Go, each user of a tenant can use all files of that tenant. In TypeScript, a user also needs the storage permissions.
-- With `"scopes": true` in the `auth` block, the token also needs each storage permission name in its space-separated `scope` claim. The sign-in metadata then lists the five names.
+- The access rule is the same in TypeScript, Python and Go: a verified user with a tenant needs no storage permission ([apsoai/cli#501](https://github.com/apsoai/cli/issues/501)). The platform checks the storage grant of the service for each request. A `storage:` name in the `permissions` claim or in a `RolePermission` row has no effect.
+- Each user of a tenant can use all files of that tenant, and can permanently delete them.
+- With `"scopes": true` in the `auth` block, the token also needs the scopes of the tool in its space-separated `scope` claim. The sign-in metadata then lists the five names. Python and Go do not support this setting.
 - `/mcp/internal` lists the four file tools, but each call to them there gets status 403. An API key alone cannot read, list, change or delete a file.
 - `upload_file` and `download_file` have a limit of 1 MiB for each file. A larger file gets status 413.
 - `delete_file` without `version` deletes the complete file with all its versions.
@@ -406,7 +406,7 @@ The two variables are the same as in Go. Refer to [Storage configuration](#stora
 
 `create_file_link` is on `/mcp` only ([apsoai/cli#500](https://github.com/apsoai/cli/issues/500)). The MCP client sends two headers:
 
-- `Authorization: Bearer <user token>` identifies the user. The user needs `storage:download`, because a link gives the file bytes.
+- `Authorization: Bearer <user token>` identifies the user. The user needs no storage permission. With `"scopes": true`, the token needs the scope `storage:download`, because a link gives the file bytes.
 - `X-Apso-Operator-Token: <platform session>` has the platform session of an operator who can create links. Do not add `Bearer`. A value with a space or a comma has the same result as no header.
 
 These rules apply:

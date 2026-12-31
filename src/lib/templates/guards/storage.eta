@@ -11,8 +11,9 @@ import type { AuthContext } from './auth.guard';
  * - The workspace, service, environment and bucket ID come from
  *   APSO_STORAGE_CONFIG, which the Apso platform sets. No tool argument
  *   changes them.
- * - A user on /mcp uses the tenant and the "storage:..." permissions of the
- *   verified token. This is also the tenant of a file link.
+ * - A user on /mcp uses the tenant of the verified token. This is also the
+ *   tenant of a file link. The user needs no storage permission: the platform
+ *   checks the storage grant of this service.
  * - create_file_link is on /mcp only. It also needs the platform session of an
  *   operator in the X-Apso-Operator-Token header. @apso/mcp reads and removes
  *   that header, and the platform authorizes each link.
@@ -90,22 +91,21 @@ async function createSigner({ service, environment }: Binding) {
   return sign;
 }
 
-/** The tenant and the storage grants of the signed-in user. Undefined refuses the call. */
+/** The tenant of the signed-in user and the grants the user can use. The platform checks each grant again. Undefined refuses the call. */
 function storageCaller(claims: unknown): McpStorageCaller | undefined {
   if (!isObject(claims)) return undefined;
   const auth = claims as unknown as AuthContext;
   // A service caller has no userId. Never supply a tenant that the token does not contain.
   if (!auth.userId || !auth.workspaceId) return undefined;
-  const permissions = new Set(auth.permissions);
 <% if (it.scopesSupported) { %>
-  // auth.scopes in .apsorc: the token also needs each grant in its OAuth scope claim.
+  // auth.scopes in .apsorc: the OAuth scope claim limits the token to the grants it names.
   const claim = auth.claims?.scope;
   const scopes = new Set(typeof claim === 'string' ? claim.split(' ') : []);
-  const grants = GRANTS.filter((grant) => permissions.has(`storage:${grant}`) && scopes.has(`storage:${grant}`));
-<% } else { %>
-  const grants = GRANTS.filter((grant) => permissions.has(`storage:${grant}`));
-<% } %>
+  const grants = GRANTS.filter((grant) => scopes.has(`storage:${grant}`));
   return { tenant: auth.workspaceId, grants };
+<% } else { %>
+  return { tenant: auth.workspaceId, grants: GRANTS };
+<% } %>
 }
 
 /** The user that the application token names. */

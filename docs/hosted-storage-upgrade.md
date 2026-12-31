@@ -35,9 +35,28 @@ Compare the result with the table. Continue only if your version is equal to or 
 ## Before you start
 
 - The service needs an `auth` block with a sign-in provider in `.apsorc`. Without it, the CLI generates no storage tools. An API key alone is not sufficient.
-- A TypeScript service needs exactly one bucket in `storage.buckets`. Its users need the storage permissions in their token. See [Storage tools in TypeScript](access-rules.md#storage-tools-in-typescript).
+- A TypeScript service needs exactly one bucket in `storage.buckets`. See [Storage tools in TypeScript](access-rules.md#storage-tools-in-typescript).
+- The token of each user needs the claims in [Token claims](#token-claims).
 - A workspace Owner or Admin with deploy access must do the bucket and deploy steps.
 - Storage must be on in the dashboard for staging and for production. If Storage is off, a staging deploy that declares a private bucket fails.
+
+## Token claims
+
+The service verifies the token of the user and takes the tenant from it. The platform then checks the storage grant of the service. The user needs no storage permission.
+
+| Tool | `storage:` permission | Scopes when `auth.scopes` is `true` (TypeScript) |
+| --- | --- | --- |
+| `upload_file` | None in TypeScript, Python or Go | `storage:upload` and `storage:write` |
+| `list_files` | None in TypeScript, Python or Go | `storage:list` |
+| `download_file` | None in TypeScript, Python or Go | `storage:download` |
+| `delete_file` | None in TypeScript, Python or Go | `storage:remove` |
+
+- TypeScript and Python need a tenant claim in the token. They refuse a storage tool call from a token without a tenant.
+- Go needs a tenant claim when an entity has `scopeBy`. If no entity has `scopeBy`, Go uses the tenant `default`.
+- A `storage:` name in the `permissions` claim has no effect. It does not give access, and its absence does not remove access.
+- `auth.scopes` is off by default, and only TypeScript supports it. The scopes must be in the space-separated `scope` claim of the token.
+
+**Caution:** Each user of a tenant can permanently delete all files of that tenant. In a TypeScript service, you can set `auth.scopes` to `true` to limit what each token can do.
 
 ## Add the storage declaration
 
@@ -69,11 +88,13 @@ This guide uses the bucket name `invoices`. If you use a different name, change 
    apso generate
    ```
 
-3. If the command stops because `.apso/autogen.lock` is absent, commit the project. After that commit, run this command:
+3. In a new TypeScript project with no `.apso/autogen.lock`, `apso generate` can exit with code 2. If the message says `There is no .apso/autogen.lock`, commit the project. After that commit, run this command:
 
    ```bash
    apso generate --adopt
    ```
+
+   **Caution:** `--adopt` writes over generated files that differ. Do not use it for a different message.
 
 4. Install the dependencies of the service:
    - For TypeScript, run `npm install`.
@@ -123,7 +144,7 @@ A service reads its bucket configuration only when it starts. Thus, the bucket m
 
 You must be a signed-in user of the app. In a TypeScript service, the token of the test user must have the tenant `default`, until the platform supplies buckets for other tenants. A user of a different tenant gets status 404. An API key at `/mcp/internal` cannot use the four tools.
 
-`apso deploy` prints the endpoint of the service. The argument names are different between languages. The input schema in the tool list gives the correct names.
+`apso deploy` prints the endpoint of the service. The argument names are different between languages. The input schema in the tool list gives the correct names. The TypeScript tools take no `bucket` argument. If you use `scripts/storage-validate.mjs` of the CLI repository, do not set `APSO_STORAGE_VALIDATE_BUCKET` for a TypeScript service.
 
 1. Connect an MCP client to `<endpoint>/mcp`.
 2. Sign in as a user of the app.
