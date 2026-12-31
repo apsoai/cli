@@ -178,9 +178,9 @@ A Python service with an `auth` block and storage buckets in `.apsorc` serves fi
 { "storage": { "buckets": [{ "name": "invoices", "public": false, "versioning": true }] } }
 ```
 
-Signed-in users get `upload_file`, `list_files`, `download_file` and `delete_file`. Each call uses the user's own token and tenant. A file can have a maximum size of 1 MiB. `delete_file` deletes one version. `create_file_link` is for platform operators only.
+Signed-in users get `upload_file`, `list_files`, `download_file` and `delete_file`. Each call uses the tenant of the user. The service signs its own token for the call, so the sign-in token of the user stays in the service. A file can have a maximum size of 1 MiB. `delete_file` deletes one version. `create_file_link` is for platform operators only.
 
-The platform must supply the variable `APSO_STORAGE_CONFIG` and trust your sign-in provider. Without the variable, the service lists no file tools. See [Storage tools](docs/access-rules.md#storage-tools-in-python).
+The platform must supply the variables `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY`. Without a valid value for both, the service lists no file tools. After a change to one of them, restart the service. See [Storage tools](docs/access-rules.md#storage-tools-in-python).
 
 ### File tools for a Go service
 

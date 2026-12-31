@@ -4,13 +4,19 @@
 Hosted file tools for a signed-in user on /mcp: upload, list, download and
 delete files in the buckets .apsorc declares, through the Apso storage API.
 
-APSO_STORAGE_CONFIG, which the platform sets, names the service and the IDs of
-its buckets. It holds no credential. Without a valid value there are no storage
-tools.
+The platform supplies two variables, read once when the service starts:
 
-Each request carries the caller's own verified token, and its path has the
-tenant of that token. The platform checks the service, the tenant and the grant
-again on each request. A caller cannot name a tenant or a bucket ID.
+- APSO_STORAGE_CONFIG names the service and the IDs of its buckets. It holds no
+  credential.
+- APSO_STORAGE_SIGNING_KEY is the private key this service signs its
+  application tokens with. It is never logged or returned.
+
+Without a valid value for both, the service runs with no storage tools.
+
+Each request has the tenant of the caller in its path and in a token that
+expires after 60 seconds. The caller's sign-in token stays in this service. The
+platform checks the service, the tenant and the grant on each request. A caller
+cannot name a tenant or a bucket ID.
 
 create_file_link acts for a platform operator. The caller sends its own
 platform session in the x-apso-operator-token header on each request. The token
@@ -21,11 +27,16 @@ import json
 import logging
 import os
 import re
+import time
 import unicodedata
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
 import httpx
+import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from mcp import types
 from starlette.requests import Request
 
@@ -51,6 +62,8 @@ class StorageError(Exception):
 class _Binding(NamedTuple):
     # The API URL up to and including the environment.
     root: str
+    service: str
+    environment: str
     # Bucket name -> bucket ID, for the buckets that .apsorc declares.
     buckets: Dict[str, str]
 
@@ -82,16 +95,37 @@ def _read_binding(raw: Optional[str]) -> Optional[_Binding]:
         if not all(isinstance(i, str) and re.fullmatch(_UUID, i) for i in buckets.values()):
             raise ValueError("buckets")
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        print("[apso] WARNING: APSO_STORAGE_CONFIG is not valid, so the storage tools are off.", flush=True)
         return None
     bound = {name: buckets[name] for name in DECLARED_BUCKETS if name in buckets}
     if not bound:
         return None
-    return _Binding(f"{origin}/workspaces/{workspace}/services/{service}/environments/{environment}", bound)
+    root = f"{origin}/workspaces/{workspace}/services/{service}/environments/{environment}"
+    return _Binding(root, service, environment, bound)
+
+
+def _read_signing_key(raw: Optional[str]) -> Optional[ec.EllipticCurvePrivateKey]:
+    """The P-256 private key in the PEM text, or None for any other value."""
+    try:
+        key = load_pem_private_key((raw or "").encode(), password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        return None
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+        return None
+    return key
 
 
 # Read once, when the service starts.
 _BINDING = _read_binding(os.getenv("APSO_STORAGE_CONFIG"))
+_SIGNING_KEY = _read_signing_key(os.getenv("APSO_STORAGE_SIGNING_KEY"))
+if _BINDING is None or _SIGNING_KEY is None:
+    _values = {"APSO_STORAGE_CONFIG": _BINDING, "APSO_STORAGE_SIGNING_KEY": _SIGNING_KEY}
+    # The names only: a value can be a secret.
+    print(
+        "[apso] The storage tools are off. Absent, not valid or without a bucket from .apsorc: "
+        + ", ".join(name for name, value in _values.items() if value is None),
+        flush=True,
+    )
+    _BINDING = None
 
 
 # ---------- arguments ----------
@@ -302,6 +336,20 @@ async def _send(
             return body, response.headers.get("content-type") or "application/octet-stream"
 
 
+def _application_token(binding: _Binding, user_id: str, tenant: str) -> str:
+    """Identifies this service, the caller and the tenant to the platform for one request."""
+    claims = {
+        "iss": f"apso:service:{binding.service}:{binding.environment}",
+        "aud": "apso-storage",
+        "sub": user_id,
+        "serviceId": binding.service,
+        "environmentId": binding.environment,
+        "tenantId": tenant,
+        "exp": int(time.time()) + 60,
+    }
+    return jwt.encode(claims, _SIGNING_KEY, algorithm="ES256")
+
+
 async def _run(binding: _Binding, request: Request, name: str, sent: Dict[str, Any], operator: str) -> Any:
     tenant = request.state.auth.workspace_id
     if not tenant:
@@ -311,9 +359,15 @@ async def _run(binding: _Binding, request: Request, name: str, sent: Dict[str, A
         raise StorageError("The tenant in the auth context is not valid")
     args = _parse_arguments(_TOOLS[name], sent)
     objects = f"{binding.root}/tenants/{quote(tenant, safe='')}/storage/buckets/{args['bucket']}/objects"
-    # The token require_auth verified on this request.
-    user = "ApsoApplication " + request.headers["authorization"][len("Bearer "):]
 
+    if name == "create_file_link":
+        # The operator's request; it carries no application token.
+        link = {"version": args["versionId"], "expiresIn": args["expiresIn"]}
+        body, _ = await _send("POST", f"{objects}/{args['objectId']}/links", f"Bearer {operator}", json=link)
+        return json.loads(body)
+
+    # require_auth verified this user and tenant on this request.
+    user = "ApsoApplication " + _application_token(binding, request.state.auth.user_id, tenant)
     if name == "upload_file":
         content = args["contentBase64"]
         headers = {
@@ -330,11 +384,8 @@ async def _run(binding: _Binding, request: Request, name: str, sent: Dict[str, A
         url = f"{objects}/{args['objectId']}/versions/{args['versionId']}/download"
         body, mime_type = await _send("GET", url, user, limit=MAX_FILE_BYTES)
         return {"contentBase64": base64.b64encode(body).decode(), "mimeType": mime_type}
-    elif name == "delete_file":
-        body, _ = await _send("DELETE", f"{objects}/{args['objectId']}", user, params={"version": args["versionId"]})
     else:
-        link = {"version": args["versionId"], "expiresIn": args["expiresIn"]}
-        body, _ = await _send("POST", f"{objects}/{args['objectId']}/links", f"Bearer {operator}", json=link)
+        body, _ = await _send("DELETE", f"{objects}/{args['objectId']}", user, params={"version": args["versionId"]})
     return json.loads(body)
 
 

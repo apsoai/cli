@@ -20,7 +20,7 @@ Feature: Hosted storage tools for generated Python services
     Then contentBase64 decodes to the bytes [0, 255, 128]
     And the stub receives the two requests under "/workspaces/1/services/2/environments/staging/tenants/1/storage/buckets/"
     And the upload request has the header "X-Upload-Attempt-Id" equal to that attemptId
-    And each request has the header "Authorization" equal to "ApsoApplication " and the user token
+    And each request has an "ApsoApplication" token that the storage signing key signed, not the user token
 
   @e2e @critical @positive
   Scenario: [470.2] List the storage tools when storage is enabled
@@ -49,7 +49,7 @@ Feature: Hosted storage tools for generated Python services
 
   @e2e @critical @security
   Scenario: [470.5] Reject access to another provisioned service
-    Given a user token with the claim serviceId "3"
+    Given APSO_STORAGE_SIGNING_KEY is the signing key of a different service
     When the user calls list_files with bucket "invoices"
     Then the tool result is an error that says "HTTP 401"
     When the user calls list_files with bucket "payroll"
@@ -134,6 +134,7 @@ Feature: Hosted storage tools for generated Python services
     And APSO_STORAGE_CONFIG is absent, has invalid JSON or has the apiUrl "http://example.org"
     When a signed-in user lists the tools on "/mcp"
     Then the tools include the entity tools and no storage tool
+    And the service log has 1 line that says "[apso] The storage tools are off. Absent, not valid or without a bucket from .apsorc: APSO_STORAGE_CONFIG"
 
   @api @critical @negative
   Scenario: [470.16] Reject an entity tool that has a storage tool name
