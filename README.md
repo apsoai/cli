@@ -201,6 +201,24 @@ A Go service with an `auth` block and one or more [storage buckets](#storage-dec
 
 See [Storage tools in Go](docs/access-rules.md#storage-tools-in-go) for the configuration and the operator header.
 
+### File tools for a TypeScript service
+
+A TypeScript service with an `auth` block and exactly one [storage bucket](#storage-declarations) in `.apsorc` serves `upload_file`, `download_file`, `list_files` and `delete_file` to signed-in users at `/mcp`. No entity needs `mcp`. With more than one bucket, the CLI generates no file tools and prints a warning.
+
+To add the tools to an existing service:
+
+1. Declare the bucket in `.apsorc`.
+2. Run `apso generate`. It sets `@apso/mcp` to 0.6.0 and adds the MCP endpoint if it is absent.
+3. Run `npm install`.
+4. Deploy the service.
+
+- A user needs `storage:upload` and `storage:write` to upload, `storage:download` to download, `storage:list` to list and `storage:remove` to delete. These names must be in the permissions claim of the token, and that claim must be an array. A `RolePermission` row gives no storage permission.
+- The tenant comes from the token. The platform supplies the bucket of the tenant `default`, so a user of a different tenant gets status 404.
+- The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. On your own machine, give the PEM key with real line breaks, not with `\n` text.
+- `create_file_link` is at `/mcp/internal` only. It needs the service API key and a platform session.
+
+See [Storage tools in TypeScript](docs/access-rules.md#storage-tools-in-typescript) for the rules and the limits.
+
 ## Append-only entities
 
 Set `"appendOnly": true` on an entity such as an audit log. Its generated

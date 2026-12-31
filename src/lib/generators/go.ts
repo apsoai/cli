@@ -361,8 +361,8 @@ export class GoGenerator extends BaseGenerator {
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
     errors.push(...goCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
     errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
-    errors.push(...storageToolErrors(config));
-    warnings.push(...storageToolWarnings(config));
+    errors.push(...storageToolErrors("go", config));
+    warnings.push(...storageToolWarnings("go", config));
     for (const e of config.entities ?? [])
       for (const f of e.fields ?? [])
         if (f.generated)

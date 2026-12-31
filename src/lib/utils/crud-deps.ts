@@ -116,6 +116,9 @@ export const TS_GRAPHQL_DEPS: Record<string, string> = {
 /** MCP library with both audiences and OAuth scopes in its 401 challenge. */
 export const MCP_DEP: Record<string, string> = { "@apso/mcp": "0.5.0" };
 
+/** MCP library with the hosted storage tools, for a service that has them. */
+export const MCP_STORAGE_DEP: Record<string, string> = { "@apso/mcp": "0.6.0" };
+
 const SWAGGER_SETUP = "SwaggerModule.setup('_docs', app, document);";
 
 /**
@@ -124,11 +127,17 @@ const SWAGGER_SETUP = "SwaggerModule.setup('_docs', app, document);";
  *
  * @param {string} projectDir - Directory holding the project's package.json.
  * @param {string} rootFolder - Source folder from .apsorc (usually "src").
+ * @param {object} [options] - What the endpoint serves.
+ * @param {boolean} [options.storage] - The service has the hosted storage tools.
  * @returns {string[]} Files changed (empty when the project was already wired).
  */
-export function ensureMcpWiring(projectDir: string, rootFolder: string): string[] {
+export function ensureMcpWiring(
+  projectDir: string,
+  rootFolder: string,
+  { storage = false }: { storage?: boolean } = {}
+): string[] {
   const changed =
-    addMissingDeps(projectDir, MCP_DEP, true).length > 0 ? ["package.json"] : [];
+    addMissingDeps(projectDir, storage ? MCP_STORAGE_DEP : MCP_DEP, true).length > 0 ? ["package.json"] : [];
   const relative = path.join(rootFolder, "config", "nest-app.config.ts");
   const file = path.join(projectDir, relative);
   const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
@@ -136,7 +145,7 @@ export function ensureMcpWiring(projectDir: string, rootFolder: string): string[
   // A bootstrap that no longer looks like the template's is the owner's to edit.
   if (!text.includes(SWAGGER_SETUP))
     throw new Error(
-      `mcp in .apsorc: could not add the MCP endpoint to ${relative}. Where your app is configured, import { mountMcp } from '@apso/mcp' and call mountMcp(app, document) after SwaggerModule.createDocument. Without it no tools are served.`
+      `${storage ? "storage" : "mcp"} in .apsorc: could not add the MCP endpoint to ${relative}. Where your app is configured, import { mountMcp } from '@apso/mcp' and call mountMcp(app, document) after SwaggerModule.createDocument. Without it no tools are served.`
     );
   fs.writeFileSync(
     file,

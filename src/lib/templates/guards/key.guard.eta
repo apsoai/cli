@@ -125,6 +125,14 @@ export class ApiKeyGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = requestOf(context);
+<% if (it.storage) { %>
+    // A tool call from /mcp/internal can carry the platform session of an operator for
+    // create_file_link. No route may receive it. /mcp drops the two key headers, so a
+    // user's own token stays.
+    if (request.apso?.mcp && ('x-api-key' in request.headers || 'x-apso-service-token' in request.headers)) {
+      delete request.headers.authorization;
+    }
+<% } %>
 <% if (it.graphql) { %>
     // A resolver has no response of its own: the HTTP response is request.res.
     const response = context.getType<string>() === 'http' ? context.switchToHttp().getResponse() : request.res;
@@ -317,15 +325,36 @@ export class ApiKeyGuard implements CanActivate {
  * takes service callers only. When APSO_INTERNAL_AUTH_ISSUER is set (the Apso
  * platform sets it), a refused client is pointed at Apso sign-in, and the
  * platform's gateway turns that sign-in into a service token.
+<% if (it.storage) { %>
+ *
+ * With storage tools, the Authorization header can hold the platform session of
+ * an operator. It is not a credential here: only create_file_link reads it, and
+ * the platform decides on it.
+<% } %>
  */
 export const McpInternalAuthProvider = {
   provide: 'APSO_MCP_INTERNAL_AUTH',
+<% if (it.storage) { %>
+  inject: [ApiKeyGuard, { token: 'APSO_MCP_STORAGE', optional: true }],
+  useFactory: (guard: ApiKeyGuard, storage?: unknown) => ({
+<% } else { %>
   inject: [ApiKeyGuard],
   useFactory: (guard: ApiKeyGuard) => ({
+<% } %>
     authorizationServers: process.env.APSO_INTERNAL_AUTH_ISSUER ? [process.env.APSO_INTERNAL_AUTH_ISSUER] : [],
     resource: process.env.MCP_RESOURCE_URL ? `${process.env.MCP_RESOURCE_URL.replace(/\/$/, '')}/internal` : undefined,
+<% if (it.storage) { %>
+    // Without a valid storage configuration no tool reads the header.
+    ignoredHeaders: storage ? [] : ['authorization'],
+    // The called tool is known only after this check, so storage.ts reads it later.
+    verify: async (request: any) => ({
+      ...((await guard.authenticateInternal(request)) as ServiceCaller),
+      mcpTool: (): unknown => request.apso?.mcp?.tool,
+    }),
+<% } else { %>
     ignoredHeaders: ['authorization'],
     verify: (request: any) => guard.authenticateInternal(request),
+<% } %>
   }),
 };
 <% } %>

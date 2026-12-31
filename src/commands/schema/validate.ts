@@ -124,9 +124,10 @@ export async function localSchemaCheck(): Promise<LocalSchemaCheck> {
 
   const parsed = parseApsorc();
   result.parsed = parsed;
-  const storageTools = parsed.language === "python" && hostedStorageBuckets(parsed.auth, parsed.storage).length > 0;
-  result.warnings.push(...tenantClaimWarnings(parsed.entities, parsed.auth, storageTools));
-  if (parsed.language === "go") result.warnings.push(...storageToolWarnings(parsed));
+  const language = parsed.language ?? "typescript";
+  const pythonStorageTools = language === "python" && hostedStorageBuckets(parsed.auth, parsed.storage).length > 0;
+  result.warnings.push(...tenantClaimWarnings(parsed.entities, parsed.auth, pythonStorageTools));
+  if (language !== "python") result.warnings.push(...storageToolWarnings(language, parsed));
 
   const schema = apsorcToServiceSchema(parsed);
   let fields = 0;

@@ -17,7 +17,7 @@ Feature: Hosted storage upgrade guide
 
   @api @critical @positive
   Scenario: [486.2] Match the documented versions with the release constants
-    When the guide check compares the guide with STORAGE_RELEASE_VERSION and MCP_DEP
+    When the guide check compares the guide with STORAGE_RELEASE_VERSION and MCP_STORAGE_DEP
     Then the guide check reports no problem
     When the check input has the CLI version "9.8.7" and the "@apso/mcp" version "9.9.9"
     And each row of the guide text has the same two versions where they apply
@@ -62,7 +62,7 @@ Feature: Hosted storage upgrade guide
     When the check input has no CLI version
     Then the guide check reports a problem that names "STORAGE_RELEASE_VERSION" and "docs/hosted-storage-upgrade.md"
     When the check input has the "@apso/mcp" version "0.5.0"
-    Then the guide check reports a problem that names "MCP_DEP" and "docs/hosted-storage-upgrade.md"
+    Then the guide check reports a problem that names "MCP_STORAGE_DEP" and "docs/hosted-storage-upgrade.md"
 
   @api @regression @positive
   Scenario: [486.7] Show a valid storage declaration for .apsorc

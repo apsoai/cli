@@ -428,7 +428,7 @@ export class PythonGenerator extends BaseGenerator {
     errors.push(...joinColumnErrors(config.relationshipMap, "Python"));
     errors.push(...pythonCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
     errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
-    errors.push(...storageToolErrors(config));
+    errors.push(...storageToolErrors("python", config));
     if (config.storage?.buckets.length && !config.auth)
       warnings.push("The storage tools need an auth block in .apsorc, so none were generated.");
     for (const e of config.entities ?? [])
