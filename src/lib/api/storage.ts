@@ -5,7 +5,7 @@
  * the storage route of the web app (the configured apiUrl) accepts no tenant.
  */
 
-import { api } from "./client";
+import { api, ApiClientError } from "./client";
 import { globalConfig } from "../config";
 import type { ServiceEnv } from "./services";
 
@@ -126,6 +126,8 @@ function adaptObject(raw: Record<string, any>): StorageObject {
   return { id: raw.id, name: raw.name, versionId: raw.versionId, size };
 }
 
+const LINK_PATH = "/storage/links/";
+
 export const storageApi = {
   // The server returns the stored bucket when the name already exists, so the
   // result can be a bucket with public access.
@@ -169,6 +171,51 @@ export const storageApi = {
       used.add(next);
       cursor = next;
     }
+  },
+
+  // The link is a secret: no error from this method contains it.
+  async createLink(
+    target: StorageTarget,
+    bucketId: string,
+    object: StorageObject,
+    expiresIn: number
+  ): Promise<string> {
+    const options = requestOptions(target);
+    let raw: { url?: unknown; expiresIn?: unknown } | null;
+    try {
+      raw = await api.post(
+        `${bucketsPath(target)}/${uuidSegment(bucketId)}/objects/${uuidSegment(object.id)}/links`,
+        { version: object.versionId, expiresIn },
+        options
+      );
+    } catch (error) {
+      // Status 0 has the text of a network or JSON parse error, which can quote the link.
+      if (error instanceof ApiClientError && error.statusCode === 0) {
+        throw new ApiClientError("The platform server did not complete the request for a file link.", 0);
+      }
+      throw error;
+    }
+    const url = typeof raw?.url === "string" ? parseUrl(raw.url) : null;
+    if (
+      !url ||
+      url.origin !== options.baseUrl ||
+      !url.pathname.startsWith(LINK_PATH) ||
+      url.username || url.password ||
+      raw?.expiresIn !== expiresIn
+    ) {
+      throw new Error("The platform server sent an incorrect file link.");
+    }
+    return url.href;
+  },
+
+  // A direct fetch: apiRequest would add the login token and parse the bytes. The
+  // caller must not show an error from this method, because its text can contain the link.
+  openLink(url: string, signal: AbortSignal): Promise<Response> {
+    return fetch(url, {
+      headers: { "Accept-Encoding": "identity" },
+      redirect: "manual",
+      signal,
+    });
   },
 
   // Removes all versions of one file. An empty response has no "success", so the
