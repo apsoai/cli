@@ -12,6 +12,13 @@ const root = path.join(__dirname, "../..");
 const pg = (process.env.AUTH_SMOKE_DATABASE_URL || "postgres://127.0.0.1:5432").replace(/\/+$/, "");
 const LANGUAGES = ["typescript", "python", "go"];
 const RUN_LIMIT = 10 * 60_000;
+// The Go leg graphql-no-entity sets "http": false. It runs first, so a setting
+// that reaches the next leg fails the [505] checks (apsoai/cli#505).
+const LEGS: Record<string, string[]> = {
+  typescript: ["storage-lifecycle"],
+  python: ["storage-lifecycle"],
+  go: ["graphql-no-entity", "storage-lifecycle"],
+};
 
 type Check = { label: string; pass: boolean; detail?: string };
 type Run = { code: number | null; output: string; checks: Check[] };
@@ -51,7 +58,7 @@ function runLeg(language: string, dir: string): Promise<Run> {
 
   return new Promise((resolve) => {
     // Its own process group, so a stop also reaches the generated services.
-    const child = spawn(process.execPath, ["scripts/auth-smoke.mjs", language, "storage-lifecycle"], {
+    const child = spawn(process.execPath, ["scripts/auth-smoke.mjs", language, ...LEGS[language]], {
       cwd: root,
       env,
       detached: true,
@@ -134,6 +141,14 @@ if (problem) console.warn(`The storage lifecycle suite is skipped: psql cannot c
   test.each(LANGUAGES)("[485.5] Refuse deletion without the required storage grant (%s)", (language) => passed(language, "485.5"));
   test.each(LANGUAGES)("[485.6] Delete one file version and preserve the remaining version (%s)", (language) => passed(language, "485.6"));
   test.each(LANGUAGES)("[485.7] Preserve a service without storage (%s)", (language) => passed(language, "485.7"));
+
+  test("[505.1] Call list_invoices on a Go service without storage after a case with http false", () => {
+    passed("go", "505.1");
+    passed("go", "485.7");
+  });
+  test("[505.2] Keep the settings of one case out of the next case", () => passed("go", "505.2"));
+  test("[505.3] Refuse a caller without a valid token on a Go service without storage", () => passed("go", "505.3"));
+  test("[505.4] Call list_invoices after storage is added to the Go service", () => passed("go", "505.4"));
 
   test("each run exits with code 0", () => {
     const failed = LANGUAGES.filter((language) => runs[language].code !== 0);
