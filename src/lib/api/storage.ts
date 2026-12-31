@@ -217,4 +217,16 @@ export const storageApi = {
       signal,
     });
   },
+
+  // Public access has its own approval route. The server refuses a PATCH with isPublic true.
+  async setBucketAccess(target: StorageTarget, bucketId: string, isPublic: boolean): Promise<StorageBucket> {
+    const path = `${bucketsPath(target)}/${encodeURIComponent(bucketId)}`;
+    const options = requestOptions(target);
+    const raw = isPublic
+      ? await api.post<{ bucket?: Record<string, any> }>(`${path}/public-read-approval`, {}, options)
+      : await api.patch<{ bucket?: Record<string, any> }>(path, { isPublic: false }, options);
+    const bucket = adaptBucket(raw?.bucket);
+    if (bucket.id !== bucketId || bucket.isPublic !== isPublic) throw unexpected();
+    return bucket;
+  },
 };
