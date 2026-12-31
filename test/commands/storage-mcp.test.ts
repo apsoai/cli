@@ -799,7 +799,7 @@ describe("storage policies", () => {
     }
   );
 
-  test.each<[string, unknown]>([
+  const INVALID_CLAIMS: Array<[string, unknown]> = [
     ["no value", undefined],
     ["the empty text", ""],
     ["the number 7", 7],
@@ -811,7 +811,8 @@ describe("storage policies", () => {
     ['the text "a%b"', "a%b"],
     ["U+0085", "\u0085"],
     ["a lone surrogate", "\uD800"],
-  ])("[512.8] refuses a folder policy call when the claim has no valid value: %s", async (_label, value) => {
+  ];
+  test.each(INVALID_CLAIMS)("[512.8] refuses a folder policy call when the claim has no valid value: %s", async (_label, value) => {
     const service = await serviceFor([folder("org_id", "upload", "list")]);
     const caller = person("user_a", value);
     // The name has the claim value as its first folder, so only the check of the value can refuse it.
@@ -850,12 +851,13 @@ describe("storage policies", () => {
   });
 
   const LIST_ONLY = [signedIn("list")];
-  test.each<[string, unknown]>([
+  const TENANT_CLAIMS: Array<[string, unknown]> = [
     ['the text "org_1"', "org_1"],
     ['the text "a/b"', "a/b"],
     ["the number 7", 7],
     ["no value", undefined],
-  ])('[512.12] uses tenant "default" for each tenant claim: %s', async (_label, tenant) => {
+  ];
+  test.each(TENANT_CLAIMS)('[512.12] uses tenant "default" for each tenant claim: %s', async (_label, tenant) => {
     const service = await serviceFor(LIST_ONLY);
     await expectPermitted(service.call("/mcp", person("user_a", "org_1", { tenant }), "list_files"));
     expect(platform.requests.length).toBeGreaterThan(0);
@@ -865,10 +867,11 @@ describe("storage policies", () => {
     }
   });
 
-  test.each<[string, Json]>([
+  const CLAIM_NAMES: Array<[string, Json]> = [
     ["app_metadata.org_id", { "app_metadata": { "org_id": "org_1" } }],
     ["https://example.com/org_id", { "https://example.com/org_id": "org_1" }],
-  ])("[512.13] reads the policy claim by the claim name rules of the sign-in provider: %s", async (claim, payload) => {
+  ];
+  test.each(CLAIM_NAMES)("[512.13] reads the policy claim by the claim name rules of the sign-in provider: %s", async (claim, payload) => {
     const service = await serviceFor([folder(claim, "upload")]);
     await expectPermitted(service.call("/mcp", person("user_a", undefined, payload), "upload_file", file("org_1/report.bin", "upload_file")));
     expect(names()).toEqual(["org_1/report.bin"]);
