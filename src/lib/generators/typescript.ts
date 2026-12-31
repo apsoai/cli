@@ -104,6 +104,12 @@ import {
 } from "../guards";
 import { getEventEmittingEntities } from "../events";
 import {
+  STORAGE_PERMISSIONS,
+  storageToolErrors,
+  storageToolWarnings,
+  typescriptStorageBucket,
+} from "../hosted-storage";
+import {
   graphqlColumnType,
   graphqlEnumMembers,
   graphqlNames,
@@ -238,6 +244,9 @@ export class TypeScriptGenerator extends BaseGenerator {
         authEntitiesOf(config.entities ?? [], config.auth)
       )
     );
+
+    errors.push(...storageToolErrors("typescript", config));
+    warnings.push(...storageToolWarnings("typescript", config));
 
     // GraphQL refuses an empty Query type, and auth entities are not in it.
     if (config.apiType === "graphql" && config.entities?.length) {
@@ -950,7 +959,10 @@ export class TypeScriptGenerator extends BaseGenerator {
       })
     );
     const files: GeneratedFile[] = [];
-    const mcp = entities.some((e) => mcpOperations(e).length > 0);
+    // The storage tools need the MCP credential checks also when no entity has mcp.
+    const storageBucket = typescriptStorageBucket(auth, this.config.storage);
+    const storage = storageBucket !== undefined;
+    const mcp = entities.some((e) => mcpOperations(e).length > 0) || storage;
     const providers = authProviders(auth);
     const scopes = mcp && providers.some((provider) => provider.scopes) ? mcpScopeConfig(entities) : undefined;
     // A GraphQL service's guards also check resolvers, by the operation map.
@@ -976,7 +988,11 @@ export class TypeScriptGenerator extends BaseGenerator {
       mcp,
       mcpAuth: hasAuth && mcp,
       mcpScopes: scopes?.byRoute,
-      scopesSupported: scopes?.supported,
+      scopesSupported: scopes && [...scopes.supported, ...(storage ? STORAGE_PERMISSIONS : [])],
+      storage,
+      storageBucket,
+      // No policies property and an empty list give the same service: it refuses each file tool call.
+      storagePolicies: (storage && this.config.storage?.buckets[0].policies) || [],
       // The permission guard also keeps an agent (a token for /mcp) to the
       // routes marked as MCP tools, so it is generated with MCP sign-in too.
       permissionGuard: Boolean(permissions) || (hasAuth && mcp),
@@ -1001,6 +1017,14 @@ export class TypeScriptGenerator extends BaseGenerator {
       path: "guards/key.guard.ts",
       content: await this.renderTemplate("./guards/key.guard.eta", templateData),
     });
+
+    // The binding of the hosted storage tools to the caller and the provisioned bucket.
+    if (storage) {
+      files.push({
+        path: "guards/storage.ts",
+        content: await this.renderTemplate("./guards/storage.eta", templateData),
+      });
+    }
 
     // Generate auth.guard.ts if auth is configured
     if (hasAuth) {

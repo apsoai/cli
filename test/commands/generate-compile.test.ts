@@ -188,6 +188,22 @@ describe("apso generate compile check (#395)", () => {
     expect(Generate.prototype.logToStderr).toHaveBeenCalledWith(expect.stringContaining(warning));
   });
 
+  test("[495.12] reports missing dependencies for the go mod download hint", async () => {
+    project("go", ".");
+    write("go.mod", "module app\n");
+    const output = "autogen/middleware/auth.go:61:2: github.com/modelcontextprotocol/go-sdk@v1.9.1: missing go.sum entry for go.mod file; to add it:\n" +
+      "\tgo mod download github.com/modelcontextprotocol/go-sdk\n";
+    jest.spyOn(verify, "run")
+      .mockResolvedValueOnce({ ok: false, output })
+      .mockResolvedValueOnce({ ok: false, output: `${output}cmd/main.go:11:2: syntax error: unexpected }\n` });
+    await Generate.run([]);
+    expect(Generate.prototype.logToStderr).toHaveBeenCalledWith(
+      expect.stringContaining("Go project dependencies are missing")
+    );
+    // The hint must not hide a compiler error in the same output.
+    await expect(Generate.run([])).rejects.toMatchObject({ oclif: { exit: 1 } });
+  });
+
   test("prints compiler diagnostics, fails with exit 1 and keeps the generated lock", async () => {
     project("go", ".");
     write("go.mod", "module app\n");

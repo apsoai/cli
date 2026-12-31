@@ -27,6 +27,19 @@ Requires Node.js 22 or higher.
 
 Apso works as an MCP server inside Claude Code, Cursor, Windsurf, and other MCP-compatible editors. Your AI assistant can design schemas, generate APIs, and deploy backends through conversation.
 
+**Optional file tools**
+
+Each `apso mcp serve` process can access one provisioned storage bucket. This feature requires a platform deployment that supports the storage API.
+
+1. Set `APSO_STORAGE_TARGET` to `<platform>/<workspaceId>/<serviceId>/<environment>/<tenant>/<bucketUUID>` in the MCP process environment. Use `staging` or `prod` for the platform.
+2. For file operations, supply a short-lived application JWT in `APSO_STORAGE_APPLICATION_TOKEN`. The platform checks the grants for each call.
+3. If an operator needs temporary links, supply their platform session token in `APSO_STORAGE_OPERATOR_TOKEN`. Keep tokens out of project files and tool arguments.
+4. Restart the process after a token change.
+
+`list_files` returns object and version IDs. `upload_file` and `download_file` use Base64 for files up to 1 MiB. For upload retries, reuse the original attempt UUID. Require client approval for `delete_file`, which requires a version ID and `confirm: true`. Treat URLs from `create_file_link` as secrets.
+
+This command does not change a deployed service's MCP endpoints.
+
 **Claude Code**
 
 ```bash
@@ -75,7 +88,7 @@ Add to your MCP configuration:
 | Resource | URI | Description |
 |----------|-----|-------------|
 | Schema reference | `apso://schema-guide` | Schema design guidelines and examples |
-| Current schema | `apso://current-schema` | Your project's current `.apsorc` |
+| Current schema | `apso://current-schema` | The validated `.apsorc` of your project, as JSON without comments |
 
 ## Connect
 
@@ -157,6 +170,56 @@ claude mcp add --transport http my-api http://localhost:3000/mcp/internal --head
 
 Set `MCP_RESOURCE_URL` to the public URL of `/mcp` when the service runs behind a proxy. Details are in [docs/access-rules.md](docs/access-rules.md#mcp-addresses).
 
+### File tools for a Python service
+
+A Python service with an `auth` block and storage buckets in `.apsorc` serves file tools at `/mcp`. No entity needs `mcp`.
+
+```json
+{ "storage": { "buckets": [{ "name": "invoices", "public": false, "versioning": true }] } }
+```
+
+Signed-in users get `upload_file`, `list_files`, `download_file` and `delete_file`. Each call sends tenant `default`. A bucket with no policy refuses each call. Users of different organizations share the same buckets unless a `folder` policy separates them. Python does not support `auth.scopes`; limit operations with bucket `policies`. The service signs its own token for the call, so the sign-in token of the user stays in the service. A file can have a maximum size of 1 MiB. `delete_file` deletes one version. `create_file_link` is for platform operators only.
+
+The platform must supply the variables `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY`. Without a valid value for both, the service lists no file tools. After a change to one of them, restart the service. See [Storage tools](docs/access-rules.md#storage-tools-in-python).
+
+### File tools for a Go service
+
+A Go service with an `auth` block and one or more [storage buckets](#storage-declarations) in `.apsorc` serves file tools at `/mcp`. No entity needs `mcp`.
+
+| Tool | Result |
+|------|--------|
+| `upload_file` | Stores a file of up to 1 MiB and returns its `id` and `versionId` |
+| `list_files` | Lists the current version of each file |
+| `download_file` | Returns one version of a file of up to 1 MiB, as Base64 |
+| `delete_file` | Deletes one version of a file |
+| `create_file_link` | Creates a temporary link to one version. For platform operators only |
+
+- Each call sends tenant `default`. A bucket with no policy refuses each call. Users of different organizations share the same buckets unless a `folder` policy separates them. The storage grants belong to the service, not to one user. Go does not support `auth.scopes`; limit operations with bucket `policies`.
+- `list_files` gives only the current version. If you need to delete an earlier version, keep the `versionId` from the `upload_file` result.
+- The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. After a change to one of them, restart the service.
+- An entity tool cannot have the name of a file tool. For example, `apso generate` refuses `"mcp": true` on an entity `File`.
+
+See [Storage tools in Go](docs/access-rules.md#storage-tools-in-go) for the configuration and the operator header.
+
+### File tools for a TypeScript service
+
+A TypeScript service with an `auth` block and exactly one [storage bucket](#storage-declarations) in `.apsorc` serves `upload_file`, `download_file`, `list_files` and `delete_file` to signed-in users at `/mcp`. No entity needs `mcp`. With more than one bucket, the CLI generates no file tools and prints a warning.
+
+To add the tools to an existing service:
+
+1. Declare the bucket in `.apsorc`.
+2. Run `apso generate`. It sets `@apso/mcp` to `^0.8.1` and adds the MCP endpoint if it is absent.
+3. Run `npm install`.
+4. Deploy the service.
+
+- Each call sends tenant `default`. A bucket with no policy refuses each call. Users of different organizations share the same buckets unless a `folder` policy separates them.
+- The user needs no storage permission. With `"scopes": true` in the `auth` block, a call needs both a matching bucket policy and the [storage scopes](docs/hosted-storage-upgrade.md#token-claims) of the tool (`storage:upload` and `storage:write`, `storage:list`, `storage:download`, `storage:remove`).
+- The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. On your own machine, give the PEM key with real line breaks, not with `\n` text.
+- `upload_file` and `download_file` have a limit of 1 MiB for each file.
+- `create_file_link` is at `/mcp`. It needs the token of a signed-in user and the platform session of an operator in the `X-Apso-Operator-Token` header. The user needs no storage permission. With `"scopes": true`, the token also needs the scope `storage:download`.
+
+See [Storage tools in TypeScript](docs/access-rules.md#storage-tools-in-typescript) for the rules and the limits.
+
 ## Append-only entities
 
 Set `"appendOnly": true` on an entity such as an audit log. Its generated
@@ -188,6 +251,7 @@ its foreign key `ON DELETE` or `ON UPDATE` actions.
 | [projects](#apso-projects) | | List services in a workspace |
 | [config](#apso-config) | `get`, `set`, `reset` | View or modify CLI configuration |
 | [schema](#apso-schema) | `diff`, `push`, `pull`, `validate` | Manage schema sync with platform |
+| [storage](#apso-storage-create) | `create`, `list`, `access`, `upload`, `files`, `download`, `link`, `rm` | Manage storage buckets, their access and their files |
 | [mcp serve](#mcp-server-ai-editor-integration) | | Start MCP server for AI editors |
 
 ## Command reference
@@ -206,6 +270,7 @@ APSO_TOKEN=<token> apso init --name my-app --language python
 |--------|-------------|---------|
 | `-n, --name` | Project name | _(prompted)_ |
 | `-l, --language` | Target language (`typescript`, `python`, `go`) | _(prompted)_ |
+| `--schema` | Use this `.apsorc` as the schema of the new project. The file must be plain JSON without comments | _(template schema)_ |
 
 `apso init` registers every new service with Apso, so it needs a login. Run `apso login` first, or set `APSO_TOKEN` for CI and scripts. A headless run (CI, an agent, no TTY) also needs an active workspace: run `apso use <slug>` first. `apso init` lets you create a new project or clone an existing one from the platform. It writes the service's `serviceName`, `serviceId` and `workspaceId` into `.apsorc`, and `apso link` does the same.
 
@@ -287,7 +352,7 @@ apso deploy --no-wait
 | Option | Description | Default |
 |--------|-------------|---------|
 | `-y, --yes` | Skip confirmation prompt | `false` |
-| `--skip-migrate` | Skip local migration validation | `false` |
+| `--skip-migrate` | Skip local migration validation. A deploy that pushes code still checks the `storage` declaration | `false` |
 | `--no-wait` | Trigger deploy without waiting for completion | `false` |
 
 If schema changes are detected, `apso deploy` shows the migration SQL and asks for confirmation before proceeding. If the migration fails locally, the deploy is blocked.
@@ -414,6 +479,10 @@ Environment variables override config file values:
 | `NO_COLOR` or `APSO_NO_COLOR=true` | `noColor` |
 | `APSO_TELEMETRY=0` / `DO_NOT_TRACK=1` | `telemetryDisabled` |
 
+The `apso storage` commands send requests directly to the platform server. The CLI selects that server from `apiUrl`. For a local server, or for an `apiUrl` that is not an Apso web app, set `APSO_SERVER_URL` to the platform server URL. The CLI sends your login token to that server, so use only a server that you trust.
+
+Use an HTTPS origin for `APSO_SERVER_URL`. HTTP is permitted on `localhost`, `127.0.0.1`, or `[::1]`. The URL cannot contain credentials, a path, a query, or a fragment. Token refresh uses the configured web app.
+
 ### `apso schema`
 
 Manage schema synchronization between local `.apsorc` and the platform.
@@ -424,6 +493,156 @@ apso schema diff         # Show diff between local and remote
 apso schema push         # Push local schema to platform
 apso schema pull         # Pull remote schema to local
 ```
+
+### `apso storage create`
+
+Create a private storage bucket for the linked service. The command uses your Apso login and needs no storage provider key.
+
+```bash
+apso storage create invoices
+apso storage create invoices --env staging --tenant acme
+apso storage create invoices --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--private` | Create a private bucket. Each new bucket is private, with or without this option | `false` |
+| `--json` | Output as JSON | `false` |
+
+If a private bucket with the same name exists, the command succeeds and returns that bucket. If the bucket has public access, the command fails and does not change it.
+
+### `apso storage list`
+
+List the storage buckets of the linked service.
+
+```bash
+apso storage list
+apso storage list --env staging --tenant acme
+apso storage list --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the buckets | `default` |
+| `--json` | Output as JSON | `false` |
+
+### `apso storage access`
+
+Change one storage bucket of the linked service to public or private access. This is a bucket setting, so it applies to all the files in the bucket. A workspace Owner or Admin with deploy access is necessary.
+
+```bash
+apso storage access invoices --public
+apso storage access invoices --public --yes
+apso storage access invoices --private --env staging --tenant acme
+apso storage access invoices --private --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--public` | Permit public read access to the files in the bucket | |
+| `--private` | Remove public read access from the bucket | |
+| `--yes`, `-y` | Skip the confirmation prompt for public access | `false` |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+Use one of `--public` and `--private`. The command asks for a confirmation before it changes a bucket to public access. If the terminal is not interactive, `--public` also needs `--yes`. A change to private access needs no confirmation.
+
+### `apso storage upload`
+
+Upload one local file to a storage bucket of the linked service. Only a workspace Owner or Admin with deploy access can use this command. The command uses your Apso login and needs no storage provider key.
+
+```bash
+apso storage upload invoices reports/january.pdf
+apso storage upload invoices reports/january.pdf --env staging --tenant acme
+apso storage upload invoices reports/january.pdf --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+The name in the bucket is the last part of the local path. The name cannot contain `%`, a backslash or a control character. If the bucket has a file with that name, the upload makes a new version of the file. The platform server accepts files of up to about 4.5 MB.
+
+If an upload does not complete, run the same command again. The CLI continues the same attempt, so the server does not store a duplicate version. For this purpose, the CLI keeps a random identifier in `~/.apso/storage-uploads/` until the upload is complete.
+
+### `apso storage files`
+
+List all the files of a storage bucket with their size in bytes and the time of their last change. Only a workspace Owner or Admin with deploy access can use this command.
+
+```bash
+apso storage files invoices
+apso storage files invoices --env staging --tenant acme
+apso storage files invoices --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+### `apso storage download`
+
+Download a stored file of the linked service. Only a workspace Owner or Admin with deploy access can use this command.
+
+```bash
+apso storage download invoices 2026/january.pdf
+apso storage download invoices 2026/january.pdf --out copy.pdf --yes
+apso storage download invoices 2026/january.pdf --env staging --tenant acme --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--out` | Local path to write | The text after the last `/` of the file name, in the current directory |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--yes`, `-y` | Replace an existing local file without a prompt | `false` |
+| `--json` | Output as JSON | `false` |
+
+If the local file exists, the command asks before it replaces the file. With `--json`, or without a terminal, add `--yes`. The existing file stays until the download is complete. If the download fails, the command removes the partial file.
+
+### `apso storage link`
+
+Create an expiring link for a stored file. Only a workspace Owner or Admin with deploy access can use this command. Each person who has the link can download the file until the link expires.
+
+```bash
+apso storage link invoices 2026/january.pdf --expires 1h
+apso storage link invoices 2026/january.pdf --expires 7d --env staging --tenant acme
+apso storage link invoices 2026/january.pdf --expires 1h --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--expires` | Lifetime of the link (`15m`, `1h`, `1d` or `7d`) | Required |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+### `apso storage rm`
+
+Remove one file from a storage bucket of the linked service. The command removes the file and all its versions, and you cannot undo this. It does not remove a bucket. A workspace Owner or Admin with deploy access is necessary.
+
+```bash
+apso storage rm invoices 2026/january.pdf
+apso storage rm invoices 2026/january.pdf --yes
+apso storage rm invoices 2026/january.pdf --env staging --tenant acme
+apso storage rm invoices 2026/january.pdf --yes --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--yes`, `-y` | Skip the confirmation prompt | `false` |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+The file name must be the full, exact name. The command asks for a confirmation before it removes the file. With `--json`, or if the terminal is not interactive, add `--yes`.
 
 ## Global options
 
@@ -508,3 +727,73 @@ env DEBUG=* ./bin/run generate
 ## License
 
 MIT
+
+## Storage declarations
+
+The optional `storage` block declares bucket metadata in `.apsorc`.
+
+```json
+{
+  "storage": {
+    "buckets": [
+      { "name": "invoices", "public": false, "versioning": true }
+    ]
+  }
+}
+```
+
+Each bucket requires a unique `name` with 1 to 80 Unicode code points and at least one non-whitespace character.
+The CLI preserves the exact name.
+The optional `public` flag defaults to false.
+The optional `versioning` flag accepts a boolean.
+If `versioning` is absent, the CLI makes no versioning request.
+Only `buckets`, `name`, `public`, `versioning`, and `policies` are permitted at their respective levels.
+
+The optional `policies` list declares which application users can use the files of a bucket.
+
+```json
+{
+  "storage": {
+    "buckets": [
+      {
+        "name": "invoices",
+        "policies": [
+          { "operations": ["download"], "condition": { "type": "signed-in" } },
+          { "operations": ["upload", "list", "download", "remove"], "condition": { "type": "folder", "claim": "sub" } }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- Each policy requires `operations` and `condition`, and permits no other field.
+- `operations` contains one or more of `upload`, `list`, `download`, and `remove`.
+- The condition `signed-in` permits any user with a verified token. It has no other field.
+- The condition `folder` permits a file when its first folder equals the named `claim` of the user. `claim` requires at least one non-whitespace character, and the CLI preserves the exact name.
+- If a bucket has more than one policy, one policy that permits the call is sufficient.
+- An absent or empty `policies` list gives no user access.
+- The platform records no uploader, so there is no owner condition.
+
+Generated TypeScript, Python and Go services enforce these policies on each file tool call from a signed-in user (rules R36 to R38 in `src/lib/access/rules.json`). A bucket with no policy refuses each call.
+
+Provider credentials never belong in `.apsorc`.
+The CLI cannot find a credential in a valid bucket name.
+
+To add storage tools to a deployed service, see [Add hosted storage tools to an existing service](docs/hosted-storage-upgrade.md).
+
+Validate the declaration with `apso schema validate --local`.
+Code generation preserves the declaration and makes no provider request.
+Declaration removal never requests data deletion for buckets, objects, or versions.
+These declarations do not perform provider operations.
+
+If you run a command in a subdirectory of your home directory, the CLI does not use `~/.apsorc` as the project file.
+The CLI ignores storage from `~/.apsorc`.
+Commands such as `apso generate` continue to merge the other properties of `~/.apsorc`.
+If your project is in the home directory, run its commands from the home directory.
+
+`apso init --schema` requires plain JSON without comments, because it writes the service identity into the new `.apsorc`.
+
+If the remote schema omits storage, `apso schema pull` retains local storage and reports this action.
+An explicit remote empty `buckets` array replaces the local declaration with that empty array.
+A subsequent `apso schema push` publishes the retained declaration on the platform.

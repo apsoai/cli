@@ -1,0 +1,224 @@
+<%~ includeFile('../header.eta') %>
+
+import * as fs from 'fs';
+import * as path from 'path';
+import { MCP_STORAGE } from '@apso/mcp';
+import type { McpStorage, McpStorageAccess, McpStorageAccessRequest, McpStorageGrant, McpStorageOperation } from '@apso/mcp';
+import { SignJWT, importPKCS8 } from 'jose';
+import type { JWTPayload } from 'jose';
+import { claim } from './auth.guard';
+import type { AuthContext } from './auth.guard';
+
+/**
+ * The hosted file tools of @apso/mcp, bound to the bucket in .apsorc.
+ *
+ * - The workspace, service, environment and bucket ID come from
+ *   APSO_STORAGE_CONFIG, which the Apso platform sets. No tool argument
+ *   changes them.
+ * - The policies of the bucket in .apsorc decide on each call of upload_file,
+ *   list_files, download_file and delete_file. A call that no policy permits
+ *   gets status 403, and the platform gets no request.
+ * - Each storage request and each file link uses the storage tenant "default".
+ *   The tenant claim of the user has no effect.
+ * - create_file_link is on /mcp only. The policies do not apply to it. It needs
+ *   the platform session of an operator in the X-Apso-Operator-Token header.
+ *   @apso/mcp reads and removes that header, and the platform authorizes each link.
+ * - A service caller on /mcp/internal has no user ID, so each file tool refuses it.
+ * - The service signs one application token for each storage request with
+ *   APSO_STORAGE_SIGNING_KEY. It never logs a token, the key or a link.
+ *
+ * If a variable is absent or not valid, the service starts without the tools.
+ */
+
+/** The bucket in storage.buckets of .apsorc. */
+const BUCKET = <%~ JSON.stringify(it.storageBucket) %>;
+const GRANTS: McpStorageGrant[] = ['upload', 'write', 'list', 'download', 'remove'];
+const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
+const TOKEN_SECONDS = 60;
+/** The one storage tenant of the service. */
+const TENANT = 'default';
+const MIN_MULTI_PREFIX_VERSION = [0, 8, 1] as const;
+
+interface StoragePolicy {
+  operations: McpStorageOperation[];
+  condition: { type: 'signed-in' } | { type: 'folder'; claim: string };
+}
+
+/** The policies of the bucket in .apsorc. An empty list refuses each file tool call. */
+const POLICIES: StoragePolicy[] = <%~ JSON.stringify(it.storagePolicies) %>;
+
+type Binding = Pick<McpStorage, 'baseURL' | 'workspace' | 'service' | 'environment' | 'bucket'>;
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** The value as a safe URL path segment, else undefined. */
+const segment = (value: unknown): string | undefined =>
+  typeof value === 'string' && SEGMENT.test(value) ? value : undefined;
+
+/** The origin of the platform API. The URL parser hides a path such as "/..", so the text must be the origin itself. */
+function platformOrigin(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const { origin, protocol, hostname } = new URL(value);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+    if (protocol !== 'https:' && !(protocol === 'http:' && local)) return undefined;
+    return value === origin || value === `${origin}/` ? origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readBinding(): Binding | undefined {
+  let config: unknown;
+  try {
+    config = JSON.parse(process.env.APSO_STORAGE_CONFIG ?? '');
+  } catch {
+    // The parser error can contain a part of the value, so it is not logged.
+    return undefined;
+  }
+  if (!isObject(config) || !isObject(config.buckets)) return undefined;
+  const baseURL = platformOrigin(config.apiUrl);
+  const workspace = segment(config.workspaceId);
+  const service = segment(config.serviceId);
+  const environment = segment(config.environment);
+  const bucket = Object.prototype.hasOwnProperty.call(config.buckets, BUCKET)
+    ? segment(config.buckets[BUCKET])
+    : undefined;
+  if (!baseURL || !workspace || !service || !environment || !bucket) return undefined;
+  return { baseURL, workspace, service, environment, bucket };
+}
+
+/** Returns a function that signs the application token of one storage request. Throws when the key is not valid. */
+async function createSigner({ service, environment }: Binding) {
+  const key = await importPKCS8(process.env.APSO_STORAGE_SIGNING_KEY ?? '', 'ES256');
+  const sign = (subject: string, tenantId: string): Promise<string> => {
+    const now = Math.floor(Date.now() / 1000);
+    return new SignJWT({ serviceId: service, environmentId: environment, tenantId })
+      .setProtectedHeader({ alg: 'ES256' })
+      .setIssuer(`apso:service:${service}:${environment}`)
+      .setAudience('apso-storage')
+      .setSubject(subject)
+      .setIssuedAt(now)
+      .setExpirationTime(now + TOKEN_SECONDS)
+      .sign(key);
+  };
+  // The import accepts a key of a different type, so sign one token as a test.
+  await sign('startup', 'startup');
+  return sign;
+}
+
+/** The grants the signed-in user can use. The platform checks each grant again. Undefined refuses the call. */
+function storageCaller(claims: unknown): { grants: McpStorageGrant[] } | undefined {
+  if (!isObject(claims)) return undefined;
+  const auth = claims as unknown as AuthContext;
+  // A service caller has no userId.
+  if (!auth.userId) return undefined;
+<% if (it.scopesSupported) { %>
+  // auth.scopes in .apsorc: the OAuth scope claim limits the token to the grants it names.
+  const scope = auth.claims?.scope;
+  const scopes = new Set(typeof scope === 'string' ? scope.split(' ') : []);
+  const grants = GRANTS.filter((grant) => scopes.has(`storage:${grant}`));
+  return { grants };
+<% } else { %>
+  return { grants: GRANTS };
+<% } %>
+}
+
+/** True when the claim value can be the first folder of a file name. */
+const isFolder = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  !['', '.', '..'].includes(value) &&
+  !/[/\\%\p{Cc}]/u.test(value) &&
+  // A lone surrogate does not survive the encoding of a query.
+  new URLSearchParams({ value }).get('value') === value;
+
+/** True when the installed @apso/mcp version is 0.8.1 or later and supports `prefixes`. */
+function supportsMultiPrefix(): boolean {
+  try {
+    const manifest = path.join(path.dirname(require.resolve('@apso/mcp')), '..', 'package.json');
+    const parsed: unknown = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    if (!isObject(parsed) || typeof parsed.version !== 'string') return false;
+    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(parsed.version);
+    if (!match) return false;
+    const version = [Number(match[1]), Number(match[2]), Number(match[3])];
+    for (let i = 0; i < 3; i += 1) {
+      if (version[i] !== MIN_MULTI_PREFIX_VERSION[i]) return version[i] > MIN_MULTI_PREFIX_VERSION[i];
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decides on one file tool call by the policies of the bucket. @apso/mcp calls
+ * it before each storage request. A message never contains a claim value.
+ */
+function storageAccess(request: McpStorageAccessRequest, multiPrefix: boolean): McpStorageAccess {
+  const policies = POLICIES.filter((policy) => policy.operations.includes(request.operation));
+  if (policies.length === 0) {
+    return { allow: false, message: `No storage policy of this bucket permits the operation "${request.operation}"` };
+  }
+  if (policies.some((policy) => policy.condition.type === 'signed-in')) return { allow: true };
+
+  // The token payload, read by the same claim name rules as auth.claims in .apsorc.
+  const payload = isObject(request.claims) && isObject(request.claims.claims) ? (request.claims.claims as JWTPayload) : {};
+  const folders = [
+    ...new Set(
+      policies
+        .map(({ condition }) => (condition.type === 'folder' ? claim(payload, condition.claim) : undefined))
+        .filter(isFolder)
+    ),
+  ];
+  const refusal: McpStorageAccess = { allow: false, message: 'No folder policy of this bucket permits this call' };
+  if (folders.length === 0) return refusal;
+  if (request.operation === 'list') {
+    if (folders.length === 1) return { allow: true, prefix: `${folders[0]}/` };
+    if (!multiPrefix) {
+      return { allow: false, message: 'Multiple folder list policies require @apso/mcp 0.8.1 or later' };
+    }
+    return { allow: true, prefixes: folders.map((folder) => `${folder}/`) };
+  }
+
+  const [folder, ...rest] = request.name.split('/');
+  if (rest.length === 0 || rest.some((part) => part === '.' || part === '..')) return refusal;
+  return folders.includes(folder) ? { allow: true } : refusal;
+}
+
+/** The user that the application token names. */
+function subjectOf(claims: unknown): string | undefined {
+  return (claims as AuthContext | undefined)?.userId;
+}
+
+function unavailable(variable: string): undefined {
+  console.warn(`[apso] WARNING: ${variable} is absent or not valid, so this service has no storage tools.`);
+  return undefined;
+}
+
+/** @apso/mcp reads this under its MCP_STORAGE token. Undefined gives no storage tool. */
+export const McpStorageProvider = {
+  provide: MCP_STORAGE,
+  useFactory: async (): Promise<McpStorage | undefined> => {
+    const binding = readBinding();
+    if (!binding) return unavailable('APSO_STORAGE_CONFIG');
+    let sign: Awaited<ReturnType<typeof createSigner>>;
+    try {
+      sign = await createSigner(binding);
+    } catch {
+      return unavailable('APSO_STORAGE_SIGNING_KEY');
+    }
+    const multiPrefix = supportsMultiPrefix();
+    return {
+      ...binding,
+      tenant: TENANT,
+      caller: storageCaller,
+      access: (request) => storageAccess(request, multiPrefix),
+      applicationToken: (caller, claims) => {
+        const subject = subjectOf(claims);
+        if (!subject) throw new Error('The storage caller has no ID');
+        return sign(subject, caller.tenant);
+      },
+    };
+  },
+};

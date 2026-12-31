@@ -4,7 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import { TargetLanguage } from "../types";
 import { run } from "../verify";
-import { APSO_CRUD_DEPS, MCP_DEP, startsBelow } from "./crud-deps";
+import { APSO_CRUD_DEPS, MCP_DEP, MCP_STORAGE_DEP, startsBelow } from "./crud-deps";
 
 type Compilation =
   | { status: "passed" }
@@ -34,7 +34,10 @@ function typeScriptConfig(dir: string): string {
   return "tsconfig.json";
 }
 
-async function checkTypeScript(dir: string, mcp: boolean): Promise<Compilation> {
+async function checkTypeScript(
+  dir: string,
+  { mcp, storage }: { mcp: boolean; storage?: boolean }
+): Promise<Compilation> {
   const manifest = path.join(dir, "package.json");
   const config = typeScriptConfig(dir);
   if (!fs.existsSync(manifest) || !fs.existsSync(path.resolve(dir, config))) {
@@ -51,7 +54,7 @@ async function checkTypeScript(dir: string, mcp: boolean): Promise<Compilation> 
   }
 
   const pkg = JSON.parse(fs.readFileSync(manifest).toString());
-  const minimums = mcp ? { ...APSO_CRUD_DEPS, ...MCP_DEP } : APSO_CRUD_DEPS;
+  const minimums = { ...APSO_CRUD_DEPS, ...(mcp && MCP_DEP), ...(storage && MCP_STORAGE_DEP) };
   const missing: string[] = [];
   const outdated: string[] = [];
   for (const name of Object.keys({ ...pkg.dependencies, ...pkg.devDependencies })) {
@@ -134,7 +137,7 @@ async function checkGo(dir: string): Promise<Compilation> {
   }
   if (!result.ok && !result.error) {
     const diagnostics = result.output.trim().split("\n").filter(
-      (line) => line && !/^go: downloading |^\s+go (get|mod tidy)\b/.test(line)
+      (line) => line && !/^go: downloading |^\s+go (get|mod (download|tidy))\b/.test(line)
     );
     // Check every diagnostic so a missing module cannot hide a compiler error.
     if (diagnostics.length > 0 && diagnostics.every((line) =>
@@ -150,10 +153,10 @@ async function checkGo(dir: string): Promise<Compilation> {
 export function checkCompilation(
   dir: string,
   language: TargetLanguage,
-  features: { graphql: boolean; mcp: boolean }
+  features: { graphql: boolean; mcp: boolean; storage?: boolean }
 ): Promise<Compilation> {
   switch (language) {
-    case "typescript": return checkTypeScript(dir, features.mcp);
+    case "typescript": return checkTypeScript(dir, features);
     case "python": return checkPython(dir, features);
     case "go": return checkGo(dir);
   }

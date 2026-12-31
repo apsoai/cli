@@ -1,6 +1,7 @@
 import { Flags } from "@oclif/core";
 import BaseCommand from "../../lib/base-command";
 import { tenantClaimWarnings } from "../../lib/guards";
+import { storageToolWarnings } from "../../lib/hosted-storage";
 import { credentials, projectLink } from "../../lib/config";
 import { schemaApi } from "../../lib/api/services";
 import { formatLintReport } from "@apso/schema-tools";
@@ -41,10 +42,10 @@ class ValidationError extends Error {
 export async function accessRuleErrors(
   parsed: Pick<
     ParsedApsorc,
-    "rootFolder" | "apiType" | "entities" | "relationshipMap" | "auth" | "language" | "http"
+    "rootFolder" | "apiType" | "entities" | "relationshipMap" | "auth" | "language" | "http" | "storage"
   >
 ): Promise<string[]> {
-  const { entities, relationshipMap, auth, http } = parsed;
+  const { entities, relationshipMap, auth, http, storage } = parsed;
   const config: GeneratorConfig = {
     language: parsed.language ?? "typescript",
     rootFolder: parsed.rootFolder,
@@ -54,6 +55,7 @@ export async function accessRuleErrors(
     auth,
     // The top-level http flag, as apso generate passes it: an entity it hides has no GraphQL names.
     http,
+    storage,
   };
   const generator = createGenerator(config);
   // What generate checks before it writes anything (for example a GraphQL API type).
@@ -122,7 +124,9 @@ export async function localSchemaCheck(): Promise<LocalSchemaCheck> {
 
   const parsed = parseApsorc();
   result.parsed = parsed;
+  const language = parsed.language ?? "typescript";
   result.warnings.push(...tenantClaimWarnings(parsed.entities, parsed.auth));
+  if (language !== "python") result.warnings.push(...storageToolWarnings(language, parsed));
 
   const schema = apsorcToServiceSchema(parsed);
   let fields = 0;

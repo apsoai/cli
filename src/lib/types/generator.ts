@@ -1,5 +1,6 @@
 import { Entity } from "./entity";
 import { AuthConfig } from "./auth";
+import { StorageConfig } from "../storage";
 import { RelationshipMap, Relationship } from "./relationship";
 
 /**
@@ -153,6 +154,9 @@ export interface GeneratorConfig {
    * Effective per-entity value is `entity.http ?? http ?? true`.
    */
   http?: boolean;
+
+  /** Storage buckets; a service with sign-in gets hosted file tools for them. */
+  storage?: StorageConfig;
 
   /**
    * Language-specific configuration options

@@ -915,6 +915,9 @@ export function tenantClaimWarnings(
   entities: Entity[],
   auth?: AuthConfig
 ): string[] {
+  const unmapped = resolveJwtProviders(auth).filter(
+    (p) => !p.claims.workspaceId && !p.claims.organizationId
+  );
   const scoped = getScopedEntities(entities)
     .filter((e) =>
       e.scopes.some((s) => s.contextKey !== "userId" && s.contextKey !== "email")
@@ -925,12 +928,10 @@ export function tenantClaimWarnings(
     scoped.length > 2
       ? `${scoped[0]}, ${scoped[1]} and ${scoped.length - 2} more are`
       : `${scoped.join(" and ")} ${scoped.length === 1 ? "is" : "are"}`;
-  return resolveJwtProviders(auth)
-    .filter((p) => !p.claims.workspaceId && !p.claims.organizationId)
-    .map(
-      (p) =>
-        `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but ${names} tenant-scoped. Tokens from this provider will get 403 "No tenant in the auth context" on ${scoped.length === 1 ? "that entity" : "those entities"}. Set auth.claims.organizationId to the claim that holds the tenant.`
-    );
+  return unmapped.map(
+    (p) =>
+      `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but ${names} tenant-scoped. Tokens from this provider will get 403 "No tenant in the auth context" on ${scoped.length === 1 ? "that entity" : "those entities"}. Set auth.claims.organizationId to the claim that holds the tenant.`
+  );
 }
 
 /**

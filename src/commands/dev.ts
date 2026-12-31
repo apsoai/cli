@@ -1,3 +1,4 @@
+import { readApsorcFile } from "../lib/apsorc-parser";
 import { Flags } from "@oclif/core";
 import { spawn, execSync, ChildProcess } from "child_process";
 import * as fs from "fs";
@@ -257,9 +258,7 @@ export default class Dev extends BaseCommand {
     }
 
     try {
-      // eslint-disable-next-line unicorn/prefer-json-parse-buffer -- TS types JSON.parse as string-only
-      const content = fs.readFileSync(apsorcPath, "utf-8");
-      const config = JSON.parse(content);
+      const config = readApsorcFile(apsorcPath).apsorc;
       return config.language || "typescript";
     } catch {
       this.log("Could not parse .apsorc, defaulting to typescript.");

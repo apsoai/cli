@@ -7,6 +7,35 @@ import { LANGUAGES, RULES, createReport, ruleIdsOf } from "../../../src/lib/acce
 import { setClaim } from "../../../src/lib/access/tokens";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 
+describe("the storage policy rules (rules.json)", () => {
+  const ids = ["R36", "R37", "R38"];
+
+  it("[509.11] lists the storage policy rules with a status for each language", () => {
+    for (const id of ids) {
+      expect(RULES.find((rule) => rule.id === id)).toMatchObject({
+        group: "Storage",
+        status: { typescript: "enforced", python: "enforced", go: "enforced" },
+        issue: "apsoai/cli#508",
+      });
+    }
+  });
+
+  it("[510.20] lists the storage policy rules as enforced for Go, each with a Go removal", () => {
+    const source = fs.readFileSync(path.join(__dirname, "../../../scripts/access-mutations.mjs"), "utf8");
+    const entries = source.split("\n  {\n").filter((entry) => entry.includes('legs: ["storage-policies"]') && entry.includes("    go: ["));
+    for (const id of ids) {
+      expect(RULES.find((rule) => rule.id === id)?.status.go).toBe("enforced");
+      expect(entries.filter((entry) => entry.includes(`rules: ["${id}"]`))).toHaveLength(1);
+    }
+  });
+
+  it("[512.22] marks the storage policy rules as enforced for TypeScript", () => {
+    expect(RULES.filter((rule) => ids.includes(rule.id)).map((rule) => rule.status)).toEqual(
+      ids.map(() => ({ typescript: "enforced", python: "enforced", go: "enforced" }))
+    );
+  });
+});
+
 const root = path.join(__dirname, "..", "..", "..");
 const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8");
 const code = (source: string) =>
@@ -15,7 +44,7 @@ const code = (source: string) =>
     .filter((line) => !/^\s*(?:\/\/|\/\*|\*)/.test(line))
     .join("\n");
 // Where cases are written.
-const SUITE = ["scripts/auth-smoke.mjs", "src/lib/access/cases.ts"];
+const SUITE = ["scripts/auth-smoke.mjs", "src/lib/access/cases.ts", "src/lib/access/storage.ts"];
 const tagged = SUITE.flatMap((file) =>
   [...read(file).matchAll(/["'`]\[(R\d+(?:,\s*R\d+)*)]/g)].flatMap((m) => m[1].split(/,\s*/))
 );

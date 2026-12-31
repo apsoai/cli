@@ -1,0 +1,583 @@
+<%~ includeFile('./header.eta', it) %>
+
+"""
+Hosted file tools for a signed-in user on /mcp: upload, list, download and
+delete files in the buckets .apsorc declares, through the Apso storage API.
+
+The platform supplies two variables, read once when the service starts:
+
+- APSO_STORAGE_CONFIG names the service and the IDs of its buckets. It holds no
+  credential.
+- APSO_STORAGE_SIGNING_KEY is the private key this service signs its
+  application tokens with. It is never logged or returned.
+
+Without a valid value for both, the service runs with no storage tools.
+
+Each request has the storage tenant "default" in its path and in a token that
+expires after 60 seconds. The caller's sign-in token stays in this service. The
+platform checks the service, the tenant and the grant on each request. A caller
+cannot name a tenant or a bucket ID.
+
+The storage policies of .apsorc decide which files a user can use. A call that
+no policy of the bucket permits is refused. The policies apply to the four file
+tools, not to create_file_link.
+
+create_file_link acts for a platform operator. The caller sends its own
+platform session in the x-apso-operator-token header on each request. The token
+is not stored, logged or passed to a route.
+"""
+import base64
+import json
+import logging
+import os
+import re
+import time
+import unicodedata
+from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple
+from urllib.parse import urlsplit
+
+import httpx
+import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+from mcp import types
+from starlette.requests import Request
+
+from .auth import _claim
+
+STORAGE_TOOLS = <%~ JSON.stringify(it.tools).replace(/,/g, ', ') %>
+# The buckets of .apsorc, each with its storage policies.
+_DECLARED = <%~ JSON.stringify(it.buckets) %>
+
+DECLARED_BUCKETS = [bucket["name"] for bucket in _DECLARED]
+# Every organization of the service uses this one storage tenant.
+STORAGE_TENANT = "default"
+OPERATOR_HEADER = "x-apso-operator-token"
+MAX_FILE_BYTES = 1048576
+MAX_ERROR_BYTES = 16384
+
+# The client's INFO line has the full URL, with file names and search text.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+class StorageError(Exception):
+    """A failure whose message is safe to show the caller."""
+
+
+_REQUEST_FAILED = "Storage request failed."
+
+
+# ---------- binding ----------
+
+
+class _Binding(NamedTuple):
+    # The API URL up to and including the environment.
+    root: str
+    service: str
+    environment: str
+    # Bucket name -> bucket ID, for the buckets that .apsorc declares.
+    buckets: Dict[str, str]
+
+
+def _api_origin(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[!-~]+", value) or re.search(r"[?#@\\]", value):
+        raise ValueError("apiUrl")
+    url = urlsplit(value)
+    # Reading the port checks it.
+    if not url.hostname or url.port == 0 or url.path not in ("", "/"):
+        raise ValueError("apiUrl")
+    if url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")):
+        raise ValueError("apiUrl")
+    return f"{url.scheme}://{url.netloc}"
+
+
+def _read_binding(raw: Optional[str]) -> Optional[_Binding]:
+    if not raw:
+        return None
+    try:
+        config = json.loads(raw)
+        origin = _api_origin(config["apiUrl"])
+        workspace, service, environment = config["workspaceId"], config["serviceId"], config["environment"]
+        if not all(isinstance(i, str) and re.fullmatch(r"[1-9][0-9]*", i) for i in (workspace, service)):
+            raise ValueError("id")
+        if environment not in ("production", "staging", "preview", "development"):
+            raise ValueError("environment")
+        buckets = dict(config["buckets"].items())
+        if not all(isinstance(i, str) and re.fullmatch(_UUID, i) for i in buckets.values()):
+            raise ValueError("buckets")
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+    bound = {name: buckets[name] for name in DECLARED_BUCKETS if name in buckets}
+    if not bound:
+        return None
+    root = f"{origin}/workspaces/{workspace}/services/{service}/environments/{environment}"
+    return _Binding(root, service, environment, bound)
+
+
+def _read_signing_key(raw: Optional[str]) -> Optional[ec.EllipticCurvePrivateKey]:
+    """The P-256 private key in the PEM text, or None for any other value."""
+    try:
+        key = load_pem_private_key((raw or "").encode(), password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        return None
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+        return None
+    return key
+
+
+# Read once, when the service starts.
+_BINDING = _read_binding(os.getenv("APSO_STORAGE_CONFIG"))
+_SIGNING_KEY = _read_signing_key(os.getenv("APSO_STORAGE_SIGNING_KEY"))
+if _BINDING is None or _SIGNING_KEY is None:
+    _values = {"APSO_STORAGE_CONFIG": _BINDING, "APSO_STORAGE_SIGNING_KEY": _SIGNING_KEY}
+    # The names only: a value can be a secret.
+    print(
+        "[apso] The storage tools are off. Absent, not valid or without a bucket from .apsorc: "
+        + ", ".join(name for name, value in _values.items() if value is None),
+        flush=True,
+    )
+    _BINDING = None
+
+
+# ---------- arguments ----------
+
+
+def _pattern(pattern: str) -> Callable[[Any], str]:
+    def parse(value: Any) -> str:
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise ValueError
+        return value
+
+    return parse
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError
+    # A lone surrogate cannot be sent; encode() raises a ValueError for it.
+    value.encode()
+    return value
+
+
+def _integer(low: int, high: int) -> Callable[[Any], int]:
+    def parse(value: Any) -> int:
+        # True is an int in Python.
+        if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+            raise ValueError
+        return value
+
+    return parse
+
+
+def _file_name(value: Any) -> str:
+    name = _text(value)
+    if any(c in "\\%" or unicodedata.category(c) == "Cc" for c in name):
+        raise ValueError
+    if any(part in ("", ".", "..") for part in name.split("/")):
+        raise ValueError
+    return name
+
+
+def _file_bytes(value: Any) -> bytes:
+    # The length check comes first, so an oversized value is never decoded.
+    if not isinstance(value, str) or len(value) > 4 * ((MAX_FILE_BYTES + 2) // 3):
+        raise ValueError
+    content = base64.b64decode(value, validate=True)
+    if len(content) > MAX_FILE_BYTES:
+        raise ValueError
+    return content
+
+
+def _bucket_id(value: Any) -> str:
+    if _BINDING is None or not isinstance(value, str) or value not in _BINDING.buckets:
+        raise ValueError
+    return _BINDING.buckets[value]
+
+
+class _Argument(NamedTuple):
+    schema: Dict[str, Any]
+    parse: Callable[[Any], Any]
+    # Completes the error "<argument> must be ...".
+    rule: str
+
+
+def _uuid(description: str) -> _Argument:
+    schema = {"type": "string", "pattern": f"^{_UUID}$", "description": description}
+    return _Argument(schema, _pattern(_UUID), "one lowercase UUID")
+
+
+_ARGUMENTS: Dict[str, _Argument] = {
+    "bucket": _Argument(
+        {"type": "string", "enum": list(_BINDING.buckets) if _BINDING else []},
+        _bucket_id,
+        "a bucket of this service",
+    ),
+    "name": _Argument(
+        {"type": "string", "minLength": 1, "description": "File name, for example reports/may.pdf"},
+        _file_name,
+        "a file name with no control character, backslash, % or empty, . or .. path part",
+    ),
+    "mimeType": _Argument(
+        {"type": "string", "description": "type/subtype without parameters, for example application/pdf"},
+        _pattern(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+"),
+        "type/subtype without parameters",
+    ),
+    "contentBase64": _Argument(
+        {"type": "string", "contentEncoding": "base64", "description": "The file's bytes in Base64, 1 MiB or less"},
+        _file_bytes,
+        "Base64 of 1 MiB or less",
+    ),
+    "attemptId": _uuid("A new UUID for each upload. Send the same one only to retry the same upload."),
+    "objectId": _uuid("The file's id, from list_files or upload_file"),
+    "versionId": _uuid("The file version's versionId, from list_files or upload_file"),
+    "limit": _Argument(
+        {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50},
+        _integer(1, 1000),
+        "an integer from 1 to 1000",
+    ),
+    "cursor": _Argument({"type": "string", "description": "nextCursor of the previous page"}, _text, "text"),
+    "filter": _Argument({"type": "string", "description": "Text to find in file names"}, _text, "text"),
+    "expiresIn": _Argument(
+        {"type": "integer", "minimum": 1, "maximum": 604800, "default": 3600, "description": "Seconds"},
+        _integer(1, 604800),
+        "an integer from 1 to 604800",
+    ),
+}
+
+
+class _Tool(NamedTuple):
+    description: str
+    required: Tuple[str, ...]
+    # Optional argument -> its default; None sends nothing.
+    optional: Dict[str, Any] = {}
+    read_only: bool = False
+    destructive: bool = False
+
+
+_TOOLS: Dict[str, _Tool] = {
+    "upload_file": _Tool(
+        "Upload a file of up to 1 MiB. Returns the file's id and versionId.",
+        ("bucket", "name", "mimeType", "contentBase64", "attemptId"),
+    ),
+    "list_files": _Tool(
+        "List files with their id and versionId. A page can have fewer files than limit, or no files, "
+        "when hasMore is true. Send nextCursor as cursor to get the next page.",
+        ("bucket",),
+        {"limit": 50, "cursor": None, "filter": None},
+        read_only=True,
+    ),
+    "download_file": _Tool(
+        "Read one version of a file of up to 1 MiB, as Base64.",
+        ("bucket", "objectId", "versionId"),
+        read_only=True,
+    ),
+    "delete_file": _Tool(
+        "Delete one version of a file. This cannot be undone.",
+        ("bucket", "objectId", "versionId"),
+        destructive=True,
+    ),
+    "create_file_link": _Tool(
+        "Create a temporary link to one version of a file. Anyone with the link can read the file, so treat it as a secret.",
+        ("bucket", "objectId", "versionId"),
+        {"expiresIn": 3600},
+    ),
+}
+
+
+def _parse_arguments(tool: _Tool, sent: Dict[str, Any]) -> Dict[str, Any]:
+    for name in sent:
+        if name not in tool.required and name not in tool.optional:
+            raise StorageError(f"Unknown argument {name}")
+    parsed = dict(tool.optional)
+    for name in (*tool.required, *tool.optional):
+        if name not in sent:
+            if name in tool.required:
+                raise StorageError(f"{name} is required")
+            continue
+        try:
+            parsed[name] = _ARGUMENTS[name].parse(sent[name])
+        except ValueError:
+            raise StorageError(f"{name} must be {_ARGUMENTS[name].rule}") from None
+    return parsed
+
+
+# ---------- policies ----------
+
+_POLICIES: Dict[str, List[Dict[str, Any]]] = {bucket["name"]: bucket["policies"] for bucket in _DECLARED}
+# File tool -> the operation that a policy names.
+_OPERATIONS = {
+    "upload_file": "upload",
+    "list_files": "list",
+    "download_file": "download",
+    "delete_file": "remove",
+}
+
+
+def _permitted_folders(bucket: str, operation: str, claims: Dict[str, Any]) -> Optional[List[str]]:
+    """The folders whose files this user can use, or None for all files. Raises when no policy permits the call."""
+    conditions = [policy["condition"] for policy in _POLICIES[bucket] if operation in policy["operations"]]
+    if not conditions:
+        raise StorageError(f'No storage policy of bucket "{bucket}" permits the operation "{operation}".')
+    if any(condition["type"] == "signed-in" for condition in conditions):
+        return None
+    folders: List[str] = []
+    for condition in conditions:
+        folder = _claim(claims, condition["claim"])
+        # Only text is a folder: a number is not converted.
+        if isinstance(folder, str) and folder not in ("", ".", "..", *folders) and not re.search(r"[/\\]", folder):
+            folders.append(folder)
+    if not folders:
+        raise StorageError(
+            f'The storage policies of bucket "{bucket}" do not permit the operation "{operation}" for this user.'
+        )
+    return folders
+
+
+def _in_folders(name: str, folders: List[str]) -> bool:
+    """True when the first folder of the file name is one of the folders."""
+    first, *rest = name.split("/")
+    return bool(rest) and first in folders and not any(part in (".", "..") for part in rest)
+
+
+# ---------- requests ----------
+
+
+async def _read(response: httpx.Response, limit: Optional[int]) -> Optional[bytes]:
+    """The response body, or None as soon as it is longer than the limit."""
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body += chunk
+        if limit is not None and len(body) > limit:
+            return None
+    return bytes(body)
+
+
+async def _failure(response: httpx.Response) -> StorageError:
+    """The status and the platform's error code; the rest of the body stays here."""
+    code = None
+    try:
+        code = json.loads(await _read(response, MAX_ERROR_BYTES) or b"null").get("code")
+    except (httpx.HTTPError, ValueError, AttributeError, RecursionError):
+        pass
+    suffix = f" ({code})" if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,64}", code) else ""
+    return StorageError(f"Storage returned HTTP {response.status_code}{suffix}.")
+
+
+async def _send(
+    method: str,
+    url: str,
+    authorization: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 30,
+    limit: Optional[int] = None,
+    **content: Any,
+) -> Tuple[bytes, str]:
+    """Send one request, with no retry and no redirect. Returns the body and its content type."""
+    # The environment is not read, so a proxy or .netrc setting cannot see or change the credential.
+    async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=timeout) as client:
+        # Uncompressed, so the limits hold for what is received.
+        sent = {"accept-encoding": "identity", **(headers or {}), "authorization": authorization}
+        async with client.stream(method, url, headers=sent, **content) as response:
+            if response.status_code != 200:
+                raise await _failure(response)
+            body = await _read(response, limit)
+            if body is None:
+                raise StorageError("The file is larger than 1 MiB.")
+            return body, response.headers.get("content-type") or "application/octet-stream"
+
+
+def _application_token(binding: _Binding, user_id: str) -> str:
+    """Identifies this service and the caller to the platform for one request."""
+    claims = {
+        "iss": f"apso:service:{binding.service}:{binding.environment}",
+        "aud": "apso-storage",
+        "sub": user_id,
+        "serviceId": binding.service,
+        "environmentId": binding.environment,
+        "tenantId": STORAGE_TENANT,
+        "exp": int(time.time()) + 60,
+    }
+    return jwt.encode(claims, _SIGNING_KEY, algorithm="ES256")
+
+
+def _object_name(item: Any) -> str:
+    """The file name in an object of a platform response."""
+    name = item.get("name") if isinstance(item, dict) else None
+    if not isinstance(name, str):
+        raise StorageError(_REQUEST_FAILED)
+    return name
+
+
+def _permitted_page(body: bytes, folders: List[str], text: str) -> Dict[str, Any]:
+    """
+    A list response with only the files that the user can use. The platform
+    finds the filter text at any position in a name, and its count includes the
+    files of other folders.
+    """
+    page = json.loads(body)
+    found = page.get("objects") if isinstance(page, dict) else None
+    if not isinstance(found, list):
+        raise StorageError(_REQUEST_FAILED)
+    names = [_object_name(item) for item in found]
+    objects = [item for item, name in zip(found, names) if _in_folders(name, folders) and text in name]
+    return {
+        "objects": objects,
+        "count": len(objects),
+        "hasMore": page.get("hasMore"),
+        "nextCursor": page.get("nextCursor"),
+    }
+
+
+async def _list_folders(
+    fetch: Callable[[Dict[str, Any]], Awaitable[bytes]], folders: List[str], args: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    One page of the files in the folders. Each platform request has one folder
+    as its filter, never the text of the caller: hasMore of a request with that
+    text would tell the caller if a file in a different folder matches it.
+
+    With two or more folders, the cursor is "<folder>/<platform cursor>". The
+    platform accepts its cursor only with the limit and filter it came from, so
+    each request has the limit of the caller. When the files of a folder do not
+    fit on the page, the next page starts with that folder.
+    """
+    text = args["filter"] or ""
+    limit, cursor, rest = args["limit"], args["cursor"], folders
+    if len(folders) > 1 and cursor is not None:
+        first, slash, cursor = cursor.partition("/")
+        if not slash or first not in folders:
+            raise StorageError("cursor must be nextCursor of the previous page")
+        cursor = cursor or None
+        rest = folders[folders.index(first) :]
+
+    objects: List[Any] = []
+    following = None
+    for folder in rest:
+        if len(objects) == limit:
+            following = f"{folder}/"
+            break
+        params = {"limit": limit, "filter": f"{folder}/"}
+        if cursor is not None:
+            params["cursor"] = cursor
+        page = _permitted_page(await fetch(params), [folder], text)
+        if len(folders) == 1:
+            return page
+        if objects and len(objects) + page["count"] > limit:
+            following = f"{folder}/"
+            break
+        objects += page["objects"]
+        if page["hasMore"]:
+            following = f"{folder}/{page['nextCursor']}"
+            break
+        cursor = None
+    return {"objects": objects, "count": len(objects), "hasMore": following is not None, "nextCursor": following}
+
+
+async def _run(binding: _Binding, request: Request, name: str, sent: Dict[str, Any], operator: str) -> Any:
+    args = _parse_arguments(_TOOLS[name], sent)
+    objects = f"{binding.root}/tenants/{STORAGE_TENANT}/storage/buckets/{args['bucket']}/objects"
+
+    if name == "create_file_link":
+        # The operator's request; it carries no application token.
+        link = {"version": args["versionId"], "expiresIn": args["expiresIn"]}
+        body, _ = await _send("POST", f"{objects}/{args['objectId']}/links", f"Bearer {operator}", json=link)
+        return json.loads(body)
+
+    # require_auth verified this user on this request.
+    auth = request.state.auth
+    bucket, operation = sent["bucket"], _OPERATIONS[name]
+    folders = _permitted_folders(bucket, operation, auth.claims)
+
+    def user() -> str:
+        return "ApsoApplication " + _application_token(binding, auth.user_id)
+
+    def check_file(file_name: str) -> None:
+        if folders is not None and not _in_folders(file_name, folders):
+            # The file name can hold an ID of a different user, so the text leaves it out.
+            raise StorageError(
+                f'The storage policies of bucket "{bucket}" do not permit the operation "{operation}" for this file.'
+            )
+
+    if folders is not None and name in ("download_file", "delete_file"):
+        # The caller sends an ID only, so the platform gives the name.
+        body, _ = await _send("GET", f"{objects}/{args['objectId']}", user())
+        found = json.loads(body)
+        check_file(_object_name(found.get("object") if isinstance(found, dict) else None))
+
+    if name == "upload_file":
+        check_file(args["name"])
+        content = args["contentBase64"]
+        headers = {
+            "content-type": "application/octet-stream",
+            "x-file-content-type": args["mimeType"],
+            "x-file-size": str(len(content)),
+            "x-upload-attempt-id": args["attemptId"],
+        }
+        body, _ = await _send("POST", objects, user(), headers, params={"name": args["name"]}, content=content)
+    elif name == "list_files":
+
+        async def fetch(params: Dict[str, Any]) -> bytes:
+            return (await _send("GET", objects, user(), params=params))[0]
+
+        if folders is not None:
+            return await _list_folders(fetch, folders, args)
+        body = await fetch({key: args[key] for key in ("limit", "cursor", "filter") if args[key] is not None})
+    elif name == "download_file":
+        url = f"{objects}/{args['objectId']}/versions/{args['versionId']}/download"
+        body, mime_type = await _send("GET", url, user(), limit=MAX_FILE_BYTES)
+        return {"contentBase64": base64.b64encode(body).decode(), "mimeType": mime_type}
+    else:
+        body, _ = await _send("DELETE", f"{objects}/{args['objectId']}", user(), params={"version": args["versionId"]})
+    return json.loads(body)
+
+
+async def _can_create_links(binding: _Binding, operator: str) -> bool:
+    try:
+        body, _ = await _send("GET", f"{binding.root}/storage/buckets", f"Bearer {operator}", timeout=5)
+        return json.loads(body).get("canAdminister") is True
+    except (StorageError, httpx.HTTPError, ValueError, AttributeError, RecursionError):
+        return False
+
+
+# ---------- tools, called by mcp.py for a signed-in user ----------
+
+
+async def list_storage_tools(request: Request) -> List[types.Tool]:
+    """The storage tools this caller can use."""
+    if _BINDING is None:
+        return []
+    operator = request.headers.get(OPERATOR_HEADER)
+    links = bool(operator) and await _can_create_links(_BINDING, operator)
+    return [
+        types.Tool(
+            name=name,
+            description=tool.description,
+            input_schema={
+                "type": "object",
+                "properties": {key: _ARGUMENTS[key].schema for key in (*tool.required, *tool.optional)},
+                "required": list(tool.required),
+                "additionalProperties": False,
+            },
+            annotations=types.ToolAnnotations(read_only_hint=tool.read_only, destructive_hint=tool.destructive),
+        )
+        for name, tool in _TOOLS.items()
+        if name != "create_file_link" or links
+    ]
+
+
+async def call_storage_tool(request: Request, name: str, sent: Dict[str, Any]) -> Optional[types.CallToolResult]:
+    """The result of a storage tool, or None when this caller has no such tool."""
+    operator = request.headers.get(OPERATOR_HEADER) or ""
+    if _BINDING is None or (name == "create_file_link" and not operator):
+        return None
+    try:
+        text, is_error = json.dumps(await _run(_BINDING, request, name, sent, operator)), False
+    except StorageError as e:
+        text, is_error = str(e), True
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError):
+        # The exception's own text can hold the URL.
+        text, is_error = _REQUEST_FAILED, True
+    return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=is_error)

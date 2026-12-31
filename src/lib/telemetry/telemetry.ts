@@ -160,6 +160,9 @@ export function initTelemetry(): void {
         environment,
         release: `apso-cli@${cliVersion}`,
         tracesSampleRate: 0,
+        // The SDK records the URL of each fetch. The URL of a storage link is a secret.
+        beforeBreadcrumb: (breadcrumb) =>
+          String(breadcrumb.data?.url ?? "").includes("/storage/") ? null : breadcrumb,
       });
       Sentry.setUser({ id: distinctId });
       Sentry.setTag("cli_version", cliVersion);

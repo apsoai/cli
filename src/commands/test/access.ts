@@ -4,7 +4,7 @@ import { Flags } from "@oclif/core";
 import BaseCommand from "../../lib/base-command";
 import { AccessResult, accessTest } from "../../lib/access";
 import {
-  ApsorcType,
+  readApsorcFile,
   ParsedApsorc,
   parseApsorc,
   parseApsorcV1,
@@ -13,7 +13,7 @@ import {
 
 function parseSchemaFile(schemaPath: string): ParsedApsorc {
   const resolved = path.resolve(process.cwd(), schemaPath);
-  const raw = JSON.parse(fs.readFileSync(resolved) as unknown as string) as ApsorcType;
+  const raw = readApsorcFile(resolved).apsorc;
   const parsed = raw.version === 1 ? parseApsorcV1(raw) : parseApsorcV2(raw);
   return {
     rootFolder: raw.rootFolder,
@@ -23,6 +23,7 @@ function parseSchemaFile(schemaPath: string): ParsedApsorc {
     emitEvents: raw.emitEvents,
     http: raw.http,
     coAuthor: raw.coAuthor,
+    ...(raw.storage === undefined ? {} : { storage: raw.storage }),
     ...parsed,
   };
 }
@@ -138,6 +139,7 @@ export default class TestAccess extends BaseCommand {
           auth: schema.auth,
           rootFolder: schema.rootFolder,
           apiType: schema.apiType,
+          storage: schema.storage,
           log:
             flags.verbose && !flags.json ? (line) => this.log(line) : undefined,
           deployed: {
@@ -152,7 +154,7 @@ export default class TestAccess extends BaseCommand {
         }
       );
     } else {
-      const { entities, relationshipMap, auth, language, rootFolder, apiType } =
+      const { entities, relationshipMap, auth, language, rootFolder, apiType, storage } =
         parseApsorc();
       result = await accessTest(process.cwd(), entities, relationshipMap, {
         skipBuild: flags["skip-build"],
@@ -160,6 +162,7 @@ export default class TestAccess extends BaseCommand {
         auth,
         rootFolder,
         apiType,
+        storage,
         log:
           flags.verbose && !flags.json ? (line) => this.log(line) : undefined,
       });

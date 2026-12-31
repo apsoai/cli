@@ -233,6 +233,12 @@ function buildUrl(
   return url.toString();
 }
 
+// A Buffer goes out byte for byte. Each other body goes out as JSON.
+function encodeBody(body: unknown): string | Buffer | undefined {
+  if (Buffer.isBuffer(body)) return body;
+  return body ? JSON.stringify(body) : undefined;
+}
+
 /**
  * Refresh the access token using the refresh token
  */
@@ -245,7 +251,7 @@ async function refreshAccessToken(): Promise<boolean> {
 
   try {
     const config = globalConfig.read();
-    const response = await fetch(`${config.apiUrl}/api/auth/cli/refresh`, {
+    const response = await fetch(buildUrl(config.apiUrl, "/api/auth/cli/refresh"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -301,10 +307,11 @@ export async function apiRequest<T>(
     headers = {},
     timeout = DEFAULT_TIMEOUT,
     skipAuth = false,
+    baseUrl,
   } = options;
 
   const config = globalConfig.read();
-  const url = buildUrl(config.apiUrl, path, params);
+  const url = buildUrl(baseUrl ?? config.apiUrl, path, params);
   const retryOnFailure = RETRYABLE_METHODS.has(method);
 
   // Build request headers
@@ -369,7 +376,7 @@ export async function apiRequest<T>(
         response = await fetch(url, {
           method,
           headers: requestHeaders,
-          body: body ? JSON.stringify(body) : undefined,
+          body: encodeBody(body),
           signal: controller.signal,
         });
       } finally {

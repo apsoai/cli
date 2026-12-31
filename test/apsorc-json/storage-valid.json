@@ -1,0 +1,28 @@
+{
+  "version": 2,
+  "rootFolder": "src",
+  "language": "typescript",
+  "entities": [
+    {
+      "name": "Invoice",
+      "created_at": true,
+      "updated_at": true,
+      "fields": [
+        {
+          "name": "title",
+          "type": "text"
+        }
+      ]
+    }
+  ],
+  "relationships": [],
+  "storage": {
+    "buckets": [
+      {
+        "name": "invoices",
+        "public": false,
+        "versioning": true
+      }
+    ]
+  }
+}

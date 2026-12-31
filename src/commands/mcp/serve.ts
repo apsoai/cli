@@ -7,8 +7,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import BaseCommand from "../../lib/base-command";
+import { parseStorage } from "../../lib/storage";
 import { track, captureException } from "../../lib/telemetry/telemetry";
-import { parseApsorc, findConfigPath } from "../../lib/apsorc-parser";
+import { parseApsorc, findConfigPath, readApsorcFile } from "../../lib/apsorc-parser";
 import {
   createGenerator,
   isLanguageSupported,
@@ -36,9 +37,17 @@ import {
   searchExistingIssues,
   fileIssue,
 } from "../../lib/doctor/runner";
-import { isPostgrestOnly, writeAccessManifest } from "../../lib/utils/crud-deps";
+import {
+  JOSE_DEP,
+  addMissingDeps,
+  ensureMcpWiring,
+  isPostgrestOnly,
+  writeAccessManifest,
+} from "../../lib/utils/crud-deps";
+import { typescriptStorageBucket } from "../../lib/hosted-storage";
 import { createFile } from "../../lib/utils/file-system";
 import { registerSchemaTools } from "../../lib/mcp-schema-tools";
+import { registerStorageTools } from "../../lib/mcp-storage-tools";
 import { formatLintReport } from "@apso/schema-tools";
 import { lintApsorcSchema } from "../../lib/field-shorthands";
 import { localSchemaCheck } from "../schema/validate";
@@ -122,6 +131,7 @@ export default class McpServe extends BaseCommand {
     // get_schema, describe_entity, add_entity, add_field, rename_field, ...
     // on the project's .apsorc, each linted before it is written.
     registerSchemaTools(server);
+    registerStorageTools(server);
 
     // ── design_schema ──────────────────────────────────────────────
     server.tool(
@@ -251,9 +261,14 @@ export default class McpServe extends BaseCommand {
       },
       async ({ schema_json }) => {
         try {
-          if (schema_json) {
+          if (schema_json !== undefined) {
             // Validate the provided JSON
-            const schema = JSON.parse(schema_json);
+            let schema;
+            try {
+              schema = JSON.parse(schema_json);
+            } catch {
+              throw new Error("Cannot parse schema JSON.");
+            }
             const errors = validateSchemaObject(schema);
             let lintReport = "";
             if (errors.length === 0) {
@@ -376,6 +391,7 @@ export default class McpServe extends BaseCommand {
             query,
             guards,
             http,
+            storage,
             language: configLanguage,
           } = parseApsorc();
 
@@ -416,6 +432,7 @@ export default class McpServe extends BaseCommand {
             auth,
             // The top-level "http" default, as apso generate reads it.
             http,
+            storage,
           };
 
           const generator = createGenerator(generatorConfig);
@@ -525,6 +542,12 @@ export default class McpServe extends BaseCommand {
             // eslint-disable-next-line no-await-in-loop
             await createFile(fullPath, file.content);
             filesGenerated.push(file.path);
+          }
+
+          // The storage tools need the library and the endpoint, as apso generate adds them.
+          if (lang === "typescript" && typescriptStorageBucket(auth, storage) !== undefined) {
+            ensureMcpWiring(process.cwd(), rootFolder, { storage: true });
+            addMissingDeps(process.cwd(), JOSE_DEP);
           }
 
           const elapsed = (performance.now() - totalStart).toFixed(0);
@@ -1034,7 +1057,13 @@ export default class McpServe extends BaseCommand {
           };
         }
 
-        const content = fs.readFileSync(configPath, "utf-8");
+        let content: string;
+        try {
+          // The file text can show a duplicate key or a comment that the validation does not see.
+          content = JSON.stringify(readApsorcFile(configPath).apsorc, null, 2);
+        } catch {
+          throw new Error("Cannot read current schema.");
+        }
         return {
           contents: [
             {
@@ -1051,6 +1080,13 @@ export default class McpServe extends BaseCommand {
 
 // ── Validation helper ──────────────────────────────────────────────
 export function validateSchemaObject(schema: Record<string, unknown>): string[] {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema))
+    return ["Schema must be an object."];
+  try {
+    parseStorage(schema.storage);
+  } catch (error) {
+    return [(error as Error).message];
+  }
   const errors: string[] = [];
 
   if (!schema.version) {

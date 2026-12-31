@@ -43,12 +43,26 @@
  *     supports PostgREST list arguments.
  *   - Go with apiType "Graphql" (apsoai/cli#318): POST /api/graphql meets the
  *     same sign-in, permission, auth-entity and tenant checks as REST
+ *   - Go with storage buckets (apsoai/cli#471): the file tools on /mcp use the
+ *     tenant "default", and the operator session and the signing key stay secret
+ *   - Go with storage policies (apsoai/cli#510, leg storage-policies): each file
+ *     tool call needs a policy of the bucket in .apsorc, and a folder policy
+ *     keeps a user to its folder
  *   - a hand-written TypeScript route marked @Scoped('<Entity>') gets the
  *     tenant checks of that entity's generated routes (apsoai/cli#312)
  *   - in a Python service, a hand-written router outside the generated one
  *     keeps each tenant to its own rows through scoped() and ScopedQuery,
  *     and scoped() on an entity with no scopeBy stops the service at start-up
  *     (apsoai/cli#314)
+ *   - the storage policies of a TypeScript service (apsoai/cli#512) decide on
+ *     each file tool call
+ *   - the storage tools of a service with buckets (apsoai/cli#485) work on /mcp
+ *     in a new service, after a regeneration and in an existing service, and
+ *     keep each user to the storage grants. Each language uses the storage
+ *     tenant "default". The platform storage API is a local stub
+ *     (src/lib/access/storage-stub.ts)
+ *   - the storage tools of a Python service enforce the storage policies of
+ *     .apsorc (apsoai/cli#511), and `apso test access` proves these rules
  *   - `apso generate` refuses a schema it cannot enforce
  *   - apso generate writes the access marker (.apso/manifest.json) and git
  *     does not ignore it
@@ -793,6 +807,12 @@ router = APIRouter()
 const GO_SCOPED_FIXTURE = "cmd/scoped_reports.go";
 const GO_SCOPED_HOOK = "\n\tregisterScopedReports(api, db)";
 
+/** Take the development key and the local flag out of .env: the cases set the key source themselves. */
+function removeApsoEnv(project) {
+  const envPath = path.join(project, ".env");
+  fs.writeFileSync(envPath, fs.readFileSync(envPath, "utf8").replace(/^APSO_.*\n/gm, ""));
+}
+
 /** What the last apso generate printed. */
 let lastGenerateOutput = "";
 
@@ -803,9 +823,10 @@ function generateArgs(project, fresh) {
 
 function generate(project, auth, schema = { entities: entities(auth), relationships: relationships(auth) }, fresh) {
   const rcPath = path.join(project, ".apsorc");
-  const rc = JSON.parse(fs.readFileSync(rcPath, "utf8"));
+  // Keep the template settings only: a setting of one leg must not reach the next leg (apsoai/cli#505).
+  const { rootFolder, autogenFolder, language: templateLanguage } = JSON.parse(fs.readFileSync(rcPath, "utf8"));
   // A leg's schema may set apiType (the Python and Go GraphQL legs); every other leg is REST.
-  Object.assign(rc, { version: 2, apiType: "rest", ...schema, auth });
+  const rc = { rootFolder, autogenFolder, language: templateLanguage, version: 2, apiType: "rest", ...schema, auth };
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
   if (language === "typescript") {
     const guarded = schema.entities.some((e) => e.name === "Invoice" && e.permissions && e.mcp);
@@ -846,7 +867,7 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
       fs.rmSync(path.join(project, "node_modules", "@apso"), { recursive: true, force: true });
     }
     sh("npm", ["install", "--no-audit", "--no-fund"], { cwd: project });
-    sh("npm", ["run", "build"], { cwd: project });
+    compileService(project);
   } else if (language === "go") {
     if (auth && ["Project", "Task", "Ticket", "RolePermission"].every((n) => schema.entities.some((e) => e.name === n && e.scopeBy))) {
       fs.copyFileSync(new URL("./fixtures/go-scoped-extensions.go", import.meta.url), path.join(project, GO_SCOPED_FIXTURE));
@@ -868,6 +889,12 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
     if (!fs.existsSync(py)) sh(PYTHON, ["-m", "venv", ".venv"], { cwd: project });
     sh(py, ["-m", "pip", "install", "--quiet", "-e", "."], { cwd: project });
   }
+}
+
+/** Compile the source of the project. Python has no compile step. */
+function compileService(project) {
+  if (language === "typescript") sh("npm", ["run", "build"], { cwd: project });
+  if (language === "go") sh("go", ["build", "-o", "bin/server", "./cmd"], { cwd: project });
 }
 
 /** Start the service with `extra` as its only APSO_* settings. */
@@ -3707,9 +3734,800 @@ async function goPostgrestOnly(name, p, boot) {
   return t.failures;
 }
 
+// ---------- Go storage tools (apsoai/cli#471) ----------
+
+const STORAGE_BUCKET = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const STORAGE_OPERATIONS = ["upload", "list", "download", "remove"];
+const signedIn = (...operations) => ({ operations, condition: { type: "signed-in" } });
+const folder = (claim, ...operations) => ({ operations, condition: { type: "folder", claim } });
+/** The buckets of the leg storage-policies (features/510.feature). */
+const POLICY_BUCKETS = [
+  { name: "invoices", policies: [signedIn(...STORAGE_OPERATIONS)] },
+  { name: "locked" },
+  { name: "reports", policies: [signedIn("upload", "list")] },
+  { name: "home", policies: [folder("sub", ...STORAGE_OPERATIONS)] },
+  { name: "shared", policies: [folder("app_metadata.org_id", ...STORAGE_OPERATIONS)] },
+  { name: "mixed", policies: [folder("sub", "list"), folder("app_metadata.org_id", "list")] },
+  { name: "open", policies: [folder("sub", "list", "download"), signedIn("list", "download")] },
+];
+/** The bucket IDs of the stub by name. "invoices" has STORAGE_BUCKET. */
+const STORAGE_BUCKET_IDS = Object.fromEntries(POLICY_BUCKETS.map(({ name }, index) => [name, STORAGE_BUCKET.replace(/a/g, "abcdef0"[index])]));
+const STORAGE_ROOT = "/workspaces/11/services/22/environments/staging";
+const V1 = "11111111-1111-4111-8111-111111111111";
+const V2 = "22222222-2222-4222-8222-222222222222";
+const MIB = 1048576;
+const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
+
+/**
+ * A storage API in memory with the contract of docs/storage-api-contract.md in
+ * apso-platform-server. It records each request. "state.fail" can answer a
+ * request in place of the contract.
+ */
+async function storageStub(publicKey) {
+  const state = {};
+  state.reset = () => {
+    Object.assign(state, { requests: [], files: [], grants: new Set(STORAGE_OPERATIONS), operators: {}, tenant: "default", fail: undefined, redirected: 0 });
+  };
+  /** Put a file with these versions (oldest first) in the bucket. */
+  state.put = (name, versions, bucket = "invoices", mimeType = "application/octet-stream") => {
+    const file = { id: crypto.randomUUID(), name, bucket, mimeType, versions: versions.map(([id, bytes]) => ({ id, bytes })) };
+    state.files.push(file);
+    return file;
+  };
+  state.reset();
+  const answer = (req, body, res) => {
+    const url = new URL(req.url, "http://stub");
+    const send = (status, json) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(json));
+    };
+    const refuse = (status, code) => send(status, { statusCode: status, message: "refused", ...(code ? { code } : {}) });
+    const [, tenant, rest] = /^\/workspaces\/11\/services\/22\/environments\/staging\/tenants\/([^/]+)\/storage\/buckets(.*)$/.exec(url.pathname) ?? [];
+    if (!tenant) return refuse(404);
+    const [, bucketId, objectPath] = /^\/([^/]+)\/objects(.*)$/.exec(rest) ?? [];
+    const bucket = Object.keys(STORAGE_BUCKET_IDS).find((each) => STORAGE_BUCKET_IDS[each] === bucketId);
+    const files = state.files.filter((f) => f.bucket === bucket);
+    const link = /^\/[^/]+\/objects\/([^/]+)\/links$/.exec(rest);
+    if (rest === "" || link) {
+      // Operator routes: a platform session and the workspace header. An application token is refused.
+      const status = state.operators[/^Bearer (\S+)$/.exec(req.headers.authorization ?? "")?.[1]] ?? 401;
+      if (status !== 200) return refuse(status);
+      if (req.headers["x-workspace-id"] !== "11") return refuse(403);
+      if (tenant !== state.tenant) return refuse(404);
+      if (!link) return send(200, { buckets: [{ id: STORAGE_BUCKET, name: "invoices" }] });
+      const sent = JSON.parse(body.toString());
+      const target = files.find((f) => f.id === link[1])?.versions.find((v) => v.id === sent.version);
+      if (req.method !== "POST" || !target) return refuse(404);
+      return send(200, { url: "https://apso.example/storage/links/opaque", expiresIn: sent.expiresIn });
+    }
+    const claims = access.applicationClaims(req.headers.authorization, publicKey);
+    if (!claims) return refuse(401);
+    if (claims.tenantId !== tenant || tenant !== state.tenant || !bucket) return refuse(404);
+    const [, objectId, versionId] = /^\/([^/]+)(?:\/versions\/([^/]+)\/download)?$/.exec(objectPath) ?? [];
+    const objectOf = (f) => ({ id: f.id, name: f.name, versionId: f.versions.at(-1).id, size: f.versions.at(-1).bytes.length, mimeType: f.mimeType, versionCount: f.versions.length });
+    const query = url.searchParams;
+    if (req.method === "POST" && !objectId) {
+      if (!state.grants.has("upload")) return refuse(403);
+      const bad = req.headers["content-type"] !== "application/octet-stream" || Number(req.headers["x-file-size"]) !== body.length || !UUID.test(req.headers["x-upload-attempt-id"] ?? "") || !req.headers["x-file-content-type"] || !query.get("name");
+      if (bad) return refuse(400);
+      const version = { id: crypto.randomUUID(), bytes: body };
+      let file = files.find((f) => f.name === query.get("name"));
+      if (file) file.versions.push(version);
+      else file = state.put(query.get("name"), [[version.id, body]], bucket, req.headers["x-file-content-type"]);
+      return send(200, { object: { id: file.id, name: file.name, versionId: version.id, size: body.length, mimeType: file.mimeType } });
+    }
+    if (req.method === "GET" && !objectId) {
+      if (!state.grants.has("list")) return refuse(403);
+      const found = files.filter((f) => f.versions.length > 0 && f.name.includes(query.get("filter") ?? ""));
+      const start = query.has("cursor") ? Number(Buffer.from(query.get("cursor"), "base64url").toString()) : 0;
+      const end = start + Number(query.get("limit") ?? 50);
+      const page = found.slice(start, end).map(objectOf);
+      const hasMore = end < found.length;
+      return send(200, { objects: page, count: found.length, hasMore, nextCursor: hasMore ? Buffer.from(String(end)).toString("base64url") : null });
+    }
+    const file = files.find((f) => f.id === objectId);
+    if (req.method === "GET" && !versionId) return file?.versions.length > 0 ? send(200, { object: objectOf(file) }) : refuse(404);
+    if (req.method === "GET") {
+      const version = file?.versions.find((v) => v.id === versionId);
+      if (!version) return refuse(404);
+      if (!state.grants.has("download")) return refuse(403);
+      res.writeHead(200, { "content-type": file.mimeType, "content-length": version.bytes.length });
+      return res.end(version.bytes);
+    }
+    if (req.method === "DELETE") {
+      const at = file ? file.versions.findIndex((v) => v.id === query.get("version")) : -1;
+      if (at < 0) return refuse(404);
+      if (!state.grants.has("remove")) return refuse(403);
+      file.versions.splice(at, 1);
+      return send(200, { success: true });
+    }
+    return refuse(404);
+  };
+  const server = http.createServer((req, res) => {
+    if (req.url === "/redirected") {
+      state.redirected += 1;
+      return res.end("{}");
+    }
+    const record = { method: req.method, url: req.url, headers: req.headers, at: Date.now(), body: "" };
+    state.requests.push(record);
+    if (state.fail?.(req, res)) return undefined;
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("error", () => {});
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      record.body = body.length < 4096 ? body.toString("latin1") : "";
+      answer(req, body, res);
+    });
+    return undefined;
+  });
+  const port = await freePort();
+  await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
+  return { state, url: "http://127.0.0.1:" + port, close: () => server.close() };
+}
+
+/** tools/list with each header as its own line, so a header can occur two times. */
+const rawToolList = (base, headers) =>
+  new Promise((resolve, reject) => {
+    const req = http.request(base + "/mcp", { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers } }, (res) => {
+      let text = "";
+      res.on("data", (chunk) => (text += chunk));
+      res.on("end", () => resolve({ status: res.statusCode, tools: res.statusCode === 200 ? JSON.parse(text).result.tools.map((tool) => tool.name) : [] }));
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }));
+  });
+
+const DOCUMENT = { name: "Document", created_at: true, updated_at: true, fields: [{ name: "title", type: "text" }] };
+const scopedDocument = (scopeBy, extra = {}) => ({ ...DOCUMENT, scopeBy, fields: [...DOCUMENT.fields, { name: scopeBy, type: "text" }], ...extra });
+const storageSchema = (entity, storage = { buckets: POLICY_BUCKETS.slice(0, 1) }) => ({ entities: [entity], relationships: [], storage: storage ?? undefined });
+
+/**
+ * MCP calls to a Go service with storage. getServer gives the service at the
+ * time of the call. Each result goes in texts, for the secret checks.
+ */
+function storageCalls(getServer, state, usual, texts = []) {
+  const names = async (headers = usual, address = "/mcp") => {
+    const client = await mcpClient(getServer().base + address, headers);
+    try {
+      return (await client.listTools()).tools.map((tool) => tool.name).sort();
+    } finally {
+      await client.close();
+    }
+  };
+  /** One tool call: its text, its JSON and the requests the stub received for it. */
+  const use = async (tool, args, headers = usual, address = "/mcp") => {
+    const client = await mcpClient(getServer().base + address, headers);
+    const before = state.requests.length;
+    try {
+      const result = await client.callTool({ name: tool, arguments: args });
+      const text = result.content?.[0]?.text ?? "";
+      texts.push(JSON.stringify(result));
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = undefined;
+      }
+      return { isError: result.isError === true, items: result.content.length, text, json, requests: state.requests.slice(before) };
+    } catch (error) {
+      texts.push(String(error));
+      return { isError: true, refused: true, text: String(error), requests: state.requests.slice(before) };
+    } finally {
+      await client.close();
+    }
+  };
+  return { names, use };
+}
+
+async function goStorageMcp(name, p, boot, project) {
+  const t = checker(name);
+  const service = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const pem = (pair) => pair.privateKey.export({ type: "pkcs8", format: "pem" });
+  const signingKey = pem(service);
+  const stub = await storageStub(service.publicKey);
+  const { state } = stub;
+  const config = (over = {}) => JSON.stringify({ apiUrl: stub.url, workspaceId: "11", serviceId: "22", environment: "staging", buckets: { invoices: STORAGE_BUCKET }, ...over });
+  const settings = (over = {}) => ({ APSO_API_KEY: KEY, APSO_STORAGE_CONFIG: config(), APSO_STORAGE_SIGNING_KEY: signingKey, ...over });
+  const user = (tenant) => {
+    const claims = { ...p.claims(tenant), sub: "user_1" };
+    return { authorization: "Bearer " + mint(claims, p.signWith) };
+  };
+  const one = user("org_a");
+  const operator = (token) => ({ ...one, "x-apso-operator-token": token });
+  const FILE_TOOLS = ["delete_file", "download_file", "list_files", "upload_file"];
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const show = (value) => JSON.stringify(value)?.slice(0, 400);
+  // Everything a caller or an operator of the service can read, for the secret checks.
+  const texts = [];
+  let server;
+  const restart = async (env) => {
+    if (server) texts.push(server.log());
+    server = await boot(env);
+  };
+  const { names, use } = storageCalls(() => server, state, one, texts);
+  const bucket = "invoices";
+  const upload = (bytes, over = {}) => ({ bucket, name: "a.bin", mimeType: "application/octet-stream", contentBase64: Buffer.from(bytes).toString("base64"), attemptId: crypto.randomUUID(), ...over });
+  const ids = (file, version = file.versions[0].id) => ({ bucket, objectId: file.id, versionId: version });
+  const failed = (label, result, text, count) =>
+    t.assert(label, result.isError && !result.refused && result.text.includes(text) && (count === undefined || result.requests.length === count), show({ text: result.text, requests: result.requests.length }));
+  const generated = () =>
+    ["autogen", "cmd"].flatMap((folder) => fs.readdirSync(path.join(project, folder), { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile())
+      .map((entry) => fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8"));
+  const file = (relative) => path.join(project, relative);
+  const read = (relative) => fs.readFileSync(file(relative), "utf8");
+  const build = () => sh("go", ["build", "-o", "bin/server", "./cmd"], { cwd: project });
+
+  try {
+    // ----- no entity has mcp -----
+    await restart(settings());
+    t.assert("[R21] [471.1] /mcp lists the four file tools", same(await names(), FILE_TOOLS), show(await names()));
+    const up = await use("upload_file", upload([0, 255, 16]));
+    const object = up.json?.object ?? {};
+    t.assert("[R6] [471.1] an upload returns the object ID, the version ID and size 3", !up.isError && UUID.test(object.id) && UUID.test(object.versionId) && object.size === 3 && up.items === 1, up.text);
+    const listed = await use("list_files", { bucket });
+    t.assert("[R6] [471.1] the list has the file and its version", listed.json?.objects?.[0]?.name === "a.bin" && listed.json.objects[0].versionId === object.versionId, listed.text);
+    const down = await use("download_file", { bucket, objectId: object.id, versionId: object.versionId });
+    t.assert("[R6] [471.1] the download returns the same bytes and type", down.json?.contentBase64 === Buffer.from([0, 255, 16]).toString("base64") && down.json.mimeType === "application/octet-stream", down.text);
+    const prefix = STORAGE_ROOT + "/tenants/default/storage/buckets/" + STORAGE_BUCKET + "/";
+    t.assert("[R6] [471.1] each request is under the tenant default and the bucket", state.requests.length === 3 && state.requests.every((r) => r.url.startsWith(prefix)), show(state.requests.map((r) => r.url)));
+    const uploadHeaders = up.requests[0]?.headers ?? {};
+    t.assert("[R6] [471.1] the upload sends the contract headers", uploadHeaders["content-type"] === "application/octet-stream" && uploadHeaders["x-file-size"] === "3" && UUID.test(uploadHeaders["x-upload-attempt-id"]), show(uploadHeaders));
+
+    // The application token.
+    const sent = listed.requests[0];
+    const claims = access.applicationClaims(sent.headers.authorization, service.publicKey);
+    t.assert("[R6] [471.18] the service signs an ES256 application token", Boolean(claims), show(claims));
+    t.assert("[R6] [471.18] the token names the service, the user and the tenant", claims?.iss === "apso:service:22:staging" && claims.aud === "apso-storage" && claims.sub === "user_1" && claims.tenantId === "default", show(claims));
+    t.assert("[R6] [471.18] the token expires in 60 seconds or less", claims?.exp * 1000 - sent.at <= 60_000 && !("iat" in claims) && !("nbf" in claims), show(claims));
+    t.assert("[R25] [471.18] no request contains the sign-in token", state.requests.every((r) => !JSON.stringify(r).includes(one.authorization.slice("Bearer ".length))));
+
+    for (const [tool, grant] of [["upload_file", "upload"], ["list_files", "list"], ["download_file", "download"], ["delete_file", "remove"]]) {
+      state.reset();
+      const target = state.put("a.bin", [[V1, Buffer.from("one")]]);
+      state.grants.delete(grant);
+      const args = { upload_file: upload("two"), list_files: { bucket } }[tool] ?? ids(target);
+      failed("[R6] [471.2] " + tool + " without the grant " + grant, await use(tool, args), "HTTP 403", 1);
+      t.assert("[R6] [471.2] " + tool + " changes no file", state.files.length === 1 && target.versions.length === 1);
+    }
+
+    for (const argument of ["tenant", "workspace", "service", "environment"]) failed("[R6] [471.3] the argument " + argument + " is refused", await use("list_files", { bucket, [argument]: "org_a" }, user("org_b")), argument, 0);
+
+    // Versions.
+    state.reset();
+    const versions = state.put("a.bin", [[V1, Buffer.from("one")], [V2, Buffer.from("two")]]);
+    const first = await use("download_file", ids(versions, V1));
+    t.assert("[R6] [471.16] the download returns the selected version", Buffer.from(first.json?.contentBase64 ?? "", "base64").toString() === "one", first.text);
+    for (const [label, args] of [["no versionId", { bucket, objectId: versions.id }], ["all", ids(versions, "all")], ["../x", ids(versions, "../x")]])
+      failed("[R6] [471.7] a delete with " + label, await use("delete_file", args), "versionId", 0);
+    const deleted = await use("delete_file", ids(versions, V1));
+    t.assert("[R6] [471.7] a delete removes only the selected version", !deleted.isError && same(versions.versions.map((v) => v.id), [V2]) && deleted.requests[0]?.url.endsWith("?version=" + V1), show(deleted.requests[0]?.url));
+    const left = await use("download_file", ids(versions, V2));
+    t.assert("[R6] [471.7] the other version is still available", Buffer.from(left.json?.contentBase64 ?? "", "base64").toString() === "two", left.text);
+
+    // Arguments and pages.
+    for (const [tool, args, argument] of [
+      ...[0, 1.5, 1001, "5"].map((limit) => ["list_files", { bucket, limit }, "limit"]),
+      ["list_files", { bucket: "payroll" }, "bucket"],
+      ["list_files", { bucket, cursor: 1 }, "cursor"],
+      ["upload_file", upload("x", { attemptId: "attempt" }), "attemptId"],
+      ...["../a.bin", "a//b", "a\\b", "a%2fb", "a\nb", ""].map((bad) => ["upload_file", upload("x", { name: bad }), "name"]),
+      ["upload_file", upload("x", { mimeType: "text/plain; charset=utf-8" }), "mimeType"],
+      ...["not base64", "eA", "eB==", "eHh4\neHh4"].map((contentBase64) => ["upload_file", upload("x", { contentBase64 }), "contentBase64"]),
+      ["download_file", { ...ids(versions, V2), objectId: V1.replace(/1/g, "A") }, "objectId"],
+    ])
+      failed("[R6] [471.21] " + tool + " refuses " + argument + " " + show(args[argument]).slice(0, 40), await use(tool, args), argument + " must be ", 0);
+    state.reset();
+    for (const each of ["a.bin", "ab.bin", "c.bin"]) state.put(each, [[crypto.randomUUID(), Buffer.from(each)]]);
+    const page = await use("list_files", { bucket, filter: "a", limit: 1 });
+    const pageQuery = new URL(page.requests[0]?.url ?? "/", stub.url).searchParams;
+    t.assert("[R6] [471.22] the platform receives the limit and the filter", pageQuery.get("limit") === "1" && pageQuery.get("filter") === "a" && !pageQuery.has("cursor"), String(pageQuery));
+    t.assert("[R6] [471.22] the first page has one file and a cursor", page.json?.objects?.length === 1 && page.json.hasMore === true && Boolean(page.json.nextCursor), page.text);
+    const next = await use("list_files", { bucket, filter: "a", limit: 1, cursor: page.json?.nextCursor });
+    t.assert("[R6] [471.22] the next page has the other file", next.json?.objects?.length === 1 && next.json.objects[0].name !== page.json?.objects?.[0]?.name && next.json.hasMore === false, next.text);
+
+    // Transfers that cannot complete.
+    state.reset();
+    const full = crypto.randomBytes(MIB);
+    const fullUp = await use("upload_file", upload(full));
+    t.assert("[R6] [471.14] a file of 1048576 bytes uploads", !fullUp.isError && fullUp.json?.object?.size === MIB, fullUp.text.slice(0, 200));
+    const fullDown = await use("download_file", { bucket, objectId: fullUp.json?.object?.id, versionId: fullUp.json?.object?.versionId });
+    t.assert("[R6] [471.14] a file of 1048576 bytes downloads", Buffer.from(fullDown.json?.contentBase64 ?? "", "base64").equals(full), fullDown.text.slice(0, 200));
+    const empty = await use("upload_file", upload("", { name: "empty.bin" }));
+    t.assert("[R6] [471.14] a file of 0 bytes uploads", empty.json?.object?.size === 0, empty.text);
+    failed("[R6] [471.14] an upload of 1048577 bytes is refused", await use("upload_file", upload(Buffer.alloc(MIB + 1))), "contentBase64", 0);
+    const large = state.put("large.bin", [[V1, Buffer.alloc(MIB + 1)]]);
+    failed("[R6] [471.14] a download of 1048577 bytes is refused", await use("download_file", ids(large)), "1 MiB");
+    const small = state.put("small.bin", [[V2, Buffer.from("SMALLFILE")]]);
+    state.fail = (_req, res) => {
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.write(Buffer.alloc(MIB));
+      return res.end(Buffer.alloc(1));
+    };
+    failed("[R6] [471.14] a large download with no Content-Length is refused", await use("download_file", ids(small)), "1 MiB");
+    state.fail = (_req, res) => {
+      res.writeHead(403, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ statusCode: 403, message: "internal detail", code: "STORAGE_DISABLED" }));
+    };
+    const disabled = await use("upload_file", upload("x"));
+    t.assert("[R6] [471.14] a platform error gives the status and the code only", disabled.isError && disabled.text === "Storage returned HTTP 403 (STORAGE_DISABLED).", disabled.text);
+    state.fail = (_req, res) => {
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": 9 });
+      res.write("SMALL");
+      setTimeout(() => res.destroy(), 50);
+      return true;
+    };
+    const short = await use("download_file", ids(small));
+    t.assert("[R6] [471.14] a short download is an error with no content", short.isError && short.text === "Storage request failed.", short.text);
+    state.fail = (_req, res) => {
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-encoding": "gzip" });
+      return res.end("SMALLFILE");
+    };
+    failed("[R6] [471.14] an encoded download is refused", await use("download_file", ids(small)), "Storage request failed.", 1);
+    state.fail = (req) => {
+      req.socket.destroy();
+      return true;
+    };
+    failed("[R6] [471.14] a closed connection sends the upload one time", await use("upload_file", upload("x")), "Storage request failed.", 1);
+    failed("[R6] [471.14] a closed connection sends the list one time", await use("list_files", { bucket }), "Storage request failed.", 1);
+    state.fail = (_req, res) => {
+      res.writeHead(307, { location: stub.url + "/redirected" });
+      return res.end();
+    };
+    for (const [tool, args] of [["upload_file", upload("x")], ["list_files", { bucket }], ["download_file", ids(small)]]) failed("[R6] [471.14] " + tool + " does not follow a redirect", await use(tool, args), "HTTP 307", 1);
+    t.assert("[R6] [471.14] the redirect target receives no request", state.redirected === 0);
+
+    // Another service's key, and a second bucket that .apsorc does not declare.
+    state.reset();
+    await restart(settings({ APSO_STORAGE_SIGNING_KEY: pem(crypto.generateKeyPairSync("ec", { namedCurve: "P-256" })) }));
+    failed("[R6] [471.3] the key of another service is refused", await use("list_files", { bucket }), "HTTP 401", 1);
+    await restart(settings({ APSO_STORAGE_CONFIG: config({ buckets: { payroll: V1, invoices: STORAGE_BUCKET } }) }));
+    const client = await mcpClient(server.base + "/mcp", one);
+    const enums = (await client.listTools()).tools.map((tool) => tool.inputSchema.properties.bucket.enum);
+    await client.close();
+    t.assert("[R21] [471.20] the bucket enum has the declared bucket only", enums.length === 4 && enums.every((each) => same(each, ["invoices"])), show(enums));
+    failed("[R6] [471.20] a bucket that is not declared is refused", await use("list_files", { bucket: "payroll" }), "bucket", 0);
+    await restart(settings({ APSO_STORAGE_CONFIG: config({ buckets: { payroll: V1 } }) }));
+    t.assert("[R21] [471.20] no declared bucket gives no storage tool", same(await names(), []), show(await names()));
+
+    // Regeneration.
+    const storageGo = read("autogen/routes/storage.go");
+    generate(project, p.auth, p.schema);
+    t.assert("[R21] [471.8] a second generate keeps one MountMCP call", read("cmd/main.go").split("routes.MountMCP").length === 2);
+    t.assert("[R21] [471.8] a second generate writes the same storage.go", read("autogen/routes/storage.go") === storageGo);
+    await restart(settings());
+    t.assert("[R21] [471.8] the restarted service lists the same tools", same(await names(), FILE_TOOLS));
+
+    // The storage tools go away with the declaration.
+    generate(project, p.auth, storageSchema(p.schema.entities[0], null));
+    t.assert("[R21] [471.15] storage.go and mcp.go are removed", !fs.existsSync(file("autogen/routes/storage.go")) && !fs.existsSync(file("autogen/routes/mcp.go")));
+    t.assert("[R21] [471.15] cmd/main.go has no MountMCP call", !read("cmd/main.go").includes("routes.MountMCP"));
+    t.assert("[R21] [471.15] the service builds", spawnSync("go", ["build", "./..."], { cwd: project }).status === 0);
+
+    // ----- an entity has mcp -----
+    generate(project, p.auth, storageSchema(scopedDocument("organizationId", { mcp: true })));
+    // Test fixture: log the header names each entity route receives.
+    const main = read("cmd/main.go");
+    fs.writeFileSync(file("cmd/route_headers.go"), 'package main\n\nimport (\n\t"fmt"\n\t"sort"\n\t"strings"\n\n\t"github.com/gin-gonic/gin"\n)\n\nfunc logRouteHeaders(c *gin.Context) {\n\tnames := []string{}\n\tfor name := range c.Request.Header {\n\t\tnames = append(names, strings.ToLower(name))\n\t}\n\tsort.Strings(names)\n\tfmt.Println("route-headers " + strings.Join(names, ","))\n}\n');
+    fs.writeFileSync(file("cmd/main.go"), main.replace("routes.RegisterAllRoutes(api, db)", "api.Use(logRouteHeaders)\n\troutes.RegisterAllRoutes(api, db)"));
+    build();
+    state.reset();
+    await restart(settings());
+    const ENTITY_TOOLS = ["create_document", "delete_document", "get_document", "list_documents", "update_document"];
+    const all = [...ENTITY_TOOLS, ...FILE_TOOLS].sort();
+    const linked = [...all, "create_file_link"].sort();
+
+    // Operators.
+    t.assert("[R21] [471.4] no operator token, no create_file_link", same(await names(), all), show(await names()));
+    t.assert("[R21] [471.4] no operator token, no operator request", state.requests.length === 0);
+    for (const status of [401, 403, 404, 503]) {
+      state.operators = { "operator-token": status };
+      t.assert("[R21] [471.4] the platform answers " + status + ", no create_file_link", same(await names(operator("operator-token")), all));
+    }
+    state.fail = (req) => !req.url.includes("/objects");
+    const started = Date.now();
+    const slow = await rawToolList(server.base, operator("operator-token"));
+    const waited = Date.now() - started;
+    t.assert("[R21] [471.4] the platform does not answer in 5 seconds, no create_file_link", same(slow.tools.sort(), all) && waited >= 4500 && waited < 9000, waited + " ms " + show(slow));
+    state.fail = undefined;
+    state.requests = [];
+    state.operators = { "operator-token": 200 };
+    t.assert("[R21] [471.4] one permitted token gives create_file_link", (await rawToolList(server.base, operator("operator-token"))).tools.includes("create_file_link") && state.requests.length === 1, show(state.requests.map((r) => r.url)));
+    state.requests = [];
+    for (const [label, value] of [["two headers", ["operator-token", "operator-token"]], ["a comma", "operator-token,operator-token"], ["a space", "operator token"], ["8193 bytes", "a".repeat(8193)], ["no value", ""]]) {
+      const answered = await rawToolList(server.base, operator(value));
+      t.assert("[R21] [471.4] " + label + ": the operator token is ignored", answered.status === 200 && same(answered.tools.sort(), all) && state.requests.length === 0, show(answered));
+    }
+    state.operators = { "operator-token": 403 };
+    const target = state.put("a.bin", [[V1, Buffer.from("one")]]);
+    const refused = await use("create_file_link", ids(target), operator("operator-token"));
+    t.assert("[R21] [471.4] a refused operator cannot call create_file_link", refused.isError && refused.requests.length > 0 && refused.requests.every((r) => !r.url.endsWith("/links")), show(refused));
+
+    const SECRET = "operator-secret";
+    state.operators = { [SECRET]: 200 };
+    state.requests = [];
+    t.assert("[R21] [471.5] a permitted operator gets create_file_link", same(await names(operator(SECRET)), linked));
+    const link = await use("create_file_link", { ...ids(target), expiresIn: 600 }, operator(SECRET));
+    t.assert("[R6] [471.5] the link result has the URL and the lifetime", !link.isError && link.json?.url?.startsWith("https://") && link.json.expiresIn === 600, link.text);
+    const links = state.requests.filter((r) => r.url.endsWith("/links"));
+    t.assert("[R6] [471.5] the platform receives one link request with the operator session", links.length === 1 && links[0].headers.authorization === "Bearer " + SECRET && same(JSON.parse(links[0].body), { expiresIn: 600, version: V1 }), show(links));
+    t.assert("[R6] [471.5] each operator request names the workspace", state.requests.length > 1 && state.requests.every((r) => r.headers["x-workspace-id"] === "11" && r.url.startsWith(STORAGE_ROOT + "/tenants/default/storage/buckets")), show(state.requests.map((r) => r.url)));
+    const usual = await use("create_file_link", ids(target), operator(SECRET));
+    t.assert("[R6] [471.5] the default lifetime is 3600 seconds", usual.json?.expiresIn === 3600, usual.text);
+    failed("[R6] [471.5] a lifetime of 604801 seconds is refused", await use("create_file_link", { ...ids(target), expiresIn: 604801 }, operator(SECRET)), "expiresIn must be ");
+    state.fail = (req, res) => {
+      if (!req.url.endsWith("/links")) return false;
+      res.writeHead(403).end();
+      return true;
+    };
+    failed("[R6] [471.5] the platform can refuse the link after the list", await use("create_file_link", ids(target), operator(SECRET)), "HTTP 403");
+    state.fail = undefined;
+
+    const entityCall = await use("list_documents", {}, operator(SECRET));
+    t.assert("[R23] [471.6] an entity tool operates with an operator token", !entityCall.isError && same(entityCall.json, []), entityCall.text);
+    const routeHeaders = server.log().split("\n").filter((line) => line.startsWith("route-headers "));
+    t.assert("[R25] [471.6] the entity route does not receive the operator header", routeHeaders.length > 0 && routeHeaders.every((line) => line.includes("authorization") && !line.includes("operator")), show(routeHeaders));
+    const environment = sh("ps", ["eww", "-p", String(server.child.pid)]);
+    t.assert("[R25] [471.6] the service environment does not contain the operator token", environment.includes("APSO_STORAGE_CONFIG") && !environment.includes(SECRET));
+    t.assert("[R25] [471.6] the files, the log and the results do not contain the operator token", ![...generated(), ...texts, server.log()].some((text) => text.includes(SECRET)));
+    t.assert("[R21] [471.6] the next list with no operator token has no create_file_link", same(await names(), all));
+
+    // Service callers.
+    state.requests = [];
+    t.assert("[R29] [471.10] /mcp/internal lists the entity tools only", same(await names(key(KEY), "/mcp/internal"), ENTITY_TOOLS), show(await names(key(KEY), "/mcp/internal")));
+    const internal = await use("list_files", { bucket }, key(KEY), "/mcp/internal");
+    t.assert("[R29] [471.10] /mcp/internal cannot call a storage tool", internal.isError && internal.requests.length === 0, show(internal));
+    state.operators = { [SECRET]: 200 };
+    t.assert("[R29] [471.10] an operator token gives no storage tool on /mcp/internal", same(await names({ ...key(KEY), "x-apso-operator-token": SECRET }, "/mcp/internal"), ENTITY_TOOLS) && state.requests.length === 0);
+    t.assert("[R22] [471.10] /mcp with no credential is a 401", (await mcpList(server.base + "/mcp")).status === 401);
+
+    // Configuration that is not valid.
+    const secp = pem(crypto.generateKeyPairSync("ec", { namedCurve: "secp384r1" }));
+    for (const [label, over, variable, secret] of [
+      ["no APSO_STORAGE_CONFIG", { APSO_STORAGE_CONFIG: undefined }, "APSO_STORAGE_CONFIG"],
+      ["invalid JSON", { APSO_STORAGE_CONFIG: '{"apiUrl": hidden-value' }, "APSO_STORAGE_CONFIG", "hidden-value"],
+      ["HTTP to another host", { APSO_STORAGE_CONFIG: config({ apiUrl: "http://example.org" }) }, "APSO_STORAGE_CONFIG", "example.org"],
+      ["an apiUrl with a path", { APSO_STORAGE_CONFIG: config({ apiUrl: "https://example.org/v1" }) }, "APSO_STORAGE_CONFIG", "example.org"],
+      ["an apiUrl with an empty query", { APSO_STORAGE_CONFIG: config({ apiUrl: "https://example.org?" }) }, "APSO_STORAGE_CONFIG", "example.org"],
+      ["one bucket ID that is not a UUID", { APSO_STORAGE_CONFIG: config({ buckets: { invoices: STORAGE_BUCKET, payroll: "hidden-value" } }) }, "APSO_STORAGE_CONFIG", "hidden-value"],
+      ["no signing key", { APSO_STORAGE_SIGNING_KEY: undefined }, "APSO_STORAGE_SIGNING_KEY"],
+      ["a P-384 signing key", { APSO_STORAGE_SIGNING_KEY: secp }, "APSO_STORAGE_SIGNING_KEY", secp.split("\n")[1]],
+    ]) {
+      await restart(settings(over));
+      const answered = await use("list_documents", {});
+      const lines = server.log().split("\n").filter((line) => line.includes("APSO_STORAGE_"));
+      t.assert("[R21] [471.11] " + label + ": the entity tools only", same(await names(), ENTITY_TOOLS));
+      t.assert("[R23] [471.11] " + label + ": an entity tool succeeds", !answered.isError, answered.text);
+      t.assert("[R25] [471.11] " + label + ": one log line names " + variable, lines.length === 1 && lines[0].includes(variable) && !lines[0].includes(variable === "APSO_STORAGE_CONFIG" ? "APSO_STORAGE_SIGNING_KEY" : "APSO_STORAGE_CONFIG") && !(secret && server.log().includes(secret)), show(lines));
+    }
+    state.reset();
+    await restart(settings({ APSO_STORAGE_CONFIG: config({ apiUrl: stub.url + "/" }) }));
+    const slash = await use("list_files", { bucket });
+    t.assert("[R6] [471.11] an apiUrl with one slash at the end is valid", !slash.isError && slash.requests[0]?.url.startsWith(STORAGE_ROOT), slash.text);
+
+    // A hand-written tool with a storage tool name.
+    fs.writeFileSync(file("cmd/custom_tool.go"), 'package main\n\nimport (\n\t"encoding/json"\n\n\t"app/autogen/routes"\n)\n\nfunc init() {\n\troutes.RegisterMCPTool(routes.MCPTool{Name: "upload_file", Method: "GET", Path: "/documents", InputSchema: json.RawMessage("{\\"type\\":\\"object\\"}")})\n}\n');
+    build();
+    for (const [label, over] of [["with", {}], ["without", { APSO_STORAGE_CONFIG: undefined }]]) {
+      const error = await boot(settings(over)).then(() => "the service started", String);
+      t.assert("[R21] [471.19] startup fails " + label + " APSO_STORAGE_CONFIG", error.includes("did not start") && error.includes("upload_file"), error.slice(0, 300));
+    }
+    fs.rmSync(file("cmd/custom_tool.go"));
+
+    // Storage goes away and the entity tools stay.
+    for (const [id, storage] of [["471.15", null], ["471.9", null], ["471.9", { buckets: [] }]]) {
+      generate(project, p.auth, storageSchema(scopedDocument("organizationId", { mcp: true }), storage));
+      t.assert("[R21] [" + id + "] there is no storage.go", !fs.existsSync(file("autogen/routes/storage.go")));
+      await restart(settings());
+      t.assert("[R21] [" + id + "] /mcp lists the entity tools only", same(await names(), ENTITY_TOOLS));
+      const kept = await use("list_documents", {});
+      t.assert("[R23] [" + id + "] an entity tool succeeds", !kept.isError, kept.text);
+    }
+    fs.rmSync(file("cmd/route_headers.go"));
+    fs.writeFileSync(file("cmd/main.go"), read("cmd/main.go").replace("api.Use(logRouteHeaders)\n\t", ""));
+
+    // A user with no tenant claim uses the same tenant.
+    for (const [label, entity] of [["scopeBy organizationId", scopedDocument("organizationId")], ["scopeBy userId", scopedDocument("userId")], ["no scopeBy", DOCUMENT]]) {
+      generate(project, p.auth, storageSchema(entity));
+      state.reset();
+      await restart(settings());
+      const usualTenant = await use("list_files", { bucket }, user(undefined));
+      t.assert("[R6] [471.17] " + label + ": the tenant is default", !usualTenant.isError && usualTenant.requests.length === 1 && usualTenant.requests[0].url.includes("/tenants/default/"), show({ text: usualTenant.text, urls: usualTenant.requests.map((r) => r.url) }));
+    }
+
+    const keyLines = signingKey.split("\n").filter((line) => line && !line.startsWith("-----"));
+    t.assert("[R25] [471.18] no file, log line or result contains the signing key", ![...generated(), ...texts, server.log()].some((text) => keyLines.some((line) => text.includes(line))));
+    t.assert("[R25] [471.18] no log line or result contains an application token", !texts.some((text) => text.includes("ApsoApplication")));
+  } finally {
+    stub.close();
+  }
+  return t.failures;
+}
+
+// ---------- Go storage policies (apsoai/cli#510) ----------
+
+/** Runs "apso test access --json" in the project; undefined lines when it printed no result. */
+function accessCommand(project, db) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("APSO_") && k !== "AWS_LAMBDA_FUNCTION_NAME"));
+  const run = spawnSync(CLI, ["test", "access", "--json"], {
+    cwd: project,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    // The command must replace these two storage values with its own.
+    env: { ...env, DATABASE_URL: `${PG}/${db}?sslmode=disable`, DATABASE_SYNC: "true", GIN_MODE: "release", APSO_STORAGE_CONFIG: "of the shell", APSO_STORAGE_SIGNING_KEY: "of the shell" },
+  });
+  let result;
+  try {
+    result = JSON.parse(run.stdout.trim().split("\n").at(-1));
+  } catch {
+    result = undefined;
+  }
+  const outcome = (id) => result?.lines.find((line) => line.id === id)?.result;
+  return { status: run.status, outcome, shown: JSON.stringify({ steps: result?.steps, failures: result?.failures, stderr: run.stderr }).slice(0, 1500) };
+}
+
+async function goStoragePolicies(name, p, boot, project) {
+  const t = checker(name);
+  const service = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const stub = await storageStub(service.publicKey);
+  const { state } = stub;
+  /** A signed-in user with this subject; org is the value of app_metadata.org_id. */
+  const user = (sub, org) => ({ authorization: "Bearer " + mint({ ...p.claims(org), sub }, p.signWith) });
+  const [userA, userB, userC] = [user("user_a", "org_1"), user("user_b", "org_2"), user("user_c", "org_1")];
+  let server;
+  const { names, use } = storageCalls(() => server, state, userA);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const show = (value) => JSON.stringify(value)?.slice(0, 600);
+  const TOOLS = [["upload_file", "upload"], ["list_files", "list"], ["download_file", "download"], ["delete_file", "remove"]];
+  const BYTES = Buffer.from([0, 255, 16]);
+  const upload = (bucket, fileName) => ({ bucket, name: fileName, mimeType: "application/octet-stream", contentBase64: BYTES.toString("base64"), attemptId: crypto.randomUUID() });
+  const ids = (file) => ({ bucket: file.bucket, objectId: file.id, versionId: file.versions[0]?.id });
+  const put = (bucket, fileName) => state.put(fileName, [[crypto.randomUUID(), BYTES]], bucket);
+  const argsFor = (tool, file) => ({ upload_file: upload(file.bucket, file.name), list_files: { bucket: file.bucket } }[tool] ?? ids(file));
+  const uploaded = (result) => state.files.find((f) => f.id === result.json?.object?.id) ?? { bucket: "absent", id: V1, versions: [{ id: V1 }] };
+  const listedNames = (result) => result.json?.objects?.map((object) => object.name);
+  const seen = (result) => show({ text: result.text, requests: result.requests.map((r) => r.method + " " + r.url) });
+  const works = (label, result) => t.assert(label, !result.isError, seen(result));
+  const lists = (label, result, expected) => t.assert(label, !result.isError && same(listedNames(result), expected), seen(result));
+  const downloads = (label, result) => t.assert(label, !result.isError && result.json?.contentBase64 === BYTES.toString("base64"), seen(result));
+  /** A refusal by the policies. file is set when the call can send one lookup of that file. */
+  const refused = (label, result, operation, file) => {
+    const requests = result.requests.map((r) => r.method + " " + r.url);
+    const lookup = file && ["GET " + STORAGE_ROOT + "/tenants/default/storage/buckets/" + STORAGE_BUCKET_IDS[file.bucket] + "/objects/" + file.id];
+    t.assert(label, result.isError && !result.refused && result.text.includes("do not permit " + operation + " for this user") && same(requests, lookup ?? []), seen(result));
+  };
+  const accessDb = `auth_smoke_go_storage_access_${process.pid}`;
+
+  try {
+    server = await boot({
+      APSO_API_KEY: KEY,
+      APSO_STORAGE_CONFIG: JSON.stringify({ apiUrl: stub.url, workspaceId: "11", serviceId: "22", environment: "staging", buckets: STORAGE_BUCKET_IDS }),
+      APSO_STORAGE_SIGNING_KEY: service.privateKey.export({ type: "pkcs8", format: "pem" }),
+    });
+
+    // A bucket with no policy.
+    const locked = put("locked", "a.bin");
+    for (const [tool, operation] of TOOLS) {
+      const result = await use(tool, argsFor(tool, locked));
+      refused("[R36] [510.1] " + tool + " is refused with no request", result, operation);
+      t.assert("[R36] [510.1] the refusal of " + tool + " names the bucket", result.text.includes('"locked"'), result.text);
+    }
+    t.assert("[R36] [510.1] the file keeps its version", locked.versions.length === 1 && state.files.length === 1);
+
+    // A policy for any signed-in user.
+    state.reset();
+    const up = await use("upload_file", upload("invoices", "a.bin"));
+    const object = up.json?.object ?? {};
+    t.assert("[R37] [510.2] an upload returns the object ID, the version ID and size 3", !up.isError && UUID.test(object.id) && UUID.test(object.versionId) && object.size === 3, up.text);
+    const shared = await use("list_files", { bucket: "invoices" }, userB);
+    t.assert("[R37] [510.2] another user lists the file and its version", same(listedNames(shared), ["a.bin"]) && shared.json.objects[0].versionId === object.versionId, seen(shared));
+    const invoice = uploaded(up);
+    downloads("[R37] [510.2] another user downloads the bytes", await use("download_file", ids(invoice), userB));
+    works("[R37] [510.2] another user deletes the version", await use("delete_file", ids(invoice), userB));
+    t.assert("[R37] [510.2] the stub has no version of the file", invoice.versions.length === 0);
+
+    // An operation that no policy names.
+    state.reset();
+    const report = put("reports", "a.bin");
+    for (const [tool, operation] of TOOLS.slice(2)) {
+      refused("[R36] [510.3] " + tool + " is refused with no request", await use(tool, ids(report)), operation);
+      lists("[R37] [510.3] the file stays in the list after " + tool, await use("list_files", { bucket: "reports" }), ["a.bin"]);
+    }
+
+    // The folder of the user.
+    state.reset();
+    const mine = await use("upload_file", upload("home", "user_a/docs/a.bin"));
+    works("[R38] [510.4] a user uploads to its folder", mine);
+    lists("[R38] [510.4] the list has the file", await use("list_files", { bucket: "home" }), ["user_a/docs/a.bin"]);
+    const doc = uploaded(mine);
+    downloads("[R38] [510.4] the user downloads the bytes", await use("download_file", ids(doc)));
+    works("[R38] [510.4] the user deletes the version", await use("delete_file", ids(doc)));
+    t.assert("[R38] [510.4] the stub has no version of the file", doc.versions.length === 0);
+
+    // The folder of another user.
+    state.reset();
+    const theirs = put("home", "user_b/b.bin");
+    const attempts = [];
+    for (const [tool, args, operation, lookup] of [
+      ["upload_file", upload("home", "user_b/x.bin"), "upload"],
+      ["download_file", ids(theirs), "download", theirs],
+      ["delete_file", ids(theirs), "remove", theirs],
+    ]) {
+      const result = await use(tool, args);
+      attempts.push(result.text);
+      refused("[R38] [510.5] " + tool + " in the folder of another user is refused", result, operation, lookup);
+    }
+    t.assert("[R38] [510.5] no result contains the name of the folder", !attempts.some((text) => text.includes("user_b")), show(attempts));
+    t.assert("[R38] [510.5] the file keeps its version", theirs.versions.length === 1 && state.files.length === 1);
+
+    // Names that are not in a folder.
+    state.reset();
+    for (const [id, bad] of [["510.6", "user_a/../user_b/x"], ["510.6", "user_a/./x"], ["510.6", "../user_b/x"], ["510.7", "/x"]]) {
+      const result = await use("upload_file", upload("home", bad));
+      t.assert("[R38] [" + id + "] the name " + bad + " is refused with no request", result.isError && result.text.startsWith("name must be ") && result.requests.length === 0, seen(result));
+    }
+    refused("[R38] [510.7] a name with no folder is refused", await use("upload_file", upload("home", "user_a")), "upload");
+
+    // Lists.
+    for (const each of ["user_a/1.bin", "user_a/2.txt", "user_ab/3.bin", "user_b/user_a/4.bin", "user_a"]) put("home", each);
+    const own = await use("list_files", { bucket: "home" });
+    lists("[R38] [510.8] the list has the folder of the user only", own, ["user_a/1.bin", "user_a/2.txt"]);
+    t.assert("[R38] [510.8] the count is the number of files in the result", own.json?.count === 2, own.text);
+    t.assert("[R38] [510.8] the objects keep their other fields", own.json?.objects?.every((each) => UUID.test(each.versionId) && each.size === 3 && each.versionCount === 1), own.text);
+    lists("[R38] [510.8] a filter selects in the folder", await use("list_files", { bucket: "home", filter: "1.bin" }), ["user_a/1.bin"]);
+    lists("[R38] [510.8] a filter for another folder gives no file", await use("list_files", { bucket: "home", filter: "user_b" }), []);
+
+    state.reset();
+    for (const each of ["user_b/user_a/0.bin", "user_a/1.bin", "user_a/2.bin"]) put("home", each);
+    const pages = [];
+    const cursors = [];
+    for (let cursor, more = true; more && pages.length < 10; ) {
+      const page = await use("list_files", { bucket: "home", limit: 1, ...(cursor ? { cursor } : {}) });
+      cursors.push([cursor ?? null, new URL(page.requests[0]?.url ?? "/", stub.url).searchParams.get("cursor")]);
+      pages.push(...(listedNames(page) ?? ["error: " + page.text]));
+      cursor = page.json?.nextCursor;
+      more = page.json?.hasMore === true;
+    }
+    t.assert("[R38] [510.9] each call sends the cursor of the previous page", cursors.length === 3 && cursors.every(([sent, received]) => sent === received), show(cursors));
+    t.assert("[R38] [510.9] the pages together have the folder of the user only", same(pages, ["user_a/1.bin", "user_a/2.bin"]), show(pages));
+
+    // The folder of an organization.
+    state.reset();
+    const team = await use("upload_file", upload("shared", "org_1/a.bin"));
+    works("[R38] [510.10] a user uploads to the folder of its organization", team);
+    lists("[R38] [510.10] another user of the organization lists the file", await use("list_files", { bucket: "shared" }, userC), ["org_1/a.bin"]);
+    downloads("[R38] [510.10] another user of the organization downloads the bytes", await use("download_file", ids(uploaded(team)), userC));
+
+    state.reset();
+    const org = put("shared", "org_1/a.bin");
+    refused("[R38] [510.11] a user of another organization cannot upload", await use("upload_file", upload("shared", "org_1/x.bin"), userB), "upload");
+    lists("[R38] [510.11] a user of another organization lists no file", await use("list_files", { bucket: "shared" }, userB), []);
+    refused("[R38] [510.11] a user of another organization cannot download", await use("download_file", ids(org), userB), "download", org);
+    refused("[R38] [510.11] a user of another organization cannot delete", await use("delete_file", ids(org), userB), "remove", org);
+    t.assert("[R38] [510.11] the file keeps its version", org.versions.length === 1 && state.files.length === 1);
+
+    for (const value of [undefined, 1, "", ".", "..", "org_1/a", "org_1\\a"])
+      for (const [tool, operation] of TOOLS)
+        refused("[R38] [510.12] the claim value " + (value === undefined ? "absent" : JSON.stringify(value)) + ": " + tool + " is refused", await use(tool, argsFor(tool, org), user("user_x", value)), operation);
+    t.assert("[R38] [510.12] the file keeps its version", org.versions.length === 1 && state.files.length === 1);
+
+    // More than one policy for an operation.
+    state.reset();
+    for (const each of ["user_a/1.bin", "org_1/2.bin", "user_b/3.bin", "org_2/4.bin"]) put("mixed", each);
+    lists("[R38] [510.13] the list has the folders of the two policies", await use("list_files", { bucket: "mixed" }), ["user_a/1.bin", "org_1/2.bin"]);
+    lists("[R38] [510.13] a filter selects in the two folders", await use("list_files", { bucket: "mixed", filter: "2.bin" }), ["org_1/2.bin"]);
+    // hasMore and nextCursor must not tell the user that a file of another folder matches the filter.
+    put("mixed", "user_b/3.txt");
+    const [match, noMatch] = [
+      await use("list_files", { bucket: "mixed", limit: 1, filter: "user_b/3" }),
+      await use("list_files", { bucket: "mixed", limit: 1, filter: "user_b/9" }),
+    ];
+    lists("[R38] [510.13] a filter for a file of another folder gives no file", match, []);
+    lists("[R38] [510.13] a filter for an absent file gives no file", noMatch, []);
+    t.assert("[R38] [510.13] the two results are the same", match.text === noMatch.text, show([match.text, noMatch.text]));
+    const filters = [match, noMatch].flatMap((result) => result.requests.map((r) => new URL(r.url, stub.url).searchParams.get("filter")));
+    t.assert("[R38] [510.13] the platform does not receive the filter", same(filters, [null, null]), show(filters));
+    lists("[R38] [510.13] one absent claim keeps the folder of the other policy", await use("list_files", { bucket: "mixed" }, user("user_a")), ["user_a/1.bin"]);
+
+    // The tenant.
+    state.reset();
+    const first = await use("upload_file", upload("invoices", "a.bin"));
+    works("[R37] [510.14] upload_file is permitted", first);
+    for (const [tool] of TOOLS.slice(1)) works("[R37] [510.14] " + tool + " is permitted", await use(tool, argsFor(tool, uploaded(first))));
+    const sent = state.requests.map((r) => ({ url: r.url, claims: access.applicationClaims(r.headers.authorization, service.publicKey) }));
+    t.assert("[R37] [510.14] each request is under the tenant default", sent.length === 4 && sent.every(({ url }) => url.startsWith(STORAGE_ROOT + "/tenants/default/")), show(sent));
+    t.assert("[R37] [510.14] each application token has the tenant default and the user", sent.every(({ claims }) => claims?.tenantId === "default" && claims.sub === "user_a"), show(sent));
+    const noTenant = await use("list_files", { bucket: "invoices" }, user("user_n"));
+    t.assert("[R37] [510.14] a user with no tenant claim uses the tenant default", !noTenant.isError && noTenant.requests.length === 1 && noTenant.requests[0].url.startsWith(STORAGE_ROOT + "/tenants/default/"), seen(noTenant));
+
+    // The operator tool, a client with no token and a service caller.
+    state.reset();
+    const linked = put("locked", "a.bin");
+    const without = await names();
+    t.assert("[R21] [510.15] create_file_link is absent with no operator token", !without.includes("create_file_link") && without.includes("list_files"), show(without));
+    state.operators = { "operator-token": 200 };
+    const link = await use("create_file_link", ids(linked), { ...userA, "x-apso-operator-token": "operator-token" });
+    t.assert("[R21] [510.15] an operator creates a link in a bucket with no policy", !link.isError && Boolean(link.json?.url), seen(link));
+    t.assert("[R21] [510.15] each operator request is under the tenant default", link.requests.length > 1 && link.requests.every((r) => r.url.startsWith(STORAGE_ROOT + "/tenants/default/")), seen(link));
+
+    state.reset();
+    const anonymous = await mcpList(server.base + "/mcp");
+    t.assert("[R22] [510.16] a request with no token is a 401 and sends no request", anonymous.status === 401 && state.requests.length === 0, String(anonymous.status));
+    const internalTools = await names(key(KEY), "/mcp/internal");
+    t.assert("[R29] [510.17] /mcp/internal has no storage tool", internalTools.includes("list_documents") && !internalTools.some((tool) => tool.endsWith("_file") || tool === "list_files" || tool === "create_file_link"), show(internalTools));
+    const internal = await use("list_files", { bucket: "invoices" }, key(KEY), "/mcp/internal");
+    t.assert("[R29] [510.17] list_files on /mcp/internal fails and sends no request", internal.isError && internal.requests.length === 0, seen(internal));
+
+    // Answers of the platform that the service cannot check.
+    state.reset();
+    const kept = put("home", "user_a/a.bin");
+    const answerWith = (status, body) => (_req, res) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      return res.end(JSON.stringify(body));
+    };
+    for (const [label, status, body, text] of [
+      ["a lookup with status 404", 404, { statusCode: 404 }, "Storage returned HTTP 404."],
+      ["a lookup with no name", 200, { object: { id: kept.id } }, "Storage request failed."],
+      ["a lookup with a name that is not text", 200, { object: { id: kept.id, name: null } }, "Storage request failed."],
+      ["a lookup with no object", 200, {}, "Storage request failed."],
+    ])
+      for (const tool of ["download_file", "delete_file"]) {
+        state.fail = answerWith(status, body);
+        const result = await use(tool, ids(kept));
+        t.assert("[R38] [510.21] " + label + " stops " + tool, result.isError && result.text === text && result.requests.length === 1 && result.requests[0].method === "GET" && result.requests[0].url.endsWith("/objects/" + kept.id), seen(result));
+      }
+    state.fail = undefined;
+    t.assert("[R38] [510.21] the file keeps its version", kept.versions.length === 1);
+
+    const hidden = { id: "hidden-object", versionId: V1 };
+    for (const [label, body] of [
+      ["no objects array", { count: 1, hasMore: false, hidden }],
+      ["objects that is null", { objects: null, hidden }],
+      ["an object with no name", { objects: [{ id: kept.id, name: kept.name }, hidden], count: 2, hasMore: false, nextCursor: null }],
+    ]) {
+      state.fail = answerWith(200, body);
+      const result = await use("list_files", { bucket: "home" });
+      t.assert("[R38] [510.22] a list with " + label + " is an error with no file", result.isError && result.text === "Storage request failed.", seen(result));
+    }
+    state.fail = undefined;
+
+    // A folder policy and a policy for any signed-in user.
+    state.reset();
+    put("open", "user_a/1.bin");
+    const other = put("open", "user_b/2.bin");
+    lists("[R37] [510.23] the list has the files of each folder", await use("list_files", { bucket: "open" }), ["user_a/1.bin", "user_b/2.bin"]);
+    const free = await use("download_file", ids(other));
+    t.assert("[R37] [510.23] a download in another folder sends no lookup", !free.isError && free.requests.length === 1 && free.requests[0].url.endsWith("/download"), seen(free));
+
+    // apso test access finds the same rules, and finds a policy check that permits each call.
+    psql("postgres", `create database ${accessDb}`);
+    const proof = accessCommand(project, accessDb);
+    t.assert("[R36,R37,R38] [510.19] apso test access exits 0", proof.status === 0, proof.shown);
+    for (const rule of ["R36", "R37", "R38"]) t.assert(`[${rule}] [510.19] apso test access gives ${rule} the result pass`, proof.outcome(rule) === "pass", proof.shown);
+    const storageGo = path.join(project, "autogen/routes/storage.go");
+    const source = fs.readFileSync(storageGo, "utf8");
+    const permissive = source.replace(/(func storageAccessFor\([^\n]*\{\n)/, "$1\tif true {\n\t\treturn storageAccess{all: true}, nil\n\t}\n");
+    try {
+      fs.writeFileSync(storageGo, permissive);
+      const broken = accessCommand(project, accessDb);
+      t.assert("[R36,R38] [510.19] apso test access exits 1 when each call is permitted", permissive !== source && broken.status === 1, broken.shown);
+      for (const rule of ["R36", "R38"]) t.assert(`[${rule}] [510.19] apso test access gives ${rule} the result FAIL when each call is permitted`, broken.outcome(rule) === "FAIL", broken.shown);
+    } finally {
+      fs.writeFileSync(storageGo, source);
+    }
+  } finally {
+    stub.close();
+    psql("postgres", `drop database if exists ${accessDb} with (force)`);
+  }
+  return t.failures;
+}
+
 if (language === "go") {
   cases["postgrest-only"] = { ...cases.jwt, run: goPostgrestOnly };
   cases["scoped-extensions"] = { ...cases.jwt, run: goScopedExtensions };
+  cases["storage-policies"] = { ...cases.jwt, schema: storageSchema(scopedDocument("organizationId", { mcp: true }), { buckets: POLICY_BUCKETS }), run: goStoragePolicies };
+  cases["storage-mcp"] = { ...cases.jwt, schema: storageSchema(scopedDocument("organizationId")), run: goStorageMcp };
   const graphql = (schema) => ({ ...schema, apiType: "Graphql" });
   cases["graphql-jwt"] = {
     ...cases.jwt,
@@ -3720,6 +4538,435 @@ if (language === "go") {
   cases["graphql-no-auth"] = { schema: graphql({ entities: entities(), relationships: relationships() }), run: graphqlNoAuthCase };
   cases["graphql-no-entity"] = { schema: graphql({ http: false, entities: entities(), relationships: relationships() }), run: graphqlNoEntityCase };
 }
+
+// ---------- storage tools over the life of a service (apsoai/cli#485) ----------
+// Two projects: an existing service that adds a bucket, and a service that has
+// one from its first generate. The scenarios are in features/485.feature.
+
+const STORAGE_FIXTURE = new URL("../test/apsorc-json/storage-valid.json", import.meta.url);
+const STORAGE_TOOLS = ["delete_file", "download_file", "list_files", "upload_file"];
+const INVOICE_TOOLS = ["create_invoice", "delete_invoice", "get_invoice", "list_invoices", "update_invoice"];
+/** The folders of a project that apso generate writes in. */
+const GENERATED_FOLDERS = { typescript: ["src"], python: ["app"], go: ["autogen", "cmd"] }[language];
+
+/** Each signed-in user can use the four file tools. */
+const ALL_SIGNED_IN = [signedIn(...STORAGE_OPERATIONS)];
+
+/** The .apsorc content of the storage fixture, with or without its storage block. */
+function lifecycleSchema(withStorage, policies = ALL_SIGNED_IN) {
+  const { entities: [invoice], relationships: links, storage } = JSON.parse(fs.readFileSync(STORAGE_FIXTURE, "utf8"));
+  const scoped = { ...invoice, mcp: true, scopeBy: "organizationId", fields: [...invoice.fields, { name: "organizationId", type: "text" }] };
+  const buckets = storage.buckets.map((bucket) => ({ ...bucket, policies }));
+  return { language, entities: [scoped], relationships: links, storage: withStorage ? { buckets } : undefined };
+}
+
+/**
+ * How a language differs: the arguments of its file tools and the result field
+ * with the file content. `file` is a file of the stub.
+ */
+function storageAdapter() {
+  const mimeType = "application/octet-stream";
+  // The tools of the Python and Go templates.
+  const byId = {
+    upload: (name, bytes) => ({ bucket: "invoices", name, mimeType, contentBase64: bytes.toString("base64"), attemptId: crypto.randomUUID() }),
+    list: { bucket: "invoices" },
+    download: (file) => ({ bucket: "invoices", objectId: file.id, versionId: file.versions.at(-1).id }),
+    content: "contentBase64",
+    remove: (file, versionId) => ({ bucket: "invoices", objectId: file.id, versionId }),
+  };
+  // The tools of @apso/mcp.
+  const byName = {
+    upload: (name, bytes) => ({ name, content: bytes.toString("base64"), contentType: mimeType }),
+    list: {},
+    download: (file) => ({ name: file.name }),
+    content: "content",
+    remove: (file, version) => ({ name: file.name, version }),
+  };
+  return language === "typescript" ? byName : byId;
+}
+
+const isRunning = (server) => Boolean(server?.child) && server.child.exitCode === null && server.child.signalCode === null;
+
+/** Stop a service and wait until its process has ended. */
+async function stop(server) {
+  if (!isRunning(server)) return;
+  const { child } = server;
+  const ended = new Promise((resolve) => child.once("exit", resolve));
+  child.kill();
+  const force = setTimeout(() => child.kill("SIGKILL"), 5000);
+  await ended;
+  clearTimeout(force);
+}
+
+async function storageLifecycle(name, p, boot, project) {
+  const t = checker(name);
+  const adapter = storageAdapter();
+  const stub = await access.startStorageStub("invoices");
+  const env = { APSO_API_KEY: KEY, ...stub.env };
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "apso-storage-new-"));
+  const newDb = `auth_smoke_${language}_storage_new_${process.pid}`;
+  let server;
+
+  // TypeScript, Python and Go use one storage tenant for each user.
+  const storageTenant = "default";
+  const permissions = ["upload", "write", "list", "download", "remove"].map((grant) => `storage:${grant}`);
+  const user = (tenant) => ({ authorization: `Bearer ${mint({ ...p.claims(tenant), permissions })}` });
+  const withClient = async (tenant, run) => {
+    const client = await mcpClient(`${server.base}/mcp`, user(tenant));
+    try {
+      return await run(client);
+    } finally {
+      await client.close();
+    }
+  };
+  const toolNames = (tenant) => withClient(tenant, async (client) => (await client.listTools()).tools.map((tool) => tool.name).sort());
+  /** One tool call: whether it is an error, its text and its JSON. */
+  const use = (tenant, tool, args) =>
+    withClient(tenant, async (client) => {
+      const result = await client.callTool({ name: tool, arguments: args });
+      const text = result.content?.[0]?.text ?? "";
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = undefined;
+      }
+      return { isError: result.isError === true, text, json };
+    });
+  const upload = async (bytes) => {
+    const result = await use("org_a", "upload_file", adapter.upload("a.bin", Buffer.from(bytes)));
+    if (result.isError) throw new Error(`upload_file failed: ${result.text}`);
+    return result;
+  };
+  const stored = () => stub.file(storageTenant, "a.bin");
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const hasBytes = (version, bytes) => version !== undefined && version.bytes.equals(Buffer.from(bytes));
+  const hasStorageTools = (names) => STORAGE_TOOLS.every((tool) => names.includes(tool));
+  const downloads = (label, result, bytes) =>
+    t.assert(label, !result.isError && result.json?.[adapter.content] === Buffer.from(bytes).toString("base64"), result.text);
+
+  const complete = (id) => t.assert(`[R21] [${id}] complete`, true);
+  /** Run the checks of one scenario. A throw fails that scenario only. */
+  const scenario = async (id, run) => {
+    try {
+      await run();
+    } catch (error) {
+      t.assert(`[R21] [${id}] the checks stopped`, false, error.message);
+    }
+  };
+  /** Start a service. When it does not start, each scenario that uses it fails. */
+  const startWith = async (run) => {
+    try {
+      server = await run();
+    } catch (error) {
+      server = {
+        get base() {
+          throw error;
+        },
+      };
+    }
+  };
+
+  const withoutStorage = async () => {
+    const files = GENERATED_FOLDERS.flatMap((dir) => fs.readdirSync(path.join(project, dir), { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.join(entry.parentPath, entry.name));
+    const named = files.filter((file) => STORAGE_TOOLS.some((tool) => fs.readFileSync(file, "utf8").includes(tool)));
+    t.assert("[R21] [485.7] no generated file has a storage tool", files.length > 0 && named.length === 0, named.join(", "));
+    const names = await toolNames("org_a");
+    t.assert("[R21] [485.7] /mcp has the Invoice tools only", same(names, INVOICE_TOOLS), names.join(", "));
+    const listed = await use("org_a", "list_invoices", {});
+    t.assert("[R23] [485.7] a user can call list_invoices", !listed.isError, listed.text);
+    t.assert("[R21] [485.7] the storage API gets no request", stub.requests.length === 0, JSON.stringify(stub.requests));
+    complete("485.7");
+  };
+
+  // apsoai/cli#505: the settings of the preceding leg must not reach this service.
+  const entityTools = async () => {
+    const names = await toolNames("org_a");
+    t.assert("[R21] [505.1] /mcp has the Invoice tools only", same(names, INVOICE_TOOLS), names.join(", "));
+    const listed = await use("org_a", "list_invoices", {});
+    t.assert("[R23] [505.1] list_invoices gives an empty list", !listed.isError && same(rows(listed.json), []), listed.text);
+    complete("505.1");
+  };
+
+  const ownSettings = async () => {
+    const rc = JSON.parse(fs.readFileSync(path.join(project, ".apsorc")));
+    const rootFolder = { typescript: "src", python: "app", go: "." }[language];
+    // A leaked "http": false removes the REST route that the tool calls.
+    t.assert("[R23] [505.2] the .apsorc has no http key", !("http" in rc), JSON.stringify(rc.http));
+    t.assert("[R23] [505.2] the .apsorc has the apiType rest", rc.apiType === "rest", rc.apiType);
+    t.assert(`[R23] [505.2] the .apsorc has the rootFolder ${rootFolder}`, rc.rootFolder === rootFolder, rc.rootFolder);
+    complete("505.2");
+  };
+
+  const withoutToken = async () => {
+    const anonymous = await mcpList(`${server.base}/mcp`);
+    t.assert("[R22] [505.3] /mcp with no credential is a 401", anonymous.status === 401, String(anonymous.status));
+    const invalid = await mcpList(`${server.base}/mcp`, { authorization: "Bearer not-a-token" });
+    t.assert("[R22] [505.3] /mcp with a token that is not valid is a 401", invalid.status === 401, String(invalid.status));
+    complete("505.3");
+  };
+
+  const addedStorage = async () => {
+    const before = await toolNames("org_a");
+    t.assert("[R21] [485.3] the service has no storage tool before", !before.some((tool) => STORAGE_TOOLS.includes(tool)), before.join(", "));
+    await stop(server);
+    generate(project, p.auth, lifecycleSchema(true));
+    server = await boot(env);
+    stub.reset();
+    const names = await toolNames("org_a");
+    t.assert("[R21] [485.3] /mcp has the storage tools", hasStorageTools(names), names.join(", "));
+    t.assert("[R21] [485.3] /mcp keeps list_invoices", names.includes("list_invoices"), names.join(", "));
+    await upload([0, 255, 16, 128]);
+    t.assert(`[R6] [485.3] the storage API has the bytes for ${storageTenant}`, hasBytes(stored()?.versions[0], [0, 255, 16, 128]));
+    complete("485.3");
+  };
+
+  const entityToolWithStorage = async () => {
+    const names = await toolNames("org_a");
+    t.assert("[R21] [505.4] the service has the storage tools", hasStorageTools(names), names.join(", "));
+    const listed = await use("org_a", "list_invoices", {});
+    t.assert("[R23] [505.4] list_invoices gives an empty list", !listed.isError && same(rows(listed.json), []), listed.text);
+    complete("505.4");
+  };
+
+  const newService = async () => {
+    const names = await toolNames("org_a");
+    t.assert("[R21] [485.1] /mcp has the storage tools", hasStorageTools(names), names.join(", "));
+    await upload([0, 255, 16, 128]);
+    t.assert(`[R6] [485.1] the storage API has the bytes for ${storageTenant}`, hasBytes(stored()?.versions[0], [0, 255, 16, 128]));
+    const listed = await use("org_a", "list_files", adapter.list);
+    t.assert("[R6] [485.1] list_files has a.bin", !listed.isError && listed.json?.objects?.some((file) => file.name === "a.bin") === true, listed.text);
+    complete("485.1");
+  };
+
+  const regenerated = async (restart) => {
+    await upload([0, 255, 16, 128]);
+    const { pid } = server.child;
+    await stop(server);
+    generate(restart.project, p.auth, lifecycleSchema(true));
+    server = await restart.start();
+    t.assert("[R21] [485.2] a new process serves the regenerated project", server.child.pid !== pid, `pid ${pid}`);
+    const names = await toolNames("org_a");
+    t.assert("[R21] [485.2] /mcp has the storage tools", hasStorageTools(names), names.join(", "));
+    downloads("[R6] [485.2] download_file gives the same bytes", await use("org_a", "download_file", adapter.download(stored())), [0, 255, 16, 128]);
+    complete("485.2");
+  };
+
+  const withoutGrant = async () => {
+    await upload([1, 2, 3]);
+    const file = stored();
+    const [{ id: versionId }] = file.versions;
+    stub.grants.delete("remove");
+    const removal = await use("org_a", "delete_file", adapter.remove(file, versionId));
+    t.assert("[R11] [485.5] delete_file without the remove grant is a 403", removal.isError && removal.text.includes("403"), removal.text);
+    t.assert("[R11] [485.5] a.bin keeps its version", same(stored()?.versions.map((v) => v.id), [versionId]));
+    const download = await use("org_a", "download_file", adapter.download(file));
+    t.assert("[R11] [485.5] download_file still works", !download.isError, download.text);
+    complete("485.5");
+  };
+
+  const oneVersion = async () => {
+    await upload([1]);
+    await upload([2]);
+    const file = stored();
+    const [first, second] = file.versions.map((v) => v.id);
+    if (!second) throw new Error("The second upload did not add a version");
+    const removal = await use("org_a", "delete_file", adapter.remove(file, first));
+    t.assert("[R6] [485.6] delete_file with the first version is not an error", !removal.isError, removal.text);
+    t.assert("[R6] [485.6] the second version remains", same(stored()?.versions.map((v) => v.id), [second]));
+    downloads("[R6] [485.6] download_file gives the second version", await use("org_a", "download_file", adapter.download(stored())), [2]);
+    complete("485.6");
+  };
+
+  try {
+    // An existing service, first with no storage.
+    await startWith(() => boot(env));
+    await scenario("485.7", withoutStorage);
+    await scenario("505.1", entityTools);
+    await scenario("505.2", ownSettings);
+    await scenario("505.3", withoutToken);
+    await scenario("485.3", addedStorage);
+    await scenario("505.4", entityToolWithStorage);
+    await stop(server);
+
+    // A service that has storage from its first generate.
+    stub.reset();
+    let created;
+    const startCreated = () => start(created, newDb, env);
+    await startWith(() => {
+      created = scaffold(folder);
+      removeApsoEnv(created);
+      psql("postgres", `create database ${newDb}`);
+      generate(created, p.auth, lifecycleSchema(true), true);
+      return startCreated();
+    });
+    await scenario("485.1", newService);
+    stub.reset();
+    await scenario("485.2", () => regenerated({ project: created, start: startCreated }));
+    // When [485.2] stopped before its restart, the next scenarios still need a service.
+    if (!isRunning(server)) await startWith(startCreated);
+    // Storage policies separate the users in all three languages: refer to the leg storage-policies.
+    for (const [id, run] of [["485.5", withoutGrant], ["485.6", oneVersion]]) {
+      stub.reset();
+      await scenario(id, run);
+    }
+  } finally {
+    if (t.failures.length > 0 && server.log) console.log(server.log().slice(-2000));
+    await stop(server);
+    stub.close();
+    fs.rmSync(folder, { recursive: true, force: true });
+    psql("postgres", `drop database if exists ${newDb} with (force)`);
+  }
+  return t.failures;
+}
+
+cases["storage-lifecycle"] = {
+  ...cases.jwt,
+  schema: lifecycleSchema(false),
+  run: storageLifecycle,
+};
+
+// ---------- storage policies (apsoai/cli#511) ----------
+// The first generate has each bucket of features/511.feature, so the leg does
+// not generate again: a second generate would undo a mutation.
+
+const PYTHON_STORAGE = JSON.parse(fs.readFileSync(new URL("../test/fixtures/storage-policies.json", import.meta.url), "utf8"));
+
+/** Run a CLI command in the project; it does not block, so the servers of this script can answer. */
+const runCli = (args, cwd, env) =>
+  new Promise((resolve) => {
+    const child = spawn(process.execPath, [CLI, ...args], { cwd, env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+
+async function pythonStoragePolicies(name, p, boot, project) {
+  const t = checker(name);
+  const provider = authTypes.resolveJwtAuth(p.auth);
+  const issuer = await access.startIssuer(provider);
+  const stub = await access.startStorageStub(PYTHON_STORAGE.buckets.map((bucket) => bucket.name), ["default"]);
+  // Stands for the real platform: the command must not send it a request.
+  const platform = { requests: 0 };
+  const other = http.createServer((_req, res) => {
+    platform.requests += 1;
+    res.writeHead(500).end();
+  });
+  await new Promise((resolve) => other.listen(0, "127.0.0.1", resolve));
+  const envFile = path.join(project, ".env");
+  const envBefore = fs.readFileSync(envFile, "utf8");
+  try {
+    const server = await boot({ APSO_API_KEY: KEY, ...stub.env, ...issuer.env });
+    await access.runStorageCases({
+      t,
+      buckets: PYTHON_STORAGE.buckets,
+      stub,
+      user: issuer.user,
+      mcp: (headers) => access.connectMcp(server.base, headers),
+      userIdClaim: provider.claims.userId,
+      note: (line) => console.log(`  ${line}`),
+    });
+
+    const config = { ...JSON.parse(stub.env.APSO_STORAGE_CONFIG), apiUrl: `http://127.0.0.1:${other.address().port}` };
+    fs.writeFileSync(envFile, `${envBefore.trimEnd()}\nAPSO_STORAGE_CONFIG='${JSON.stringify(config)}'\nAPSO_STORAGE_SIGNING_KEY=other\n`);
+    const db = `auth_smoke_python_storage_policies_access_${process.pid}`;
+    psql("postgres", `create database ${db}`);
+    try {
+      const own = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("APSO_") || k === "APSO_INTERNAL"));
+      const run = await runCli(["test", "access", "--json"], project, {
+        ...own,
+        DATABASE_URL: `${PG.replace(/^postgres(ql)?:/, "postgresql+asyncpg:")}/${db}`,
+        DATABASE_SYNC: "true",
+      });
+      const shown = `exit ${run.code}\n${run.stdout.slice(-3000)}\n${run.stderr.slice(-1000)}`;
+      const result = JSON.parse(run.stdout.trim().split("\n").at(-1) || "{}");
+      t.assert("[R21] [511.19] apso test access exits with code 0", run.code === 0, shown);
+      const passed = (id) => result.lines?.some((line) => line.id === id && line.result === "pass" && line.cases > 0) === true;
+      const enforced = (id) => access.RULES.find((rule) => rule.id === id).status.python === "enforced";
+      t.assert("[R36] [511.19] apso test access passes R36, which is enforced", passed("R36") && enforced("R36"), shown);
+      t.assert("[R37] [511.19] apso test access passes R37, which is enforced", passed("R37") && enforced("R37"), shown);
+      t.assert("[R38] [511.19] apso test access passes R38, which is enforced", passed("R38") && enforced("R38"), shown);
+      t.assert("[R21] [511.19] apso test access sends no request to the storage API of the project .env", platform.requests === 0, String(platform.requests));
+      t.assert("[R21] [511.19] complete", true);
+    } finally {
+      psql("postgres", `drop database if exists ${db} with (force)`);
+    }
+  } finally {
+    fs.writeFileSync(envFile, envBefore);
+    other.close();
+    stub.close();
+    issuer.close();
+  }
+  return t.failures;
+}
+
+// ---------- storage policies (apsoai/cli#512) ----------
+// No policy names "remove". The cases of src/lib/access/cases.ts follow from this list.
+
+const ORGANIZATION_CLAIM = "app_metadata.org_id";
+const STORAGE_POLICIES = [
+  { operations: ["download"], condition: { type: "signed-in" } },
+  { operations: ["upload", "list"], condition: { type: "folder", claim: "sub" } },
+  { operations: ["upload"], condition: { type: "folder", claim: ORGANIZATION_CLAIM } },
+];
+
+async function storagePolicies(name, p, boot) {
+  const t = checker(name);
+  const stub = await access.startStorageStub("invoices");
+  try {
+    const { base } = await boot({ APSO_API_KEY: KEY, ...stub.env });
+    const user = ({ tenant, claims = {} } = {}) => {
+      const payload = p.claims(tenant);
+      for (const [claim, value] of Object.entries(claims)) access.setClaim(payload, claim, value);
+      return { authorization: `Bearer ${mint(payload)}` };
+    };
+    const { entities: parsed, relationshipMap } = parser.parseApsorcV2({ version: 2, rootFolder: "src", ...p.schema });
+    await access.runAccessCases({
+      base,
+      model: access.buildModel(parsed, relationshipMap, language, p.auth),
+      t,
+      key: key(KEY),
+      user,
+      mcp: (headers) => access.connectMcp(base, headers),
+      storage: { policies: STORAGE_POLICIES, stub },
+      log: console.log,
+      warn: (line) => warnings.add(line),
+    });
+
+    // Two users of one organization share its folder.
+    stub.reset();
+    const file = "org_1/report.bin";
+    const upload = async (sub, tenant) => {
+      const client = await access.connectMcp(base, user({ tenant, claims: { sub } }));
+      return client.callTool("upload_file", { name: file, content: Buffer.from(sub).toString("base64") });
+    };
+    const versions = () => stub.file("default", file)?.versions.map((version) => version.bytes.toString()) ?? [];
+    for (const sub of ["user_a", "user_b"]) {
+      const { error } = await upload(sub, "org_1");
+      t.assert(`[R38] ${sub} of org_1 can upload to the folder of org_1`, error === undefined && versions().at(-1) === sub, error);
+    }
+    const sent = stub.requests.length;
+    const { error = "permitted" } = await upload("user_c", "org_2");
+    t.assert("[R38] user_c of org_2 cannot upload to the folder of org_1", error.includes('"status":403') && stub.requests.length === sent, error);
+    t.assert("[R38] the file of org_1 has only the versions of its users", JSON.stringify(versions()) === JSON.stringify(["user_a", "user_b"]), versions().join(", "));
+  } finally {
+    stub.close();
+  }
+  return t.failures;
+}
+
+if (language === "typescript")
+  cases["storage-policies"] = { ...cases.jwt, schema: lifecycleSchema(true, STORAGE_POLICIES), run: storagePolicies };
+if (language === "python")
+  cases["storage-policies"] = {
+    ...cases.jwt,
+    schema: { entities: [DOCUMENT], relationships: [], storage: PYTHON_STORAGE },
+    run: pythonStoragePolicies,
+  };
 
 // AUTH_SMOKE_PROJECT: a directory to scaffold into once and reuse, so the
 // break-each-rule job does not install dependencies for every run.
@@ -3736,11 +4983,10 @@ try {
     // cases below set the service's key source themselves, so take it out
     // (the TypeScript service reads .env).
     const t = checker("init");
-    const envPath = path.join(project, ".env");
-    const env = fs.readFileSync(envPath, "utf8");
+    const env = fs.readFileSync(path.join(project, ".env"), "utf8");
     t.assert("[R14] apso init writes a development key and the local flag to .env", /^APSO_API_KEY=apso_dev_\w{32,}$/m.test(env) && /^APSO_LOCAL=1$/m.test(env));
     t.assert("[R14] .env is git-ignored in the scaffold", spawnSync("git", ["check-ignore", "-q", ".env"], { cwd: project }).status === 0);
-    fs.writeFileSync(envPath, env.replace(/^APSO_.*\n/gm, ""));
+    removeApsoEnv(project);
     failures.push(...t.failures);
   }
   if (only.length === 0 || only.includes("generate")) {
@@ -3768,6 +5014,8 @@ try {
     try {
       generate(project, p.auth, p.schema, fresh);
       restore = mutate(project, language);
+      // generate() compiled the service before the removal, so compile it again.
+      if (process.env.AUTH_SMOKE_MUTATION) compileService(project);
       {
         // The marker the hosted platform reads from the pushed source.
         const t = checker(name);
@@ -3777,7 +5025,7 @@ try {
         failures.push(...t.failures);
       }
       const f = p.run ? await p.run(name, p, boot, project) : p.auth ? await jwtCase(name, p, boot, project) : await keyCase(name, boot, project, db);
-      if (f.length > 0) console.log(server.log().slice(-2000));
+      if (f.length > 0) console.log(server?.log().slice(-2000));
       failures.push(...f);
     } catch (e) {
       console.log(`  FAIL ${e.message}`);

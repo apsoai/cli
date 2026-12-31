@@ -36,6 +36,7 @@ import {
   joinColumnErrors,
 } from "../utils/relationships";
 import { camelCase } from "../utils/casing";
+import { hostedStorageBuckets, STORAGE_TOOL_NAMES, storageToolErrors } from "../hosted-storage";
 import { getEventEmittingEntities } from "../events";
 import {
   authEntityRoutes,
@@ -427,6 +428,9 @@ export class PythonGenerator extends BaseGenerator {
     errors.push(...joinColumnErrors(config.relationshipMap, "Python"));
     errors.push(...pythonCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
     errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
+    errors.push(...storageToolErrors("python", config));
+    if (config.storage?.buckets.length && !config.auth)
+      warnings.push("The storage tools need an auth block in .apsorc, so none were generated.");
     for (const e of config.entities ?? [])
       if (e.sqlIndexes?.length)
         errors.push(
@@ -1225,7 +1229,15 @@ ${downStatements || "    pass"}
     auth?: AuthConfig,
     relationshipMap: RelationshipMap = this.config.relationshipMap ?? {}
   ): Promise<GeneratedFile[]> {
-    const mcp = entities.some((e) => mcpToolNames(e, auth).mcp.length > 0);
+    const declared = this.config.storage?.buckets ?? [];
+    // A list, because an object changes the sequence of numeric keys and "__proto__" is not a safe key.
+    // Text, lists and objects only: these have the same form in JSON and in Python.
+    const buckets = hostedStorageBuckets(auth, this.config.storage).map((name) => ({
+      name,
+      policies: declared.find((bucket) => bucket.name === name)?.policies ?? [],
+    }));
+    const storage = buckets.length > 0;
+    const mcp = storage || entities.some((e) => mcpToolNames(e, auth).mcp.length > 0);
     // Fails on a grants entity that would be an escalation path.
     const permissions = getPermissionConfig(entities, relationshipMap, auth);
     if (permissions && !auth)
@@ -1288,7 +1300,12 @@ ${downStatements || "    pass"}
     if (mcp)
       files.push({
         path: "mcp.py",
-        content: await this.renderTemplate("./mcp", { external: Boolean(data.jwt) }),
+        content: await this.renderTemplate("./mcp", { external: Boolean(data.jwt), storage }),
+      });
+    if (storage)
+      files.push({
+        path: "storage.py",
+        content: await this.renderTemplate("./storage", { buckets, tools: STORAGE_TOOL_NAMES }),
       });
     return files;
   }

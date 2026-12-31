@@ -1,0 +1,26 @@
+// Jest Snapshot v1, https://goo.gl/fbAQLP
+
+exports[`[470.12] preserves generated services without storage 1`] = `
+{
+  "app/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "app/autogen/__init__.py": "575d77f0b5b5b8760d7e4e6bfdb271d0ed0197c7ec8a448a657ddc2dbe927477",
+  "app/autogen/auth.py": "eaf2c9a3c9ebd7fbba9ceacb1c81de0b715321ef7f749919ca2e3656f0f40eac",
+  "app/autogen/mcp.py": "97f06713f3b83c2dd2d673598cd6170792cb3c5c35acc10ca83824ae936b990a",
+  "app/autogen/models/__init__.py": "6b85d51d4402386177b0a19d8f5f7988f8926d8c85941774ce4b01968eeac392",
+  "app/autogen/models/item.py": "6800bd6f9cb3019931e3a6a86ae44cf958d18321a899b01778a2329c294c4aab",
+  "app/autogen/models/note.py": "600d6f39fa6d2778c3a75978e1f1ffc1a312a2a713f8baf63b756114a32be51b",
+  "app/autogen/models/types.py": "743f6216d6ccee9d3d900b61a732b293f9f59bb559aeaacfa46f0e66216b1278",
+  "app/autogen/request_logging.py": "c89f7413664fa25e1c588016f1898a857030376e6336b969da7c10294dc09520",
+  "app/autogen/routers/item.py": "947aceb9f5cb8022c0b93e3daf647437b4bf2bac52cafe50d7f53d97eb8c02db",
+  "app/autogen/routers/note.py": "0df4bf39c44f1cb1dcf10845c68787c89ae82d7ed7a6978e986020cdb512f949",
+  "app/autogen/schemas/item.py": "7a0591ec8087fa0e78339366b61739652f60449d021d8c3183df119d2c9a8345",
+  "app/autogen/schemas/note.py": "43f263c80143e83d464bbd090e6d89a5044d72f805166466c48be97f6f05424d",
+  "app/autogen/services/item.py": "50c715ac4e6b94762327ab89bf8926633980974886483943222384fb48f274a8",
+  "app/autogen/services/note.py": "83075ed3496640c62a959479a447a31c0b6e1ce533be8655203af3c063072098",
+  "app/autogen/utils/__init__.py": "698b8a2fd41585cfbcc292796a46b2e47ce44ea26557522952ebb1ba38263856",
+  "app/autogen/utils/query.py": "86d6c7a2ae38e14389583af48150720ff3a531b6b368de260fb4740b1c1c7966",
+  "app/database.py": "228625be3dbe7519b8a0f2af6d43a5cdd8373883f1bc023c3ccd31f6d190034b",
+  "app/main.py": "f32305a9fbae24c30e6a1710258b077ec9b8ed2987091529276c436708fd2dd0",
+  "pyproject.toml": "3bfccb63cd6679a83b5923779d78dd2e3dcc3a24b2fd161c83b59dc35e933d20",
+}
+`;

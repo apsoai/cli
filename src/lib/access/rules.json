@@ -203,7 +203,7 @@
     {
       "id": "R29",
       "group": "MCP",
-      "rule": "MCP tools have one address per audience. `/mcp/internal` exists whenever an entity has `mcp`, with or without sign-in, and answers service callers only: an API key, or the gateway's service token for a key or an Apso user. A user token is not a credential there. `/mcp` exists only when sign-in is configured and answers signed-in users only: an API key or a service token is not a credential there and does not reach the route a tool calls.",
+      "rule": "MCP tools have one address per audience. `/mcp/internal` exists whenever an entity has `mcp`, with or without sign-in, or a TypeScript service has storage tools, and answers service callers only: an API key, or the gateway's service token for a key or an Apso user. A user token is not a credential there. In a TypeScript service with storage tools, `create_file_link` is on `/mcp` and reads `X-Apso-Operator-Token`, and no route handler receives that header from a request to `/mcp` or `/mcp/internal`. `/mcp` exists only when sign-in is configured and answers signed-in users only: an API key or a service token is not a credential there and does not reach the route a tool calls.",
       "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
       "issue": "apsoai/cli#232"
     },
@@ -246,9 +246,30 @@
     {
       "id": "R35",
       "group": "MCP",
-      "rule": "When auth.scopes is true, the external MCP metadata and its 401 challenge list only the permission names of operations opted in under mcp. Neither lists offline_access.",
+      "rule": "When auth.scopes is true, the external MCP metadata and its 401 challenge list only the permission names of operations opted in under mcp and, in a service with storage tools, the storage permission names. Neither lists offline_access.",
       "status": { "typescript": "enforced", "python": "pending", "go": "pending" },
       "issue": "apsoai/cli#286"
+    },
+    {
+      "id": "R36",
+      "group": "Storage",
+      "rule": "A file tool call from an application user is refused unless a policy of the bucket permits the operation and its condition is true. A bucket with no policy refuses each call.",
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
+      "issue": "apsoai/cli#508"
+    },
+    {
+      "id": "R37",
+      "group": "Storage",
+      "rule": "A policy with the condition `signed-in` permits its operations to each user with a verified token.",
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
+      "issue": "apsoai/cli#508"
+    },
+    {
+      "id": "R38",
+      "group": "Storage",
+      "rule": "A policy with the condition `folder` permits its operations only when the first folder of the file name equals the claim of the user. The policy does not permit a call when the claim value is absent, is not a string, is empty, is `.` or `..`, or contains `/` or `\\`. It does not permit a file name with an empty first folder or a `.` or `..` segment. `list_files` returns only the folders that the policies permit. If a `signed-in` policy permits `list`, it returns all files of the bucket.",
+      "status": { "typescript": "enforced", "python": "enforced", "go": "enforced" },
+      "issue": "apsoai/cli#508"
     }
   ]
 }
