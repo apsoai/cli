@@ -40,6 +40,7 @@ import {
 import { isPostgrestOnly, writeAccessManifest } from "../../lib/utils/crud-deps";
 import { createFile } from "../../lib/utils/file-system";
 import { registerSchemaTools } from "../../lib/mcp-schema-tools";
+import { registerStorageTools } from "../../lib/mcp-storage-tools";
 import { formatLintReport } from "@apso/schema-tools";
 import { lintApsorcSchema } from "../../lib/field-shorthands";
 import { localSchemaCheck } from "../schema/validate";
@@ -123,6 +124,7 @@ export default class McpServe extends BaseCommand {
     // get_schema, describe_entity, add_entity, add_field, rename_field, ...
     // on the project's .apsorc, each linted before it is written.
     registerSchemaTools(server);
+    registerStorageTools(server);
 
     // ── design_schema ──────────────────────────────────────────────
     server.tool(

@@ -27,6 +27,19 @@ Requires Node.js 22 or higher.
 
 Apso works as an MCP server inside Claude Code, Cursor, Windsurf, and other MCP-compatible editors. Your AI assistant can design schemas, generate APIs, and deploy backends through conversation.
 
+**Optional file tools**
+
+Each `apso mcp serve` process can access one provisioned storage bucket. This feature requires a platform deployment that supports the storage API.
+
+1. Set `APSO_STORAGE_TARGET` to `<platform>/<workspaceId>/<serviceId>/<environment>/<tenant>/<bucketUUID>` in the MCP process environment. Use `staging` or `prod` for the platform.
+2. For file operations, supply a short-lived application JWT in `APSO_STORAGE_APPLICATION_TOKEN`. The platform checks the grants for each call.
+3. If an operator needs temporary links, supply their platform session token in `APSO_STORAGE_OPERATOR_TOKEN`. Keep tokens out of project files and tool arguments.
+4. Restart the process after a token change.
+
+`list_files` returns object and version IDs. `upload_file` and `download_file` use Base64 for files up to 1 MiB. For upload retries, reuse the original attempt UUID. Require client approval for `delete_file`, which requires a version ID and `confirm: true`. Treat URLs from `create_file_link` as secrets.
+
+This command does not change a deployed service's MCP endpoints.
+
 **Claude Code**
 
 ```bash
