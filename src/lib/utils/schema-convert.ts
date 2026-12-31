@@ -7,6 +7,7 @@
  */
 
 import * as crypto from "crypto";
+import { parseStorage, StorageConfig } from "../storage";
 import { Entity } from "../types/entity";
 import { RelationshipMap } from "../types/relationship";
 import {
@@ -20,6 +21,7 @@ import {
  * Parsed .apsorc data shape (subset of ParsedApsorc from apsorc-parser.ts)
  */
 export interface ParsedApsorcInput {
+  storage?: StorageConfig;
   rootFolder: string;
   apiType: string;
   entities: Entity[];
@@ -50,6 +52,7 @@ function apsorcTypeToPlatformType(
 export function apsorcToServiceSchema(
   parsed: ParsedApsorcInput
 ): Omit<ServiceSchema, "id" | "serviceId" | "version" | "createdAt" | "updatedAt"> {
+  const storage = parseStorage(parsed.storage);
   const entities: SchemaEntity[] = parsed.entities.map((entity) => {
     // Convert fields
     const fields: SchemaField[] = (entity.fields || []).map((field) => ({
@@ -87,7 +90,7 @@ export function apsorcToServiceSchema(
     return schemaEntity;
   });
 
-  return { entities };
+  return { entities, ...(storage === undefined ? {} : { storage }) };
 }
 
 /**

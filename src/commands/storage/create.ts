@@ -2,7 +2,7 @@ import { Args, Flags } from "@oclif/core";
 import BaseCommand from "../../lib/base-command";
 import { storageApi } from "../../lib/api/storage";
 import { envFlag } from "../../lib/environments";
-import { logJson, logTarget, storageRequest, storageTarget, tenantFlag } from "../../lib/storage";
+import { logJson, logTarget, storageRequest, storageTarget, tenantFlag } from "../../lib/storage-target";
 
 export default class StorageCreate extends BaseCommand {
   static description = "Create a private storage bucket for the linked service";

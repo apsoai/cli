@@ -2,7 +2,7 @@ import * as path from "path";
 import { Flags } from "@oclif/core";
 import BaseCommand from "../../lib/base-command";
 import { readApsorcFile } from "../../lib/apsorc-parser";
-import { writePlannedMigration } from "../../lib/ddl/migration-file";
+import { PlannedMigration, writePlannedMigration } from "../../lib/ddl/migration-file";
 import { Question } from "../../lib/plan";
 import {
   Baseline,
@@ -95,9 +95,18 @@ export default class MigrateGenerate extends BaseCommand {
       }
       this.exit(2);
     }
-    const summary = result.needed
+    const { schemaUpdated, backup } = result as Partial<PlannedMigration>;
+    let summary = result.needed
       ? `Created ${result.file}`
       : "The database already matches; no migration needed.";
+    if (schemaUpdated)
+      summary = [
+        `Updated .apsorc with the nullable answers. The initial file is in ${backup}.`,
+        result.needed
+          ? summary
+          : "The database already matches the updated .apsorc. No migration is necessary.",
+        "Run apso generate to update the generated code.",
+      ].join("\n");
     report(
       (s) => this.log(s),
       result,

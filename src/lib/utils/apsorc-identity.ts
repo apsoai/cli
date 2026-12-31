@@ -1,3 +1,4 @@
+import { parseStorage } from "../storage";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -29,6 +30,7 @@ export function writeApsorcIdentity(
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
+    parseStorage((parsed as { storage?: unknown } | null)?.storage);
   } catch {
     return false;
   }

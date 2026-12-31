@@ -2,7 +2,7 @@ import { Flags } from "@oclif/core";
 import BaseCommand from "../../lib/base-command";
 import { storageApi } from "../../lib/api/storage";
 import { envFlag } from "../../lib/environments";
-import { logJson, logTarget, storageRequest, storageTarget, tenantFlag } from "../../lib/storage";
+import { logJson, logTarget, storageRequest, storageTarget, tenantFlag } from "../../lib/storage-target";
 
 export default class StorageList extends BaseCommand {
   static description = "List the storage buckets of the linked service";

@@ -242,7 +242,7 @@ export interface ChangeDdl {
 
 /**
  * Apply any backfill questions answered "nullable" to a copy of the target
- * schema by setting nullable: true on the matching relationship declaration.
+ * schema with nullable true on the target field or relationship.
  */
 export function applyNullableBackfills(
   after: ApsorcType,
@@ -257,6 +257,11 @@ export function applyNullableBackfills(
   let changed = false;
   for (const x of nullableAnswers) {
     const { entity, field } = subject(x.id);
+    const target = copy.entities.find((item) => item.name === entity)?.fields?.find((item) => item.name === field);
+    if (target && !target.nullable) {
+      target.nullable = true;
+      changed = true;
+    }
     for (const link of links) {
       if (link.entity !== entity || link.type === "ManyToMany" || link.at[0] !== field) continue;
       for (const i of link.declared) {
