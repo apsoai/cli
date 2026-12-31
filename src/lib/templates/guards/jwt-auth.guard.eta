@@ -137,7 +137,7 @@ if (BY_ISSUER.size !== PROVIDERS.reduce((n, p) => n + p.issuers.length, 0)) {
 }
 
 /** A claim by exact name (Auth0 namespaced URLs contain dots), else by dotted path. */
-function claim(payload: JWTPayload, path?: string): unknown {
+<% if (it.storage) { %>export <% } %>function claim(payload: JWTPayload, path?: string): unknown {
   if (!path) return undefined;
   if (path in payload) return (payload as any)[path];
   return path.split('.').reduce((v: any, k) => (v == null ? undefined : v[k]), payload);

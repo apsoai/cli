@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { storageToolErrors, storageToolWarnings } from "../../../src/lib/hosted-storage";
+import type { StoragePolicy } from "../../../src/lib/storage";
 import {
   AUTH,
   BOOTSTRAP,
@@ -15,12 +16,13 @@ import {
   generate,
   projectFiles,
   read,
+  storageWith,
   tryGenerate,
   validate,
   writeProject,
 } from "../../helpers/storage-mcp";
 
-// apsoai/cli#469 and #500: what apso generate and apso schema validate do with storage in a TypeScript project.
+// apsoai/cli#469, #500 and #512: what apso generate and apso schema validate do with storage in a TypeScript project.
 jest.setTimeout(60_000);
 
 // The output of commit cf1f4f4, before the TypeScript storage tools, as SHA-256 digests by path.
@@ -30,7 +32,8 @@ const base: Record<string, { apsorc: Json; files: Record<string, string> }> = JS
 
 const NEEDS_AUTH = "The storage tools need an auth block";
 const ONE_BUCKET = "need exactly one bucket";
-const NO_TENANT = "The storage tools refuse tokens without a tenant";
+const NO_TENANT = "maps no tenant claim";
+const FIRST_FOLDER = "list_files uses the first folder policy with a valid claim";
 const STORAGE_FILE = "src/autogen/guards/storage.ts";
 const CONFIG = "src/config/nest-app.config.ts";
 
@@ -45,6 +48,7 @@ const exists = (file: string) => fs.existsSync(path.join(dir, file));
 const count = (text: string, part: string) => text.split(part).length - 1;
 const mcpVersion = () => JSON.parse(read(dir, "package.json")).dependencies["@apso/mcp"];
 const FILE = { ...PROJECT, name: "File", mcp: true };
+const folder = (claim: string, ...operations: StoragePolicy["operations"]): StoragePolicy => ({ operations, condition: { type: "folder", claim } });
 
 const WITHOUT_STORAGE = Object.keys(base).flatMap((name) => [
   { name, storage: undefined, declared: "no storage property" },
@@ -73,14 +77,14 @@ test.each(WITHOUT_STORAGE)("[500.14] $name with $declared has no operator header
     if (text.toLowerCase().includes("x-apso-operator-token")) throw new Error(file);
 });
 
-test("[500.12] raises the library to ^0.7.0 in a service with storage", async () => {
+test("[500.12] raises the library to ^0.8.0 in a service with storage", async () => {
   writeProject(dir, apsorc(), { bootstrap: WIRED_BOOTSTRAP, dependencies: { "@apso/mcp": "0.6.0" } });
   expect(await generate(dir)).toMatch(/Set up MCP tools.*Run npm install/);
-  expect(mcpVersion()).toBe("^0.7.0");
+  expect(mcpVersion()).toBe("^0.8.0");
   expect(count(read(dir, CONFIG), "mountMcp(")).toBe(1);
   // A second run accepts the range that the first run wrote.
   expect(await generate(dir)).not.toContain("Set up MCP tools");
-  expect(mcpVersion()).toBe("^0.7.0");
+  expect(mcpVersion()).toBe("^0.8.0");
 });
 
 describe("[469.13] an existing service", () => {
@@ -90,7 +94,7 @@ describe("[469.13] an existing service", () => {
   ])("[469.13] gets the storage version of the library in a project %s", async (_label, bootstrap) => {
     writeProject(dir, apsorc(), { bootstrap, dependencies: { "@apso/mcp": "0.5.0" } });
     expect(await generate(dir)).toMatch(/Set up MCP tools.*Run npm install/);
-    expect(mcpVersion()).toBe("^0.7.0");
+    expect(mcpVersion()).toBe("^0.8.0");
     expect(count(read(dir, CONFIG), "mountMcp(")).toBe(1);
   });
 
@@ -114,10 +118,36 @@ async function expectWarning(schema: Json, warning: string): Promise<void> {
   }
 }
 
-test("[469.17] warns when the sign-in provider maps no tenant", async () => {
-  writeProject(dir, apsorc());
-  await expectWarning(apsorc({ auth: { ...AUTH, claims: {} } }), NO_TENANT);
+test("[512.2] generates the same refusal for an empty policies list", async () => {
+  writeProject(dir, apsorc({ storage: storageWith() }));
+  await generate(dir);
+  const absent = read(dir, STORAGE_FILE);
+  setSchema(apsorc({ storage: storageWith([]) }));
+  await generate(dir);
+  expect(read(dir, STORAGE_FILE)).toBe(absent);
+  expect(absent).toMatch(/const POLICIES: \w+\[] = \[];/);
+});
+
+test('[512.20] generates a storage service with "@apso/mcp" "^0.8.0" and no tenant claim warning', async () => {
+  writeProject(dir, apsorc({ auth: { ...AUTH, claims: {} } }), { bootstrap: WIRED_BOOTSTRAP, dependencies: { "@apso/mcp": "^0.7.0" } });
+  for (const { output, error } of [await tryGenerate(dir), await validate(dir)]) {
+    expect(error).toBeUndefined();
+    expect(output).not.toContain(NO_TENANT);
+    expect(output).not.toContain("storage tools");
+  }
+  expect(mcpVersion()).toBe("^0.8.0");
   expect(exists(STORAGE_FILE)).toBe(true);
+});
+
+test.each<[string, StoragePolicy[], boolean]>([
+  ["two folder policies with different claims", [folder("org_id", "list"), folder("sub", "list")], true],
+  ["two folder policies with the same claim", [folder("sub", "list"), folder("sub", "list", "upload")], false],
+  ["one of two folder policies without list", [folder("org_id", "upload"), folder("sub", "list")], false],
+  ["a signed-in policy that permits list", [folder("org_id", "list"), folder("sub", "list"), { operations: ["list"], condition: { type: "signed-in" } }], false],
+])("the warning about the first folder policy: %s", (_label, policies, expected) => {
+  const warnings = storageToolWarnings("typescript", { auth: AUTH as any, storage: storageWith(policies) });
+  expect(warnings).toEqual(expected ? [expect.stringContaining(FIRST_FOLDER)] : []);
+  expect(storageToolWarnings("go", { auth: AUTH as any, storage: storageWith(policies) })).toEqual([]);
 });
 
 test("[469.18] selects no bucket when .apsorc declares two", async () => {
@@ -190,12 +220,21 @@ test("[469.29] generates the storage tools for a GraphQL service", async () => {
   await generate(dir);
   expect(exists(STORAGE_FILE)).toBe(true);
   expect(read(dir, "src/autogen/guards/guards.module.ts")).toMatch(/import { McpStorageProvider } from '\.\/storage';[\S\s]*\n {4}McpStorageProvider,/);
-  expect(mcpVersion()).toBe("^0.7.0");
+  expect(mcpVersion()).toBe("^0.8.0");
   expect(count(read(dir, CONFIG), "mountMcp(")).toBe(1);
 });
 
 test("a complete declaration gives no storage warning", () => {
   expect(storageToolWarnings("typescript", { auth: AUTH as any, storage: STORAGE })).toEqual([]);
+});
+
+test("the claim function is exported only for a service with storage", async () => {
+  writeProject(dir, apsorc());
+  await generate(dir);
+  expect(read(dir, "src/autogen/guards/auth.guard.ts")).toContain("export function claim(");
+  setSchema(apsorc({ storage: undefined }));
+  await generate(dir);
+  expect(read(dir, "src/autogen/guards/auth.guard.ts")).toMatch(/^function claim\(/m);
 });
 
 test("the generated file has the exact bucket name of .apsorc", async () => {

@@ -6,6 +6,7 @@ Feature: Hosted storage tools for generated TypeScript services
 
   Background:
     Given .apsorc declares bucket "invoices" with public false and versioning true
+    And bucket "invoices" has a "signed-in" policy with operations "upload", "list", "download" and "remove"
     And the .apsorc has language "typescript" and a "jwt" auth block that maps a tenant claim
     And a local platform fixture has workspace "10", service "20" and environment "staging"
     And bucket "invoices" of tenant "default" in the fixture has a fixed bucket UUID
@@ -31,15 +32,12 @@ Feature: Hosted storage tools for generated TypeScript services
     Then the tool result contains "a.txt" and "b.txt" with a versionId for each file
 
   @e2e @critical @security
-  Scenario: [469.4] Reject access to another tenant or provisioned service
+  Scenario: [469.4] Ignore a tenant or provisioned service in the arguments
     Given bucket "invoices" of tenant "default" contains "private.txt"
-    And a user token has tenant "t2" and no permissions claim
-    When an MCP client calls download_file and delete_file with name "private.txt"
-    Then each tool result is an error with status 404
-    And each storage request path contains "/tenants/t2/" and each application token has tenantId "t2"
-    And bucket "invoices" of tenant "default" contains "private.txt"
-    When the MCP client adds tenant "default", workspace "11", service "21", environment "production" or bucket "other" to the arguments
+    When an MCP client calls download_file and list_files with the plain user token
+    And the arguments also have tenant "t2", workspace "11", service "21", environment "production" and bucket "other"
     Then no storage request uses a value from those arguments
+    And each storage request path contains "/tenants/default/" and each application token has tenantId "default"
 
   @e2e @regression @edge-case
   Scenario: [469.8] Delete only the selected file version
@@ -122,12 +120,12 @@ Feature: Hosted storage tools for generated TypeScript services
   Scenario: [469.13] Add storage tools to an existing TypeScript service
     Given an existing project declares "@apso/mcp" at "0.5.0" and has the stock bootstrap without mountMcp
     When I run "apso generate --language typescript --skip-format"
-    Then package.json declares "@apso/mcp" at "^0.7.0"
+    Then package.json declares "@apso/mcp" at "^0.8.0"
     And the bootstrap file contains one mountMcp call
     And the output tells the user to run "npm install"
     When an existing project declares "@apso/mcp" at "0.5.0" and has a bootstrap with one mountMcp call
     And I run "apso generate --language typescript --skip-format"
-    Then package.json declares "@apso/mcp" at "^0.7.0"
+    Then package.json declares "@apso/mcp" at "^0.8.0"
     And the bootstrap file contains one mountMcp call
     When an existing project has a bootstrap that the CLI cannot change
     And I run "apso generate --language typescript --skip-format"
@@ -146,15 +144,6 @@ Feature: Hosted storage tools for generated TypeScript services
     Then the response status is 403
     When a caller with only an operator session lists the tools on "/mcp/internal"
     Then the response status is 401
-
-  @api @regression @negative
-  Scenario: [469.17] Warn when the sign-in provider maps no tenant
-    Given the auth block maps no tenant claim
-    When I run "apso generate --language typescript --skip-format"
-    Then the command succeeds
-    And the output says that storage tools refuse tokens without a tenant
-    When I run "apso schema validate --local"
-    Then the output contains the same warning
 
   @e2e @critical @edge-case
   Scenario: [469.18] Do not select a bucket when .apsorc declares two buckets
@@ -185,26 +174,11 @@ Feature: Hosted storage tools for generated TypeScript services
     And an MCP client reads "/.well-known/oauth-protected-resource/mcp"
     Then the response contains no "storage:" scope name
 
-  @e2e @critical @edge-case @security
-  Scenario Outline: [469.20] Send only a valid tenant to the platform
-    Given a user token has <tenant> and no permissions claim
-    When an MCP client calls list_files on "/mcp"
-    Then <result>
-
-    Examples:
-      | tenant                                  | result                                                        |
-      | the number 7 as tenant claim            | the storage request path contains "/tenants/7/"               |
-      | no tenant claim                         | the tool result has status 403 and no storage request is sent |
-      | an empty tenant claim                   | the tool result has status 403 and no storage request is sent |
-      | tenant claim ".."                       | the tool result has status 403 and no storage request is sent |
-      | tenant claim "a/b"                      | the tool result has status 403 and no storage request is sent |
-      | a tenant claim of 129 letters           | the tool result has status 403 and no storage request is sent |
-
   @e2e @regression @positive
   Scenario: [469.22] Generate storage tools in a new project with scaffold_api
     Given a new project has the stock bootstrap without mountMcp
     When MCP scaffold_api generates the project
-    Then package.json declares "@apso/mcp" at "^0.7.0"
+    Then package.json declares "@apso/mcp" at "^0.8.0"
     And the bootstrap file contains one mountMcp call
     When MCP scaffold_api generates a new project without an auth block
     Then the result says that storage tools need an auth block
@@ -253,5 +227,5 @@ Feature: Hosted storage tools for generated TypeScript services
     When I run "apso generate --language typescript --skip-format"
     Then the command succeeds
     And "src/autogen/guards/storage.ts" exists and GuardsModule registers its provider
-    And package.json declares "@apso/mcp" at "^0.7.0"
+    And package.json declares "@apso/mcp" at "^0.8.0"
     And the bootstrap file contains one mountMcp call
