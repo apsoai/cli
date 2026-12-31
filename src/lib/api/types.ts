@@ -217,7 +217,7 @@ export interface ApiRequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
   /**
-   * Request body (will be JSON stringified)
+   * Request body. A Buffer is sent byte for byte. Each other value is sent as JSON.
    */
   body?: unknown;
 

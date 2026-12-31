@@ -1,0 +1,158 @@
+{
+  "mcp and auth": {
+    "apsorc": {
+      "version": 2,
+      "rootFolder": ".",
+      "language": "go",
+      "apiType": "Rest",
+      "entities": [
+        {
+          "name": "Invoice",
+          "created_at": true,
+          "updated_at": true,
+          "scopeBy": "organizationId",
+          "mcp": true,
+          "fields": [
+            {
+              "name": "total",
+              "type": "integer"
+            },
+            {
+              "name": "organizationId",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "relationships": [],
+      "auth": {
+        "provider": "jwt",
+        "jwt": {
+          "issuer": "https://issuer.example.com/",
+          "audience": "api"
+        },
+        "claims": {
+          "organizationId": "org_id"
+        }
+      }
+    },
+    "files": {
+      "autogen/dto/invoice.go": "86d206d8936ab565218afb98a2275b54df60831c8e8e9e3e4499dd83e0954f35",
+      "autogen/handlers/invoice.go": "370a2740b19e4d73692c4e4f948fd3b1680a72b9fb4c2f09362cfbf8e79d3591",
+      "autogen/handlers/scope.go": "3f57d7c586c2c61606f78716640b149a8f4b233ec29086f6e59824ceaf6b2ff9",
+      "autogen/middleware/auth.go": "32899ec7ea652f08c82ade1099206d4f250dc91bdfecf15bd1b9189d030bf2f3",
+      "autogen/middleware/request_log.go": "d7f7b63870738d5e31073ca89999670420dd8d94d3f998af4ece0bbf83702a40",
+      "autogen/models/bigint.go": "ae8bf55e038990dc07a2b84561846aab4881e9d8fcc011e7a59e9f01cc62a613",
+      "autogen/models/invoice.go": "d671de8a4a546d282e061f5e86996d8ff0a911b34f80ac621ab9479abb14dc96",
+      "autogen/models/registry.go": "ebbead9884f94b60c91c5de478d251ab665514877185584e3b3253feebc9272d",
+      "autogen/models/schema.go": "e9b29ecd5f187fa9ee303a9a7121563d510a951444370c75d816b46a549d86cd",
+      "autogen/routes/mcp.go": "d1b211ca76ca27956f4a4b44652cdeeddf28ea60a11b1e8188bd74379e7b4aff",
+      "autogen/routes/routes.go": "8007e512b6edd22ae193dd9eb9a7dd936e1069d17572f58080b7c498df3c286d",
+      "autogen/services/invoice.go": "01eee8efe451af450a0fd67440b6156a667b1c5b03712ff529eb275f8ef7493e",
+      "autogen/services/scope.go": "09981d332fc24bb9f2abb512500765e3ad336deb0a7401a072a0859ccda98d77",
+      "autogen/utils/query.go": "a8f9ee826ccadc8b16c4d32b9129918ef8fc713e8d94c9fbbca19538c8780567",
+      "autogen/utils/types.go": "7c598ebc111afa30b09f73f97bde884f76d59384eac5c4132c8ff58f16f1ad2c",
+      "cmd/main.go": "f35d25e9a848d6aeef8b4692b8f405ef79887e08beec4f0fc7ad9130e6c76418"
+    }
+  },
+  "auth only": {
+    "apsorc": {
+      "version": 2,
+      "rootFolder": ".",
+      "language": "go",
+      "apiType": "Rest",
+      "entities": [
+        {
+          "name": "Invoice",
+          "created_at": true,
+          "updated_at": true,
+          "scopeBy": "organizationId",
+          "fields": [
+            {
+              "name": "total",
+              "type": "integer"
+            },
+            {
+              "name": "organizationId",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "relationships": [],
+      "auth": {
+        "provider": "jwt",
+        "jwt": {
+          "issuer": "https://issuer.example.com/",
+          "audience": "api"
+        },
+        "claims": {
+          "organizationId": "org_id"
+        }
+      }
+    },
+    "files": {
+      "autogen/dto/invoice.go": "86d206d8936ab565218afb98a2275b54df60831c8e8e9e3e4499dd83e0954f35",
+      "autogen/handlers/invoice.go": "370a2740b19e4d73692c4e4f948fd3b1680a72b9fb4c2f09362cfbf8e79d3591",
+      "autogen/handlers/scope.go": "3f57d7c586c2c61606f78716640b149a8f4b233ec29086f6e59824ceaf6b2ff9",
+      "autogen/middleware/auth.go": "c4c07fd9feccf64adfac5cb5a51f2fea7a379a4c23e3ef7b0d3c330f6be4ddf7",
+      "autogen/middleware/request_log.go": "d7f7b63870738d5e31073ca89999670420dd8d94d3f998af4ece0bbf83702a40",
+      "autogen/models/bigint.go": "ae8bf55e038990dc07a2b84561846aab4881e9d8fcc011e7a59e9f01cc62a613",
+      "autogen/models/invoice.go": "d671de8a4a546d282e061f5e86996d8ff0a911b34f80ac621ab9479abb14dc96",
+      "autogen/models/registry.go": "ebbead9884f94b60c91c5de478d251ab665514877185584e3b3253feebc9272d",
+      "autogen/models/schema.go": "e9b29ecd5f187fa9ee303a9a7121563d510a951444370c75d816b46a549d86cd",
+      "autogen/routes/routes.go": "8007e512b6edd22ae193dd9eb9a7dd936e1069d17572f58080b7c498df3c286d",
+      "autogen/services/invoice.go": "01eee8efe451af450a0fd67440b6156a667b1c5b03712ff529eb275f8ef7493e",
+      "autogen/services/scope.go": "09981d332fc24bb9f2abb512500765e3ad336deb0a7401a072a0859ccda98d77",
+      "autogen/utils/query.go": "a8f9ee826ccadc8b16c4d32b9129918ef8fc713e8d94c9fbbca19538c8780567",
+      "autogen/utils/types.go": "7c598ebc111afa30b09f73f97bde884f76d59384eac5c4132c8ff58f16f1ad2c",
+      "cmd/main.go": "98f050373e826d2ab2e94318e9ecd0b53a0e4bcc5c4a03ffdb2da7be87e7bd2b"
+    }
+  },
+  "mcp only": {
+    "apsorc": {
+      "version": 2,
+      "rootFolder": ".",
+      "language": "go",
+      "apiType": "Rest",
+      "entities": [
+        {
+          "name": "Invoice",
+          "created_at": true,
+          "updated_at": true,
+          "scopeBy": "organizationId",
+          "mcp": [
+            "read"
+          ],
+          "fields": [
+            {
+              "name": "total",
+              "type": "integer"
+            },
+            {
+              "name": "organizationId",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "relationships": []
+    },
+    "files": {
+      "autogen/dto/invoice.go": "69bc46c19b40de7154d395c55e280d95fda8281cfcaae38d855f014c330cba18",
+      "autogen/handlers/invoice.go": "a06e86b9e308578594d894856bacfb9005e3e5adefe54f0bb532df4fa702b1b0",
+      "autogen/middleware/auth.go": "fbdcbe3fede38bf9d7fe3ee0a288b0279aa8f44f0e77627d47b84370db9db34a",
+      "autogen/middleware/request_log.go": "d7f7b63870738d5e31073ca89999670420dd8d94d3f998af4ece0bbf83702a40",
+      "autogen/models/bigint.go": "ae8bf55e038990dc07a2b84561846aab4881e9d8fcc011e7a59e9f01cc62a613",
+      "autogen/models/invoice.go": "d671de8a4a546d282e061f5e86996d8ff0a911b34f80ac621ab9479abb14dc96",
+      "autogen/models/registry.go": "ebbead9884f94b60c91c5de478d251ab665514877185584e3b3253feebc9272d",
+      "autogen/models/schema.go": "e9b29ecd5f187fa9ee303a9a7121563d510a951444370c75d816b46a549d86cd",
+      "autogen/routes/mcp.go": "cc11f68a88065a47aee4f52aa66988874e1457a81c73cafb8750f03f768f9704",
+      "autogen/routes/routes.go": "8007e512b6edd22ae193dd9eb9a7dd936e1069d17572f58080b7c498df3c286d",
+      "autogen/services/invoice.go": "db616f37fa5133cbff66bb19942a405f6ac750db4af7af1d88e4af8c54343b95",
+      "autogen/utils/query.go": "a8f9ee826ccadc8b16c4d32b9129918ef8fc713e8d94c9fbbca19538c8780567",
+      "autogen/utils/types.go": "7c598ebc111afa30b09f73f97bde884f76d59384eac5c4132c8ff58f16f1ad2c",
+      "cmd/main.go": "f35d25e9a848d6aeef8b4692b8f405ef79887e08beec4f0fc7ad9130e6c76418"
+    }
+  }
+}

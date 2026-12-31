@@ -23,6 +23,11 @@ package routes
 // permissions and tenant scoping run exactly as they do for a REST caller.
 // Tools never call a service or the database.
 //
+<% if (it.storage) { -%>
+// The storage tools are the exception: they are not routes. storage.go sends
+// their calls to the Apso storage API, for a signed-in user on /mcp only.
+//
+<% } -%>
 // Gin has no OpenAPI document at run time, so each tool's input schema is
 // written here from .apsorc: path and query parameters are top-level
 // arguments, the JSON body is the "body" argument.
@@ -287,6 +292,15 @@ func mcpCall(ctx context.Context, engine http.Handler, base string, t MCPTool, r
 // registered on. Call it after RegisterAllRoutes.
 func MountMCP(r *gin.Engine, api *gin.RouterGroup) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "api", Version: "1.0"}, nil)
+<% if (it.storage) { -%>
+	// /mcp has two more servers: the route tools with the file tools, and the
+	// same with create_file_link for a platform operator. server itself has no
+	// storage tool: it answers /mcp/internal, where a caller has no tenant.
+	external := mcp.NewServer(&mcp.Implementation{Name: "api", Version: "1.0"}, nil)
+	operators := mcp.NewServer(&mcp.Implementation{Name: "api", Version: "1.0"}, nil)
+	storage := readStorageBinding()
+	storage.addTools(external, operators)
+<% } -%>
 	seen := map[string]bool{}
 	for _, t := range mcpTools {
 		t := t
@@ -294,7 +308,15 @@ func MountMCP(r *gin.Engine, api *gin.RouterGroup) {
 			panic(fmt.Sprintf("MCP tool %s %s: another tool is already named %q", t.Method, t.Path, t.Name))
 		}
 		seen[t.Name] = true
+<% if (it.storage) { -%>
+		if _, reserved := storageTools[t.Name]; reserved {
+			panic(fmt.Sprintf("MCP tool %s %s: %q is the name of a storage tool", t.Method, t.Path, t.Name))
+		}
+<% } -%>
 		destructive := t.Method == http.MethodDelete
+<% if (it.storage) { -%>
+		for _, server := range []*mcp.Server{server, external, operators} {
+<% } -%>
 		server.AddTool(&mcp.Tool{
 			Name:        t.Name,
 			Description: t.Description,
@@ -303,9 +325,25 @@ func MountMCP(r *gin.Engine, api *gin.RouterGroup) {
 		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return mcpCall(ctx, r, api.BasePath(), t, req), nil
 		})
+<% if (it.storage) { -%>
+		}
+<% } -%>
 	}
 	handler := mcp.NewStreamableHTTPHandler(
+<% if (it.storage) { -%>
+		func(r *http.Request) *mcp.Server {
+			operator, signedIn := storageOperator(r.Context())
+			if !signedIn {
+				return server
+			}
+			if storage.permitsLinks(r.Context(), operator) {
+				return operators
+			}
+			return external
+		},
+<% } else { -%>
 		func(*http.Request) *mcp.Server { return server },
+<% } -%>
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
 	)
 
@@ -326,6 +364,9 @@ func MountMCP(r *gin.Engine, api *gin.RouterGroup) {
 				for _, name := range ignored {
 					c.Request.Header.Del(name)
 				}
+<% if (it.storage) { -%>
+				takeStorageOperator(c, suffix == "")
+<% } -%>
 				// The 401 is what starts sign-in: it points the client at the
 				// metadata. Set before the auth check answers, cleared once it passes.
 				if challenge {

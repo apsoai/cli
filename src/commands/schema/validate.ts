@@ -1,7 +1,7 @@
 import { Flags } from "@oclif/core";
 import BaseCommand from "../../lib/base-command";
 import { tenantClaimWarnings } from "../../lib/guards";
-import { hostedStorageBuckets } from "../../lib/hosted-storage";
+import { hostedStorageBuckets, storageToolWarnings } from "../../lib/hosted-storage";
 import { credentials, projectLink } from "../../lib/config";
 import { schemaApi } from "../../lib/api/services";
 import { formatLintReport } from "@apso/schema-tools";
@@ -126,6 +126,7 @@ export async function localSchemaCheck(): Promise<LocalSchemaCheck> {
   result.parsed = parsed;
   const storageTools = parsed.language === "python" && hostedStorageBuckets(parsed.auth, parsed.storage).length > 0;
   result.warnings.push(...tenantClaimWarnings(parsed.entities, parsed.auth, storageTools));
+  if (parsed.language === "go") result.warnings.push(...storageToolWarnings(parsed));
 
   const schema = apsorcToServiceSchema(parsed);
   let fields = 0;

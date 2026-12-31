@@ -27,6 +27,19 @@ Requires Node.js 22 or higher.
 
 Apso works as an MCP server inside Claude Code, Cursor, Windsurf, and other MCP-compatible editors. Your AI assistant can design schemas, generate APIs, and deploy backends through conversation.
 
+**Optional file tools**
+
+Each `apso mcp serve` process can access one provisioned storage bucket. This feature requires a platform deployment that supports the storage API.
+
+1. Set `APSO_STORAGE_TARGET` to `<platform>/<workspaceId>/<serviceId>/<environment>/<tenant>/<bucketUUID>` in the MCP process environment. Use `staging` or `prod` for the platform.
+2. For file operations, supply a short-lived application JWT in `APSO_STORAGE_APPLICATION_TOKEN`. The platform checks the grants for each call.
+3. If an operator needs temporary links, supply their platform session token in `APSO_STORAGE_OPERATOR_TOKEN`. Keep tokens out of project files and tool arguments.
+4. Restart the process after a token change.
+
+`list_files` returns object and version IDs. `upload_file` and `download_file` use Base64 for files up to 1 MiB. For upload retries, reuse the original attempt UUID. Require client approval for `delete_file`, which requires a version ID and `confirm: true`. Treat URLs from `create_file_link` as secrets.
+
+This command does not change a deployed service's MCP endpoints.
+
 **Claude Code**
 
 ```bash
@@ -169,6 +182,25 @@ Signed-in users get `upload_file`, `list_files`, `download_file` and `delete_fil
 
 The platform must supply the variable `APSO_STORAGE_CONFIG` and trust your sign-in provider. Without the variable, the service lists no file tools. See [Storage tools](docs/access-rules.md#storage-tools-in-python).
 
+### File tools for a Go service
+
+A Go service with an `auth` block and one or more [storage buckets](#storage-declarations) in `.apsorc` serves file tools at `/mcp`. No entity needs `mcp`.
+
+| Tool | Result |
+|------|--------|
+| `upload_file` | Stores a file of up to 1 MiB and returns its `id` and `versionId` |
+| `list_files` | Lists the current version of each file |
+| `download_file` | Returns one version of a file of up to 1 MiB, as Base64 |
+| `delete_file` | Deletes one version of a file |
+| `create_file_link` | Creates a temporary link to one version. For platform operators only |
+
+- Each signed-in user of a tenant can use all files of that tenant. The storage grants belong to the service, not to one user.
+- `list_files` gives only the current version. If you need to delete an earlier version, keep the `versionId` from the `upload_file` result.
+- The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. After a change to one of them, restart the service.
+- An entity tool cannot have the name of a file tool. For example, `apso generate` refuses `"mcp": true` on an entity `File`.
+
+See [Storage tools in Go](docs/access-rules.md#storage-tools-in-go) for the configuration and the operator header.
+
 ## Append-only entities
 
 Set `"appendOnly": true` on an entity such as an audit log. Its generated
@@ -200,7 +232,7 @@ its foreign key `ON DELETE` or `ON UPDATE` actions.
 | [projects](#apso-projects) | | List services in a workspace |
 | [config](#apso-config) | `get`, `set`, `reset` | View or modify CLI configuration |
 | [schema](#apso-schema) | `diff`, `push`, `pull`, `validate` | Manage schema sync with platform |
-| [storage](#apso-storage-create) | `create`, `list`, `access`, `download`, `link`, `rm` | Manage storage buckets, their access and their files |
+| [storage](#apso-storage-create) | `create`, `list`, `access`, `upload`, `files`, `download`, `link`, `rm` | Manage storage buckets, their access and their files |
 | [mcp serve](#mcp-server-ai-editor-integration) | | Start MCP server for AI editors |
 
 ## Command reference
@@ -500,6 +532,42 @@ apso storage access invoices --private --json
 
 Use one of `--public` and `--private`. The command asks for a confirmation before it changes a bucket to public access. If the terminal is not interactive, `--public` also needs `--yes`. A change to private access needs no confirmation.
 
+### `apso storage upload`
+
+Upload one local file to a storage bucket of the linked service. Only a workspace Owner or Admin with deploy access can use this command. The command uses your Apso login and needs no storage provider key.
+
+```bash
+apso storage upload invoices reports/january.pdf
+apso storage upload invoices reports/january.pdf --env staging --tenant acme
+apso storage upload invoices reports/january.pdf --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+The name in the bucket is the last part of the local path. The name cannot contain `%`, a backslash or a control character. If the bucket has a file with that name, the upload makes a new version of the file. The platform server accepts files of up to about 4.5 MB.
+
+If an upload does not complete, run the same command again. The CLI continues the same attempt, so the server does not store a duplicate version. For this purpose, the CLI keeps a random identifier in `~/.apso/storage-uploads/` until the upload is complete.
+
+### `apso storage files`
+
+List all the files of a storage bucket with their size in bytes and the time of their last change. Only a workspace Owner or Admin with deploy access can use this command.
+
+```bash
+apso storage files invoices
+apso storage files invoices --env staging --tenant acme
+apso storage files invoices --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
 ### `apso storage download`
 
 Download a stored file of the linked service. Only a workspace Owner or Admin with deploy access can use this command.
@@ -663,6 +731,8 @@ If `versioning` is absent, the CLI makes no versioning request.
 Only `buckets`, `name`, `public`, and `versioning` are permitted at their respective levels.
 Provider credentials never belong in `.apsorc`.
 The CLI cannot find a credential in a valid bucket name.
+
+To add storage tools to a deployed service, see [Add hosted storage tools to an existing service](docs/hosted-storage-upgrade.md).
 
 Validate the declaration with `apso schema validate --local`.
 Code generation preserves the declaration and makes no provider request.

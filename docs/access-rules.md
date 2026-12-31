@@ -341,6 +341,38 @@ A Python service serves file tools at `/mcp` when `.apsorc` has an `auth` block 
 
 `create_file_link` needs a platform session of a workspace Owner or Admin. The MCP client sends that session token in the `x-apso-operator-token` header on each request, next to the user's own token. The service asks the platform on each tool list, and lists the tool only when the platform permits the operator. The platform checks the operator again when it creates the link. The service does not store the token, log it or send it to a route. The platform refuses this check for a service environment with two or more tenants, so the tool is not listed there.
 
+## Storage tools in Go
+
+A Go service serves file tools at `/mcp` when `.apsorc` has an `auth` block and one or more entries in `storage.buckets` ([apsoai/cli#471](https://github.com/apsoai/cli/issues/471)). `apso generate` writes them to `autogen/routes/storage.go`. With buckets and no `auth` block it writes no file tools and prints a warning.
+
+- These tools are not routes. The service sends each call to the Apso storage API. The platform checks the service, the tenant and the storage grant again for each request.
+- The tenant comes from the verified token of the user. A caller cannot name a tenant, a workspace, a service, an environment or a bucket ID.
+- If an entity has `scopeBy`, a user with no tenant gets `No tenant in the auth context`. If no entity has `scopeBy`, the service uses the tenant `default`.
+- A caller at `/mcp/internal` has no tenant, so that address has no storage tool.
+- An entity tool or a tool from `RegisterMCPTool` cannot have the name of a storage tool. `apso generate` refuses the entity. The service does not start with the hand-written tool.
+
+### Storage configuration
+
+The platform supplies two variables. The service reads them when it starts, so a new value needs a restart.
+
+- `APSO_STORAGE_CONFIG` is JSON with no credential. `apiUrl` must use HTTPS. HTTP is permitted only for `localhost`, `127.0.0.1` and `[::1]`. The service uses only the buckets that `.apsorc` also declares.
+
+  ```json
+  {"apiUrl":"https://api.apso.dev","workspaceId":"1","serviceId":"2","environment":"staging","buckets":{"invoices":"<bucket UUID>"}}
+  ```
+
+- `APSO_STORAGE_SIGNING_KEY` is the P-256 private key of the service environment, in PKCS#8 PEM format. For each tool call the service signs a token that expires after 60 seconds. It does not send the sign-in token of the user to the platform.
+
+If a variable is absent or not valid, the service operates with no storage tools. One log line at the start names the variable and does not show its value.
+
+The platform writes the buckets of the tenant `default` in `APSO_STORAGE_CONFIG`. The service always sends the tenant of the caller. If the bucket belongs to a different tenant, the platform answers HTTP 404.
+
+### File links
+
+`create_file_link` needs a platform session that can create links. The MCP client sends that session in the `x-apso-operator-token` header on each request, together with the token of the user. The service sends the session only to the platform. It does not store it, log it or give it to a route.
+
+For each `/mcp` request with this header, the service asks the platform if the operator is permitted. The limit for the answer is 5 seconds. The service keeps no answer, so each such request has this delay. A request without the header has no added delay. If the platform does not permit the operator, the tool is not listed and the file tools stay available. The platform checks the operator again when it creates the link.
+
 ## Agent roles per operation
 
 In TypeScript, use an operation map on an entity to limit which roles can use each tool (R33).

@@ -1,10 +1,8 @@
+import { getScopedEntities, mcpToolNames } from "./guards";
 import { StorageConfig } from "./storage";
-import { AuthConfig, Entity } from "./types";
+import { AuthConfig, Entity, ResolvedJwtAuth, resolveJwtProviders } from "./types";
 
-/**
- * The hosted file tools a Python service serves at /mcp for the buckets in
- * .apsorc (apsoai/cli#470). The generated storage.py defines the same names.
- */
+/** The hosted file tools a service serves at /mcp for the storage buckets in .apsorc. */
 export const STORAGE_TOOL_NAMES = [
   "upload_file",
   "list_files",
@@ -13,23 +11,97 @@ export const STORAGE_TOOL_NAMES = [
   "create_file_link",
 ];
 
+type HostedConfig = { entities?: Entity[]; auth?: AuthConfig; storage?: StorageConfig };
+
 /**
- * The buckets a Python service's hosted storage tools can use. Empty when the
- * service has no such tools: they need a bucket, and an auth block to give
- * each call a signed-in user.
+ * Read the sign-in providers of a service.
+ * @param {AuthConfig} auth - The .apsorc auth block.
+ * @returns {ResolvedJwtAuth[] | undefined} The providers, or undefined when the block is not valid.
  */
-export function hostedStorageBuckets(auth?: AuthConfig, storage?: StorageConfig): string[] {
-  if (!auth) return [];
-  return [...new Set((storage?.buckets ?? []).map((bucket) => bucket.name))];
+function signInProviders(auth?: AuthConfig): ResolvedJwtAuth[] | undefined {
+  let providers: ResolvedJwtAuth[] | undefined;
+  try {
+    providers = resolveJwtProviders(auth);
+  } catch {
+    // generateGuards reports an auth block that is not valid.
+  }
+  return providers;
 }
 
-/** True when a Python or Go service needs its MCP module, wiring and library. */
+/**
+ * The buckets the hosted storage tools can use, in the .apsorc order. Empty
+ * when the service has no such tools: they need a bucket, and a sign-in
+ * provider to give each call a user.
+ * @param {AuthConfig} auth - The .apsorc auth block.
+ * @param {StorageConfig} storage - The .apsorc storage block.
+ * @returns {string[]} The bucket names.
+ */
+export function hostedStorageBuckets(auth?: AuthConfig, storage?: StorageConfig): string[] {
+  const buckets = storage?.buckets ?? [];
+  if (buckets.length === 0 || !signInProviders(auth)?.length) return [];
+  return buckets.map((bucket) => bucket.name);
+}
+
+/**
+ * Tell if a Python or Go service needs its MCP module, wiring and library.
+ * @param {string} language - The language of the service.
+ * @param {object} config - The entities, auth and storage of .apsorc.
+ * @returns {boolean} True when an entity has mcp or the storage tools are on.
+ */
 export function servesMcp(
   language: string,
-  config: { entities: Entity[]; auth?: AuthConfig; storage?: StorageConfig }
+  config: HostedConfig & { entities: Entity[] }
 ): boolean {
   return (
     config.entities.some((entity) => entity.mcp) ||
-    (language === "python" && hostedStorageBuckets(config.auth, config.storage).length > 0)
+    ((language === "python" || language === "go") && hostedStorageBuckets(config.auth, config.storage).length > 0)
   );
+}
+
+/**
+ * Find the entities whose MCP tools take the name of a storage tool.
+ * @param {object} config - The entities, auth and storage of .apsorc.
+ * @returns {string[]} One message per entity.
+ */
+export function storageToolErrors({ entities = [], auth, storage }: HostedConfig): string[] {
+  if (hostedStorageBuckets(auth, storage).length === 0) return [];
+  return entities.flatMap((entity) => {
+    let names;
+    try {
+      names = mcpToolNames(entity, auth);
+    } catch {
+      // generateGuards reports an mcp setting that is not valid.
+      return [];
+    }
+    const { mcp, mcpName, mcpPluralName } = names;
+    const taken = mcp
+      .flatMap((op) => (op === "read" ? [`list_${mcpPluralName}`, `get_${mcpName}`] : [`${op}_${mcpName}`]))
+      .filter((name) => STORAGE_TOOL_NAMES.includes(name));
+    if (taken.length === 0) return [];
+    const reserved = taken.length === 1 ? "is the name of a storage tool" : "are names of storage tools";
+    return [
+      `${entity.name}.mcp: ${taken.join(" and ")} ${reserved}. Change the mcp setting of ${entity.name} to leave out ${taken.length === 1 ? "that tool" : "those tools"}.`,
+    ];
+  });
+}
+
+/**
+ * Tell why storage in .apsorc gives no storage tools, or gives tools that refuse some users.
+ * @param {object} config - The entities, auth and storage of .apsorc.
+ * @returns {string[]} The warnings.
+ */
+export function storageToolWarnings({ entities = [], auth, storage }: HostedConfig): string[] {
+  if (!storage?.buckets.length) return [];
+  const providers = signInProviders(auth);
+  if (!providers) return [];
+  if (providers.length === 0)
+    return ["The storage tools need an auth block with a sign-in provider in .apsorc, so none were generated."];
+  const scoped = getScopedEntities(entities).map((entity) => entity.name);
+  if (scoped.length === 0) return [];
+  return providers
+    .filter((p) => !p.claims.workspaceId && !p.claims.organizationId)
+    .map(
+      (p) =>
+        `auth provider "${p.provider}" (${p.issuer}) has no tenant claim, but ${scoped.join(", ")} ${scoped.length === 1 ? "has" : "have"} scopeBy. Each storage tool call with a token from this provider gets "No tenant in the auth context". Set auth.claims.organizationId to the claim that holds the tenant.`
+    );
 }

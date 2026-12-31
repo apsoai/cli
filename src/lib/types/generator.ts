@@ -155,9 +155,7 @@ export interface GeneratorConfig {
    */
   http?: boolean;
 
-  /**
-   * Storage buckets the service declares (optional)
-   */
+  /** Storage buckets; a Python or Go service with sign-in gets hosted file tools for them. */
   storage?: StorageConfig;
 
   /**
