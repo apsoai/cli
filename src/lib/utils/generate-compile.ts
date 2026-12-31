@@ -137,7 +137,7 @@ async function checkGo(dir: string): Promise<Compilation> {
   }
   if (!result.ok && !result.error) {
     const diagnostics = result.output.trim().split("\n").filter(
-      (line) => line && !/^go: downloading |^\s+go (get|mod tidy)\b/.test(line)
+      (line) => line && !/^go: downloading |^\s+go (get|mod (download|tidy))\b/.test(line)
     );
     // Check every diagnostic so a missing module cannot hide a compiler error.
     if (diagnostics.length > 0 && diagnostics.every((line) =>

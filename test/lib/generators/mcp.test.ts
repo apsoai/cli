@@ -1,13 +1,15 @@
-import { expect, describe, test } from "@jest/globals";
+import { expect, describe, jest, test } from "@jest/globals";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import Generate from "../../../src/commands/generate";
 import { MCP_DEP, ensureAppMcpWiring, ensureMcpWiring } from "../../../src/lib/utils/crud-deps";
 import { mcpOperations } from "../../../src/lib/guards";
 import { GoGenerator } from "../../../src/lib/generators/go";
 import { PythonGenerator } from "../../../src/lib/generators/python";
 import { TypeScriptGenerator } from "../../../src/lib/generators/typescript";
 import { AuthConfig, Entity, GeneratorConfig, TargetLanguage } from "../../../src/lib/types";
+import { GO_MAIN } from "../../helpers/go-main";
 
 const invoice = (mcp?: unknown): Entity => ({
   name: "LineItem",
@@ -207,6 +209,111 @@ describe("ensureAppMcpWiring", () => {
     expect(fs.readFileSync(path.join(py, "app/main.py"), "utf8")).toBe("app = make_app()\n");
     const go = app("cmd/main.go", "package main\n");
     expect(() => ensureAppMcpWiring(go, "go")).toThrow("routes.MountMCP");
+  });
+});
+
+// apsoai/cli#495: the MCP SDK version in go.mod, and the Host header setting.
+describe("a Go service with the MCP SDK", () => {
+  const SDK = "github.com/modelcontextprotocol/go-sdk";
+  const EMPTY = "module app\n\ngo 1.25.0\n";
+  const auth = { provider: "jwt", jwt: { issuer: "https://issuer.example.com/", audience: "api" } };
+  const note = { name: "Note", fields: [{ name: "title", type: "text" }] };
+  const withMcp = { entities: [{ ...note, mcp: true }] };
+
+  // Run the generate command in a Go project with this go.mod.
+  const generate = async (goMod: string, extra: object) => {
+    const dir = app("cmd/main.go", GO_MAIN);
+    fs.writeFileSync(path.join(dir, "go.mod"), goMod);
+    fs.writeFileSync(
+      path.join(dir, ".apsorc"),
+      JSON.stringify({ version: 2, rootFolder: ".", language: "go", apiType: "Rest", auth, relationships: [], ...extra })
+    );
+    const output: string[] = [];
+    const log = jest.spyOn(console, "log").mockImplementation((text?: unknown) => {
+      output.push(String(text));
+    });
+    const cwd = process.cwd();
+    process.chdir(dir);
+    try {
+      await Generate.run(["--language", "go"]);
+      const read = (file: string) => fs.readFileSync(path.join(dir, file)).toString();
+      const updated = /\(updated ([^)]*)\)/.exec(output.join("\n"))?.[1].split(", ") ?? [];
+      return { goMod: read("go.mod"), updated, read };
+    } finally {
+      process.chdir(cwd);
+      log.mockRestore();
+    }
+  };
+
+  test.each([
+    ["an entity with mcp set to true", withMcp],
+    ["a storage bucket and no entity that has mcp", { entities: [note], storage: { buckets: [{ name: "invoices" }] } }],
+  ])("[495.6] pins the SDK version in go.mod for %s", async (_name, extra) => {
+    const { goMod, updated } = await generate(EMPTY, extra);
+    expect(goMod).toBe(`${EMPTY}\nrequire ${SDK} v1.9.1\n`);
+    expect(updated).toContain("go.mod");
+  });
+
+  test.each([
+    ["v1.4.1", "v1.9.1"],
+    ["v1.4.1 // indirect", "v1.9.1 // indirect"],
+    ["v1.9.1-pre.1", "v1.9.1"],
+    ["v1.9.1", "v1.9.1"],
+    ["v1.10.0", "v1.10.0"],
+    ["v1.10.0-rc.1", "v1.10.0-rc.1"],
+  ])("[495.8] applies the minimum version to a go.mod that requires %s", async (declared, result) => {
+    for (const goMod of [
+      (version: string) => `${EMPTY}\nrequire ${SDK} ${version}\n`,
+      (version: string) => `${EMPTY}\nrequire (\n\tgithub.com/gin-gonic/gin v1.9.1\n\t${SDK} ${version}\n)\n`,
+    ]) {
+      // eslint-disable-next-line no-await-in-loop -- each run changes the working directory
+      const generated = await generate(goMod(declared), withMcp);
+      expect(generated.goMod).toBe(goMod(result));
+      expect(generated.updated.includes("go.mod")).toBe(declared !== result);
+    }
+  });
+
+  test.each([
+    ["no storage block", {}],
+    ["an empty buckets array", { storage: { buckets: [] } }],
+  ])("[495.9] leaves go.mod unchanged with no mcp and %s", async (_name, extra) => {
+    const { goMod, updated } = await generate(EMPTY, { entities: [note], ...extra });
+    expect(goMod).toBe(EMPTY);
+    expect(updated).toEqual([]);
+  });
+
+  test("[495.10] records the reason for the hosted Host header setting", async () => {
+    const { read } = await generate(EMPTY, withMcp);
+    const lines = read("autogen/routes/mcp.go").split("\n").map((line) => line.trim());
+    const at = lines.findIndex((line) => line.startsWith("DisableLocalhostProtection:"));
+    expect(lines[at]).toContain('os.Getenv("AWS_LAMBDA_FUNCTION_NAME") != ""');
+    let start = at;
+    while (lines[start - 1].startsWith("//")) start -= 1;
+    const comment = lines.slice(start, at).join(" ");
+    for (const text of ["DNS rebinding", "loopback", "token"]) expect(comment).toContain(text);
+  });
+
+  test.each([
+    ["a replace block", `\nreplace (\n\t${SDK} v1.4.1 => ../go-sdk\n)\n`],
+    ["an exclude block", `\nexclude (\n\t${SDK} v1.4.1\n)\n`],
+    ["a replace line", `\nreplace ${SDK} v1.4.1 => ../go-sdk\n`],
+    ["an exclude line", `\nexclude ${SDK} v1.4.1\n`],
+    ["a comment", `\n// require ${SDK} v1.4.1\n`],
+    ["a comment in a require block", `\nrequire (\n\t// ${SDK} v1.4.1\n)\n`],
+    ["a longer module path", `\nrequire ${SDK}/extra v1.4.1\n`],
+  ])("does not read %s as the requirement", (_name, rest) => {
+    const dir = app("cmd/main.go", "routes.MountMCP(r, api)\n");
+    fs.writeFileSync(path.join(dir, "go.mod"), EMPTY + rest);
+    expect(ensureAppMcpWiring(dir, "go")).toEqual(["go.mod"]);
+    expect(fs.readFileSync(path.join(dir, "go.mod")).toString()).toBe(`${EMPTY}${rest}\nrequire ${SDK} v1.9.1\n`);
+    expect(ensureAppMcpWiring(dir, "go")).toEqual([]);
+  });
+
+  test("a go.mod with no newline at its end gets the requirement on its own line", () => {
+    const dir = app("cmd/main.go", "routes.MountMCP(r, api)\n");
+    fs.writeFileSync(path.join(dir, "go.mod"), EMPTY.trimEnd());
+    expect(ensureAppMcpWiring(dir, "go")).toEqual(["go.mod"]);
+    expect(fs.readFileSync(path.join(dir, "go.mod")).toString()).toBe(`${EMPTY}\nrequire ${SDK} v1.9.1\n`);
   });
 });
 

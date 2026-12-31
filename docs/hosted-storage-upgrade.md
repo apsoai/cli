@@ -8,7 +8,7 @@ Use this guide if you have a deployed service without hosted storage tools. Afte
 | --- | --- | --- |
 | TypeScript | Not released | `@apso/mcp` 0.6.0 |
 | Python | Not released | No shared Apso package. `apso generate` adds the public library `mcp>=2.3,<3`. |
-| Go | Not released | No shared Apso package. The generated code uses `github.com/modelcontextprotocol/go-sdk`. |
+| Go | Not released | No shared Apso package. `apso generate` requires `github.com/modelcontextprotocol/go-sdk` at `v1.9.1` or later in `go.mod`. |
 
 The hosted storage tools are not available while a cell says `Not released`.
 
