@@ -7,6 +7,18 @@ import { LANGUAGES, RULES, createReport, ruleIdsOf } from "../../../src/lib/acce
 import { setClaim } from "../../../src/lib/access/tokens";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 
+describe("the storage policy rules (rules.json)", () => {
+  it("[509.11] lists the storage policy rules as pending for each language", () => {
+    for (const id of ["R36", "R37", "R38"]) {
+      expect(RULES.find((rule) => rule.id === id)).toMatchObject({
+        group: "Storage",
+        status: { typescript: "pending", python: "pending", go: "pending" },
+        issue: "apsoai/cli#508",
+      });
+    }
+  });
+});
+
 const root = path.join(__dirname, "..", "..", "..");
 const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8");
 const code = (source: string) =>

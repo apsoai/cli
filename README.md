@@ -747,7 +747,36 @@ The CLI preserves the exact name.
 The optional `public` flag defaults to false.
 The optional `versioning` flag accepts a boolean.
 If `versioning` is absent, the CLI makes no versioning request.
-Only `buckets`, `name`, `public`, and `versioning` are permitted at their respective levels.
+Only `buckets`, `name`, `public`, `versioning`, and `policies` are permitted at their respective levels.
+
+The optional `policies` list declares which application users can use the files of a bucket.
+
+```json
+{
+  "storage": {
+    "buckets": [
+      {
+        "name": "invoices",
+        "policies": [
+          { "operations": ["download"], "condition": { "type": "signed-in" } },
+          { "operations": ["upload", "list", "download", "remove"], "condition": { "type": "folder", "claim": "sub" } }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- Each policy requires `operations` and `condition`, and permits no other field.
+- `operations` contains one or more of `upload`, `list`, `download`, and `remove`.
+- The condition `signed-in` permits any user with a verified token. It has no other field.
+- The condition `folder` permits a file when its first folder equals the named `claim` of the user. `claim` requires at least one non-whitespace character, and the CLI preserves the exact name.
+- If a bucket has more than one policy, one policy that permits the call is sufficient.
+- An absent or empty `policies` list gives no user access.
+- The platform records no uploader, so there is no owner condition.
+
+Generated services do not enforce these policies yet. [apsoai/cli#508](https://github.com/apsoai/cli/issues/508) tracks that work.
+
 Provider credentials never belong in `.apsorc`.
 The CLI cannot find a credential in a valid bucket name.
 

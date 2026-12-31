@@ -37,7 +37,7 @@ import * as verify from "../../src/lib/verify";
 
 const root = path.resolve(__dirname, "../..");
 const valid = JSON.parse(fs.readFileSync(path.join(root, "test/apsorc-json/storage-valid.json")).toString());
-const invalid: { label: string; storage: unknown }[] = JSON.parse(fs.readFileSync(path.join(root, "test/apsorc-json/storage-invalid.json")).toString());
+const invalid: { label: string; storage: unknown; scenario?: string; field?: string }[] = JSON.parse(fs.readFileSync(path.join(root, "test/apsorc-json/storage-invalid.json")).toString());
 const storage = valid.storage;
 const secret = "provider-secret-fixture";
 const withoutStorage = () => {
@@ -1017,4 +1017,134 @@ test("[461.19] the current-schema resource keeps its refusal and absent-file rep
   fs.rmSync(".apsorc");
   const { contents } = await currentSchema();
   expect(contents[0]).toMatchObject({ mimeType: "text/plain", text: expect.stringContaining("No .apsorc file found") });
+});
+
+const signedIn = { type: "signed-in" };
+const declare = (policies?: unknown) => ({ buckets: [{ ...storage.buckets[0], ...(policies === undefined ? {} : { policies }) }] });
+const refused = (scenario: string) => invalid.filter((fixture) => fixture.scenario === scenario);
+const matchesJsonSchema = (declaration: unknown) => {
+  const schema = JSON.parse(fs.readFileSync(path.join(root, "apsorc.schema.json")).toString());
+  return new Ajv({ strict: false }).compile(schema.properties.storage)(declaration);
+};
+
+async function expectAccepted(declaration: unknown) {
+  write({ ...valid, storage: declaration });
+  logs = [];
+  await command(SchemaValidate, { local: true }).run();
+  expect(logs).toContain("Validation passed.");
+  expect(parseApsorc().storage).toEqual(declaration);
+  expect(matchesJsonSchema(declaration)).toBe(true);
+}
+
+async function expectRefused(declaration: unknown, field: string): Promise<string> {
+  write({ ...valid, storage: declaration });
+  const error = await command(SchemaValidate, { local: true }).run().catch((error_: unknown) => error_);
+  expect(error).toBeInstanceOf(Error);
+  const { message } = error as Error;
+  // The space after the field stops a match on a longer path.
+  expect(message).toContain(`.apsorc ${field} `);
+  expect(logs).not.toContain("Validation passed.");
+  expect(matchesJsonSchema(declaration)).toBe(false);
+  return message;
+}
+
+describe("storage policies", () => {
+  test("[509.1] accepts a policy for any signed-in user", async () => {
+    await expectAccepted(declare([{ operations: ["upload", "list", "download", "remove"], condition: signedIn }]));
+  });
+
+  test("[509.2] accepts a folder policy on the claim sub", async () => {
+    await expectAccepted(declare([{ operations: ["upload", "list"], condition: { type: "folder", claim: "sub" } }]));
+  });
+
+  test("[509.3] accepts a folder policy on a named claim", async () => {
+    await expectAccepted(declare([{ operations: ["download"], condition: { type: "folder", claim: "org_id" } }]));
+  });
+
+  test("[509.4] accepts a bucket with no policies and with an empty list", async () => {
+    await expectAccepted(declare());
+    await expectAccepted(declare([]));
+  });
+
+  test.each(refused("509.5"))("[509.5] refuses a $label and lists the permitted operations", async ({ storage: declaration, field }) => {
+    const message = await expectRefused(declaration, field!);
+    for (const operation of ["upload", "list", "download", "remove"]) expect(message).toContain(operation);
+    expect(message).not.toContain("delete");
+  });
+
+  test.each(refused("509.6"))("[509.6] refuses a $label", async ({ storage: declaration, field }) => {
+    await expectRefused(declaration, field!);
+  });
+
+  test.each(refused("509.7"))("[509.7] refuses a $label", async ({ storage: declaration, field }) => {
+    await expectRefused(declaration, field!);
+  });
+
+  test.each(refused("509.8"))("[509.8] refuses a $label", async ({ storage: declaration, field }) => {
+    await expectRefused(declaration, field!);
+  });
+
+  test.each(refused("509.9"))("[509.9] refuses $label on each path without the supplied values", async ({ storage: declaration, field }) => {
+    expect(await expectRefused(declaration, field!)).not.toContain(secret);
+    const schema = { ...valid, storage: declaration };
+    const paths: (() => unknown)[] = [
+      () => parseApsorc(),
+      () => parseApsorcV1(schema),
+      () => parseApsorcV2(schema),
+      () => command(SchemaLint, {}).run(),
+      () => Generate.run(["--language", "typescript", "--skip-format"], root),
+      () => command(Deploy, { env: "production", yes: true, "skip-migrate": true, "no-wait": true }).run(),
+      () => command(Doctor, { json: true }).run(),
+      () => currentSchema(),
+    ];
+    for (const run of paths) {
+      // eslint-disable-next-line no-await-in-loop -- each path must refuse the fixture
+      const error = await Promise.resolve().then(run).catch((error_: unknown) => error_);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).not.toContain(secret);
+    }
+    for (const run of [
+      () => validateMcp({ schema_json: JSON.stringify(schema) }),
+      () => validateMcp({}),
+      () => granularTools.lint_schema({}),
+      () => granularTools.scaffold_api({}),
+    ]) {
+      // eslint-disable-next-line no-await-in-loop -- each MCP path must refuse the fixture
+      const result = await run();
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain(secret);
+    }
+    const reported = (telemetry.capturePostHogException as jest.Mock).mock.calls.map(([error]) => String(error));
+    expect(reported.length).toBeGreaterThan(0);
+    expect(reported.join("\n")).not.toContain(secret);
+    expect(JSON.stringify((telemetry.track as jest.Mock).mock.calls)).not.toContain(secret);
+    expect(logs.join("\n")).not.toContain(secret);
+  });
+
+  test("[509.10] schema lint names the policy field, omits the value and keeps the file", async () => {
+    write({ ...valid, storage: declare([{ operations: [secret], condition: signedIn }]) });
+    const before = fs.readFileSync(".apsorc", "utf8");
+    const backup = jest.spyOn(manager, "createBackup");
+    for (const flags of [{}, { fix: true }]) {
+      // eslint-disable-next-line no-await-in-loop -- lint must refuse the file with and without --fix
+      const error = await command(SchemaLint, flags).run().catch((error_: unknown) => error_);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain("storage.buckets[0].policies[0].operations[0]");
+      expect((error as Error).message).not.toContain(secret);
+    }
+    expect(logs.join("\n")).not.toContain(secret);
+    expect(backup).not.toHaveBeenCalled();
+    expect(fs.readFileSync(".apsorc", "utf8")).toBe(before);
+  });
+
+  test.each(refused("509.12"))("[509.12] refuses $label", async ({ storage: declaration, field }) => {
+    await expectRefused(declaration, field!);
+  });
+
+  test("[509.13] accepts more than one policy and a repeated operation", async () => {
+    await expectAccepted(declare([
+      { operations: ["download", "download"], condition: signedIn },
+      { operations: ["upload", "download"], condition: { type: "folder", claim: "sub" } },
+    ]));
+  });
 });

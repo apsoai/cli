@@ -175,5 +175,470 @@
         }
       ]
     }
+  },
+  {
+    "label": "policy with operation delete",
+    "scenario": "509.5",
+    "field": "storage.buckets[0].policies[0].operations[0]",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "delete"
+              ],
+              "condition": {
+                "type": "signed-in"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "policy with an owner condition",
+    "scenario": "509.6",
+    "field": "storage.buckets[0].policies[0].condition.type",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {
+                "type": "owner"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "policy condition with no type",
+    "scenario": "509.6",
+    "field": "storage.buckets[0].policies[0].condition.type",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {}
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "policy with no condition",
+    "scenario": "509.6",
+    "field": "storage.buckets[0].policies[0].condition",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "folder policy with no claim",
+    "scenario": "509.7",
+    "field": "storage.buckets[0].policies[0].condition.claim",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {
+                "type": "folder"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "folder policy with an empty claim",
+    "scenario": "509.7",
+    "field": "storage.buckets[0].policies[0].condition.claim",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {
+                "type": "folder",
+                "claim": ""
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "folder policy with a blank claim",
+    "scenario": "509.7",
+    "field": "storage.buckets[0].policies[0].condition.claim",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {
+                "type": "folder",
+                "claim": "   "
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "folder policy with a numeric claim",
+    "scenario": "509.7",
+    "field": "storage.buckets[0].policies[0].condition.claim",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {
+                "type": "folder",
+                "claim": 1
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "policy with empty operations",
+    "scenario": "509.8",
+    "field": "storage.buckets[0].policies[0].operations",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [],
+              "condition": {
+                "type": "signed-in"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "unknown policy key",
+    "scenario": "509.9",
+    "field": "storage.buckets[0].policies[0]",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {
+                "type": "signed-in"
+              },
+              "provider-secret-fixture": "provider-secret-fixture"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "unknown condition key",
+    "scenario": "509.9",
+    "field": "storage.buckets[0].policies[0].condition",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {
+                "type": "folder",
+                "claim": "sub",
+                "provider-secret-fixture": "provider-secret-fixture"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "unknown claim key on a signed-in condition",
+    "scenario": "509.9",
+    "field": "storage.buckets[0].policies[0].condition",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {
+                "type": "signed-in",
+                "claim": "provider-secret-fixture"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "credential as a policy operation",
+    "scenario": "509.9",
+    "field": "storage.buckets[0].policies[0].operations[0]",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "provider-secret-fixture"
+              ],
+              "condition": {
+                "type": "signed-in"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "credential as a policy condition type",
+    "scenario": "509.9",
+    "field": "storage.buckets[0].policies[0].condition.type",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": {
+                "type": "provider-secret-fixture"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "null policies",
+    "scenario": "509.12",
+    "field": "storage.buckets[0].policies",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": null
+        }
+      ]
+    }
+  },
+  {
+    "label": "object policies",
+    "scenario": "509.12",
+    "field": "storage.buckets[0].policies",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": {}
+        }
+      ]
+    }
+  },
+  {
+    "label": "null policy",
+    "scenario": "509.12",
+    "field": "storage.buckets[0].policies[0]",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            null
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "array policy",
+    "scenario": "509.12",
+    "field": "storage.buckets[0].policies[0]",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            []
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "policy with no operations",
+    "scenario": "509.12",
+    "field": "storage.buckets[0].policies[0].operations",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "condition": {
+                "type": "signed-in"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "policy with text operations",
+    "scenario": "509.12",
+    "field": "storage.buckets[0].policies[0].operations",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": "upload",
+              "condition": {
+                "type": "signed-in"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "policy with a numeric operation",
+    "scenario": "509.12",
+    "field": "storage.buckets[0].policies[0].operations[0]",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                1
+              ],
+              "condition": {
+                "type": "signed-in"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "policy with a text condition",
+    "scenario": "509.12",
+    "field": "storage.buckets[0].policies[0].condition",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": "signed-in"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "label": "policy with an array condition",
+    "scenario": "509.12",
+    "field": "storage.buckets[0].policies[0].condition",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "policies": [
+            {
+              "operations": [
+                "download"
+              ],
+              "condition": []
+            }
+          ]
+        }
+      ]
+    }
   }
 ]
