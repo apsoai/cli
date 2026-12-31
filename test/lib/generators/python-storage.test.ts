@@ -84,12 +84,20 @@ function pythonRuntime(): string {
   return bin(venv);
 }
 
-// ---------- storage API stub, with the sign-in provider's keys ----------
+// ---------- storage API stub, and the sign-in provider ----------
 
+/** The sign-in provider's keys: ES256 as k1 and RS256 as k2. The storage API trusts neither. */
 const keys = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+const rsaKeys = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+/** The key pair of the service environment, which signs its application tokens. */
+const storageKeys = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+const pem = (key: crypto.KeyObject) =>
+  key.export({ type: key.type === "public" ? "spki" : "pkcs8", format: "pem" }).toString();
 const base64url = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
 
 interface Recorded {
+  /** When the request arrived, in seconds. */
+  at: number;
   method: string;
   url: string;
   path: string;
@@ -117,34 +125,37 @@ let override: ((request: Recorded, response: http.ServerResponse) => boolean) | 
 
 const issuer = () => base + "/auth";
 
-/** A signed-in user's ES256 token, in the shape the storage API accepts. */
-function userToken(tenant?: string, claims: Record<string, unknown> = {}): string {
+/** A signed-in user's token. An RSA key signs it with RS256, a P-256 key with ES256. */
+function userToken(tenant?: string, claims: Record<string, unknown> = {}, key = keys.privateKey): string {
   const payload = {
     iss: issuer(),
     sub: "user_1",
     exp: Math.floor(Date.now() / 1000) + 600,
-    serviceId: "2",
-    environmentId: "staging",
     orgId: tenant,
     ...claims,
   };
-  const text = base64url({ alg: "ES256", typ: "JWT", kid: "k1" }) + "." + base64url(payload);
-  const signature = crypto.sign("sha256", Buffer.from(text), { key: keys.privateKey, dsaEncoding: "ieee-p1363" });
+  const header = key.asymmetricKeyType === "rsa" ? { alg: "RS256", kid: "k2" } : { alg: "ES256", kid: "k1" };
+  const text = base64url({ typ: "JWT", ...header }) + "." + base64url(payload);
+  const signature = crypto.sign("sha256", Buffer.from(text), { key, dsaEncoding: "ieee-p1363" });
   return text + "." + signature.toString("base64url");
 }
 
-/** The claims of a token this provider signed and that has not expired. */
+/** The claims of an ES256 token that the storage signing key signed. */
 function verified(token: string): Record<string, unknown> | undefined {
   const [header, payload, signature] = token.split(".");
+  if (JSON.parse(Buffer.from(header, "base64url").toString()).alg !== "ES256") return undefined;
   const valid = crypto.verify(
     "sha256",
     Buffer.from(header + "." + payload),
-    { key: keys.publicKey, dsaEncoding: "ieee-p1363" },
+    { key: storageKeys.publicKey, dsaEncoding: "ieee-p1363" },
     Buffer.from(signature ?? "", "base64url")
   );
-  const claims = valid && JSON.parse(Buffer.from(payload, "base64url").toString());
-  return claims && claims.exp > Date.now() / 1000 ? claims : undefined;
+  return valid ? JSON.parse(Buffer.from(payload, "base64url").toString()) : undefined;
 }
+
+/** The credential of a request, when it has the ApsoApplication scheme. */
+const applicationToken = (request: Recorded) =>
+  /^ApsoApplication (\S+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
 
 const json = (response: http.ServerResponse, status: number, body: unknown) =>
   response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -171,12 +182,20 @@ function storageApi(request: Recorded, response: http.ServerResponse): unknown {
   }
 
   const claims = scheme === "ApsoApplication" ? verified(credential) : undefined;
-  if (!claims || workspace !== "1" || claims.serviceId !== service || claims.environmentId !== environment)
+  if (
+    !claims ||
+    workspace !== "1" ||
+    claims.iss !== "apso:service:" + service + ":" + environment ||
+    claims.aud !== "apso-storage" ||
+    claims.serviceId !== service ||
+    claims.environmentId !== environment ||
+    !(Number(claims.exp) > request.at && Number(claims.exp) <= request.at + 60)
+  )
     return refuse(401);
   if (!target) return refuse(404);
   const [, encodedTenant, bucket, objectId, action] = target;
   const tenant = decodeURIComponent(encodedTenant);
-  if (claims.orgId !== tenant || bucket !== INVOICES || tenant !== "1") return refuse(404);
+  if (claims.tenantId !== tenant || bucket !== INVOICES || tenant !== "1") return refuse(404);
   const own = files.filter((f) => f.tenant === tenant);
 
   if (request.method === "GET" && !objectId) {
@@ -227,10 +246,14 @@ const stub = http.createServer((incoming, response) => {
     const url = incoming.url ?? "";
     if (url === "/jwks.json")
       return json(response, 200, {
-        keys: [{ ...keys.publicKey.export({ format: "jwk" }), kid: "k1", alg: "ES256", use: "sig" }],
+        keys: [
+          { ...keys.publicKey.export({ format: "jwk" }), kid: "k1", alg: "ES256", use: "sig" },
+          { ...rsaKeys.publicKey.export({ format: "jwk" }), kid: "k2", alg: "RS256", use: "sig" },
+        ],
       });
     const [route, query] = url.split("?");
     const request = {
+      at: Date.now() / 1000,
       method: incoming.method ?? "",
       url,
       path: route,
@@ -394,6 +417,7 @@ async function start(root: string, env: Record<string, string | undefined> = {})
       PATH: process.env.PATH,
       APSO_API_KEY: API_KEY,
       APSO_STORAGE_CONFIG: binding(),
+      APSO_STORAGE_SIGNING_KEY: pem(storageKeys.privateKey),
       ...env,
     },
   });
@@ -478,8 +502,23 @@ const toolNames = async (from: Service, headers: Record<string, string>) => {
   return mcp.names();
 };
 
-const signedIn = (tenant?: string, operator?: string, claims?: Record<string, unknown>) => ({
-  authorization: "Bearer " + userToken(tenant, claims),
+/** The Base64 lines of a key, each of which would show a part of it. */
+const pemBody = (key: crypto.KeyObject) =>
+  pem(key)
+    .split("\n")
+    .filter((line) => line && !line.startsWith("-----"));
+
+/** The lines a service logged about storage tools that are off. */
+const offLines = (from: Service) =>
+  from
+    .log()
+    .split("\n")
+    .filter((line) => line.includes("storage tools are off"));
+const offLine = (...names: string[]) =>
+  "[apso] The storage tools are off. Absent, not valid or without a bucket from .apsorc: " + names.join(", ");
+
+const signedIn = (tenant?: string, operator?: string) => ({
+  authorization: "Bearer " + userToken(tenant),
   ...(operator ? { "x-apso-operator-token": operator } : {}),
 });
 
@@ -554,8 +593,10 @@ test("[470.1] uploads and downloads a file through hosted MCP", async () => {
     "x-file-size": "3",
     "x-upload-attempt-id": args.attemptId,
   });
-  for (const request of requests)
-    expect(request.headers.authorization).toBe(headers.authorization.replace("Bearer ", "ApsoApplication "));
+  for (const request of requests) {
+    expect(verified(applicationToken(request))).toMatchObject({ sub: "user_1", tenantId: "1" });
+    expect(applicationToken(request)).not.toBe(headers.authorization.slice("Bearer ".length));
+  }
 });
 
 test("[470.2] lists the storage tools when storage is enabled", async () => {
@@ -618,7 +659,9 @@ test("[470.4] rejects access to the files of another tenant", async () => {
 });
 
 test("[470.5] rejects access to another provisioned service", async () => {
-  const mcp = await connect(service, signedIn("1", undefined, { serviceId: "3" }));
+  const otherKeys = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const other = await start(project, { APSO_STORAGE_SIGNING_KEY: pem(otherKeys.privateKey) });
+  const mcp = await connect(other, signedIn("1"));
   expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({
     isError: true,
     text: "Storage returned HTTP 401.",
@@ -628,6 +671,7 @@ test("[470.5] rejects access to another provisioned service", async () => {
   expect(undeclared.isError).toBe(true);
   expect(undeclared.text).toContain("bucket");
   expect(requests).toHaveLength(1);
+  await other.stop();
 });
 
 test("[470.6] omits create_file_link when the platform refuses the operator", async () => {
@@ -808,7 +852,7 @@ test("[470.15] omits storage tools when the storage binding is absent or invalid
     expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({ text: "Unknown tool list_files" });
     // eslint-disable-next-line no-await-in-loop
     await unbound.stop();
-    expect(unbound.log().match(/APSO_STORAGE_CONFIG/g) ?? []).toHaveLength(config ? 1 : 0);
+    expect(offLines(unbound)).toEqual([offLine("APSO_STORAGE_CONFIG")]);
     expect(unbound.log()).not.toContain("private");
   }
   expect(requests).toEqual([]);
@@ -999,6 +1043,196 @@ test("[470.24] keeps a tenant value in one path segment", async () => {
     expect(await dots.call("list_files", { bucket: "invoices" })).toMatchObject({ isError: true });
   }
   expect(requests).toEqual([]);
+});
+
+test("[493.1] uses the file tools when the sign-in key differs from the storage signing key", async () => {
+  const mcp = await connect(service, signedIn("1"));
+  const uploaded = await mcp.call("upload_file", upload(Buffer.from([0, 255, 128])));
+  expect(uploaded.isError).toBe(false);
+  const { id: objectId, versionId } = uploaded.json.object;
+  expect([objectId, versionId]).toEqual([files[0].objectId, files[0].versionId]);
+  const listed = await mcp.call("list_files", { bucket: "invoices" });
+  expect(listed.json.objects).toEqual([{ id: objectId, name: "a.bin", versionId }]);
+  const file = { bucket: "invoices", objectId, versionId };
+  const downloaded = await mcp.call("download_file", file);
+  expect([...Buffer.from(downloaded.json.contentBase64, "base64")]).toEqual([0, 255, 128]);
+  const deleted = await mcp.call("delete_file", file);
+  expect(deleted.json).toEqual({ success: true });
+  expect(files).toEqual([]);
+});
+
+test("[493.2] signs each storage request with a 60 second token", async () => {
+  const mcp = await connect(service, signedIn("1"));
+  await mcp.call("list_files", { bucket: "invoices" });
+  await mcp.call("list_files", { bucket: "invoices" });
+  expect(requests).toHaveLength(2);
+  for (const request of requests) {
+    const claims = verified(applicationToken(request));
+    // toEqual refuses every other claim.
+    expect(claims).toEqual({
+      iss: "apso:service:2:staging",
+      aud: "apso-storage",
+      sub: "user_1",
+      serviceId: "2",
+      environmentId: "staging",
+      tenantId: "1",
+      exp: expect.any(Number),
+    });
+    expect(claims!.exp).toBeGreaterThan(request.at);
+    expect(claims!.exp).toBeLessThanOrEqual(request.at + 60);
+  }
+  expect(applicationToken(requests[0])).not.toBe(applicationToken(requests[1]));
+});
+
+test("[493.3] keeps the sign-in token and the signing key in the service", async () => {
+  const own = await start(project);
+  const headers = signedIn("1", "operator-1");
+  const mcp = await connect(own, headers);
+  const uploaded = await mcp.call("upload_file", upload(Buffer.from([0, 255, 128])));
+  const file = selected(files[0]);
+  const results = [
+    uploaded,
+    await mcp.call("list_files", { bucket: "invoices" }),
+    await mcp.call("download_file", file),
+    await mcp.call("create_file_link", file),
+    await mcp.call("delete_file", file),
+  ];
+  await own.stop();
+  expect(results.map((result) => result.isError)).toEqual([false, false, false, false, false]);
+  expect(requests).toHaveLength(5);
+
+  const sent = requests.map((r) => r.url + "\n" + JSON.stringify(r.headers) + "\n" + r.body.toString("latin1"));
+  expect(sent.join("\n")).not.toContain(headers.authorization.slice("Bearer ".length));
+  expect(requests[3].path).toMatch(/\/links$/);
+  expect(requests[3].headers.authorization).toBe("Bearer operator-1");
+  expect(sent[3]).not.toContain("ApsoApplication");
+
+  const returned = results.map((result) => result.text).join("\n");
+  const everywhere = [...Object.values(projectFiles(project)), own.log(), returned, ...sent].join("\n");
+  for (const line of pemBody(storageKeys.privateKey)) expect(everywhere).not.toContain(line);
+  const tokens = requests.map((request) => applicationToken(request)).filter(Boolean);
+  expect(tokens).toHaveLength(4);
+  for (const token of tokens) expect(own.log() + returned).not.toContain(token);
+});
+
+test("[493.4] refuses a caller without a verified sign-in token", async () => {
+  const mcp = await connect(service, signedIn("1"));
+  await mcp.call("list_files", { bucket: "invoices" });
+  const application = applicationToken(requests[0]);
+  expect(verified(application)).toBeDefined();
+  requests = [];
+
+  const status = async (token?: string) => {
+    const response = await fetch(service.url + "/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...(token ? { authorization: "Bearer " + token } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "list_files", arguments: { bucket: "invoices" } },
+      }),
+    });
+    await response.text();
+    return response.status;
+  };
+  expect(await status()).toBe(401);
+  expect(await status(userToken("1", {}, storageKeys.privateKey))).toBe(401);
+  expect(await status(application)).toBe(401);
+  expect(requests).toEqual([]);
+});
+
+test("[493.5] lists no storage tools without a valid storage signing key", async () => {
+  const root = createProject({ entities: [item({ mcp: true })] });
+  await generate(root);
+  const values: [string, string | undefined, string[]][] = [
+    ["absent", undefined, []],
+    ["text", "private-value", ["private-value"]],
+    ...(
+      [
+        ["RSA private key", rsaKeys.privateKey],
+        ["P-384 private key", crypto.generateKeyPairSync("ec", { namedCurve: "P-384" }).privateKey],
+        ["P-256 public key", storageKeys.publicKey],
+      ] as [string, crypto.KeyObject][]
+    ).map(([name, key]): [string, string, string[]] => [name, pem(key), pemBody(key)]),
+  ];
+  for (const [name, value, secrets] of values) {
+    // eslint-disable-next-line no-await-in-loop -- one service at a time
+    const keyless = await start(root, { APSO_STORAGE_SIGNING_KEY: value });
+    // eslint-disable-next-line no-await-in-loop
+    const names = await toolNames(keyless, signedIn("1", "operator-1"));
+    // eslint-disable-next-line no-await-in-loop
+    await keyless.stop();
+    expect([name, names]).toEqual([name, ["create_item", "delete_item", "get_item", "list_items", "update_item"]]);
+    expect([name, offLines(keyless)]).toEqual([name, [offLine("APSO_STORAGE_SIGNING_KEY")]]);
+    for (const secret of secrets) expect(keyless.log()).not.toContain(secret);
+  }
+  expect(requests).toEqual([]);
+});
+
+test("the signing key is a P-256 private key without a password", () => {
+  const { privateKey } = storageKeys;
+  const other = (namedCurve: string) => pem(crypto.generateKeyPairSync("ec", { namedCurve }).privateKey);
+  const values = {
+    accepted: [pem(privateKey), privateKey.export({ type: "sec1", format: "pem" })],
+    refused: [
+      "",
+      privateKey.export({ type: "pkcs8", format: "pem", cipher: "aes-256-cbc", passphrase: "secret" }),
+      other("secp256k1"),
+      pem(crypto.generateKeyPairSync("ed25519").privateKey),
+      pem(privateKey).replace(/\n/g, "\\n"),
+      "\uDCFF",
+    ],
+  };
+  const script = [
+    "import json, sys",
+    "from app.autogen.storage import _read_signing_key",
+    "values = json.loads(sys.argv[1])",
+    "assert [v for v in values['accepted'] if _read_signing_key(v) is None] == []",
+    "assert [v for v in [None, *values['refused']] if _read_signing_key(v) is not None] == []",
+  ].join("\n");
+  const result = spawnSync(python, ["-c", script, JSON.stringify(values)], { cwd: project, encoding: "utf8" });
+  expect(result.status === 0 ? "" : result.stderr).toBe("");
+});
+
+test("[493.6] returns the storage error when a different key signed the token", async () => {
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const untrusted = await start(project, { APSO_STORAGE_SIGNING_KEY: pem(privateKey) });
+  const mcp = await connect(untrusted, signedIn("1"));
+  const result = await mcp.call("list_files", { bucket: "invoices" });
+  expect(result.isError).toBe(true);
+  expect(result.text).toContain("HTTP 401");
+  expect(requests).toHaveLength(1);
+  await untrusted.stop();
+});
+
+test("[493.7] names each incorrect storage variable in one log line", async () => {
+  const unset = await start(project, { APSO_STORAGE_CONFIG: undefined, APSO_STORAGE_SIGNING_KEY: undefined });
+  expect(await toolNames(unset, signedIn("1", "operator-1"))).toEqual([]);
+  await unset.stop();
+  expect(offLines(unset)).toEqual([offLine("APSO_STORAGE_CONFIG", "APSO_STORAGE_SIGNING_KEY")]);
+});
+
+test("a configuration without a declared bucket is named in the log line", async () => {
+  const other = await start(project, { APSO_STORAGE_CONFIG: binding({ buckets: { payroll: PAYROLL } }) });
+  await other.stop();
+  expect(offLines(other)).toEqual([offLine("APSO_STORAGE_CONFIG")]);
+});
+
+test("[493.8] uses the file tools with an RS256 sign-in provider", async () => {
+  const { jwt, ...auth } = authBlock();
+  const root = createProject({ auth: { ...auth, jwt: { issuer: jwt.issuer, jwksUri: jwt.jwksUri } } });
+  await generate(root);
+  const rs256 = await start(root);
+  const mcp = await connect(rs256, { authorization: "Bearer " + userToken("1", {}, rsaKeys.privateKey) });
+  expect(await mcp.call("list_files", { bucket: "invoices" })).toMatchObject({ isError: false });
+  expect(requests).toHaveLength(1);
+  expect(verified(applicationToken(requests[0]))).toMatchObject({ sub: "user_1", tenantId: "1" });
+  await rs256.stop();
 });
 
 test("removing storage takes /mcp out of a service with no other tool", async () => {
