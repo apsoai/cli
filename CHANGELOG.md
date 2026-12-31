@@ -38,6 +38,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@apso/domain-events` library (see apsoai/apso-packages#3) and is wired into
   the application by the `domain-events` skill.
 
+### Fixed
+- **MCP endpoint of a deployed Go service (apsoai/cli#495).** `/mcp` and
+  `/mcp/internal` answer requests for the public host name of a hosted
+  service. Before, the MCP SDK refused them with a 403 "invalid Host header".
+  The sign-in check is unchanged, and the localhost protection stays on where
+  the service is not hosted. `apso generate` also requires
+  `github.com/modelcontextprotocol/go-sdk` at `v1.9.1` or later in `go.mod`.
+  Regenerate the service, run `go mod tidy` and deploy it again.
+
 ### Migration
 - Replace the previously generated engine under `autogen/events/` by installing
   `@apso/domain-events` and running the `domain-events` skill to wire the

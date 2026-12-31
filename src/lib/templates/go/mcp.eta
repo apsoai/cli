@@ -344,7 +344,16 @@ func MountMCP(r *gin.Engine, api *gin.RouterGroup) {
 <% } else { -%>
 		func(*http.Request) *mcp.Server { return server },
 <% } -%>
-		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
+		&mcp.StreamableHTTPOptions{
+			Stateless:    true,
+			JSONResponse: true,
+			// The SDK refuses a public Host header on a loopback connection, to stop
+			// DNS rebinding. A hosted service gets its requests on loopback with its
+			// public host name, so the check is off there. That is safe: every request
+			// needs a token or an API key, which a browser does not send on its own.
+			// The check stays on where the service is not hosted.
+			DisableLocalhostProtection: os.Getenv("AWS_LAMBDA_FUNCTION_NAME") != "",
+		},
 	)
 
 	// serve mounts one address: /mcp (suffix "") or /mcp/internal. ignored is

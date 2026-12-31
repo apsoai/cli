@@ -152,6 +152,47 @@ export function ensureMcpWiring(projectDir: string, rootFolder: string): string[
 /** The official MCP SDK for Python; 2.x has the constructor-handler server the generated mcp.py uses. */
 export const PYTHON_MCP_DEP = "mcp>=2.3,<3";
 
+/** The official MCP SDK for Go, and the lowest version the generated mcp.go is tested with. */
+export const GO_MCP_MODULE = "github.com/modelcontextprotocol/go-sdk";
+export const GO_MCP_VERSION = "v1.9.1";
+
+/**
+ * Require a Go module at a minimum version in go.mod. The file is edited as
+ * text, because generation must work without Go. replace and exclude
+ * directives and comments are not requirements, so they are left alone.
+ *
+ * @param {string} projectDir - Directory holding go.mod.
+ * @param {string} module - The module path.
+ * @param {string} version - The minimum version, such as "v1.9.1".
+ * @returns {boolean} True when go.mod was changed.
+ */
+export function ensureGoModule(projectDir: string, module: string, version: string): boolean {
+  const file = path.join(projectDir, "go.mod");
+  if (!fs.existsSync(file)) return false;
+  const text = fs.readFileSync(file, "utf8");
+  let block = "";
+  let found = false;
+  const lines = text.split("\n").map((line) => {
+    const opened = /^\s*(\w+)\s*\(/.exec(line);
+    if (opened) block = opened[1];
+    else if (/^\s*\)/.test(line)) block = "";
+    const [, start, name, space, declared] =
+      (block ? /^(\s*)(\S+)(\s+)(\S+)/ : /^(\s*require\s+)(\S+)(\s+)(\S+)/).exec(line) ?? [];
+    if ((block && block !== "require") || name !== module) return line;
+    found = true;
+    // startsBelow compares three numbers, so a prerelease of the minimum needs its own test.
+    if (!startsBelow(declared, version) && !declared.startsWith(`${version}-`)) return line;
+    const before = start + name + space;
+    return before + version + line.slice(before.length + declared.length);
+  });
+  const updated = found
+    ? lines.join("\n")
+    : `${text}${text.endsWith("\n") ? "" : "\n"}\nrequire ${module} ${version}\n`;
+  if (updated === text) return false;
+  fs.writeFileSync(file, updated);
+  return true;
+}
+
 /** The entry point of a Python or Go project and the MCP call the CLI adds to it. */
 function appMcpWiring(language: "python" | "go") {
   const python = language === "python";
@@ -189,8 +230,8 @@ export function removeAppMcpWiring(
 
 /**
  * Wire the generated MCP endpoint into a Python or Go project: one call in the
- * app's entry point, after the generated routes are registered (and the SDK in
- * pyproject.toml for Python; go mod tidy adds it for Go). Safe to run again.
+ * app's entry point, after the generated routes are registered, and the SDK in
+ * pyproject.toml or go.mod. Safe to run again.
  *
  * @param {string} projectDir - The project root.
  * @param {"python" | "go"} language - The project's language.
@@ -201,10 +242,10 @@ export function ensureAppMcpWiring(
   language: "python" | "go"
 ): string[] {
   const python = language === "python";
-  const changed =
-    python && addMissingPythonDep(projectDir, PYTHON_MCP_DEP)
-      ? ["pyproject.toml"]
-      : [];
+  const declared = python
+    ? addMissingPythonDep(projectDir, PYTHON_MCP_DEP)
+    : ensureGoModule(projectDir, GO_MCP_MODULE, GO_MCP_VERSION);
+  const changed = declared ? [python ? "pyproject.toml" : "go.mod"] : [];
   const { relative, anchor, call } = appMcpWiring(language);
   const file = path.join(projectDir, relative);
   const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
