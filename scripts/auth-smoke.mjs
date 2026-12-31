@@ -816,9 +816,10 @@ function generateArgs(project, fresh) {
 
 function generate(project, auth, schema = { entities: entities(auth), relationships: relationships(auth) }, fresh) {
   const rcPath = path.join(project, ".apsorc");
-  const rc = JSON.parse(fs.readFileSync(rcPath, "utf8"));
+  // Keep the template settings only: a setting of one leg must not reach the next leg (apsoai/cli#505).
+  const { rootFolder, autogenFolder, language: templateLanguage } = JSON.parse(fs.readFileSync(rcPath, "utf8"));
   // A leg's schema may set apiType (the Python and Go GraphQL legs); every other leg is REST.
-  Object.assign(rc, { version: 2, apiType: "rest", ...schema, auth });
+  const rc = { rootFolder, autogenFolder, language: templateLanguage, version: 2, apiType: "rest", ...schema, auth };
   fs.writeFileSync(rcPath, JSON.stringify(rc, null, 2));
   if (language === "typescript") {
     const guarded = schema.entities.some((e) => e.name === "Invoice" && e.permissions && e.mcp);
@@ -4386,6 +4387,33 @@ async function storageLifecycle(name, p, boot, project) {
     complete("485.7");
   };
 
+  // apsoai/cli#505: the settings of the preceding leg must not reach this service.
+  const entityTools = async () => {
+    const names = await toolNames("org_a");
+    t.assert("[R21] [505.1] /mcp has the Invoice tools only", same(names, INVOICE_TOOLS), names.join(", "));
+    const listed = await use("org_a", "list_invoices", {});
+    t.assert("[R23] [505.1] list_invoices gives an empty list", !listed.isError && same(rows(listed.json), []), listed.text);
+    complete("505.1");
+  };
+
+  const ownSettings = async () => {
+    const rc = JSON.parse(fs.readFileSync(path.join(project, ".apsorc")));
+    const rootFolder = { typescript: "src", python: "app", go: "." }[language];
+    // A leaked "http": false removes the REST route that the tool calls.
+    t.assert("[R23] [505.2] the .apsorc has no http key", !("http" in rc), JSON.stringify(rc.http));
+    t.assert("[R23] [505.2] the .apsorc has the apiType rest", rc.apiType === "rest", rc.apiType);
+    t.assert(`[R23] [505.2] the .apsorc has the rootFolder ${rootFolder}`, rc.rootFolder === rootFolder, rc.rootFolder);
+    complete("505.2");
+  };
+
+  const withoutToken = async () => {
+    const anonymous = await mcpList(`${server.base}/mcp`);
+    t.assert("[R22] [505.3] /mcp with no credential is a 401", anonymous.status === 401, String(anonymous.status));
+    const invalid = await mcpList(`${server.base}/mcp`, { authorization: "Bearer not-a-token" });
+    t.assert("[R22] [505.3] /mcp with a token that is not valid is a 401", invalid.status === 401, String(invalid.status));
+    complete("505.3");
+  };
+
   const addedStorage = async () => {
     const before = await toolNames("org_a");
     t.assert("[R21] [485.3] the service has no storage tool before", !before.some((tool) => STORAGE_TOOLS.includes(tool)), before.join(", "));
@@ -4399,6 +4427,14 @@ async function storageLifecycle(name, p, boot, project) {
     await upload([0, 255, 16, 128]);
     t.assert("[R6] [485.3] the storage API has the bytes for org_a", hasBytes(stored()?.versions[0], [0, 255, 16, 128]));
     complete("485.3");
+  };
+
+  const entityToolWithStorage = async () => {
+    const names = await toolNames("org_a");
+    t.assert("[R21] [505.4] the service has the storage tools", hasStorageTools(names), names.join(", "));
+    const listed = await use("org_a", "list_invoices", {});
+    t.assert("[R23] [505.4] list_invoices gives an empty list", !listed.isError && same(rows(listed.json), []), listed.text);
+    complete("505.4");
   };
 
   const newService = async () => {
@@ -4481,7 +4517,11 @@ async function storageLifecycle(name, p, boot, project) {
     // An existing service, first with no storage.
     await startWith(() => boot(env));
     await scenario("485.7", withoutStorage);
+    await scenario("505.1", entityTools);
+    await scenario("505.2", ownSettings);
+    await scenario("505.3", withoutToken);
     await scenario("485.3", addedStorage);
+    await scenario("505.4", entityToolWithStorage);
     await stop(server);
 
     // A service that has storage from its first generate.
