@@ -245,7 +245,7 @@ async function refreshAccessToken(): Promise<boolean> {
 
   try {
     const config = globalConfig.read();
-    const response = await fetch(`${config.apiUrl}/api/auth/cli/refresh`, {
+    const response = await fetch(buildUrl(config.apiUrl, "/api/auth/cli/refresh"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -301,10 +301,11 @@ export async function apiRequest<T>(
     headers = {},
     timeout = DEFAULT_TIMEOUT,
     skipAuth = false,
+    baseUrl,
   } = options;
 
   const config = globalConfig.read();
-  const url = buildUrl(config.apiUrl, path, params);
+  const url = buildUrl(baseUrl ?? config.apiUrl, path, params);
   const retryOnFailure = RETRYABLE_METHODS.has(method);
 
   // Build request headers

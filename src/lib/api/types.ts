@@ -237,6 +237,12 @@ export interface ApiRequestOptions {
   timeout?: number;
 
   /**
+   * Origin to send the request to instead of the configured apiUrl. The login
+   * token goes with the request, so pass only a trusted Apso server.
+   */
+  baseUrl?: string;
+
+  /**
    * Skip authentication (for public endpoints)
    */
   skipAuth?: boolean;
