@@ -316,9 +316,17 @@ Feature: Storage policies in generated Python services
     And the stub receives no request
 
     Examples:
-      | cursor     |
-      | x          |
-      | 50/org_2/  |
-      | 51/user_a/ |
-      | 0/user_a/  |
-      | 50/user_a  |
+      | cursor    |
+      | x         |
+      | org_2/    |
+      | org_2/abc |
+      | /         |
+      | user_a    |
+
+  @e2e @regression @positive @edge-case
+  Scenario: [511.26] Keep the page size of the caller in each folder
+    Given bucket "mixed" has 49 files in "user_a/" and 200 files in "org_1/"
+    And the platform accepts a cursor only with the filter and the limit of its page
+    When "user_a" calls list_files with bucket "mixed" and limit 50 until hasMore is false
+    Then the 5 pages have 49, 50, 50, 50 and 50 files
+    And each list request has the query value "limit" equal to "50"

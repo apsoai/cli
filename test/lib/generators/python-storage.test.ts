@@ -1681,7 +1681,24 @@ test.each([1, 2, 3, 4, 50])("[511.24] gives each file of two folders one time wi
   expect(listed).toEqual(own);
 });
 
-test.each(["x", "50/org_2/", "51/user_a/", "0/user_a/", "50/user_a"])(
+test("[511.26] keeps the page size of the caller in each folder", async () => {
+  for (let i = 0; i < 49; i++) put("mixed", "user_a/" + i);
+  for (let i = 0; i < 200; i++) put("mixed", "org_1/" + i);
+  override = pagedList;
+  const mcp = await connectAs("user_a");
+  const counts: number[] = [];
+  let cursor: string | null | undefined;
+  do {
+    // eslint-disable-next-line no-await-in-loop -- each page needs the cursor of the page before it
+    const page = await mcp.call("list_files", { bucket: "mixed", limit: 50, ...(cursor ? { cursor } : {}) });
+    counts.push(page.json.count);
+    cursor = page.json.nextCursor;
+  } while (cursor && counts.length < 10);
+  expect(counts).toEqual([49, 50, 50, 50, 50]);
+  expect(new Set(requests.map((r) => r.query.get("limit")))).toEqual(new Set(["50"]));
+});
+
+test.each(["x", "org_2/", "org_2/abc", "/", "user_a"])(
   "[511.25] refuses the cursor %s, which is not a cursor of the user",
   async (cursor) => {
     const mcp = await connectAs("user_a");
