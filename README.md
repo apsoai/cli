@@ -157,6 +157,25 @@ claude mcp add --transport http my-api http://localhost:3000/mcp/internal --head
 
 Set `MCP_RESOURCE_URL` to the public URL of `/mcp` when the service runs behind a proxy. Details are in [docs/access-rules.md](docs/access-rules.md#mcp-addresses).
 
+### File tools for a Go service
+
+A Go service with an `auth` block and one or more [storage buckets](#storage-declarations) in `.apsorc` serves file tools at `/mcp`. No entity needs `mcp`.
+
+| Tool | Result |
+|------|--------|
+| `upload_file` | Stores a file of up to 1 MiB and returns its `id` and `versionId` |
+| `list_files` | Lists the current version of each file |
+| `download_file` | Returns one version of a file of up to 1 MiB, as Base64 |
+| `delete_file` | Deletes one version of a file |
+| `create_file_link` | Creates a temporary link to one version. For platform operators only |
+
+- Each signed-in user of a tenant can use all files of that tenant. The storage grants belong to the service, not to one user.
+- `list_files` gives only the current version. If you need to delete an earlier version, keep the `versionId` from the `upload_file` result.
+- The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. After a change to one of them, restart the service.
+- An entity tool cannot have the name of a file tool. For example, `apso generate` refuses `"mcp": true` on an entity `File`.
+
+See [Storage tools in Go](docs/access-rules.md#storage-tools-in-go) for the configuration and the operator header.
+
 ## Append-only entities
 
 Set `"appendOnly": true` on an entity such as an audit log. Its generated

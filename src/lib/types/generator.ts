@@ -1,6 +1,7 @@
 import { Entity } from "./entity";
 import { AuthConfig } from "./auth";
 import { RelationshipMap, Relationship } from "./relationship";
+import { StorageConfig } from "../storage";
 
 /**
  * .apsorc `query` (TypeScript REST only): how the generated list routes read a
@@ -153,6 +154,9 @@ export interface GeneratorConfig {
    * Effective per-entity value is `entity.http ?? http ?? true`.
    */
   http?: boolean;
+
+  /** Storage buckets; a Go service with sign-in gets hosted file tools for them. */
+  storage?: StorageConfig;
 
   /**
    * Language-specific configuration options

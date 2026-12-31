@@ -51,6 +51,7 @@ import {
 } from "../utils/relationships";
 import { snakeCase, camelCase, pascalCase, kebabCase } from "../utils/casing";
 import { getEventEmittingEntities } from "../events";
+import { hostedStorageBuckets, storageToolErrors, storageToolWarnings } from "../hosted-storage";
 import { gooseStatements } from "../ddl/migration-file";
 import {
   columnSpec,
@@ -360,6 +361,8 @@ export class GoGenerator extends BaseGenerator {
     errors.push(...joinColumnErrors(config.relationshipMap, "Go"));
     errors.push(...goCascadeInsertErrors(config.entities ?? [], config.relationshipMap ?? {}, config.apiType, config.http, config.auth));
     errors.push(...appendOnlyErrors(config.entities ?? [], config.relationshipMap ?? {}));
+    errors.push(...storageToolErrors(config));
+    warnings.push(...storageToolWarnings(config));
     for (const e of config.entities ?? [])
       for (const f of e.fields ?? [])
         if (f.generated)
@@ -1377,6 +1380,7 @@ ${modelRefs}
     relationshipMap: RelationshipMap = this.config.relationshipMap ?? {}
   ): Promise<GeneratedFile[]> {
     const tools = this.goMcpTools(entities, auth, relationshipMap ?? {});
+    const buckets = hostedStorageBuckets(auth, this.config.storage);
     // Fails on a grants entity that would be an escalation path.
     const permissions = getPermissionConfig(entities, relationshipMap, auth);
     if (permissions && !auth)
@@ -1389,7 +1393,7 @@ ${modelRefs}
     const data = {
       jwt: jwt.length > 0 ? jwt : undefined,
       clerk: jwt[0]?.provider === "clerk",
-      mcp: tools.length > 0,
+      mcp: tools.length > 0 || buckets.length > 0,
       // Routes only a service caller reaches (sessions, accounts, ...).
       authRoutes: authEntityNames(entities, auth).map((name) =>
         kebabCase(pluralize(name))
@@ -1444,16 +1448,26 @@ ${modelRefs}
     // The MCP addresses; cmd/main.go mounts them (see ensureGoMcpWiring).
     // The external one, /mcp, is served when there is an issuer to sign in
     // with; /mcp/internal takes the API key.
-    if (tools.length > 0)
+    if (data.mcp)
       files.push({
         path: "routes/mcp.go",
         content: await this.renderTemplate("./mcp", {
           tools,
+          storage: buckets.length > 0,
           // The same variables auth.go reads: AUTH_JWT_ISSUER, then _2 and so on.
           issuers: jwt.map((p, i) => ({
             env: `AUTH_JWT_ISSUER${i === 0 ? "" : `_${i + 1}`}`,
             issuer: p.issuer,
           })),
+        }),
+      });
+    // The file tools of the storage buckets, for signed-in users on /mcp.
+    if (buckets.length > 0)
+      files.push({
+        path: "routes/storage.go",
+        content: await this.renderTemplate("./storage", {
+          buckets,
+          tenantRequired: entities.some((entity) => entity.scopeBy),
         }),
       });
     const scopedEntities = auth ? entities
