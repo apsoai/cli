@@ -453,7 +453,7 @@ To test library builds that are not on npm yet, point `APSO_CRUD_TARBALL`, `APSO
 
 Add leg names to run part of it: `node scripts/auth-smoke.mjs go generate jwt`. Each leg starts from the template settings and its own schema.
 
-To check the storage tools of a generated service, run `node scripts/auth-smoke.mjs go storage-lifecycle`. The leg also accepts `typescript` and `python`. It uses a local stub of the platform storage API (`src/lib/access/storage-stub.ts`), so it needs no platform account. The leg `storage-policies` is for TypeScript and Python. It examines the storage policies (R36 to R38) with the same stub. `test/scripts/storage-lifecycle-e2e.test.ts` runs the leg for the three languages.
+To check the storage tools of a generated service, run `node scripts/auth-smoke.mjs go storage-lifecycle`. The leg also accepts `typescript` and `python`. It uses a local stub of the platform storage API (`src/lib/access/storage-stub.ts`), so it needs no platform account. The leg `storage-policies` is for TypeScript, Python and Go. It examines the storage policies (R36 to R38). For Go, `test/scripts/go-storage-e2e.test.ts` runs it. `test/scripts/storage-lifecycle-e2e.test.ts` runs `storage-lifecycle` for the three languages.
 
 ## Break each rule
 

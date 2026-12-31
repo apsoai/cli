@@ -307,7 +307,7 @@ Feature: Storage policies in generated TypeScript services
   Scenario: [512.22] Mark the storage policy rules as enforced for TypeScript
     When the access suite reads src/lib/access/rules.json
     Then rules "R36", "R37" and "R38" have status "enforced" for "typescript"
-    And each of these rules has status "pending" for "go"
+    And each of these rules has status "enforced" for "python" and "go"
 
   @e2e @regression @positive @security
   Scenario: [512.23] Permit the folder of each folder policy that names the operation

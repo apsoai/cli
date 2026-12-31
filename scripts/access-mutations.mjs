@@ -25,7 +25,7 @@ const TS = {
   services: "src/autogen/*/*.service.ts",
 };
 const PY = { auth: "app/autogen/auth.py", permission: "app/autogen/permissions.py", services: "app/autogen/services/*.py", storage: "app/autogen/storage.py" };
-const GO = { auth: "autogen/middleware/auth.go", permission: "autogen/middleware/permission.go", services: "autogen/services/*.go" };
+const GO = { auth: "autogen/middleware/auth.go", permission: "autogen/middleware/permission.go", services: "autogen/services/*.go", storage: "autogen/routes/storage.go" };
 
 export const MUTATIONS = [
   {
@@ -404,6 +404,7 @@ export const MUTATIONS = [
     legs: ["storage-policies"],
     typescript: [[TS.storage, /if \(policies\.length === 0\) \{/, "if (policies.length === 0) {\n    return { allow: true };"]],
     python: [[PY.storage, /raise StorageError\(\s*f'No storage policy of bucket [^\n]*\n(?:\s*\)\n)?/, "return None\n"]],
+    go: [[GO.storage, /return storageAccess\{\}, storageRefusal\(bucket, operation\)/, "return storageAccess{all: true}, nil"]],
   },
   {
     id: "storage-signed-in",
@@ -412,6 +413,7 @@ export const MUTATIONS = [
     legs: ["storage-policies"],
     typescript: [[TS.storage, /policy\.condition\.type === ["']signed-in["']/, "false"]],
     python: [[PY.storage, /condition\["type"\] == "signed-in" for condition in conditions/, "False for condition in conditions"]],
+    go: [[GO.storage, /if policy\.signedIn \{/, "if policy.signedIn && false {"]],
   },
   {
     id: "storage-folder",
@@ -420,6 +422,7 @@ export const MUTATIONS = [
     legs: ["storage-policies"],
     typescript: [[TS.storage, /const \[folder, \.\.\.rest\] = request\.name\.split\(["']\/["']\);/, "return { allow: true };\n  $&"]],
     python: [[PY.storage, /return bool\(rest\) and first in folders and/, "return bool(rest) or"]],
+    go: [[GO.storage, /if strings\.HasPrefix\(name, folder\+"\/"\) \{/, 'if folder != "" {']],
   },
 ];
 

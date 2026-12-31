@@ -87,7 +87,7 @@ export interface Caller {
   /** The tenant claim; leave out for a token with no tenant. */
   tenant?: string;
   roles?: string[];
-  /** More claims by name or path, written last. An undefined value removes the claim. */
+  /** More claims by name or dotted path, written last, such as the claim of a storage folder policy. An undefined value removes the claim. */
   claims?: Record<string, unknown>;
 }
 

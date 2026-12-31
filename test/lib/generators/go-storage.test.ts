@@ -23,6 +23,7 @@ let output: string[];
 let exitCode: typeof process.exitCode;
 beforeEach(() => {
   exitCode = process.exitCode;
+  process.exitCode = undefined;
   output = [];
   const keep = (text?: unknown) => {
     output.push(String(text));
@@ -124,26 +125,42 @@ describe("Go storage tools", () => {
     expect(output.filter((line) => line.includes(warning)).length).toBe(2);
   });
 
-  test.each(["organizationId", "userId"])("scopeBy %s and a provider with no tenant claim give a warning", async (scopeBy) => {
+  test.each(["userId", "organizationId"])("[510.18] scopeBy %s and a provider with no tenant claim give no storage warning", async (scopeBy) => {
     const entity = { name: "Note", scopeBy, fields: [{ name: scopeBy, type: "text" }] };
     project(apsorc(entity, { auth: AUTH, storage: STORAGE }));
     await generate();
-    expect(output.join("\n")).toMatch(/https:\/\/issuer\.example\.com\/.*storage tool call.*"No tenant in the auth context"/);
-  });
-
-  test("a mapped tenant claim, or no scopeBy, gives no storage warning", async () => {
-    const entity = { name: "Note", scopeBy: "organizationId", fields: [{ name: "organizationId", type: "text" }] };
-    project(apsorc(entity, { auth: { ...AUTH, claims: { organizationId: "org_id" } }, storage: STORAGE }));
-    await generate();
-    project(apsorc({ name: "Note" }, { auth: AUTH, storage: STORAGE }));
-    await generate();
-    expect(output.join("\n")).not.toContain("storage tool");
+    expect(process.exitCode ?? 0).toBe(0);
     expect(read("cmd/main.go")).toContain("routes.MountMCP(r, api)");
+    await SchemaValidate.run(["--local"]);
+    expect(output.length).toBeGreaterThan(0);
+    expect(output.join("\n")).not.toContain("storage tool");
   });
 
   test("the generated code has the declared bucket names in the .apsorc order", async () => {
     project(apsorc({ name: "Note" }, { auth: AUTH, storage: { buckets: [{ name: "invoices" }, { name: 'a "quoted" name' }] } }));
     await generate();
     expect(read("autogen/routes/storage.go")).toContain('var storageDeclaredBuckets = []string{"invoices", "a \\"quoted\\" name"}');
+  });
+
+  test("the generated code has the policies of each bucket in the .apsorc order", async () => {
+    const policies = [
+      { operations: ["remove", "list"], condition: { type: "folder", claim: 'a "quoted" claim' } },
+      { operations: ["list"], condition: { type: "signed-in" } },
+    ];
+    project(apsorc({ name: "Note" }, { auth: AUTH, storage: { buckets: [{ name: "locked" }, { name: "invoices", policies }] } }));
+    await generate();
+    const source = read("autogen/routes/storage.go");
+    const data = source.slice(source.indexOf("var storagePolicies"), source.indexOf("\n}\n", source.indexOf("var storagePolicies")));
+    expect(data.split("\n").map((line) => line.trim())).toEqual([
+      "var storagePolicies = map[string][]storagePolicy{",
+      '"locked": {',
+      "},",
+      '"invoices": {',
+      '{operations: []string{"remove", "list"}, claim: "a \\"quoted\\" claim"},',
+      '{operations: []string{"list"}, signedIn: true},',
+      "},",
+    ]);
+    await generate();
+    expect(read("autogen/routes/storage.go")).toBe(source);
   });
 });

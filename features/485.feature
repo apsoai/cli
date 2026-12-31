@@ -4,10 +4,9 @@ Feature: Lifecycle checks for hosted storage tools in generated services
   I want lifecycle checks for generated services with storage
   So that a generator change cannot remove or break the file tools
 
-  # A Go service uses the tenant of the user as the storage tenant. A TypeScript or Python
-  # service uses the storage tenant "default" for each user (features/512.feature and
-  # features/511.feature), so for these languages the steps of [485.1] to [485.6] with the
-  # stub apply to the tenant "default".
+  # TypeScript, Python and Go use the storage tenant "default" for each user
+  # (features/512.feature, features/511.feature and features/510.feature), so the
+  # steps of [485.1] to [485.6] with the stub apply to the tenant "default".
 
   Background:
     Given a storage API stub operates on 127.0.0.1
@@ -21,8 +20,8 @@ Feature: Lifecycle checks for hosted storage tools in generated services
     And APSO_STORAGE_SIGNING_KEY has an ES256 private key
     And the stub has the public key for that private key
     And each .apsorc has the entity and the storage block of "test/apsorc-json/storage-valid.json"
-    And the storage block of a TypeScript or Python .apsorc has a "signed-in" policy with the four operations
-    And a TypeScript or Python service uses the storage tenant "default" in place of the tenant of the user
+    And the storage block of each .apsorc has a "signed-in" policy with the four operations
+    And each service uses the storage tenant "default" in place of the tenant of the user
     And each .apsorc has a "jwt" auth block
     And the entity "Invoice" has the mcp value true
     And the entity "Invoice" has the scopeBy value "organizationId"
@@ -45,7 +44,8 @@ Feature: Lifecycle checks for hosted storage tools in generated services
     And the tools include "delete_file"
     When the user uploads "a.bin" with the bytes [0, 255, 16, 128] through upload_file
     Then the tool result is not an error
-    And the stub has the bytes [0, 255, 16, 128] for "a.bin" of tenant "org_a"
+    And the stub has the bytes [0, 255, 16, 128] for "a.bin" of the storage tenant
+    And the storage tenant is "default" for typescript, python and go
     When the user calls list_files
     Then the tool result is not an error
     And the result has the file "a.bin"
@@ -94,7 +94,8 @@ Feature: Lifecycle checks for hosted storage tools in generated services
     And the tools include the entity tool "list_invoices"
     When the user uploads "a.bin" with the bytes [0, 255, 16, 128] through upload_file
     Then the tool result is not an error
-    And the stub has the bytes [0, 255, 16, 128] for "a.bin" of tenant "org_a"
+    And the stub has the bytes [0, 255, 16, 128] for "a.bin" of the storage tenant
+    And the storage tenant is "default" for typescript, python and go
 
     Examples:
       | language   |
@@ -102,25 +103,9 @@ Feature: Lifecycle checks for hosted storage tools in generated services
       | python     |
       | go         |
 
-  @e2e @critical @security
-  Scenario Outline: [485.4] Reject a file request from another tenant
-    Given a <language> service operates
-    And tenant "org_a" has the file "a.bin"
-    When a user of tenant "org_b" calls download_file for "a.bin"
-    Then the tool result is an error that contains "404"
-    When the user of tenant "org_b" calls delete_file for "a.bin"
-    Then the tool result is an error that contains "404"
-    When the user of tenant "org_b" calls list_files
-    Then the tool result is not an error
-    And the result has no file
-    And no tool result contains the content of "a.bin"
-    And each of these calls sends a request to "/tenants/org_b/"
-    And these calls send no request to "/tenants/org_a/"
-    And the stub keeps the version of "a.bin"
-
-    Examples:
-      | language   |
-      | go         |
+  # [485.4] does not apply now: TypeScript, Python and Go use storage tenant
+  # "default" and separate users with storage policies (features/512.feature,
+  # features/511.feature and features/510.feature).
 
   @e2e @critical @negative @security
   Scenario Outline: [485.5] Refuse deletion without the required storage grant

@@ -19,12 +19,13 @@ import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
 import { SMOKE_KEY, Step, smokeTest } from "../verify";
-import { McpClient, buildModel, call, runAccessCases, runStorageCases } from "./cases";
+import { McpClient, buildModel, call, runAccessCases, runStorageCases as runPythonStorageCases } from "./cases";
 import { CaseResult, Language, RULES, createReport } from "./report";
 import {
   accessRequestLogChecks,
   hasGeneratedRequestLogging,
 } from "./request-logs";
+import { StorageApi, runStorageCases as runGoStorageCases, startStorageApi } from "./storage";
 import { StorageStub, startStorageStub } from "./storage-stub";
 import { Issuer, sign, startIssuer } from "./tokens";
 
@@ -337,14 +338,18 @@ export async function accessTest(
   let buckets: string[] = [];
   if (language === "typescript" && bucket !== undefined) buckets = [bucket];
   if (language === "python") buckets = hostedStorageBuckets(auth, storage);
+  // The Go service enforces the storage policies (R36 to R38) against its own local storage API.
+  const goBuckets = language === "go" ? hostedStorageBuckets(auth, storage) : [];
+  let storageApi: StorageApi | undefined;
   let result;
   try {
     if (buckets.length > 0) stub = await startStorageStub(buckets, ["default"]);
+    if (goBuckets.length > 0) storageApi = await startStorageApi(goBuckets);
     result = await smokeTest(projectDir, entities, relationships, {
       skipBuild,
       language,
       // These values replace the values of the project .env, so no request goes to the platform.
-      env: { ...issuer?.env, ...stub?.env },
+      env: { ...issuer?.env, ...stub?.env, ...storageApi?.env },
       check: async (base, done, readStdout) => {
         if (
           rootFolder && apiType?.toLowerCase() === "rest" &&
@@ -370,7 +375,7 @@ export async function accessTest(
           warn: (line) => notes.push(`Warning (not a rule failure): ${line}`),
         });
         if (issuer && stub && language === "python")
-          await runStorageCases({
+          await runPythonStorageCases({
             t: report.checker(language),
             buckets: storage?.buckets ?? [],
             stub,
@@ -379,9 +384,19 @@ export async function accessTest(
             userIdClaim: resolveJwtAuth(providers[0]).claims.userId,
             note: (line) => notes.push(line),
           });
+        if (storageApi && storage && issuer && language === "go")
+          await runGoStorageCases({
+            api: storageApi,
+            storage,
+            t: report.checker(language),
+            user: issuer.user,
+            userIdClaim: resolveJwtAuth(providers[0]).claims.userId,
+            mcp: (headers) => connectMcp(base, headers),
+          });
       },
     });
   } finally {
+    storageApi?.close();
     issuer?.close();
     stub?.close();
   }

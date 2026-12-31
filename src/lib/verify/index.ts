@@ -1101,29 +1101,31 @@ async function smokeTestOnDatabaseUrl(
     steps.push(s);
     return s.ok;
   };
-  const port = await freePort();
-  const serverEnv = {
-    ...env,
-    PORT: String(port),
-    APSO_API_KEY: SMOKE_KEY,
-    MCP_RESOURCE_URL: `${baseUrl(port)}/mcp`,
-    ...extraEnv,
-  };
   const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "apso-smoke-"));
   try {
-    let server: ChildProcess;
-    if (language === "go") {
-      // A built binary, not `go run`: killing `go run` can leave the server running.
-      const bin = path.join(binDir, "server");
-      if (
-        !done(
-          step(
-            "build",
-            await run("go", ["build", "-o", bin, "./cmd"], projectDir)
-          )
+    // A built binary, not `go run`: killing `go run` can leave the server running.
+    const bin = path.join(binDir, "server");
+    if (
+      language === "go" &&
+      !done(
+        step(
+          "build",
+          await run("go", ["build", "-o", bin, "./cmd"], projectDir)
         )
       )
-        return { ok: false, steps };
+    )
+      return { ok: false, steps };
+    // Pick the port after the build: another process can take a free port during a build.
+    const port = await freePort();
+    const serverEnv = {
+      ...env,
+      PORT: String(port),
+      APSO_API_KEY: SMOKE_KEY,
+      MCP_RESOURCE_URL: `${baseUrl(port)}/mcp`,
+      ...extraEnv,
+    };
+    let server: ChildProcess;
+    if (language === "go") {
       server = spawn(bin, [], { cwd: projectDir, env: serverEnv });
     } else {
       const venv = path.join(projectDir, ".venv", "bin", "python");
