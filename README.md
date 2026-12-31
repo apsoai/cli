@@ -206,6 +206,7 @@ APSO_TOKEN=<token> apso init --name my-app --language python
 |--------|-------------|---------|
 | `-n, --name` | Project name | _(prompted)_ |
 | `-l, --language` | Target language (`typescript`, `python`, `go`) | _(prompted)_ |
+| `--schema` | Use this `.apsorc` as the schema of the new project. The file must be plain JSON without comments | _(template schema)_ |
 
 `apso init` registers every new service with Apso, so it needs a login. Run `apso login` first, or set `APSO_TOKEN` for CI and scripts. A headless run (CI, an agent, no TTY) also needs an active workspace: run `apso use <slug>` first. `apso init` lets you create a new project or clone an existing one from the platform. It writes the service's `serviceName`, `serviceId` and `workspaceId` into `.apsorc`, and `apso link` does the same.
 
@@ -536,6 +537,13 @@ Validate the declaration with `apso schema validate --local`.
 Code generation preserves the declaration and makes no provider request.
 Declaration removal never requests data deletion for buckets, objects, or versions.
 These declarations do not perform provider operations.
+
+If you run a command in a subdirectory of your home directory, the CLI does not use `~/.apsorc` as the project file.
+The CLI ignores storage from `~/.apsorc`.
+Commands such as `apso generate` continue to merge the other properties of `~/.apsorc`.
+If your project is in the home directory, run its commands from the home directory.
+
+`apso init --schema` requires plain JSON without comments, because it writes the service identity into the new `.apsorc`.
 
 If the remote schema omits storage, `apso schema pull` retains local storage and reports this action.
 An explicit remote empty `buckets` array replaces the local declaration with that empty array.

@@ -938,6 +938,57 @@ test("[461.18] apso migrate generate deletes the plan after a nullable answer th
   expect(fs.existsSync(".apso/migration-plan.json")).toBe(false);
 });
 
+test.each([
+  ["no SQL", false, false],
+  ["no SQL", false, true],
+  ["SQL", true, false],
+  ["SQL", true, true],
+])("[461.21] apso migrate generate reports the schema change with %s (needed %s, json %s)", async (_label, needed, json) => {
+  const local = titleSchema(false);
+  if (needed) local.entities[0].fields.push({ name: "note", type: "text", nullable: true });
+  write(local);
+  write(titleSchema(true), "deployed.apsorc");
+  const original = fs.readFileSync(".apsorc", "utf8");
+  jest.spyOn(MigratePlan.prototype, "log").mockImplementation(() => { /* no-op */ });
+  jest.spyOn(MigrateGenerate.prototype, "log").mockImplementation((message) => {
+    logs.push(String(message));
+  });
+  await MigratePlan.run(["--baseline", "deployed.apsorc", "--answer", "backfill:Invoice.title=nullable"], root);
+  await MigrateGenerate.run(["--baseline", "deployed.apsorc", ...(json ? ["--json"] : [])], root);
+
+  expect(readApsorcFile().apsorc.entities[0].fields![0].nullable).toBe(true);
+  const [name] = fs.readdirSync(".apso/backups");
+  const backup = path.join(".apso/backups", name);
+  expect(fs.readFileSync(backup, "utf8")).toBe(original);
+  const migration = needed
+    ? path.join("src/migrations", fs.readdirSync("src/migrations").find((file) => file.endsWith(".ts"))!)
+    : undefined;
+  const output = logs.join("\n");
+  if (json) {
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(output)).toMatchObject({ ok: true, needed, schemaUpdated: true, backup, ...(migration && { file: migration }) });
+    return;
+  }
+  expect(output).toContain(`Updated .apsorc with the nullable answers. The initial file is in ${backup}.`);
+  expect(output).toContain("apso generate");
+  expect(output).not.toContain("The database already matches; no migration needed.");
+  if (migration) expect(output).toContain(`Created ${migration}`);
+  else expect(output).toContain("No migration is necessary.");
+});
+
+test("[461.21] apso migrate generate keeps its summary when nothing changed", async () => {
+  write(titleSchema(true));
+  write(titleSchema(true), "deployed.apsorc");
+  jest.spyOn(MigrateGenerate.prototype, "log").mockImplementation((message) => {
+    logs.push(String(message));
+  });
+  await MigrateGenerate.run(["--baseline", "deployed.apsorc"], root);
+  const output = logs.join("\n");
+  expect(output).toContain("The database already matches; no migration needed.");
+  expect(output).not.toContain("Updated .apsorc");
+  expect(fs.existsSync(".apso/backups")).toBe(false);
+});
+
 test("[461.19] the current-schema resource returns the validated schema as JSON", async () => {
   const schema = { ...valid, relationships: [{ from: "Invoice", to: "Invoice", type: "ManyToOne", to_name: "parent", nullable: true }] };
   const text = `// ${secret}\n${JSON.stringify(schema).replace("{", `{ /* ${secret} */ `)}`;

@@ -289,3 +289,50 @@ Feature: Storage declarations in .apsorc
     When an MCP client reads "apso://current-schema"
     Then the resource text does not contain "provider-secret-fixture"
     And the target file does not change
+
+  @e2e @critical @negative @security
+  Scenario: [461.20] Refuse a schema file for init that is not plain JSON
+    Given commented.apsorc has a comment and declares bucket "invoices"
+    When I run "apso init --name my-api --language python --schema commented.apsorc"
+    Then the command fails
+    And the error says "--schema commented.apsorc is not a readable .apsorc file."
+    And the command creates no service and no project folder
+    And commented.apsorc does not change
+    When the --schema file uses INI syntax
+    Then the command fails
+    And the command creates no service and no project folder
+    When the --schema file has malformed JSON that contains "provider-secret-fixture"
+    Then the command fails
+    And no error contains "provider-secret-fixture"
+    When the --schema file is plain JSON with an invalid bucket name
+    Then the command fails
+    And the error identifies the invalid storage field
+    And the command creates no service and no project folder
+    When the root of the --schema file is a JSON array
+    Then the command fails
+    When the --schema file is plain JSON and declares bucket "invoices"
+    Then the command succeeds
+    And the project .apsorc keeps the initial storage declaration
+    And the project .apsorc has the identity of the new service
+
+  @e2e @critical @positive
+  Scenario: [461.21] Report the schema change from migrate generate
+    Given the deployed schema has nullable field "title" on entity "Invoice"
+    And .apsorc makes that field required
+    And the migration plan answers that field with "nullable"
+    When I run "apso migrate generate --baseline deployed.apsorc"
+    Then the command succeeds
+    And the output says that the command updated .apsorc
+    And the output contains the backup path
+    And the output tells the user to run "apso generate"
+    And the output says that no migration is necessary
+    And the output does not contain "The database already matches; no migration needed."
+    When I run "apso migrate generate --baseline deployed.apsorc --json" with the same initial files
+    Then the output is one JSON object with needed false, schemaUpdated true and the backup path
+    When a different change in the same plan needs SQL
+    Then the output contains the migration path
+    And the output says that the command updated .apsorc
+    And the output contains the backup path
+    And the output tells the user to run "apso generate"
+    When the schema has no change and no nullable answer
+    Then the output contains "The database already matches; no migration needed."

@@ -211,7 +211,7 @@ export interface PlannedMigration {
   planFile?: string;
   /** True when answering "nullable" updated .apsorc to mark a link nullable. */
   schemaUpdated?: boolean;
-  /** The copy of the initial .apsorc, when no migration was needed but .apsorc changed. */
+  /** The copy of the initial .apsorc, when the nullable answers changed .apsorc. */
   backup?: string;
   findings?: Finding[];
   steps: { name: string; ok: boolean; output?: string }[];
@@ -365,6 +365,10 @@ export function writePlannedMigration(
   }
 
   if (!schemaUpdated) savePlan();
+  const schemaChange = backupPath && {
+    schemaUpdated: true,
+    backup: path.relative(projectDir, backupPath),
+  };
   if (up.length === 0) {
     // .apsorc now holds the nullable answers. If the plan stays, a later run uses them again.
     if (backupPath) {
@@ -380,10 +384,7 @@ export function writePlannedMigration(
     return {
       ok: true,
       needed: false,
-      ...(backupPath && {
-        schemaUpdated: true,
-        backup: path.relative(projectDir, backupPath),
-      }),
+      ...schemaChange,
       steps: [{ name: "render", ok: true }],
     };
   }
@@ -426,7 +427,7 @@ export function writePlannedMigration(
     needed: true,
     file: rel(file),
     planFile: rel(`${base}.plan.json`),
-    ...(schemaUpdated && { schemaUpdated: true }),
+    ...schemaChange,
     // The review reads TypeORM's wrapper; the SQL is the same in all three.
     findings: reviewMigration(typeormMigration(className, up, down)),
     steps: [{ name: "render", ok: true }],
