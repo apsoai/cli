@@ -174,6 +174,14 @@ afterEach(() => {
   fs.rmSync(work, { recursive: true, force: true });
 });
 
+const storageSchema = {
+  version: 2,
+  rootFolder: "src",
+  entities: [],
+  relationships: [],
+  storage: { buckets: [{ name: "invoices", public: false, versioning: true }] },
+};
+
 const readJson = (file: string) => JSON.parse(fs.readFileSync(file).toString());
 
 describe("apso init with APSO_TOKEN", () => {
@@ -255,6 +263,48 @@ describe("apso init with APSO_TOKEN", () => {
       "Invoice",
     ]);
     expect(apsorc.serviceId).toBe("42");
+  });
+
+  test.each([
+    ["comments", (json: string) => `// provider-secret-fixture\n${json}`, ""],
+    ["INI syntax", () => "version=2\nrootFolder=src\n", ""],
+    ["malformed JSON", () => '{"storage":provider-secret-fixture}', ""],
+    ["an invalid bucket name", (json: string) => json.replace("invoices", " "), "storage.buckets[0].name"],
+    ["an array root", (json: string) => `[${json}]`, ".apsorc must be an object."],
+  ])("[461.20] refuses an apso init --schema file with %s", async (_label, content, detail) => {
+    process.env.APSO_TOKEN = "tok-461";
+    const text = content(JSON.stringify(storageSchema));
+    fs.writeFileSync("commented.apsorc", text);
+
+    const error = await run(["--name", "my-api", "--language", "python", "--schema", "commented.apsorc"]);
+
+    expect(error?.message).toContain("--schema commented.apsorc is not a readable .apsorc file.");
+    expect(error?.message).toContain(detail);
+    // Node cuts the text it quotes, so look for the start of the value.
+    expect(error?.message).not.toContain("provider");
+    const reported = [telemetry.captureException, telemetry.capturePostHogException, telemetry.track]
+      .flatMap((spy) => (spy as jest.Mock).mock.calls.flat())
+      .map((value) => (value instanceof Error ? value.stack : JSON.stringify(value)));
+    expect(reported.join("\n")).not.toContain("provider-secret");
+    expect(listSpy).not.toHaveBeenCalled();
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(fs.existsSync("my-api")).toBe(false);
+    expect(fs.readFileSync("commented.apsorc", "utf8")).toBe(text);
+  });
+
+  test("[461.20] keeps storage and adds identity from a plain JSON apso init --schema file", async () => {
+    process.env.APSO_TOKEN = "tok-461";
+    fs.writeFileSync("plain.apsorc", JSON.stringify(storageSchema));
+
+    const error = await run(["--name", "my-api", "--language", "python", "--schema", "plain.apsorc"]);
+
+    expect(error).toBeNull();
+    expect(readJson(path.join("my-api", ".apsorc"))).toEqual({
+      ...storageSchema,
+      serviceName: "my-api",
+      serviceId: "42",
+      workspaceId: "7",
+    });
   });
 
   test("[261.13] writes identity into .apsorc after apso init clones a platform service", async () => {

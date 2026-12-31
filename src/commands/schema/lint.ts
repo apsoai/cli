@@ -5,6 +5,7 @@ import { fixSchema, formatLintReport, LintIssue, LintResult } from "@apso/schema
 import { lintApsorcSchema, SHORTHAND_KEYS } from "../../lib/field-shorthands";
 import BaseCommand from "../../lib/base-command";
 import { createBackup } from "../../lib/config";
+import { parseStorage } from "../../lib/storage";
 import { ApsorcType, readApsorcFile } from "../../lib/apsorc-parser";
 
 type AnyField = Record<string, unknown> & { name?: unknown };
@@ -33,8 +34,10 @@ export function lintApsorc(
   apsorc: ApsorcType,
   fix: boolean
 ): { result: LintResult; fixed: LintIssue[]; backupPath?: string } {
+  parseStorage(apsorc.storage);
   if (!fix) return { result: lintApsorcSchema(apsorc as never), fixed: [] };
   const { schema, applied } = fixSchema(apsorc);
+  parseStorage(schema.storage);
   // A fix must not drop a field shorthand (apsoai/cli#296): the rule would
   // go with it. Keep the file and report the field instead.
   const dropped = droppedShorthands(apsorc, schema);

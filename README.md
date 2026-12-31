@@ -75,7 +75,7 @@ Add to your MCP configuration:
 | Resource | URI | Description |
 |----------|-----|-------------|
 | Schema reference | `apso://schema-guide` | Schema design guidelines and examples |
-| Current schema | `apso://current-schema` | Your project's current `.apsorc` |
+| Current schema | `apso://current-schema` | The validated `.apsorc` of your project, as JSON without comments |
 
 ## Connect
 
@@ -200,6 +200,7 @@ its foreign key `ON DELETE` or `ON UPDATE` actions.
 | [projects](#apso-projects) | | List services in a workspace |
 | [config](#apso-config) | `get`, `set`, `reset` | View or modify CLI configuration |
 | [schema](#apso-schema) | `diff`, `push`, `pull`, `validate` | Manage schema sync with platform |
+| [storage](#apso-storage-create) | `create`, `list`, `access`, `download`, `link`, `rm` | Manage storage buckets, their access and their files |
 | [mcp serve](#mcp-server-ai-editor-integration) | | Start MCP server for AI editors |
 
 ## Command reference
@@ -218,6 +219,7 @@ APSO_TOKEN=<token> apso init --name my-app --language python
 |--------|-------------|---------|
 | `-n, --name` | Project name | _(prompted)_ |
 | `-l, --language` | Target language (`typescript`, `python`, `go`) | _(prompted)_ |
+| `--schema` | Use this `.apsorc` as the schema of the new project. The file must be plain JSON without comments | _(template schema)_ |
 
 `apso init` registers every new service with Apso, so it needs a login. Run `apso login` first, or set `APSO_TOKEN` for CI and scripts. A headless run (CI, an agent, no TTY) also needs an active workspace: run `apso use <slug>` first. `apso init` lets you create a new project or clone an existing one from the platform. It writes the service's `serviceName`, `serviceId` and `workspaceId` into `.apsorc`, and `apso link` does the same.
 
@@ -299,7 +301,7 @@ apso deploy --no-wait
 | Option | Description | Default |
 |--------|-------------|---------|
 | `-y, --yes` | Skip confirmation prompt | `false` |
-| `--skip-migrate` | Skip local migration validation | `false` |
+| `--skip-migrate` | Skip local migration validation. A deploy that pushes code still checks the `storage` declaration | `false` |
 | `--no-wait` | Trigger deploy without waiting for completion | `false` |
 
 If schema changes are detected, `apso deploy` shows the migration SQL and asks for confirmation before proceeding. If the migration fails locally, the deploy is blocked.
@@ -426,6 +428,10 @@ Environment variables override config file values:
 | `NO_COLOR` or `APSO_NO_COLOR=true` | `noColor` |
 | `APSO_TELEMETRY=0` / `DO_NOT_TRACK=1` | `telemetryDisabled` |
 
+The `apso storage` commands send requests directly to the platform server. The CLI selects that server from `apiUrl`. For a local server, or for an `apiUrl` that is not an Apso web app, set `APSO_SERVER_URL` to the platform server URL. The CLI sends your login token to that server, so use only a server that you trust.
+
+Use an HTTPS origin for `APSO_SERVER_URL`. HTTP is permitted on `localhost`, `127.0.0.1`, or `[::1]`. The URL cannot contain credentials, a path, a query, or a fragment. Token refresh uses the configured web app.
+
 ### `apso schema`
 
 Manage schema synchronization between local `.apsorc` and the platform.
@@ -436,6 +442,120 @@ apso schema diff         # Show diff between local and remote
 apso schema push         # Push local schema to platform
 apso schema pull         # Pull remote schema to local
 ```
+
+### `apso storage create`
+
+Create a private storage bucket for the linked service. The command uses your Apso login and needs no storage provider key.
+
+```bash
+apso storage create invoices
+apso storage create invoices --env staging --tenant acme
+apso storage create invoices --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--private` | Create a private bucket. Each new bucket is private, with or without this option | `false` |
+| `--json` | Output as JSON | `false` |
+
+If a private bucket with the same name exists, the command succeeds and returns that bucket. If the bucket has public access, the command fails and does not change it.
+
+### `apso storage list`
+
+List the storage buckets of the linked service.
+
+```bash
+apso storage list
+apso storage list --env staging --tenant acme
+apso storage list --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the buckets | `default` |
+| `--json` | Output as JSON | `false` |
+
+### `apso storage access`
+
+Change one storage bucket of the linked service to public or private access. This is a bucket setting, so it applies to all the files in the bucket. A workspace Owner or Admin with deploy access is necessary.
+
+```bash
+apso storage access invoices --public
+apso storage access invoices --public --yes
+apso storage access invoices --private --env staging --tenant acme
+apso storage access invoices --private --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--public` | Permit public read access to the files in the bucket | |
+| `--private` | Remove public read access from the bucket | |
+| `--yes`, `-y` | Skip the confirmation prompt for public access | `false` |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+Use one of `--public` and `--private`. The command asks for a confirmation before it changes a bucket to public access. If the terminal is not interactive, `--public` also needs `--yes`. A change to private access needs no confirmation.
+
+### `apso storage download`
+
+Download a stored file of the linked service. Only a workspace Owner or Admin with deploy access can use this command.
+
+```bash
+apso storage download invoices 2026/january.pdf
+apso storage download invoices 2026/january.pdf --out copy.pdf --yes
+apso storage download invoices 2026/january.pdf --env staging --tenant acme --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--out` | Local path to write | The text after the last `/` of the file name, in the current directory |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--yes`, `-y` | Replace an existing local file without a prompt | `false` |
+| `--json` | Output as JSON | `false` |
+
+If the local file exists, the command asks before it replaces the file. With `--json`, or without a terminal, add `--yes`. The existing file stays until the download is complete. If the download fails, the command removes the partial file.
+
+### `apso storage link`
+
+Create an expiring link for a stored file. Only a workspace Owner or Admin with deploy access can use this command. Each person who has the link can download the file until the link expires.
+
+```bash
+apso storage link invoices 2026/january.pdf --expires 1h
+apso storage link invoices 2026/january.pdf --expires 7d --env staging --tenant acme
+apso storage link invoices 2026/january.pdf --expires 1h --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--expires` | Lifetime of the link (`15m`, `1h`, `1d` or `7d`) | Required |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+### `apso storage rm`
+
+Remove one file from a storage bucket of the linked service. The command removes the file and all its versions, and you cannot undo this. It does not remove a bucket. A workspace Owner or Admin with deploy access is necessary.
+
+```bash
+apso storage rm invoices 2026/january.pdf
+apso storage rm invoices 2026/january.pdf --yes
+apso storage rm invoices 2026/january.pdf --env staging --tenant acme
+apso storage rm invoices 2026/january.pdf --yes --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--yes`, `-y` | Skip the confirmation prompt | `false` |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+The file name must be the full, exact name. The command asks for a confirmation before it removes the file. With `--json`, or if the terminal is not interactive, add `--yes`.
 
 ## Global options
 
@@ -520,3 +640,42 @@ env DEBUG=* ./bin/run generate
 ## License
 
 MIT
+
+## Storage declarations
+
+The optional `storage` block declares bucket metadata in `.apsorc`.
+
+```json
+{
+  "storage": {
+    "buckets": [
+      { "name": "invoices", "public": false, "versioning": true }
+    ]
+  }
+}
+```
+
+Each bucket requires a unique `name` with 1 to 80 Unicode code points and at least one non-whitespace character.
+The CLI preserves the exact name.
+The optional `public` flag defaults to false.
+The optional `versioning` flag accepts a boolean.
+If `versioning` is absent, the CLI makes no versioning request.
+Only `buckets`, `name`, `public`, and `versioning` are permitted at their respective levels.
+Provider credentials never belong in `.apsorc`.
+The CLI cannot find a credential in a valid bucket name.
+
+Validate the declaration with `apso schema validate --local`.
+Code generation preserves the declaration and makes no provider request.
+Declaration removal never requests data deletion for buckets, objects, or versions.
+These declarations do not perform provider operations.
+
+If you run a command in a subdirectory of your home directory, the CLI does not use `~/.apsorc` as the project file.
+The CLI ignores storage from `~/.apsorc`.
+Commands such as `apso generate` continue to merge the other properties of `~/.apsorc`.
+If your project is in the home directory, run its commands from the home directory.
+
+`apso init --schema` requires plain JSON without comments, because it writes the service identity into the new `.apsorc`.
+
+If the remote schema omits storage, `apso schema pull` retains local storage and reports this action.
+An explicit remote empty `buckets` array replaces the local declaration with that empty array.
+A subsequent `apso schema push` publishes the retained declaration on the platform.

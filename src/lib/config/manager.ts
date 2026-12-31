@@ -432,8 +432,16 @@ export function createBackup(
 
   const timestamp = new Date().toISOString().replace(/[.:]/g, "-");
   const fileName = path.basename(filePath);
-  const backupPath = path.join(backupsDir, `${fileName}-${timestamp}`);
+  const base = path.join(backupsDir, `${fileName}-${timestamp}`);
 
-  fs.copyFileSync(filePath, backupPath);
-  return backupPath;
+  // Two backups can have the same time stamp. Never replace the earlier one.
+  for (let copy = 0; ; copy++) {
+    const backupPath = copy === 0 ? base : `${base}-${copy}`;
+    try {
+      fs.copyFileSync(filePath, backupPath, fs.constants.COPYFILE_EXCL);
+      return backupPath;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
 }

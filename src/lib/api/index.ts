@@ -14,3 +14,4 @@ export {
   buildApi,
   githubApi,
 } from "./services";
+export { storageApi } from "./storage";

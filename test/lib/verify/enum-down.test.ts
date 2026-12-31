@@ -41,10 +41,17 @@ const project = (language: "python" | "go") => {
   return dir;
 };
 
-const passesDownSteps = async (language: "python" | "go") => {
+const passesDownSteps = async (language: "python" | "go", comments = false) => {
   const dir = project(language);
   try {
     const baselinePath = path.join(dir, "baseline.apsorc");
+    if (comments) {
+      for (const file of [baselinePath, path.join(dir, ".apsorc")]) {
+        const schema = JSON.parse(fs.readFileSync(file).toString());
+        schema.storage = { buckets: [{ name: "invoices", public: false }] };
+        fs.writeFileSync(file, JSON.stringify(schema).replace("{", "{\n// storage declaration\n"));
+      }
+    }
     const written = writePlannedMigration(
       dir,
       member(oldRoles) as any,
@@ -74,6 +81,11 @@ const passesDownSteps = async (language: "python" | "go") => {
 };
 
 describe("verifyMigration down steps for an added enum value", () => {
+  test.each(["python", "go"] as const)(
+    "[461.6] verifies %s migrations with internal schema comments and storage",
+    (language) => passesDownSteps(language, true),
+    60_000
+  );
   test(
     "[377.5] passes the down steps of verifyMigration for Python",
     () => passesDownSteps("python"),

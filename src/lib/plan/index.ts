@@ -341,7 +341,7 @@ export function planMigration(
           id: `backfill:${now.name}.${old.name}`,
           kind: "backfill",
           subject: `Field ${now.name}.${old.name} becomes required; rows where it is null need a value`,
-          options: cur.values ? [...cur.values, "sql"] : ["sql"],
+          options: cur.values ? [...cur.values, "sql", "nullable"] : ["sql", "nullable"],
         });
       }
     }
@@ -444,7 +444,7 @@ export function planMigration(
           id: `backfill:${key}`,
           kind: "backfill",
           subject: `New required field ${key} needs a value for existing rows`,
-          options: f.values ? [...f.values, "sql"] : ["sql"],
+          options: f.values ? [...f.values, "sql", "nullable"] : ["sql", "nullable"],
         })
       );
     }

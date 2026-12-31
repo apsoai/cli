@@ -1,7 +1,10 @@
 import { encryptionErrors } from "./field-encryption";
 import * as fs from "fs";
 import * as path from "path";
+import * as os from "os";
 import rc from "rc";
+import { stripComments } from "jsonc-parser";
+import { parseStorage, StorageConfig } from "./storage";
 import { Entity } from "./types/entity";
 import { Index } from "./types/indices";
 import {
@@ -28,6 +31,7 @@ export enum ApiType {
 }
 
 export type ApsorcType = {
+  storage?: StorageConfig;
   version: number;
   rootFolder: string;
   entities: Entity[];
@@ -69,6 +73,7 @@ type ParsedApsorcData = {
   relationshipMap: RelationshipMap;
 };
 export type ParsedApsorc = {
+  storage?: StorageConfig;
   rootFolder: string;
   apiType: string;
   entities: Entity[];
@@ -87,6 +92,7 @@ export type ParsedApsorc = {
 };
 
 export const parseApsorcV1 = (apsorc: ApsorcType): ParsedApsorcData => {
+  parseStorage(apsorc.storage);
   const { entities } = apsorc;
   const errors = encryptionErrors(entities);
   if (errors.length > 0) throw new Error(errors.join("\n"));
@@ -209,6 +215,7 @@ export const dedupeOneToOneUniques = (
 };
 
 export const parseApsorcV2 = (apsorc: ApsorcType): ParsedApsorcData => {
+  parseStorage(apsorc.storage);
   // A raw .apsorc may omit "relationships" (fresh scaffolds do); parseRc
   // defaults it, but migrate and verify read the file directly.
   const { entities, relationships: apsoRelationships = [] } = apsorc;
@@ -223,7 +230,15 @@ export const parseApsorcV2 = (apsorc: ApsorcType): ParsedApsorcData => {
 };
 
 const parseRc = (): ApsorcType => {
-  const apsoConfig = rc("apso");
+  const configPath = findConfigPath();
+  const project = configPath ? readApsorcFile(configPath).apsorc : undefined;
+  let apsoConfig;
+  try {
+    apsoConfig = rc("apso", {}, undefined, (text: string) => require("rc/lib/utils").parse(withoutPreamble(text)));
+  } catch {
+    throw new Error("Cannot parse .apsorc configuration.");
+  }
+  const storage = project?.storage;
   const rootFolder = apsoConfig.rootFolder || "src";
   const apiType = apsoConfig.apiType || "Rest";
   const version = apsoConfig.version || 1;
@@ -249,6 +264,7 @@ const parseRc = (): ApsorcType => {
     rootFolder,
     apiType,
     version,
+    ...(storage === undefined ? {} : { storage }),
     entities,
     relationships,
     auth,
@@ -309,6 +325,7 @@ export const parseApsorc = (): ParsedApsorc => {
       case 1: {
         const v1Start = performance.now();
         const result = {
+          ...(apsoConfig.storage === undefined ? {} : { storage: apsoConfig.storage }),
           rootFolder: apsoConfig.rootFolder,
           apiType: apsoConfig.apiType,
           auth: apsoConfig.auth,
@@ -339,6 +356,7 @@ export const parseApsorc = (): ParsedApsorc => {
       }
       case 2: {
         const result = {
+          ...(apsoConfig.storage === undefined ? {} : { storage: apsoConfig.storage }),
           rootFolder: apsoConfig.rootFolder,
           apiType: apsoConfig.apiType,
           auth: apsoConfig.auth,
@@ -377,37 +395,67 @@ export const parseApsorc = (): ParsedApsorc => {
 };
 
 /**
- * Finds the .apsorc configuration file path.
- * Searches upwards from the current working directory.
- * @returns The absolute path to the .apsorc file, or null if not found.
+ * Read the exact .apsorc file before a command replaces it.
+ * @param filePath - The target path, or the nearest project file when absent.
+ * @returns The file path and its validated configuration.
  */
-/** Reads the .apsorc file itself (not rc-merged), for commands that rewrite it. */
-export const readApsorcFile = (): {
+export const readApsorcFile = (filePath?: string): {
   configPath: string;
   apsorc: ApsorcType;
 } => {
-  const configPath = findConfigPath();
+  const configPath = filePath ?? findConfigPath();
   if (!configPath) {
     throw new Error("No .apsorc found in this directory or any parent.");
   }
-  return {
-    configPath,
-    apsorc: JSON.parse(fs.readFileSync(configPath).toString()),
-  };
+  let content: string;
+  try {
+    content = fs.readFileSync(configPath, "utf8");
+  } catch {
+    throw new Error("Cannot read or parse .apsorc file.");
+  }
+  return { configPath, apsorc: parseApsorcText(content) };
 };
 
-export const findConfigPath = (): string | null => {
-  let currentDir = process.cwd();
-  while (currentDir !== path.parse(currentDir).root) {
-    const configPath = path.join(currentDir, ".apsorc");
-    if (fs.existsSync(configPath)) {
-      return configPath;
+const withoutPreamble = (text: string) => text.replace(/^(?:\s|\/\/[^\n\r]*|\/\*[\S\s]*?\*\/)*/, "");
+
+export function parseApsorcText(content: string): ApsorcType {
+  let apsorc: ApsorcType;
+  try {
+    const text = withoutPreamble(content).trim();
+    if (!text) throw new Error("Cannot parse .apsorc configuration.");
+    if (text.startsWith("{") || /^\[\s*(?:[\d"\]{]|true|false|null)/.test(text)) {
+      apsorc = JSON.parse(stripComments(content));
+    } else {
+      if (text.split(/\r?\n/).some((line) => {
+        const value = line.trim();
+        if (/^[#;]/.test(value)) return false;
+        const section = /^\[[^"[\]{}]+]\s*(?:[#;].*)?$/.test(value);
+        return /^[^=]*["{}]/.test(value) || (value.startsWith("[") && !section);
+      })) throw new Error("Cannot parse .apsorc configuration.");
+      const parse: (text: string) => ApsorcType = require("rc/lib/utils").parse;
+      apsorc = parse(text);
     }
-    currentDir = path.dirname(currentDir);
+  } catch {
+    throw new Error("Cannot read or parse .apsorc file.");
   }
-  const rootConfigPath = path.join(currentDir, ".apsorc");
-  if (fs.existsSync(rootConfigPath)) {
-    return rootConfigPath;
-  }
+  if (!apsorc || typeof apsorc !== "object" || Array.isArray(apsorc))
+    throw new Error(".apsorc must be an object.");
+  if (!["version", "rootFolder", "apiType", "entities", "relationships", "auth", "language", "emitEvents", "http", "coAuthor", "query", "guards", "storage"].some((key) => Object.prototype.hasOwnProperty.call(apsorc, key)))
+    throw new Error("Cannot parse a recognizable .apsorc configuration.");
+  parseStorage(apsorc.storage);
+  return apsorc;
+}
+
+export const findConfigPath = (): string | null => {
+  const home = (process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME) || os.homedir();
+  const homeDir = fs.existsSync(home) ? fs.realpathSync(home) : path.resolve(home);
+  let currentDir = fs.realpathSync(process.cwd());
+  do {
+    const configPath = path.join(currentDir, ".apsorc");
+    if (fs.existsSync(configPath)) return configPath;
+    const parent = path.dirname(currentDir);
+    if (parent === currentDir || currentDir === homeDir) break;
+    currentDir = parent;
+  } while (currentDir !== homeDir);
   return null;
 };

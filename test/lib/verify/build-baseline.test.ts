@@ -65,6 +65,53 @@ describe("buildBaseline", () => {
 
     expect(result.ok).toBe(false);
     expect(result.name).toBe("baseline");
-    expect(result.output).toContain("boom");
+    expect(result.output).toContain("Cannot read or parse .apsorc");
   });
+});
+
+
+test("[461.11] validates commented baselines before code generation and retains storage", async () => {
+  const { projectDir, apsorc, failBin, dataDir } = setup([]);
+  const storage = { buckets: [{ name: "invoices", public: false, versioning: true }] };
+  const schema = { version: 2, entities: [], storage };
+  fs.writeFileSync(apsorc, "// baseline\n" + JSON.stringify(schema));
+  expect(await buildBaseline(projectDir, apsorc, dataDir, failBin)).toEqual({ name: "baseline", ok: true });
+  const capture = path.join(dataDir, "received.json");
+  fs.writeFileSync(failBin, `
+    const fs = require("fs");
+    fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
+      text: fs.readFileSync(".apsorc", "utf8"),
+      home: fs.realpathSync(process.env.HOME),
+      cwd: process.cwd(),
+      inheritedStorage: process.env["apso_storage__buckets"]
+    }));
+    console.log("captured");
+    process.exit(1);
+  `);
+  fs.writeFileSync(apsorc, "/* baseline */\n" + JSON.stringify({ ...schema, entities: [{ name: "Invoice", fields: [] }] }));
+  const environment = process.env;
+  const storageKey = "apso_storage__buckets";
+  process.env = { ...environment, [storageKey]: "unrelated" };
+  try {
+    const result = await buildBaseline(projectDir, apsorc, dataDir, failBin);
+    expect(result.output).toContain("captured");
+    const captured = JSON.parse(fs.readFileSync(capture).toString());
+    expect(captured.text).toContain('"invoices"');
+    expect(captured.home).toBe(captured.cwd);
+    expect(captured).not.toHaveProperty("inheritedStorage");
+  } finally {
+    process.env = environment;
+  }
+  fs.rmSync(capture);
+  for (const text of ['{"entities": [], "storage": {"buckets": [{"name": ""}]}}', '{"provider-secret-fixture":', ""]) {
+    fs.writeFileSync(apsorc, text);
+    // eslint-disable-next-line no-await-in-loop -- Each case replaces the same baseline file.
+    const failed = await buildBaseline(projectDir, apsorc, dataDir, failBin);
+    expect(failed.ok).toBe(false);
+    expect(failed.output).not.toContain("provider-secret-fixture");
+    expect(fs.existsSync(capture)).toBe(false);
+  }
+  fs.rmSync(apsorc);
+  const absent = await buildBaseline(projectDir, apsorc, dataDir, failBin);
+  expect(absent.ok).toBe(false);
 });

@@ -1,0 +1,179 @@
+[
+  {
+    "label": "null storage",
+    "storage": null
+  },
+  {
+    "label": "array storage",
+    "storage": []
+  },
+  {
+    "label": "missing buckets",
+    "storage": {}
+  },
+  {
+    "label": "null buckets",
+    "storage": {
+      "buckets": null
+    }
+  },
+  {
+    "label": "object buckets",
+    "storage": {
+      "buckets": {}
+    }
+  },
+  {
+    "label": "null bucket",
+    "storage": {
+      "buckets": [
+        null
+      ]
+    }
+  },
+  {
+    "label": "array bucket",
+    "storage": {
+      "buckets": [
+        []
+      ]
+    }
+  },
+  {
+    "label": "missing name",
+    "storage": {
+      "buckets": [
+        {}
+      ]
+    }
+  },
+  {
+    "label": "numeric name",
+    "storage": {
+      "buckets": [
+        {
+          "name": 1
+        }
+      ]
+    }
+  },
+  {
+    "label": "empty name",
+    "storage": {
+      "buckets": [
+        {
+          "name": ""
+        }
+      ]
+    }
+  },
+  {
+    "label": "blank name",
+    "storage": {
+      "buckets": [
+        {
+          "name": " \t\n"
+        }
+      ]
+    }
+  },
+  {
+    "label": "long name",
+    "storage": {
+      "buckets": [
+        {
+          "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    }
+  },
+  {
+    "label": "public string",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "public": "false"
+        }
+      ]
+    }
+  },
+  {
+    "label": "versioning null",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "versioning": null
+        }
+      ]
+    }
+  },
+  {
+    "label": "duplicate names",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices"
+        },
+        {
+          "name": "invoices",
+          "public": true
+        }
+      ]
+    }
+  },
+  {
+    "label": "provider credential",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "credentials": {
+            "token": "provider-secret-fixture"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "label": "unknown root key",
+    "storage": {
+      "buckets": [],
+      "provider-secret-fixture": "provider-secret-fixture"
+    }
+  },
+  {
+    "label": "prototype storage key",
+    "storage": {
+      "buckets": [],
+      "__proto__": {
+        "token": "provider-secret-fixture"
+      }
+    }
+  },
+  {
+    "label": "prototype bucket key",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "__proto__": {
+            "token": "provider-secret-fixture"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "label": "credential flag",
+    "storage": {
+      "buckets": [
+        {
+          "name": "invoices",
+          "public": "provider-secret-fixture"
+        }
+      ]
+    }
+  }
+]

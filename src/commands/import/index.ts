@@ -4,7 +4,7 @@ import * as path from "path";
 import inquirer from "inquirer";
 import BaseCommand from "../../lib/base-command";
 import { createBackup } from "../../lib/config";
-import { ApsorcType, findConfigPath } from "../../lib/apsorc-parser";
+import { ApsorcType, findConfigPath, readApsorcFile } from "../../lib/apsorc-parser";
 import { parseRelationships } from "../../lib/utils/relationships";
 import { ApsorcRelationship } from "../../lib/types/relationship";
 import {
@@ -129,14 +129,10 @@ export function writeApsorcFile(
   // project's own when the file exists; foreign key column names need
   // TypeScript, so that is the default.
   let language = "typescript";
+  let previous: ApsorcType | undefined;
   if (fs.existsSync(outPath)) {
-    let previous: ApsorcType | undefined;
-    try {
-      previous = JSON.parse(fs.readFileSync(outPath).toString());
-      language = previous?.language || language;
-    } catch {
-      // An unreadable file is replaced; the backup keeps it.
-    }
+    previous = readApsorcFile(outPath).apsorc;
+    language = previous.language || language;
     // Postgres cannot identify protected fields or the caller's tenant scope.
     if (previous && Array.isArray(previous.entities) && previous.entities.some((e) =>
       Array.isArray(e?.fields) && e.fields.some((f) => f?.encrypted)
@@ -148,7 +144,7 @@ export function writeApsorcFile(
   }
   fs.writeFileSync(
     outPath,
-    JSON.stringify({ language, ...apsorc }, null, 2),
+    JSON.stringify({ language, ...apsorc, ...(previous?.storage === undefined ? {} : { storage: previous.storage }) }, null, 2),
     "utf-8"
   );
   return { backupPath };
@@ -259,6 +255,8 @@ export default class Import extends BaseCommand {
 
       const outPath =
         flags.out ?? findConfigPath() ?? path.join(process.cwd(), ".apsorc");
+
+      if (fs.existsSync(outPath)) readApsorcFile(outPath);
 
       if (fs.existsSync(outPath) && !flags.yes) {
         const { confirm } = await inquirer.prompt<{ confirm: boolean }>([

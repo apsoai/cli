@@ -4,6 +4,8 @@
  * TypeScript interfaces for platform API responses and requests.
  */
 
+import { StorageConfig } from "../storage";
+
 /**
  * API error response structure
  */
@@ -67,6 +69,7 @@ export interface Service {
  * This represents the platform's ServiceSchema format
  */
 export interface ServiceSchema {
+  storage?: StorageConfig;
   id: string;
   serviceId: string;
   version: number;
@@ -232,6 +235,12 @@ export interface ApiRequestOptions {
    * Request timeout in milliseconds
    */
   timeout?: number;
+
+  /**
+   * Origin to send the request to instead of the configured apiUrl. The login
+   * token goes with the request, so pass only a trusted Apso server.
+   */
+  baseUrl?: string;
 
   /**
    * Skip authentication (for public endpoints)

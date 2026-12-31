@@ -1,3 +1,4 @@
+import { parseApsorcText } from "../lib/apsorc-parser";
 import { Flags } from "@oclif/core";
 import * as fs from "fs";
 import * as path from "path";
@@ -64,10 +65,19 @@ export default class Init extends BaseCommand {
     // --schema is how an imported .apsorc becomes a project: that file may
     // sit in this directory without making the directory a project.
     if (flags.schema) {
+      const unreadable = `--schema ${flags.schema} is not a readable .apsorc file.`;
+      let text: string;
       try {
-        JSON.parse(fs.readFileSync(flags.schema).toString());
+        text = fs.readFileSync(flags.schema, "utf8");
+        // writeApsorcIdentity needs plain JSON, so refuse comments and INI text.
+        JSON.parse(text);
       } catch {
-        this.error(`--schema ${flags.schema} is not a readable .apsorc file.`);
+        this.error(unreadable);
+      }
+      try {
+        parseApsorcText(text);
+      } catch (error) {
+        this.error(`${unreadable} ${(error as Error).message}`);
       }
     }
     const schemaHere =
