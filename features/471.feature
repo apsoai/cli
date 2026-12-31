@@ -6,10 +6,11 @@ Feature: Hosted storage tools for Go services
 
   Background:
     Given a Go service generated with a "jwt" auth block and the storage bucket "invoices" is running
+    And bucket "invoices" has a "signed-in" policy with "upload", "list", "download" and "remove"
     And APSO_STORAGE_CONFIG has workspace "11", service "22", environment "staging" and bucket "invoices" with the ID "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     And the service has the storage signing key of service "22" in "staging"
     And a storage API stub verifies the application token, the tenant and the grant of each request
-    And the stub binds that bucket to tenant "org_a"
+    And the stub binds that bucket to tenant "default"
     And "user_1" is a signed-in user with the tenant claim "org_a"
 
   @e2e @smoke @positive
@@ -22,7 +23,7 @@ Feature: Hosted storage tools for Go services
     Then the result has the name "a.bin" and that version ID
     When "user_1" calls download_file with that object ID and version ID
     Then contentBase64 decodes to the bytes 00 FF 10
-    And each stub request has a path that starts with "/workspaces/11/services/22/environments/staging/tenants/org_a/storage/buckets/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/"
+    And each stub request has a path that starts with "/workspaces/11/services/22/environments/staging/tenants/default/storage/buckets/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/"
 
   @e2e @critical @security
   Scenario Outline: [471.2] Reject a caller without the required storage grant
@@ -40,16 +41,9 @@ Feature: Hosted storage tools for Go services
       | delete_file   | remove   |
 
   @e2e @critical @security
-  Scenario: [471.3] Reject access to another tenant or provisioned service
-    Given tenant "org_a" has the file "a.bin"
-    When a user with the tenant claim "org_b" calls download_file and delete_file with the IDs of "a.bin"
-    Then each tool result is an error that says "HTTP 404"
-    And the stub receives each request under "/tenants/org_b/"
-    And "a.bin" still has its version
-    When the user of "org_b" calls list_files with the additional argument "tenant", "workspace", "service" or "environment"
+  Scenario: [471.3] Reject a scope argument and the key of another service
+    When a user with the tenant claim "org_b" calls list_files with the additional argument "tenant", "workspace", "service" or "environment"
     Then each tool result is an error and the stub receives no request
-    When a user with the tenant claim "../org_a" calls list_files
-    Then the tool result is an error and the stub receives no request
     When the service has the signing key of service "99" and "user_1" calls list_files
     Then the tool result is an error that says "HTTP 401"
 
@@ -71,7 +65,7 @@ Feature: Hosted storage tools for Go services
   @e2e @regression @positive
   Scenario: [471.5] Create a file link after platform authorization
     Given the file "a.bin" exists in bucket "invoices"
-    And the stub permits the operator token for tenant "org_a"
+    And the stub permits the operator token for tenant "default"
     When "user_1" lists the tools with that "x-apso-operator-token" header
     Then the tools include "create_file_link"
     When "user_1" calls create_file_link with the object ID, the version ID and expiresIn 600
@@ -190,11 +184,10 @@ Feature: Hosted storage tools for Go services
     Then contentBase64 decodes to the bytes of version "11111111-1111-4111-8111-111111111111"
 
   @e2e @critical @security
-  Scenario: [471.17] Use the default tenant only for a service without tenants
+  Scenario: [471.17] Use the default tenant for a user with no tenant claim
     Given an entity in .apsorc has scopeBy "organizationId" or "userId"
     When a user with no tenant claim calls list_files
-    Then the tool result says "No tenant in the auth context"
-    And the stub receives no request
+    Then the stub receives 1 request under "/tenants/default/"
     Given no entity in .apsorc has scopeBy
     When a user with no tenant claim calls list_files
     Then the stub receives 1 request under "/tenants/default/"
@@ -204,7 +197,7 @@ Feature: Hosted storage tools for Go services
     When "user_1" calls list_files
     Then the stub receives an ES256 "ApsoApplication" token that the key of service "22" signed
     And the token has issuer "apso:service:22:staging" and audience "apso-storage"
-    And the token has subject "user_1" and tenantId "org_a"
+    And the token has subject "user_1" and tenantId "default"
     And the token expires 60 seconds or less after the request
     And no stub request contains the sign-in token of "user_1"
     And no generated file, service log line or tool result contains the signing key

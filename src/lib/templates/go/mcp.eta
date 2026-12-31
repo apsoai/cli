@@ -295,7 +295,7 @@ func MountMCP(r *gin.Engine, api *gin.RouterGroup) {
 <% if (it.storage) { -%>
 	// /mcp has two more servers: the route tools with the file tools, and the
 	// same with create_file_link for a platform operator. server itself has no
-	// storage tool: it answers /mcp/internal, where a caller has no tenant.
+	// storage tool: it answers /mcp/internal, where a caller is not a user.
 	external := mcp.NewServer(&mcp.Implementation{Name: "api", Version: "1.0"}, nil)
 	operators := mcp.NewServer(&mcp.Implementation{Name: "api", Version: "1.0"}, nil)
 	storage := readStorageBinding()

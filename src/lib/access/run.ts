@@ -13,7 +13,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { AuthConfig, authProviders, resolveJwtAuth } from "../types/auth";
 import { mcpScopeConfig } from "../guards";
-import { STORAGE_PERMISSIONS, typescriptStorageBucket } from "../hosted-storage";
+import { STORAGE_PERMISSIONS, hostedStorageBuckets, typescriptStorageBucket } from "../hosted-storage";
+import { StorageConfig } from "../storage";
 import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
 import { RelationshipMap } from "../types/relationship";
@@ -24,6 +25,7 @@ import {
   accessRequestLogChecks,
   hasGeneratedRequestLogging,
 } from "./request-logs";
+import { StorageApi, runStorageCases, startStorageApi } from "./storage";
 import { StorageStub, startStorageStub } from "./storage-stub";
 import { Issuer, sign, startIssuer } from "./tokens";
 
@@ -94,7 +96,7 @@ export interface DeployedAccessOptions {
 }
 
 export interface AccessOptions {
-  storage?: import("../storage").StorageConfig;
+  storage?: StorageConfig;
   skipBuild?: boolean;
   language?: TargetLanguage;
   auth?: AuthConfig;
@@ -333,13 +335,18 @@ export async function accessTest(
 
   const model = buildModel(entities, relationships, lang, providers.find((p) => p.permissionEntity) ?? providers[0]);
   const key = { "x-api-key": SMOKE_KEY };
+  // The Go service enforces the storage policies (R36 to R38). Its file tools
+  // need a storage API, so a local one takes the place of the platform.
+  const buckets = language === "go" ? hostedStorageBuckets(auth, storage) : [];
+  let storageApi: StorageApi | undefined;
   let result;
   try {
     if (bucket !== undefined) stub = await startStorageStub(bucket);
+    if (buckets.length > 0) storageApi = await startStorageApi(buckets);
     result = await smokeTest(projectDir, entities, relationships, {
       skipBuild,
       language,
-      env: { ...issuer?.env, ...stub?.env },
+      env: { ...issuer?.env, ...stub?.env, ...storageApi?.env },
       check: async (base, done, readStdout) => {
         if (
           rootFolder && apiType?.toLowerCase() === "rest" &&
@@ -364,9 +371,19 @@ export async function accessTest(
           log,
           warn: (line) => notes.push(`Warning (not a rule failure): ${line}`),
         });
+        if (storageApi && storage && issuer)
+          await runStorageCases({
+            api: storageApi,
+            storage,
+            t: report.checker(language),
+            user: issuer.user,
+            userIdClaim: resolveJwtAuth(providers[0]).claims.userId,
+            mcp: (headers) => connectMcp(base, headers),
+          });
       },
     });
   } finally {
+    storageApi?.close();
     issuer?.close();
     stub?.close();
   }

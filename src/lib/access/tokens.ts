@@ -82,7 +82,7 @@ export interface Caller {
   /** The tenant claim; leave out for a token with no tenant. */
   tenant?: string;
   roles?: string[];
-  /** More claims by claim name. They replace a claim that the caller has already. */
+  /** More claims by name or dotted path, such as the claim of a storage folder policy. They replace a claim that the caller has already. */
   claims?: Record<string, unknown>;
 }
 

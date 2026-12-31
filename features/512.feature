@@ -304,10 +304,10 @@ Feature: Storage policies in generated TypeScript services
     Then rules "R36" and "R38" each have the result "FAIL"
 
   @api @regression @positive
-  Scenario: [512.22] Mark the storage policy rules as enforced for TypeScript only
+  Scenario: [512.22] Mark the storage policy rules as enforced for TypeScript
     When the access suite reads src/lib/access/rules.json
     Then rules "R36", "R37" and "R38" have status "enforced" for "typescript"
-    And each of these rules has status "pending" for "python" and "go"
+    And each of these rules has status "pending" for "python"
 
   @e2e @regression @positive @security
   Scenario: [512.23] Permit the folder of each folder policy that names the operation

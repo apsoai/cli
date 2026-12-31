@@ -138,8 +138,8 @@ if (problem) console.warn(`The storage lifecycle suite is skipped: psql cannot c
   test.each(LANGUAGES)("[485.1] Serve storage tools from a new generated service (%s)", (language) => passed(language, "485.1"));
   test.each(LANGUAGES)("[485.2] Preserve a file and tool registration after regeneration and restart (%s)", (language) => passed(language, "485.2"));
   test.each(LANGUAGES)("[485.3] Add storage tools to an existing service after regeneration (%s)", (language) => passed(language, "485.3"));
-  // A TypeScript service uses one storage tenant, so its policies separate the users.
-  test.each(["python", "go"])("[485.4] Reject a file request from another tenant (%s)", (language) => passed(language, "485.4"));
+  // A TypeScript or Go service uses one storage tenant, so its policies separate the users ([510.11] for Go).
+  test.each(["python"])("[485.4] Reject a file request from another tenant (%s)", (language) => passed(language, "485.4"));
   test.each(LANGUAGES)("[485.5] Refuse deletion without the required storage grant (%s)", (language) => passed(language, "485.5"));
   test.each(LANGUAGES)("[485.6] Delete one file version and preserve the remaining version (%s)", (language) => passed(language, "485.6"));
   test.each(LANGUAGES)("[485.7] Preserve a service without storage (%s)", (language) => passed(language, "485.7"));

@@ -14,15 +14,24 @@ describe("the storage policy rules (rules.json)", () => {
     for (const id of ids) {
       expect(RULES.find((rule) => rule.id === id)).toMatchObject({
         group: "Storage",
-        status: { typescript: "enforced", python: "pending", go: "pending" },
+        status: { typescript: "enforced", python: "pending", go: "enforced" },
         issue: "apsoai/cli#508",
       });
     }
   });
 
-  it("[512.22] marks the storage policy rules as enforced for TypeScript only", () => {
+  it("[510.20] lists the storage policy rules as enforced for Go, each with a Go removal", () => {
+    const source = fs.readFileSync(path.join(__dirname, "../../../scripts/access-mutations.mjs"), "utf8");
+    const entries = source.split("\n  {\n").filter((entry) => entry.includes('legs: ["storage-policies"]') && entry.includes("    go: ["));
+    for (const id of ids) {
+      expect(RULES.find((rule) => rule.id === id)?.status.go).toBe("enforced");
+      expect(entries.filter((entry) => entry.includes(`rules: ["${id}"]`))).toHaveLength(1);
+    }
+  });
+
+  it("[512.22] marks the storage policy rules as enforced for TypeScript", () => {
     expect(RULES.filter((rule) => ids.includes(rule.id)).map((rule) => rule.status)).toEqual(
-      ids.map(() => ({ typescript: "enforced", python: "pending", go: "pending" }))
+      ids.map(() => ({ typescript: "enforced", python: "pending", go: "enforced" }))
     );
   });
 });
@@ -35,7 +44,7 @@ const code = (source: string) =>
     .filter((line) => !/^\s*(?:\/\/|\/\*|\*)/.test(line))
     .join("\n");
 // Where cases are written.
-const SUITE = ["scripts/auth-smoke.mjs", "src/lib/access/cases.ts"];
+const SUITE = ["scripts/auth-smoke.mjs", "src/lib/access/cases.ts", "src/lib/access/storage.ts"];
 const tagged = SUITE.flatMap((file) =>
   [...read(file).matchAll(/["'`]\[(R\d+(?:,\s*R\d+)*)]/g)].flatMap((m) => m[1].split(/,\s*/))
 );
