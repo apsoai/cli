@@ -1,5 +1,6 @@
 import { Entity } from "./entity";
 import { AuthConfig } from "./auth";
+import { StorageConfig } from "../storage";
 import { RelationshipMap, Relationship } from "./relationship";
 
 /**
@@ -107,11 +108,6 @@ export type LanguageConfig =
   | PythonLanguageConfig
   | GoLanguageConfig
   | TypeScriptLanguageConfig;
-
-/** The .apsorc `storage` block: the buckets the platform provisions for the service. */
-export interface StorageConfig {
-  buckets: { name: string; public?: boolean; versioning?: boolean }[];
-}
 
 /**
  * Extended configuration including language settings

@@ -12,7 +12,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import Generate from "../../../src/commands/generate";
 import SchemaValidate from "../../../src/commands/schema/validate";
-import { parseStorage } from "../../../src/lib/hosted-storage";
 import { tenantClaimWarnings } from "../../../src/lib/guards";
 
 // apsoai/cli#470: hosted storage tools for Python services. Each scenario runs
@@ -1011,25 +1010,6 @@ test("removing storage takes /mcp out of a service with no other tool", async ()
   expect(written["app/main.py"]).not.toContain("mount_mcp");
   expect(written).not.toHaveProperty(["app/autogen/mcp.py"]);
   expect(written).not.toHaveProperty(["app/autogen/storage.py"]);
-});
-
-test("a storage block of a different shape is refused with one error", () => {
-  expect(parseStorage(STORAGE)).toEqual(STORAGE);
-  expect(parseStorage({ buckets: [{ name: "invoices" }] })).toEqual({ buckets: [{ name: "invoices" }] });
-  for (const value of [
-    null,
-    [],
-    "invoices",
-    {},
-    { buckets: {} },
-    { buckets: ["invoices"] },
-    { buckets: [{}] },
-    { buckets: [{ name: "" }] },
-    { buckets: [{ name: "a", public: "no" }] },
-    { buckets: [{ name: "a", region: "eu" }] },
-    { buckets: [], quota: 1 },
-  ])
-    expect(() => parseStorage(value)).toThrow(/^\.apsorc "storage" must be/);
 });
 
 test("a provider with no tenant claim is warned about when storage tools are generated", () => {

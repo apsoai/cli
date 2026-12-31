@@ -13,8 +13,7 @@ import {
   RelationshipMap,
 } from "./types/relationship";
 import { AuthConfig, authProviders } from "./types/auth";
-import { QueryConfig, StorageConfig, TargetLanguage } from "./types/generator";
-import { parseStorage } from "./hosted-storage";
+import { QueryConfig, TargetLanguage } from "./types/generator";
 import {
   getRelationshipIdField,
   parseRelationships,
@@ -64,8 +63,6 @@ export type ApsorcType = {
    * Not allowed with `auth`, whose checks run in those guards.
    */
   guards?: boolean;
-  /** Storage buckets; a Python service with `auth` gets file tools for them. */
-  storage?: StorageConfig;
 };
 
 type ParsedApsorcData = {
@@ -88,7 +85,6 @@ export type ParsedApsorc = {
   coAuthor?: boolean;
   query?: QueryConfig;
   guards?: boolean;
-  storage?: StorageConfig;
 };
 
 export const parseApsorcV1 = (apsorc: ApsorcType): ParsedApsorcData => {
@@ -251,7 +247,6 @@ const parseRc = (): ApsorcType => {
   const http = apsoConfig.http as boolean | undefined;
   const coAuthor = apsoConfig.coAuthor as boolean | undefined;
   const query = parseQuery(apsoConfig.query);
-  const storage = parseStorage(apsoConfig.storage);
   const guards = apsoConfig.guards as boolean | undefined;
   if (guards !== undefined && typeof guards !== "boolean")
     throw new Error(`.apsorc "guards" must be true or false`);
@@ -274,7 +269,6 @@ const parseRc = (): ApsorcType => {
     coAuthor,
     query,
     guards,
-    storage,
   };
 };
 
@@ -335,7 +329,6 @@ export const parseApsorc = (): ParsedApsorc => {
           coAuthor: apsoConfig.coAuthor,
           query: apsoConfig.query,
           guards: apsoConfig.guards,
-          storage: apsoConfig.storage,
           ...parseApsorcV1(apsoConfig),
         };
         if (debug) {
@@ -366,7 +359,6 @@ export const parseApsorc = (): ParsedApsorc => {
           coAuthor: apsoConfig.coAuthor,
           query: apsoConfig.query,
           guards: apsoConfig.guards,
-          storage: apsoConfig.storage,
           ...(() => {
             const relStart = performance.now();
             const parsed = parseApsorcV2(apsoConfig);
