@@ -319,6 +319,8 @@ function createProject(schema: Record<string, unknown> = {}): string {
 /** Runs a command in the project and returns what it printed and how it ended. */
 async function inProject(root: string, run: () => Promise<unknown>) {
   const cwd = process.cwd();
+  // A command that fails sets this, and jest would then exit 1 with every test passed.
+  const { exitCode } = process;
   let output = "";
   const capture = (...args: unknown[]) => {
     output += args.join(" ") + "\n";
@@ -341,6 +343,7 @@ async function inProject(root: string, run: () => Promise<unknown>) {
     error = error_ as Error;
   } finally {
     process.chdir(cwd);
+    process.exitCode = exitCode;
     for (const spy of spies) spy.mockRestore();
   }
   return { output, error };
