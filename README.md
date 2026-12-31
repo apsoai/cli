@@ -188,7 +188,7 @@ its foreign key `ON DELETE` or `ON UPDATE` actions.
 | [projects](#apso-projects) | | List services in a workspace |
 | [config](#apso-config) | `get`, `set`, `reset` | View or modify CLI configuration |
 | [schema](#apso-schema) | `diff`, `push`, `pull`, `validate` | Manage schema sync with platform |
-| [storage](#apso-storage-create) | `create`, `list` | Create and list storage buckets |
+| [storage](#apso-storage-create) | `create`, `list`, `access` | Create and list storage buckets, and change their access |
 | [mcp serve](#mcp-server-ai-editor-integration) | | Start MCP server for AI editors |
 
 ## Command reference
@@ -465,6 +465,28 @@ apso storage list --json
 | `--env` | Environment to target (`production` or `staging`) | `production` |
 | `--tenant` | Tenant key that owns the buckets | `default` |
 | `--json` | Output as JSON | `false` |
+
+### `apso storage access`
+
+Change one storage bucket of the linked service to public or private access. This is a bucket setting, so it applies to all the files in the bucket. A workspace Owner or Admin with deploy access is necessary.
+
+```bash
+apso storage access invoices --public
+apso storage access invoices --public --yes
+apso storage access invoices --private --env staging --tenant acme
+apso storage access invoices --private --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--public` | Permit public read access to the files in the bucket | |
+| `--private` | Remove public read access from the bucket | |
+| `--yes`, `-y` | Skip the confirmation prompt for public access | `false` |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+Use one of `--public` and `--private`. The command asks for a confirmation before it changes a bucket to public access. If the terminal is not interactive, `--public` also needs `--yes`. A change to private access needs no confirmation.
 
 ## Global options
 
