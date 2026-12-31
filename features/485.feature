@@ -4,23 +4,25 @@ Feature: Lifecycle checks for hosted storage tools in generated services
   I want lifecycle checks for generated services with storage
   So that a generator change cannot remove or break the file tools
 
-  # A TypeScript or Go service uses the tenant of the user as the storage tenant. A Python
-  # service uses the storage tenant "default" for each user (features/511.feature), so for
-  # Python the steps of [485.1] to [485.6] with the stub apply to the tenant "default".
-  # The bucket "invoices" has a "signed-in" policy for each operation.
+  # A Go service uses the tenant of the user as the storage tenant. A TypeScript or Python
+  # service uses the storage tenant "default" for each user (features/512.feature and
+  # features/511.feature), so for these languages the steps of [485.1] to [485.6] with the
+  # stub apply to the tenant "default".
 
   Background:
     Given a storage API stub operates on 127.0.0.1
     And the stub examines the application token of each request
     And the stub examines the tenant of each request
     And the stub examines the grant of each request
-    And the stub keeps the files of "org_a" and "org_b" separate
+    And the stub keeps the files of "default", "org_a" and "org_b" separate
     And APSO_STORAGE_CONFIG has the stub address
     And APSO_STORAGE_CONFIG has the environment "staging"
     And APSO_STORAGE_CONFIG has the bucket "invoices"
     And APSO_STORAGE_SIGNING_KEY has an ES256 private key
     And the stub has the public key for that private key
     And each .apsorc has the entity and the storage block of "test/apsorc-json/storage-valid.json"
+    And the storage block of a TypeScript or Python .apsorc has a "signed-in" policy with the four operations
+    And a TypeScript or Python service uses the storage tenant "default" in place of the tenant of the user
     And each .apsorc has a "jwt" auth block
     And the entity "Invoice" has the mcp value true
     And the entity "Invoice" has the scopeBy value "organizationId"
@@ -118,7 +120,6 @@ Feature: Lifecycle checks for hosted storage tools in generated services
 
     Examples:
       | language   |
-      | typescript |
       | go         |
 
   @e2e @critical @negative @security

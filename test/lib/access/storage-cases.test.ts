@@ -14,7 +14,7 @@ let issuer: Issuer;
 const auth = resolveJwtAuth({ provider: "jwt", jwt: { issuer: "https://issuer.example.com" } });
 
 beforeAll(async () => {
-  stub = await startStorageStub(() => ({}), { tenants: ["default"] });
+  stub = await startStorageStub("invoices", ["default"]);
   issuer = await startIssuer(auth);
 });
 afterAll(() => {

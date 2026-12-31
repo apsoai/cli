@@ -14,6 +14,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import Generate from "../../src/commands/generate";
 import SchemaValidate from "../../src/commands/schema/validate";
+import { StorageConfig, StoragePolicy } from "../../src/lib/storage";
 
 /**
  * apsoai/cli#469 and #500: generates a TypeScript service with storage, starts it as its
@@ -24,7 +25,13 @@ import SchemaValidate from "../../src/commands/schema/validate";
 export type Json = Record<string, any>;
 export const BUCKET_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 export const API_KEY = "service-key-fixture-0123456789";
-export const STORAGE = { buckets: [{ name: "invoices", public: false, versioning: true }] };
+/** Each signed-in user can use the four file tools. */
+export const SIGNED_IN: StoragePolicy = { operations: ["upload", "list", "download", "remove"], condition: { type: "signed-in" } };
+/** The bucket "invoices" with these policies. An undefined value leaves out the policies property. */
+export const storageWith = (policies?: StoragePolicy[]): StorageConfig => ({
+  buckets: [{ name: "invoices", public: false, versioning: true, ...(policies && { policies }) }],
+});
+export const STORAGE = storageWith([SIGNED_IN]);
 export const ALL = ["upload", "write", "list", "download", "remove"].map((grant) => "storage:" + grant);
 export const FILE_TOOLS = ["upload_file", "download_file", "list_files", "delete_file"];
 const root = path.join(__dirname, "..", "..");

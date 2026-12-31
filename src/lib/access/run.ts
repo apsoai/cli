@@ -7,14 +7,13 @@
  *   gateway cases R15 to R20.
  */
 
-import { generateKeyPairSync } from "crypto";
 // eslint-disable-next-line node/no-missing-import
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 // eslint-disable-next-line node/no-missing-import
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { AuthConfig, authProviders, resolveJwtAuth } from "../types/auth";
 import { mcpScopeConfig } from "../guards";
-import { hostedStorageBuckets } from "../hosted-storage";
+import { STORAGE_PERMISSIONS, hostedStorageBuckets, typescriptStorageBucket } from "../hosted-storage";
 import { StorageConfig } from "../storage";
 import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
@@ -26,7 +25,7 @@ import {
   accessRequestLogChecks,
   hasGeneratedRequestLogging,
 } from "./request-logs";
-import { StorageStub, applicationClaims, startStorageStub } from "./storage-stub";
+import { StorageStub, startStorageStub } from "./storage-stub";
 import { Issuer, sign, startIssuer } from "./tokens";
 
 export const GATEWAY_RULES = ["R15", "R16", "R17", "R18", "R19", "R20"] as const;
@@ -303,37 +302,11 @@ async function runDeployedAccessTest(
   };
 }
 
-interface LocalStorageApi {
-  stub: StorageStub;
-  /** Environment that points the storage tools of the service at the stub. */
-  env: Record<string, string>;
-}
-
-/**
- * Start a storage API stub for the buckets of a project, with a new key pair.
- * @param {StorageConfig["buckets"]} buckets - The declared buckets
- * @returns {Promise<LocalStorageApi>} The stub, and the environment of the service
- */
-export async function startStorageApi(buckets: StorageConfig["buckets"]): Promise<LocalStorageApi> {
-  const keys = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const stub = await startStorageStub((authorization) => applicationClaims(authorization, keys.publicKey), {
-    buckets: buckets.map((bucket) => bucket.name),
-    tenants: ["default"],
-  });
-  return {
-    stub,
-    env: {
-      APSO_STORAGE_CONFIG: stub.config,
-      APSO_STORAGE_SIGNING_KEY: keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-    },
-  };
-}
-
 export async function accessTest(
   projectDir: string,
   entities: Entity[],
   relationships: RelationshipMap,
-  { storage, skipBuild = false, language = "typescript", auth, rootFolder, apiType, log, deployed }: AccessOptions = {}
+  { skipBuild = false, language = "typescript", auth, rootFolder, apiType, storage, log, deployed }: AccessOptions = {}
 ): Promise<AccessResult> {
   const lang = language as Language;
   if (deployed) {
@@ -343,12 +316,14 @@ export async function accessTest(
   const report = createReport(lang, log ?? (() => null));
   const notes: string[] = [];
   let issuer: Issuer | undefined;
+  let stub: StorageStub | undefined;
+  const bucket = language === "typescript" ? typescriptStorageBucket(auth, storage) : undefined;
   // Every provider is a JWT provider. AUTH_JWT_ISSUER and AUTH_JWKS_URI point
   // the first listed one at the local issuer, so test users sign in through it.
   const providers = authProviders(auth);
   if (providers.length > 0) {
     const scope = language === "typescript" && providers.some((provider) => provider.scopes)
-      ? mcpScopeConfig(entities).supported.join(" ")
+      ? [...mcpScopeConfig(entities).supported, ...(bucket === undefined ? [] : STORAGE_PERMISSIONS)].join(" ")
       : undefined;
     issuer = await startIssuer(resolveJwtAuth(providers[0]), scope);
   }
@@ -358,18 +333,18 @@ export async function accessTest(
 
   const model = buildModel(entities, relationships, lang, providers.find((p) => p.permissionEntity) ?? providers[0]);
   const key = { "x-api-key": SMOKE_KEY };
-  // The storage cases need a language that enforces the policies, a user and a bucket.
-  const enforced = RULES.find((rule) => rule.id === "R36")?.status[lang] === "enforced";
-  const buckets = enforced && hostedStorageBuckets(auth, storage).length > 0 ? storage?.buckets ?? [] : [];
-  let storageApi: LocalStorageApi | undefined;
+  // The storage tools use a local stub in place of the platform, in the languages that enforce the policies.
+  let buckets: string[] = [];
+  if (language === "typescript" && bucket !== undefined) buckets = [bucket];
+  if (language === "python") buckets = hostedStorageBuckets(auth, storage);
   let result;
   try {
-    if (buckets.length > 0) storageApi = await startStorageApi(buckets);
+    if (buckets.length > 0) stub = await startStorageStub(buckets, ["default"]);
     result = await smokeTest(projectDir, entities, relationships, {
       skipBuild,
       language,
       // These values replace the values of the project .env, so no request goes to the platform.
-      env: { ...issuer?.env, ...storageApi?.env },
+      env: { ...issuer?.env, ...stub?.env },
       check: async (base, done, readStdout) => {
         if (
           rootFolder && apiType?.toLowerCase() === "rest" &&
@@ -390,14 +365,15 @@ export async function accessTest(
           roles: issuer?.roles,
           badTokens: issuer?.badTokens(),
           mcp: (headers) => connectMcp(base, headers),
+          storage: stub && language === "typescript" ? { policies: storage?.buckets[0].policies ?? [], stub } : undefined,
           log,
           warn: (line) => notes.push(`Warning (not a rule failure): ${line}`),
         });
-        if (issuer && storageApi)
+        if (issuer && stub && language === "python")
           await runStorageCases({
             t: report.checker(language),
-            buckets,
-            stub: storageApi.stub,
+            buckets: storage?.buckets ?? [],
+            stub,
             user: issuer.user,
             mcp: (headers) => connectMcp(base, headers),
             userIdClaim: resolveJwtAuth(providers[0]).claims.userId,
@@ -406,8 +382,8 @@ export async function accessTest(
       },
     });
   } finally {
-    storageApi?.stub.close();
     issuer?.close();
+    stub?.close();
   }
   const ran = result.steps.some((s) => s.name === "start" && s.ok);
   if (!ran) return { ok: result.ok && result.steps[0]?.name === "skipped", steps: result.steps, lines: [], failures: [], notes };

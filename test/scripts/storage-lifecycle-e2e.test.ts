@@ -6,7 +6,9 @@ import * as path from "path";
 
 // apsoai/cli#485: hosted storage tools of real generated services, against a
 // local stub of the platform storage API. The checks are in
-// scripts/auth-smoke.mjs, leg storage-lifecycle.
+// scripts/auth-smoke.mjs, leg storage-lifecycle. The leg storage-policies
+// (apsoai/cli#512) examines the policies of a TypeScript service. For Python,
+// refer to storage-policies-e2e.test.ts.
 
 const root = path.join(__dirname, "../..");
 const pg = (process.env.AUTH_SMOKE_DATABASE_URL || "postgres://127.0.0.1:5432").replace(/\/+$/, "");
@@ -15,7 +17,7 @@ const RUN_LIMIT = 10 * 60_000;
 // The Go leg graphql-no-entity sets "http": false. It runs first, so a setting
 // that reaches the next leg fails the [505] checks (apsoai/cli#505).
 const LEGS: Record<string, string[]> = {
-  typescript: ["storage-lifecycle"],
+  typescript: ["storage-lifecycle", "storage-policies"],
   python: ["storage-lifecycle"],
   go: ["graphql-no-entity", "storage-lifecycle"],
 };
@@ -137,8 +139,8 @@ if (problem) console.warn(`The storage lifecycle suite is skipped: psql cannot c
   test.each(LANGUAGES)("[485.1] Serve storage tools from a new generated service (%s)", (language) => passed(language, "485.1"));
   test.each(LANGUAGES)("[485.2] Preserve a file and tool registration after regeneration and restart (%s)", (language) => passed(language, "485.2"));
   test.each(LANGUAGES)("[485.3] Add storage tools to an existing service after regeneration (%s)", (language) => passed(language, "485.3"));
-  // Each organization of a Python service uses the storage tenant "default" (apsoai/cli#511).
-  test.each(["typescript", "go"])("[485.4] Reject a file request from another tenant (%s)", (language) => passed(language, "485.4"));
+  // TypeScript and Python services use one storage tenant, so their policies separate the users.
+  test.each(["go"])("[485.4] Reject a file request from another tenant (%s)", (language) => passed(language, "485.4"));
   test.each(LANGUAGES)("[485.5] Refuse deletion without the required storage grant (%s)", (language) => passed(language, "485.5"));
   test.each(LANGUAGES)("[485.6] Delete one file version and preserve the remaining version (%s)", (language) => passed(language, "485.6"));
   test.each(LANGUAGES)("[485.7] Preserve a service without storage (%s)", (language) => passed(language, "485.7"));

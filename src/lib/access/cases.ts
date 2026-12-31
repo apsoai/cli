@@ -11,9 +11,9 @@
 import { generateKeyPairSync, randomUUID } from "crypto";
 import pluralize from "pluralize";
 import { getScopedEntities, isAppendOnly, mcpMap, mcpOperations } from "../guards";
+import { StorageConfig, StorageOperation, StoragePolicy } from "../storage";
 import { Entity, EntityPermissions } from "../types/entity";
 import { RelationshipMap } from "../types/relationship";
-import { StorageConfig, StorageOperation } from "../storage";
 import { kebabCase, snakeCase } from "../utils/casing";
 import { getRelationshipIdField, getRelationshipName } from "../utils/relationships/parse";
 import { planCrud } from "../verify/crud-plan";
@@ -288,6 +288,8 @@ export interface AccessContext {
   warn?: (line: string) => void;
   /** Present in deployed mode to run platform gateway rules R15 to R20. */
   gateway?: GatewayContext;
+  /** Present when the service has storage tools and uses the stub in place of the platform. */
+  storage?: { policies: StoragePolicy[]; stub: StorageStub };
 }
 
 export interface GatewayContext {
@@ -1655,6 +1657,140 @@ async function userScopeCases(
   }
 }
 
+// ---------- storage policies of a TypeScript service ----------
+
+const STORAGE_TOOLS: Record<StorageOperation, string> = {
+  upload: "upload_file",
+  list: "list_files",
+  download: "download_file",
+  remove: "delete_file",
+};
+const STORAGE_TENANT = "default";
+const FILE_BYTES = Buffer.from([0, 255, 16]);
+/** Claims that the token check reads. Another value makes the token invalid, so the cases cannot set them. */
+const TOKEN_CLAIMS = new Set(["iss", "aud", "exp", "nbf", "iat", "azp", "scope", "client_id", "token_use"]);
+/** A claim value that is not a folder name. */
+const NOT_A_FOLDER = "apso/access";
+
+const claimsOf = ({ condition }: StoragePolicy): string[] => (condition.type === "folder" ? [condition.claim] : []);
+
+/**
+ * The storage policies (R36 to R38), one group of cases for each operation. A
+ * refused call must also send no request to the platform.
+ */
+async function storageCases(ctx: AccessContext): Promise<void> {
+  const { t, user, mcp, storage } = ctx;
+  if (!storage || !user || !mcp) return;
+  const { policies, stub } = storage;
+  const folderClaims = [...new Set(policies.flatMap((policy) => claimsOf(policy)))];
+  const valid = Object.fromEntries(folderClaims.map((claim, index) => [claim, `apso-access-${index + 1}`]));
+
+  let listed: string[];
+  try {
+    const client = await mcp(user());
+    listed = await client.listTools();
+  } catch (error) {
+    t.assert("[R22] mcp: a signed-in caller lists the storage tools", false, String(error));
+    return;
+  }
+  if (!Object.values(STORAGE_TOOLS).some((tool) => listed.includes(tool))) {
+    ctx.warn?.("the service lists no storage tool at /mcp, so the storage policy cases did not run");
+    return;
+  }
+
+  /** One tool call of a user with these claims, and the requests it sent to the platform. */
+  const use = async (operation: StorageOperation, claims: Record<string, unknown>, name?: string) => {
+    const client = await mcp(user({ claims }));
+    const sent = stub.requests.length;
+    const args = {
+      ...(name === undefined ? {} : { name }),
+      ...(operation === "upload" ? { content: FILE_BYTES.toString("base64") } : {}),
+    };
+    const { json, error } = await client.callTool(STORAGE_TOOLS[operation], args);
+    return { json, error, requests: stub.requests.length - sent };
+  };
+  const refused = async (label: string, call: ReturnType<typeof use>) => {
+    const { error, requests } = await call;
+    let status;
+    try {
+      status = JSON.parse(error ?? "").status;
+    } catch {
+      // The result is not a refusal of the storage tools.
+    }
+    t.assert(`${label} is a 403 and sends no request to the platform`, status === 403 && requests === 0, `${error ?? "permitted"}; ${requests} requests`);
+  };
+  /** Call the tool for one file and examine the effect on the stored file. */
+  const permitted = async (label: string, operation: StorageOperation, claims: Record<string, unknown>, name: string) => {
+    stub.reset();
+    if (operation !== "upload") stub.put(STORAGE_TENANT, name, FILE_BYTES);
+    const { json, error } = await use(operation, claims, operation === "list" ? undefined : name);
+    const stored = stub.file(STORAGE_TENANT, name);
+    const effect = {
+      upload: () => stored?.versions[0].bytes.equals(FILE_BYTES),
+      list: () => rowsOf(json?.objects).some((file) => file.name === name),
+      download: () => json?.content === FILE_BYTES.toString("base64"),
+      remove: () => stored === undefined,
+    }[operation];
+    t.assert(label, error === undefined && effect() === true, error ?? JSON.stringify(json)?.slice(0, 300));
+  };
+
+  /** Each folder policy permits only the folder that the claim of the user names. */
+  const folderFile = async (operation: StorageOperation, claims: string[]) => {
+    const tool = STORAGE_TOOLS[operation];
+    for (const claim of claims) {
+      const own = valid[claim];
+      await permitted(`[R38] ${tool}: a file in the folder of the claim "${claim}" is permitted`, operation, valid, `${own}/report.bin`);
+      for (const [what, name] of [
+        ["in the folder of another user", "apso-access-other/report.bin"],
+        ["in a folder whose name starts with the claim value", `${own}x/report.bin`],
+        ["with a .. segment", `${own}/../apso-access-other/report.bin`],
+        ["with an empty first folder", `/${own}/report.bin`],
+        ["in no folder", own],
+      ]) {
+        stub.reset();
+        stub.put(STORAGE_TENANT, name, FILE_BYTES);
+        await refused(`[R38] ${tool}: a file ${what} (claim "${claim}")`, use(operation, valid, name));
+      }
+    }
+    stub.reset();
+    const invalid = Object.fromEntries(folderClaims.map((claim) => [claim, NOT_A_FOLDER]));
+    await refused(`[R38] ${tool}: a call with no valid claim value`, use(operation, invalid, `${NOT_A_FOLDER}/report.bin`));
+  };
+
+  /** list_files gives the folder of the first policy whose claim has a valid value. */
+  const folderList = async (claims: string[]) => {
+    const claimValues: Record<string, unknown> = { ...valid };
+    for (const claim of claims) {
+      const own = `${valid[claim]}/report.bin`;
+      stub.reset();
+      for (const name of [own, `${valid[claim]}x/report.bin`, `apso-access-other/${own}`, "report.bin"])
+        stub.put(STORAGE_TENANT, name, FILE_BYTES);
+      const { json, error } = await use("list", claimValues);
+      const names = rowsOf(json?.objects).map((file) => file.name);
+      t.assert(`[R38] list_files gives only the files in the folder of the claim "${claim}"`, names.length === 1 && names[0] === own, error ?? names.join(", "));
+      // The next policy applies only when this claim has no valid value.
+      claimValues[claim] = NOT_A_FOLDER;
+    }
+    await refused("[R38] list_files: a call with no valid claim value", use("list", claimValues));
+  };
+
+  for (const operation of Object.keys(STORAGE_TOOLS) as StorageOperation[]) {
+    const tool = STORAGE_TOOLS[operation];
+    const named = policies.filter((policy) => policy.operations.includes(operation));
+    const claims = [...new Set(named.flatMap((policy) => claimsOf(policy)))];
+    if (named.length === 0) {
+      stub.reset();
+      stub.put(STORAGE_TENANT, "report.bin", FILE_BYTES);
+      await refused(`[R36] ${tool}: an operation that no policy names`, use(operation, {}, operation === "list" ? undefined : "report.bin"));
+    } else if (named.some((policy) => policy.condition.type === "signed-in"))
+      await permitted(`[R37] ${tool}: a signed-in user is permitted for each file`, operation, {}, "apso-access-shared/report.bin");
+    else if (folderClaims.some((claim) => TOKEN_CLAIMS.has(claim)))
+      ctx.log?.(`  skip ${tool}: a folder policy uses a claim that the token check reads`);
+    else await (operation === "list" ? folderList(claims) : folderFile(operation, claims));
+  }
+  stub.reset();
+}
+
 /**
  * Run every case the schema calls for against the service at ctx.base.
  * The service must be running with the API key in ctx.key accepted.
@@ -1666,6 +1802,7 @@ export async function runAccessCases(ctx: AccessContext): Promise<void> {
   await whoIsCalling(ctx);
   await gatewayCases(ctx);
   await nestjsxRefused(ctx);
+  await storageCases(ctx);
   for (const s of model.skipped) ctx.log?.(`  skip ${s.name}: ${s.reason}`);
   const [a, b] = await seed(ctx);
   try {
@@ -1702,7 +1839,9 @@ export async function runAccessCases(ctx: AccessContext): Promise<void> {
   }
 }
 
-// ---------- storage policies (R36 to R38) ----------
+// ---------- storage policies of a Python service (R36 to R38) ----------
+// Its tools take a bucket and object IDs. The tools of a TypeScript service
+// (storageCases) take a file name.
 
 export interface StorageContext {
   t: Checker;
@@ -1736,16 +1875,10 @@ interface StorageTarget extends StorageContext {
   where: string;
 }
 
-const FILE_TOOLS: Record<StorageOperation, string> = {
-  upload: "upload_file",
-  list: "list_files",
-  download: "download_file",
-  remove: "delete_file",
-};
-const STORED_TENANT = "default";
 /** A changed value of one of these claims makes the token invalid. */
-const TOKEN_CLAIMS = new Set(["iss", "aud", "exp", "nbf", "iat", "azp"]);
-const NOT_A_FOLDER: [label: string, value: unknown][] = [
+const JWT_CLAIMS = new Set(["iss", "aud", "exp", "nbf", "iat", "azp"]);
+const STORED_BYTES = Buffer.from([1]);
+const INVALID_FOLDERS: [label: string, value: unknown][] = [
   ["absent", undefined],
   ["null", null],
   ["a number", 1],
@@ -1781,7 +1914,7 @@ async function callFileTool(target: StorageTarget, claims: Claims, name: string,
   let result: { json?: any; error?: string };
   try {
     const client = await target.mcp(target.user({ claims }));
-    result = await client.callTool(FILE_TOOLS[operation], { bucket: bucket.name, ...args[operation] });
+    result = await client.callTool(STORAGE_TOOLS[operation], { bucket: bucket.name, ...args[operation] });
   } catch (error) {
     result = { error: String(error) };
   }
@@ -1792,9 +1925,9 @@ async function callFileTool(target: StorageTarget, claims: Claims, name: string,
 async function permitted(target: StorageTarget, claims: Claims, name: string): Promise<{ ok: boolean; call: FileCall }> {
   const { stub, operation, bucket } = target;
   stub.reset();
-  const file = operation === "upload" ? undefined : stub.put(bucket.name, name);
+  const file = operation === "upload" ? undefined : stub.put(STORAGE_TENANT, name, STORED_BYTES, bucket.name);
   const result = await callFileTool(target, claims, name, file);
-  const stored = () => stub.file(STORED_TENANT, name, bucket.name);
+  const stored = () => stub.file(STORAGE_TENANT, name, bucket.name);
   const done: Record<StorageOperation, () => boolean> = {
     upload: () => stored() !== undefined,
     list: () => rowsNamed(result).includes(name),
@@ -1811,11 +1944,11 @@ const rowsNamed = ({ json }: FileCall): string[] =>
 async function checkRefused(target: StorageTarget, claims: Claims, name: string, text: string, label: string): Promise<void> {
   const { stub, operation, bucket, t } = target;
   stub.reset();
-  const file = operation === "upload" ? undefined : stub.put(bucket.name, name);
+  const file = operation === "upload" ? undefined : stub.put(STORAGE_TENANT, name, STORED_BYTES, bucket.name);
   // Read before the call: a removal that the service permits takes the version out of the file.
   const version = file?.versions[0].id;
   const result = await callFileTool(target, claims, name, file);
-  const kept = stub.file(STORED_TENANT, name, bucket.name)?.versions[0].id === version;
+  const kept = stub.file(STORAGE_TENANT, name, bucket.name)?.versions[0].id === version;
   // The name of an existing file comes from one metadata request.
   const lookup = text === notForThis(target, "file") && operation !== "upload" ? 1 : 0;
   const quiet = result.requests.length === lookup && result.requests.every((method) => method === "GET");
@@ -1837,7 +1970,7 @@ async function folderCases(target: StorageTarget, claims: string[]): Promise<voi
   if (operation === "list") {
     stub.reset();
     const own = folders.map((name) => name + "/a.bin");
-    for (const name of [...own, folder + "b/x.bin", theirs + "/x.bin", theirs + "/" + folder + "/x.bin"]) stub.put(bucket.name, name);
+    for (const name of [...own, folder + "b/x.bin", theirs + "/x.bin", theirs + "/" + folder + "/x.bin"]) stub.put(STORAGE_TENANT, name, STORED_BYTES, bucket.name);
     const result = await callFileTool(target, mine, "");
     const same = JSON.stringify(rowsNamed(result).sort()) === JSON.stringify(own.sort());
     t.assert(`[R38] ${where} gives only the files in the folders of the user`, same && result.json?.count === own.length, JSON.stringify(result));
@@ -1860,7 +1993,7 @@ async function folderCases(target: StorageTarget, claims: string[]): Promise<voi
 
   // A claim of the token itself keeps its value, which can be a folder name.
   if (folderClaims(conditionsOf(bucket, operation)).length > claims.length) return;
-  for (const [label, value] of NOT_A_FOLDER) {
+  for (const [label, value] of INVALID_FOLDERS) {
     // The service reads a user ID as text, and a token with no user ID gets 401.
     const userId = typeof value === "string" && value !== "" ? value : ".";
     if (claims.length === 1 && claims[0] === userIdClaim && userId !== value) continue;
@@ -1878,15 +2011,15 @@ async function folderCases(target: StorageTarget, claims: string[]): Promise<voi
 export async function runStorageCases(ctx: StorageContext): Promise<void> {
   const { t, buckets, note } = ctx;
   for (const bucket of buckets)
-    for (const operation of Object.keys(FILE_TOOLS) as StorageOperation[]) {
+    for (const operation of Object.keys(STORAGE_TOOLS) as StorageOperation[]) {
       const where = "bucket " + bucket.name + ": " + operation;
       const target: StorageTarget = { ...ctx, bucket, operation, where };
       const conditions = conditionsOf(bucket, operation);
       const claims = folderClaims(conditions);
-      const usable = claims.filter((claim) => !TOKEN_CLAIMS.has(claim));
+      const usable = claims.filter((claim) => !JWT_CLAIMS.has(claim));
       if (conditions.length === 0) {
         // The folder claims of the other operations have a value, so only this operation is absent.
-        const all = folderClaims((bucket.policies ?? []).map((policy) => policy.condition)).filter((claim) => !TOKEN_CLAIMS.has(claim));
+        const all = folderClaims((bucket.policies ?? []).map((policy) => policy.condition)).filter((claim) => !JWT_CLAIMS.has(claim));
         const text = "No storage policy of bucket \"" + bucket.name + "\" permits the operation \"" + operation + "\".";
         await checkRefused(target, foldersFor("a", all), "apso-a-0/a.bin", text, `[R36] ${where} is refused, because no policy permits it`);
         continue;
@@ -1900,7 +2033,7 @@ export async function runStorageCases(ctx: StorageContext): Promise<void> {
       if (usable.length < claims.length)
         note(
           "Bucket " + bucket.name + ", " + operation + ": no case for a folder policy on " +
-            claims.filter((claim) => TOKEN_CLAIMS.has(claim)).join(", ") + ", because a changed value makes the token invalid."
+            claims.filter((claim) => JWT_CLAIMS.has(claim)).join(", ") + ", because a changed value makes the token invalid."
         );
       if (usable.length > 0) await folderCases(target, usable);
     }

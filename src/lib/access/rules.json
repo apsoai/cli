@@ -254,21 +254,21 @@
       "id": "R36",
       "group": "Storage",
       "rule": "A file tool call from an application user is refused unless a policy of the bucket permits the operation and its condition is true. A bucket with no policy refuses each call.",
-      "status": { "typescript": "pending", "python": "enforced", "go": "pending" },
+      "status": { "typescript": "enforced", "python": "enforced", "go": "pending" },
       "issue": "apsoai/cli#508"
     },
     {
       "id": "R37",
       "group": "Storage",
       "rule": "A policy with the condition `signed-in` permits its operations to each user with a verified token.",
-      "status": { "typescript": "pending", "python": "enforced", "go": "pending" },
+      "status": { "typescript": "enforced", "python": "enforced", "go": "pending" },
       "issue": "apsoai/cli#508"
     },
     {
       "id": "R38",
       "group": "Storage",
       "rule": "A policy with the condition `folder` permits its operations only when the first folder of the file name equals the claim of the user. The policy does not permit a call when the claim value is absent, is not a string, is empty, is `.` or `..`, or contains `/` or `\\`. It does not permit a file name with an empty first folder or a `.` or `..` segment. `list_files` returns only the folders that the policies permit. If a `signed-in` policy permits `list`, it returns all files of the bucket.",
-      "status": { "typescript": "pending", "python": "enforced", "go": "pending" },
+      "status": { "typescript": "enforced", "python": "enforced", "go": "pending" },
       "issue": "apsoai/cli#508"
     }
   ]

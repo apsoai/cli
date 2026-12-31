@@ -20,6 +20,7 @@ const TS = {
   scope: "src/autogen/guards/scope.guard.ts",
   permission: "src/autogen/guards/permission.guard.ts",
   relations: "src/autogen/guards/relations.interceptor.ts",
+  storage: "src/autogen/guards/storage.ts",
   controllers: "src/autogen/*/*.controller.ts",
   services: "src/autogen/*/*.service.ts",
 };
@@ -398,23 +399,26 @@ export const MUTATIONS = [
   },
   {
     id: "storage-no-policy",
-    removes: "the refusal of a file tool call that no storage policy of the bucket permits",
+    removes: "the refusal of a file tool operation that no storage policy names",
     rules: ["R36"],
     legs: ["storage-policies"],
+    typescript: [[TS.storage, /if \(policies\.length === 0\) \{/, "if (policies.length === 0) {\n    return { allow: true };"]],
     python: [[PY.storage, /raise StorageError\(\s*f'No storage policy of bucket [^\n]*\n(?:\s*\)\n)?/, "return None\n"]],
   },
   {
     id: "storage-signed-in",
-    removes: "the condition signed-in of a storage policy",
+    removes: "the signed-in condition of a storage policy (it permits nobody)",
     rules: ["R37"],
     legs: ["storage-policies"],
+    typescript: [[TS.storage, /policy\.condition\.type === ["']signed-in["']/, "false"]],
     python: [[PY.storage, /condition\["type"\] == "signed-in" for condition in conditions/, "False for condition in conditions"]],
   },
   {
     id: "storage-folder",
-    removes: "the folder check of a storage policy",
+    removes: "the check that a file name is in a folder of the user",
     rules: ["R38"],
     legs: ["storage-policies"],
+    typescript: [[TS.storage, /const \[folder, \.\.\.rest\] = request\.name\.split\(["']\/["']\);/, "return { allow: true };\n  $&"]],
     python: [[PY.storage, /return bool\(rest\) and first in folders and/, "return bool(rest) or"]],
   },
 ];

@@ -208,7 +208,7 @@ A TypeScript service with an `auth` block and exactly one [storage bucket](#stor
 To add the tools to an existing service:
 
 1. Declare the bucket in `.apsorc`.
-2. Run `apso generate`. It sets `@apso/mcp` to `^0.7.0` and adds the MCP endpoint if it is absent.
+2. Run `apso generate`. It sets `@apso/mcp` to `^0.8.0` and adds the MCP endpoint if it is absent.
 3. Run `npm install`.
 4. Deploy the service.
 
@@ -775,7 +775,7 @@ The optional `policies` list declares which application users can use the files 
 - An absent or empty `policies` list gives no user access.
 - The platform records no uploader, so there is no owner condition.
 
-Generated Python services enforce these policies on each file tool call from a signed-in user. A bucket with no policy refuses each call. Generated TypeScript and Go services do not enforce these policies yet. [apsoai/cli#508](https://github.com/apsoai/cli/issues/508) tracks that work.
+Generated TypeScript and Python services enforce these policies on each file tool call from a signed-in user. A bucket with no policy refuses each call. Generated Go services do not enforce these policies yet. [apsoai/cli#508](https://github.com/apsoai/cli/issues/508) tracks that work.
 
 Provider credentials never belong in `.apsorc`.
 The CLI cannot find a credential in a valid bucket name.

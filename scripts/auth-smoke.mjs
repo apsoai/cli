@@ -51,6 +51,8 @@
  *     keeps each tenant to its own rows through scoped() and ScopedQuery,
  *     and scoped() on an entity with no scopeBy stops the service at start-up
  *     (apsoai/cli#314)
+ *   - the storage policies of a TypeScript service (apsoai/cli#512) decide on
+ *     each file tool call
  *   - the storage tools of a service with buckets (apsoai/cli#485) work on /mcp
  *     in a new service, after a regeneration and in an existing service, and
  *     keep each user to the files of its tenant and to the storage grants. The
@@ -107,7 +109,6 @@ import access from "../dist/lib/access/index.js";
 import authTypes from "../dist/lib/types/auth.js";
 import parser from "../dist/lib/apsorc-parser.js";
 import { mutate } from "./access-mutations.mjs";
-import { applicationClaims, startStorageStub } from "./storage-stub.mjs";
 
 const language = process.argv[2];
 const only = process.argv.slice(3);
@@ -862,7 +863,7 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
       fs.rmSync(path.join(project, "node_modules", "@apso"), { recursive: true, force: true });
     }
     sh("npm", ["install", "--no-audit", "--no-fund"], { cwd: project });
-    sh("npm", ["run", "build"], { cwd: project });
+    compileService(project);
   } else if (language === "go") {
     if (auth && ["Project", "Task", "Ticket", "RolePermission"].every((n) => schema.entities.some((e) => e.name === n && e.scopeBy))) {
       fs.copyFileSync(new URL("./fixtures/go-scoped-extensions.go", import.meta.url), path.join(project, GO_SCOPED_FIXTURE));
@@ -884,6 +885,12 @@ function generate(project, auth, schema = { entities: entities(auth), relationsh
     if (!fs.existsSync(py)) sh(PYTHON, ["-m", "venv", ".venv"], { cwd: project });
     sh(py, ["-m", "pip", "install", "--quiet", "-e", "."], { cwd: project });
   }
+}
+
+/** Compile the source of the project. Python has no compile step. */
+function compileService(project) {
+  if (language === "typescript") sh("npm", ["run", "build"], { cwd: project });
+  if (language === "go") sh("go", ["build", "-o", "bin/server", "./cmd"], { cwd: project });
 }
 
 /** Start the service with `extra` as its only APSO_* settings. */
@@ -3772,7 +3779,7 @@ async function storageStub(publicKey) {
       if (req.method !== "POST" || !rest.startsWith(objects) || !target) return refuse(404);
       return send(200, { url: "https://apso.example/storage/links/opaque", expiresIn: sent.expiresIn });
     }
-    const claims = applicationClaims(req.headers.authorization, publicKey);
+    const claims = access.applicationClaims(req.headers.authorization, publicKey);
     if (!claims) return refuse(401);
     if (claims.tenantId !== tenant || tenant !== state.tenant || !rest.startsWith(objects)) return refuse(404);
     const [, objectId, versionId] = /^\/([^/]+)(?:\/versions\/([^/]+)\/download)?$/.exec(rest.slice(objects.length)) ?? [];
@@ -3938,7 +3945,7 @@ async function goStorageMcp(name, p, boot, project) {
 
     // The application token.
     const sent = listed.requests[0];
-    const claims = applicationClaims(sent.headers.authorization, service.publicKey);
+    const claims = access.applicationClaims(sent.headers.authorization, service.publicKey);
     t.assert("[R6] [471.18] the service signs an ES256 application token", Boolean(claims), show(claims));
     t.assert("[R6] [471.18] the token names the service, the user and the tenant", claims?.iss === "apso:service:22:staging" && claims.aud === "apso-storage" && claims.sub === "user_1" && claims.tenantId === "org_a", show(claims));
     t.assert("[R6] [471.18] the token expires in 60 seconds or less", claims?.exp * 1000 - sent.at <= 60_000 && !("iat" in claims) && !("nbf" in claims), show(claims));
@@ -4246,14 +4253,16 @@ const INVOICE_TOOLS = ["create_invoice", "delete_invoice", "get_invoice", "list_
 /** The folders of a project that apso generate writes in. */
 const GENERATED_FOLDERS = { typescript: ["src"], python: ["app"], go: ["autogen", "cmd"] }[language];
 
+/** Each signed-in user of a TypeScript or Python service can use the four file tools. */
+const ALL_SIGNED_IN = [{ operations: ["upload", "list", "download", "remove"], condition: { type: "signed-in" } }];
+
 /** The .apsorc content of the storage fixture, with or without its storage block. */
-function lifecycleSchema(withStorage) {
+function lifecycleSchema(withStorage, policies = ALL_SIGNED_IN) {
   const { entities: [invoice], relationships: links, storage } = JSON.parse(fs.readFileSync(STORAGE_FIXTURE, "utf8"));
+  // Go does not read the policies yet.
+  if (language !== "go") storage.buckets[0].policies = policies;
   const scoped = { ...invoice, mcp: true, scopeBy: "organizationId", fields: [...invoice.fields, { name: "organizationId", type: "text" }] };
-  // Python refuses each call without a policy. TypeScript and Go do not read the policies yet.
-  const policies = [{ operations: ["upload", "list", "download", "remove"], condition: { type: "signed-in" } }];
-  const permitted = { buckets: storage.buckets.map((bucket) => ({ ...bucket, policies })) };
-  return { language, entities: [scoped], relationships: links, storage: withStorage ? permitted : undefined };
+  return { language, entities: [scoped], relationships: links, storage: withStorage ? storage : undefined };
 }
 
 /**
@@ -4297,15 +4306,14 @@ async function stop(server) {
 async function storageLifecycle(name, p, boot, project) {
   const t = checker(name);
   const adapter = storageAdapter();
-  // The service signs its application tokens with the key that the platform issues.
-  const issued = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const stub = await startStorageStub((authorization) => applicationClaims(authorization, issued.publicKey));
-  const env = { APSO_API_KEY: KEY, APSO_STORAGE_CONFIG: stub.config, APSO_STORAGE_SIGNING_KEY: issued.privateKey.export({ type: "pkcs8", format: "pem" }) };
+  const stub = await access.startStorageStub("invoices");
+  const env = { APSO_API_KEY: KEY, ...stub.env };
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "apso-storage-new-"));
   const newDb = `auth_smoke_${language}_storage_new_${process.pid}`;
   let server;
 
-  // Only the TypeScript service reads the storage permissions of the user.
+  // A TypeScript or Python service uses one storage tenant for each user.
+  const storageTenant = language === "go" ? "org_a" : "default";
   const permissions = ["upload", "write", "list", "download", "remove"].map((grant) => `storage:${grant}`);
   const user = (tenant) => ({ authorization: `Bearer ${mint({ ...p.claims(tenant), permissions })}` });
   const withClient = async (tenant, run) => {
@@ -4335,8 +4343,6 @@ async function storageLifecycle(name, p, boot, project) {
     if (result.isError) throw new Error(`upload_file failed: ${result.text}`);
     return result;
   };
-  // Each organization of a Python service uses the storage tenant "default".
-  const storageTenant = language === "python" ? "default" : "org_a";
   const stored = () => stub.file(storageTenant, "a.bin");
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const hasBytes = (version, bytes) => version !== undefined && version.bytes.equals(Buffer.from(bytes));
@@ -4418,7 +4424,7 @@ async function storageLifecycle(name, p, boot, project) {
     t.assert("[R21] [485.3] /mcp has the storage tools", hasStorageTools(names), names.join(", "));
     t.assert("[R21] [485.3] /mcp keeps list_invoices", names.includes("list_invoices"), names.join(", "));
     await upload([0, 255, 16, 128]);
-    t.assert("[R6] [485.3] the storage API has the bytes for org_a", hasBytes(stored()?.versions[0], [0, 255, 16, 128]));
+    t.assert(`[R6] [485.3] the storage API has the bytes for ${storageTenant}`, hasBytes(stored()?.versions[0], [0, 255, 16, 128]));
     complete("485.3");
   };
 
@@ -4434,7 +4440,7 @@ async function storageLifecycle(name, p, boot, project) {
     const names = await toolNames("org_a");
     t.assert("[R21] [485.1] /mcp has the storage tools", hasStorageTools(names), names.join(", "));
     await upload([0, 255, 16, 128]);
-    t.assert("[R6] [485.1] the storage API has the bytes for org_a", hasBytes(stored()?.versions[0], [0, 255, 16, 128]));
+    t.assert(`[R6] [485.1] the storage API has the bytes for ${storageTenant}`, hasBytes(stored()?.versions[0], [0, 255, 16, 128]));
     const listed = await use("org_a", "list_files", adapter.list);
     t.assert("[R6] [485.1] list_files has a.bin", !listed.isError && listed.json?.objects?.some((file) => file.name === "a.bin") === true, listed.text);
     complete("485.1");
@@ -4533,9 +4539,9 @@ async function storageLifecycle(name, p, boot, project) {
     await scenario("485.2", () => regenerated({ project: created, start: startCreated }));
     // When [485.2] stopped before its restart, the next scenarios still need a service.
     if (!isRunning(server)) await startWith(startCreated);
-    // Two organizations of a Python service share one storage tenant. [511.10] proves that a folder policy separates them.
-    const separateTenants = language === "python" ? [] : [["485.4", otherTenant]];
-    for (const [id, run] of [...separateTenants, ["485.5", withoutGrant], ["485.6", oneVersion]]) {
+    // The policies separate the users of a TypeScript or Python service: refer to the leg storage-policies.
+    const separate = language === "go" ? [["485.4", otherTenant]] : [];
+    for (const [id, run] of [...separate, ["485.5", withoutGrant], ["485.6", oneVersion]]) {
       stub.reset();
       await scenario(id, run);
     }
@@ -4559,7 +4565,7 @@ cases["storage-lifecycle"] = {
 // The first generate has each bucket of features/511.feature, so the leg does
 // not generate again: a second generate would undo a mutation.
 
-const STORAGE_POLICIES = JSON.parse(fs.readFileSync(new URL("../test/fixtures/storage-policies.json", import.meta.url), "utf8"));
+const PYTHON_STORAGE = JSON.parse(fs.readFileSync(new URL("../test/fixtures/storage-policies.json", import.meta.url), "utf8"));
 
 /** Run a CLI command in the project; it does not block, so the servers of this script can answer. */
 const runCli = (args, cwd, env) =>
@@ -4572,11 +4578,11 @@ const runCli = (args, cwd, env) =>
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
 
-async function storagePolicies(name, p, boot, project) {
+async function pythonStoragePolicies(name, p, boot, project) {
   const t = checker(name);
   const provider = authTypes.resolveJwtAuth(p.auth);
   const issuer = await access.startIssuer(provider);
-  const { stub, env } = await access.startStorageApi(STORAGE_POLICIES.buckets);
+  const stub = await access.startStorageStub(PYTHON_STORAGE.buckets.map((bucket) => bucket.name), ["default"]);
   // Stands for the real platform: the command must not send it a request.
   const platform = { requests: 0 };
   const other = http.createServer((_req, res) => {
@@ -4587,10 +4593,10 @@ async function storagePolicies(name, p, boot, project) {
   const envFile = path.join(project, ".env");
   const envBefore = fs.readFileSync(envFile, "utf8");
   try {
-    const server = await boot({ APSO_API_KEY: KEY, ...env, ...issuer.env });
+    const server = await boot({ APSO_API_KEY: KEY, ...stub.env, ...issuer.env });
     await access.runStorageCases({
       t,
-      buckets: STORAGE_POLICIES.buckets,
+      buckets: PYTHON_STORAGE.buckets,
       stub,
       user: issuer.user,
       mcp: (headers) => access.connectMcp(server.base, headers),
@@ -4598,7 +4604,7 @@ async function storagePolicies(name, p, boot, project) {
       note: (line) => console.log(`  ${line}`),
     });
 
-    const config = { ...JSON.parse(stub.config), apiUrl: `http://127.0.0.1:${other.address().port}` };
+    const config = { ...JSON.parse(stub.env.APSO_STORAGE_CONFIG), apiUrl: `http://127.0.0.1:${other.address().port}` };
     fs.writeFileSync(envFile, `${envBefore.trimEnd()}\nAPSO_STORAGE_CONFIG='${JSON.stringify(config)}'\nAPSO_STORAGE_SIGNING_KEY=other\n`);
     const db = `auth_smoke_python_storage_policies_access_${process.pid}`;
     psql("postgres", `create database ${db}`);
@@ -4631,11 +4637,68 @@ async function storagePolicies(name, p, boot, project) {
   return t.failures;
 }
 
+// ---------- storage policies (apsoai/cli#512) ----------
+// No policy names "remove". The cases of src/lib/access/cases.ts follow from this list.
+
+const ORGANIZATION_CLAIM = "app_metadata.org_id";
+const STORAGE_POLICIES = [
+  { operations: ["download"], condition: { type: "signed-in" } },
+  { operations: ["upload", "list"], condition: { type: "folder", claim: "sub" } },
+  { operations: ["upload"], condition: { type: "folder", claim: ORGANIZATION_CLAIM } },
+];
+
+async function storagePolicies(name, p, boot) {
+  const t = checker(name);
+  const stub = await access.startStorageStub("invoices");
+  try {
+    const { base } = await boot({ APSO_API_KEY: KEY, ...stub.env });
+    const user = ({ tenant, claims = {} } = {}) => {
+      const payload = p.claims(tenant);
+      for (const [claim, value] of Object.entries(claims)) access.setClaim(payload, claim, value);
+      return { authorization: `Bearer ${mint(payload)}` };
+    };
+    const { entities: parsed, relationshipMap } = parser.parseApsorcV2({ version: 2, rootFolder: "src", ...p.schema });
+    await access.runAccessCases({
+      base,
+      model: access.buildModel(parsed, relationshipMap, language, p.auth),
+      t,
+      key: key(KEY),
+      user,
+      mcp: (headers) => access.connectMcp(base, headers),
+      storage: { policies: STORAGE_POLICIES, stub },
+      log: console.log,
+      warn: (line) => warnings.add(line),
+    });
+
+    // Two users of one organization share its folder.
+    stub.reset();
+    const file = "org_1/report.bin";
+    const upload = async (sub, tenant) => {
+      const client = await access.connectMcp(base, user({ tenant, claims: { sub } }));
+      return client.callTool("upload_file", { name: file, content: Buffer.from(sub).toString("base64") });
+    };
+    const versions = () => stub.file("default", file)?.versions.map((version) => version.bytes.toString()) ?? [];
+    for (const sub of ["user_a", "user_b"]) {
+      const { error } = await upload(sub, "org_1");
+      t.assert(`[R38] ${sub} of org_1 can upload to the folder of org_1`, error === undefined && versions().at(-1) === sub, error);
+    }
+    const sent = stub.requests.length;
+    const { error = "permitted" } = await upload("user_c", "org_2");
+    t.assert("[R38] user_c of org_2 cannot upload to the folder of org_1", error.includes('"status":403') && stub.requests.length === sent, error);
+    t.assert("[R38] the file of org_1 has only the versions of its users", JSON.stringify(versions()) === JSON.stringify(["user_a", "user_b"]), versions().join(", "));
+  } finally {
+    stub.close();
+  }
+  return t.failures;
+}
+
+if (language === "typescript")
+  cases["storage-policies"] = { ...cases.jwt, schema: lifecycleSchema(true, STORAGE_POLICIES), run: storagePolicies };
 if (language === "python")
   cases["storage-policies"] = {
     ...cases.jwt,
-    schema: { entities: [DOCUMENT], relationships: [], storage: STORAGE_POLICIES },
-    run: storagePolicies,
+    schema: { entities: [DOCUMENT], relationships: [], storage: PYTHON_STORAGE },
+    run: pythonStoragePolicies,
   };
 
 // AUTH_SMOKE_PROJECT: a directory to scaffold into once and reuse, so the
@@ -4684,6 +4747,8 @@ try {
     try {
       generate(project, p.auth, p.schema, fresh);
       restore = mutate(project, language);
+      // generate() compiled the service before the removal, so compile it again.
+      if (process.env.AUTH_SMOKE_MUTATION) compileService(project);
       {
         // The marker the hosted platform reads from the pushed source.
         const t = checker(name);
