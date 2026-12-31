@@ -45,7 +45,7 @@
         "@apso/crud-request": "^1.0.4",
         "@apso/crud-typeorm": "^1.5.3",
         "@apso/logging": "^0.1.0",
-        "@apso/mcp": "0.6.0",
+        "@apso/mcp": "0.7.0",
         "@apso/postgrest-request": "^1.2.4",
         "@jest/globals": "^29.5.0",
         "@nestjs/common": "^10.4.22",
@@ -233,9 +233,9 @@
       }
     },
     "node_modules/@apso/mcp": {
-      "version": "0.6.0",
-      "resolved": "https://registry.npmjs.org/@apso/mcp/-/mcp-0.6.0.tgz",
-      "integrity": "sha512-5INYV4SosjGEBgM+qOFucpg8Rji9uaM8M+zqsyvAc9ezR16hjyAXnjie4HLFux8u8DjYBvhuMPUk50Ab6wX3Sg==",
+      "version": "0.7.0",
+      "resolved": "https://registry.npmjs.org/@apso/mcp/-/mcp-0.7.0.tgz",
+      "integrity": "sha512-5Q0y0cUsiW3Py7m5nvz7n9tNHIKVi6dZGhwqygs5A+3NAuV4ekJ4s2HXJ7dwHmnhJeiaulqhMVxn7G0CJf+z2Q==",
       "dev": true,
       "license": "Apache-2.0",
       "dependencies": {

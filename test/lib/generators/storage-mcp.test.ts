@@ -20,7 +20,7 @@ import {
   writeProject,
 } from "../../helpers/storage-mcp";
 
-// apsoai/cli#469: what apso generate and apso schema validate do with storage in a TypeScript project.
+// apsoai/cli#469 and #500: what apso generate and apso schema validate do with storage in a TypeScript project.
 jest.setTimeout(60_000);
 
 // The output of commit cf1f4f4, before the TypeScript storage tools, as SHA-256 digests by path.
@@ -47,12 +47,13 @@ const count = (text: string, part: string) => text.split(part).length - 1;
 const mcpVersion = () => JSON.parse(read(dir, "package.json")).dependencies["@apso/mcp"];
 const FILE = { ...PROJECT, name: "File", mcp: true };
 
-test.each(
-  Object.keys(base).flatMap((name) => [
-    { name, storage: undefined, declared: "no storage property" },
-    { name, storage: { buckets: [] }, declared: "an empty buckets array" },
-  ])
-)("[469.10] $name with $declared generates the files of the base commit", async ({ name, storage }) => {
+const WITHOUT_STORAGE = Object.keys(base).flatMap((name) => [
+  { name, storage: undefined, declared: "no storage property" },
+  { name, storage: { buckets: [] }, declared: "an empty buckets array" },
+]);
+
+/** Generate a project without storage and expect the output of the base commit. */
+async function expectBaseOutput(name: string, storage: unknown): Promise<void> {
   writeProject(dir, { ...base[name].apsorc, storage });
   await generate(dir);
   const digests = Object.fromEntries(
@@ -61,6 +62,26 @@ test.each(
       .map(([file, text]) => [file, createHash("sha256").update(text).digest("hex")])
   );
   expect(digests).toEqual(base[name].files);
+}
+
+test.each(WITHOUT_STORAGE)("[469.10] $name with $declared generates the files of the base commit", ({ name, storage }) =>
+  expectBaseOutput(name, storage)
+);
+
+test.each(WITHOUT_STORAGE)("[500.14] $name with $declared has no operator header", async ({ name, storage }) => {
+  await expectBaseOutput(name, storage);
+  for (const [file, text] of Object.entries(projectFiles(dir)))
+    if (text.toLowerCase().includes("x-apso-operator-token")) throw new Error(file);
+});
+
+test("[500.12] raises the library to ^0.7.0 in a service with storage", async () => {
+  writeProject(dir, apsorc(), { bootstrap: WIRED_BOOTSTRAP, dependencies: { "@apso/mcp": "0.6.0" } });
+  expect(await generate(dir)).toMatch(/Set up MCP tools.*Run npm install/);
+  expect(mcpVersion()).toBe("^0.7.0");
+  expect(count(read(dir, CONFIG), "mountMcp(")).toBe(1);
+  // A second run accepts the range that the first run wrote.
+  expect(await generate(dir)).not.toContain("Set up MCP tools");
+  expect(mcpVersion()).toBe("^0.7.0");
 });
 
 describe("[469.13] an existing service", () => {
@@ -70,7 +91,7 @@ describe("[469.13] an existing service", () => {
   ])("[469.13] gets the storage version of the library in a project %s", async (_label, bootstrap) => {
     writeProject(dir, apsorc(), { bootstrap, dependencies: { "@apso/mcp": "0.5.0" } });
     expect(await generate(dir)).toMatch(/Set up MCP tools.*Run npm install/);
-    expect(mcpVersion()).toBe("0.6.0");
+    expect(mcpVersion()).toBe("^0.7.0");
     expect(count(read(dir, CONFIG), "mountMcp(")).toBe(1);
   });
 
@@ -164,7 +185,7 @@ test("[469.29] generates the storage tools for a GraphQL service", async () => {
   await generate(dir);
   expect(exists(STORAGE_FILE)).toBe(true);
   expect(read(dir, "src/autogen/guards/guards.module.ts")).toMatch(/import { McpStorageProvider } from '\.\/storage';[\S\s]*\n {4}McpStorageProvider,/);
-  expect(mcpVersion()).toBe("0.6.0");
+  expect(mcpVersion()).toBe("^0.7.0");
   expect(count(read(dir, CONFIG), "mountMcp(")).toBe(1);
 });
 

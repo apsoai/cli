@@ -4,7 +4,6 @@ import { MCP_STORAGE } from '@apso/mcp';
 import type { McpStorage, McpStorageCaller, McpStorageGrant } from '@apso/mcp';
 import { SignJWT, importPKCS8 } from 'jose';
 import type { AuthContext } from './auth.guard';
-import type { ServiceCaller } from './key.guard';
 
 /**
  * The hosted file tools of @apso/mcp, bound to the bucket in .apsorc.
@@ -13,9 +12,11 @@ import type { ServiceCaller } from './key.guard';
  *   APSO_STORAGE_CONFIG, which the Apso platform sets. No tool argument
  *   changes them.
  * - A user on /mcp uses the tenant and the "storage:..." permissions of the
- *   verified token.
- * - A service caller on /mcp/internal can call create_file_link only. The
- *   platform authorizes the operator session of each such call.
+ *   verified token. This is also the tenant of a file link.
+ * - create_file_link is on /mcp only. It also needs the platform session of an
+ *   operator in the X-Apso-Operator-Token header. @apso/mcp reads and removes
+ *   that header, and the platform authorizes each link.
+ * - A service caller on /mcp/internal has no tenant, so each file tool refuses it.
  * - The service signs one application token for each storage request with
  *   APSO_STORAGE_SIGNING_KEY. It never logs a token, the key or a link.
  *
@@ -27,9 +28,6 @@ const BUCKET = <%~ JSON.stringify(it.storageBucket) %>;
 const GRANTS: McpStorageGrant[] = ['upload', 'write', 'list', 'download', 'remove'];
 const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN_SECONDS = 60;
-
-/** What the check on /mcp/internal returns: the service caller, and the tool of the current call. */
-type InternalCaller = ServiceCaller & { mcpTool?: () => unknown };
 
 type Binding = Pick<McpStorage, 'baseURL' | 'workspace' | 'service' | 'environment' | 'bucket'>;
 
@@ -92,24 +90,12 @@ async function createSigner({ service, environment }: Binding) {
   return sign;
 }
 
-/** A service caller has a serviceId and no userId. Each other value is a signed-in user. */
-function serviceCaller(claims: unknown): InternalCaller | undefined {
-  return isObject(claims) && typeof claims.serviceId === 'string' && !claims.userId
-    ? (claims as unknown as InternalCaller)
-    : undefined;
-}
-
-/** The tenant and the storage grants of the verified caller. Undefined refuses the call. */
+/** The tenant and the storage grants of the signed-in user. Undefined refuses the call. */
 function storageCaller(claims: unknown): McpStorageCaller | undefined {
-  const service = serviceCaller(claims);
-  if (service) {
-    // An API key alone reads and changes no file. APSO_STORAGE_CONFIG has the buckets of tenant "default".
-    return service.mcpTool?.() === 'create_file_link' ? { tenant: 'default', grants: ['download'] } : undefined;
-  }
   if (!isObject(claims)) return undefined;
   const auth = claims as unknown as AuthContext;
-  // Never supply a tenant that the token does not contain.
-  if (!auth.workspaceId) return undefined;
+  // A service caller has no userId. Never supply a tenant that the token does not contain.
+  if (!auth.userId || !auth.workspaceId) return undefined;
   const permissions = new Set(auth.permissions);
 <% if (it.scopesSupported) { %>
   // auth.scopes in .apsorc: the token also needs each grant in its OAuth scope claim.
@@ -122,10 +108,8 @@ function storageCaller(claims: unknown): McpStorageCaller | undefined {
   return { tenant: auth.workspaceId, grants };
 }
 
-/** Who the application token names: the user, or the service caller by its key. */
+/** The user that the application token names. */
 function subjectOf(claims: unknown): string | undefined {
-  const service = serviceCaller(claims);
-  if (service) return service.serviceId ? `service:${service.serviceId}` : undefined;
   return (claims as AuthContext | undefined)?.userId;
 }
 

@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, test } from "@jest/globals";
-import { createHash } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -11,7 +10,6 @@ import {
   BUCKET_ID,
   FILE_TOOLS,
   Json,
-  LINK,
   PROJECT,
   Platform,
   Service,
@@ -30,14 +28,15 @@ import {
   writeProject,
 } from "../helpers/storage-mcp";
 
-// apsoai/cli#469: the storage tools of a generated TypeScript service, over hosted MCP.
+// apsoai/cli#469 and #500: the storage tools of a generated TypeScript service, over hosted MCP.
 jest.setTimeout(180_000);
 
 const OPERATOR = "operator-session-fixture";
 const KEY = { "x-api-key": API_KEY };
-const KEY_ID = createHash("sha256").update(API_KEY).digest("hex").slice(0, 8);
 const BYTES = Buffer.from([0x00, 0xff, 0x10]);
-const operator = { ...KEY, authorization: "Bearer " + OPERATOR };
+const SESSION = { "x-apso-operator-token": OPERATOR };
+const LINK_TOOL = "create_file_link";
+const REPORT = { name: "report.bin" };
 
 const ROLE_PERMISSION = {
   name: "RolePermission",
@@ -88,6 +87,8 @@ async function start(dir: string, over?: Record<string, string | undefined>, pre
 
 /** A signed-in user of a tenant with storage permissions. */
 const user = (permissions: string[] = ALL, claims: Json = {}) => issuer.user({ tenant: "default", permissions, ...claims });
+/** A user of tenant "org_1", who has the bucket in the tests of #500. */
+const member = (permissions: string[] = ALL, claims: Json = {}) => user(permissions, { tenant: "org_1", ...claims });
 const status = async (service: Service, address: string, method = "GET", headers: Record<string, string> = {}) => {
   const response = await fetch(service.url + address, { method, headers });
   return response.status;
@@ -97,10 +98,34 @@ const failed = async (result: Promise<ToolResult>) => {
   const { isError } = await result;
   return isError;
 };
-/** The link in the result of create_file_link. */
-const linkOf = async (result: Promise<ToolResult>) => {
-  const { body } = await result;
-  return body?.url;
+/** Expect an error result with this status and no link. */
+const expectRefused = async (result: Promise<ToolResult>, code: number) => {
+  const { isError, body, text } = await result;
+  expect([isError, body?.status]).toEqual([true, code]);
+  expect(text).not.toContain("http");
+};
+/** Expect a result with the last link that the platform fixture issued, and return the link. */
+const expectLink = async (result: Promise<ToolResult> | ToolResult): Promise<string> => {
+  const { isError, body } = await result;
+  expect(isError).toBe(false);
+  expect(platform.issued.size).toBeGreaterThan(0);
+  expect(body.url).toBe([...platform.issued.keys()].pop());
+  return body.url;
+};
+/** Fetch a link with no credential. */
+const fetchLink = async (link: string) => {
+  const response = await fetch(link);
+  return { status: response.status, bytes: Buffer.from(await response.arrayBuffer()) };
+};
+/** The recorded requests of GET /Projects. */
+const projectRequests = async (from: Service, at?: string) => {
+  await from.settle();
+  return from.seen.filter((item) => (!at || item.at === at) && item.method === "GET" && item.url.startsWith("/Projects"));
+};
+/** The bucket is of tenant "org_1", and the platform authorizes the operator session. */
+const prepareLinks = () => {
+  platform.own("org_1");
+  platform.operators.set(OPERATOR, 200);
 };
 /** The sign-in metadata that an MCP client reads. */
 const metadata = async (service: Service) => {
@@ -114,6 +139,26 @@ const url = (apiUrl: string) => () => config({ apiUrl });
 const tool = (name: string): Json => {
   if (name === "list_files") return {};
   return name === "upload_file" ? { name: "report.bin", content: BYTES.toString("base64") } : { name: "report.bin" };
+};
+
+/** Expect that a service caller at /mcp/internal can use no storage tool. */
+const expectNoStorage = async (service: Service, caller: Record<string, string>) => {
+  for (const name of FILE_TOOLS) {
+    // eslint-disable-next-line no-await-in-loop -- one call at a time
+    await expectRefused(service.call("/mcp/internal", caller, name, tool(name)), 403);
+  }
+  const link = await service.call("/mcp/internal", caller, LINK_TOOL, REPORT);
+  expect(link.isError).toBe(true);
+  expect(link.text).not.toContain("http");
+  expect(platform.requests).toEqual([]);
+};
+/** Expect that /mcp refuses the operator session with this credential. */
+const expectNoUser = async (service: Service, credential: Record<string, string>) => {
+  platform.put("report.bin", BYTES);
+  const caller = { ...credential, ...SESSION };
+  expect(await service.listStatus("/mcp", caller)).toBe(401);
+  expect(await service.callStatus("/mcp", caller, LINK_TOOL, REPORT)).toBe(401);
+  expect(platform.requests).toEqual([]);
 };
 
 beforeAll(async () => {
@@ -228,90 +273,10 @@ describe("a service with storage and entity tools", () => {
     onlyT2();
   });
 
-  test("[469.5] creates no link when the platform refuses the operator", async () => {
-    platform.put("report.bin", BYTES);
-    expect(await service.tools("/mcp", user())).not.toContain("create_file_link");
-    expect(await failed(service.call("/mcp", user(), "create_file_link", { name: "report.bin" }))).toBe(true);
-    expect(platform.links()).toEqual([]);
-
-    for (const refused of [401, 403]) {
-      platform.operators.set(OPERATOR, refused);
-      // eslint-disable-next-line no-await-in-loop -- one call at a time
-      const result = await service.call("/mcp/internal", operator, "create_file_link", { name: "report.bin" });
-      expect([result.isError, result.body.status]).toEqual([true, refused]);
-      expect(result.text).not.toContain("http");
-    }
-    expect(platform.links()).toHaveLength(2);
-
-    const alone = await service.call("/mcp/internal", KEY, "create_file_link", { name: "report.bin" });
-    expect([alone.isError, alone.body.status]).toEqual([true, 401]);
-    expect(platform.links()).toHaveLength(2);
-  });
-
-  test("[469.6] creates a link after platform authorization", async () => {
-    const [older] = platform.put("report.bin", "old", "new");
-    platform.operators.set(OPERATOR, 200);
-    const result = await service.call("/mcp/internal", operator, "create_file_link", { name: "report.bin", version: older });
-    expect(result.isError).toBe(false);
-    expect(result.body.url).toBe(LINK);
-    const links = platform.links();
-    expect(links).toHaveLength(1);
-    expect(links[0].headers.authorization).toBe("Bearer " + OPERATOR);
-    expect(JSON.parse(links[0].body.toString()).version).toBe(older);
-    expect(platform.requests[0].claims).toMatchObject({ tenantId: "default", sub: "service:" + KEY_ID });
-  });
-
-  test("[469.7] keeps the operator session out of the code, the configuration and the log", async () => {
-    platform.put("report.bin", BYTES);
-    platform.operators.set(OPERATOR, 200);
-    expect(await failed(service.call("/mcp", user(), "list_files"))).toBe(false);
-    expect(await linkOf(service.call("/mcp/internal", operator, "create_file_link", { name: "report.bin" }))).toBe(LINK);
-
-    const log = await service.log();
-    // The request log is on, so the checks below examine a log with requests.
-    expect(read(dir, "src/main.ts")).toContain("useApsoLogging(app)");
-    expect(log).toContain("/mcp/internal");
-    for (const [file, text] of Object.entries(projectFiles(dir))) if (text.includes(OPERATOR)) throw new Error(file);
-    expect(Object.values(service.env).join("\n")).not.toContain(OPERATOR);
-    const tokens = platform.requests.flatMap((request) => request.token ?? []);
-    expect(tokens.length).toBeGreaterThan(0);
-    for (const secret of [OPERATOR, LINK, API_KEY, platform.signingKey.split("\n")[1], ...tokens]) expect(log).not.toContain(secret);
-
-    const second = await service.call("/mcp/internal", KEY, "create_file_link", { name: "report.bin" });
-    expect([second.isError, second.body.status]).toEqual([true, 401]);
-    platform.operators.delete(OPERATOR);
-    const revoked = await service.call("/mcp/internal", operator, "create_file_link", { name: "report.bin" });
-    expect(revoked.isError).toBe(true);
-    expect(revoked.text).not.toContain(LINK);
-  });
-
   test("[469.8] deletes only the selected version", async () => {
     const [older, current] = platform.put("report.bin", "old", "new");
     expect(await failed(service.call("/mcp", user(["storage:remove"]), "delete_file", { name: "report.bin", version: older }))).toBe(false);
     expect(platform.files.map((file) => file.versions.map((version) => version.id))).toEqual([[current]]);
-  });
-
-  test("[469.14] refuses file access with only the service API key", async () => {
-    platform.put("report.bin", BYTES);
-    for (const name of FILE_TOOLS) {
-      // eslint-disable-next-line no-await-in-loop -- one call at a time
-      const { isError, body } = await service.call("/mcp/internal", KEY, name, tool(name));
-      expect([name, isError, body.status]).toEqual([name, true, 403]);
-    }
-    expect(platform.requests).toEqual([]);
-
-    platform.operators.set(OPERATOR, 200);
-    const withSession = await service.call("/mcp/internal", operator, "download_file", { name: "report.bin" });
-    expect([withSession.isError, withSession.body.status]).toEqual([true, 403]);
-
-    for (const order of [["create_file_link", "download_file"], ["download_file", "create_file_link"]]) {
-      // eslint-disable-next-line no-await-in-loop -- one batch at a time
-      const results = await service.batch("/mcp/internal", operator, order.map((name) => [name, { name: "report.bin" }]));
-      const result = Object.fromEntries(order.map((name, index) => [name, results[index]]));
-      expect(result.create_file_link.body.url).toBe(LINK);
-      expect([result.download_file.isError, result.download_file.body.status]).toEqual([true, 403]);
-    }
-    expect(platform.requests.filter((request) => request.url.endsWith("/download"))).toEqual([]);
   });
 
   test.each<[string, Json, string | undefined]>([
@@ -331,30 +296,152 @@ describe("a service with storage and entity tools", () => {
     expect(platform.requests).toEqual([]);
   });
 
-  /** The recorded requests of GET /Projects. */
-  const projectRequests = async (from: Service, at: string) => {
-    await from.settle();
-    return from.seen.filter((item) => item.at === at && item.method === "GET" && item.url.startsWith("/Projects"));
-  };
+  describe("file links", () => {
+    beforeEach(prepareLinks);
 
-  test("[469.24] keeps the operator session out of entity tool requests", async () => {
-    platform.put("report.bin", BYTES);
-    platform.operators.set(OPERATOR, 200);
-    expect(await failed(service.call("/mcp/internal", operator, "list_projects"))).toBe(false);
-    const [list, link] = await service.batch("/mcp/internal", operator, [["list_projects", {}], ["create_file_link", { name: "report.bin" }]]);
-    expect(list.isError).toBe(false);
-    expect(link.body.url).toBe(LINK);
-    const handled = await projectRequests(service, "handler");
-    expect(handled).toHaveLength(2);
-    expect(JSON.stringify(handled)).not.toContain(OPERATOR);
-    expect(await failed(service.call("/mcp", user(), "list_projects"))).toBe(false);
+    test("[500.1] creates and fetches a link for a file of the tenant of the user", async () => {
+      expect(await failed(service.call("/mcp", member(), "upload_file", tool("upload_file")))).toBe(false);
+      platform.requests.length = 0;
+      const link = await expectLink(service.call("/mcp", { ...member(), ...SESSION }, LINK_TOOL, REPORT));
 
-    const without = await start(dir, { APSO_STORAGE_CONFIG: undefined });
-    expect(await failed(without.call("/mcp/internal", operator, "list_projects"))).toBe(false);
-    const seen = await projectRequests(without, "middleware");
-    expect(seen).toHaveLength(1);
-    expect(JSON.stringify(seen)).not.toContain(OPERATOR);
-    await without.stop();
+      const sent = platform.links();
+      expect(sent).toHaveLength(1);
+      expect(sent[0].headers.authorization).toBe("Bearer " + OPERATOR);
+      expect(sent[0].url).toContain("/tenants/org_1/");
+      const [list] = platform.requests;
+      expect([list.method, new URL(list.url, platform.url).pathname.endsWith("/objects")]).toEqual(["GET", true]);
+      expect(list.claims).toMatchObject({ tenantId: "org_1", sub: "user_1" });
+
+      expect(await fetchLink(link)).toEqual({ status: 200, bytes: BYTES });
+    });
+
+    test("[500.2] lists create_file_link when the request has the operator header", async () => {
+      const tools = await service.tools("/mcp", { ...member(), ...SESSION });
+      for (const name of [...FILE_TOOLS, LINK_TOOL]) expect(tools.filter((item) => item === name)).toEqual([name]);
+    });
+
+    test("[500.3] omits and refuses create_file_link without the operator header", async () => {
+      platform.put("report.bin", BYTES);
+      const tools = await service.tools("/mcp", member());
+      expect(tools).toEqual(expect.arrayContaining(FILE_TOOLS));
+      expect(tools).not.toContain(LINK_TOOL);
+      await expectRefused(service.call("/mcp", member(), LINK_TOOL, REPORT), 401);
+      expect(platform.links()).toEqual([]);
+    });
+
+    test.each([401, 403])("[500.4] creates no link when the platform refuses the operator session with %i", async (refused) => {
+      platform.put("report.bin", BYTES);
+      platform.operators.set(OPERATOR, refused);
+      await expectRefused(service.call("/mcp", { ...member(), ...SESSION }, LINK_TOOL, REPORT), refused);
+      expect(platform.links().map((request) => request.headers.authorization)).toEqual(["Bearer " + OPERATOR]);
+      expect(platform.issued.size).toBe(0);
+    });
+
+    test("[500.5] refuses a link for a file of a different tenant", async () => {
+      platform.put("report.bin", BYTES);
+      const other = { ...user(ALL, { tenant: "t2" }), ...SESSION };
+      await expectRefused(service.call("/mcp", other, LINK_TOOL, REPORT), 404);
+      const onlyT2 = () => {
+        expect(platform.requests.length).toBeGreaterThan(0);
+        for (const request of platform.requests) {
+          expect(request.url).toContain("/tenants/t2/");
+          expect(request.claims).toMatchObject({ tenantId: "t2" });
+        }
+      };
+      onlyT2();
+      expect(platform.links()).toEqual([]);
+
+      platform.requests.length = 0;
+      await expectRefused(service.call("/mcp", other, LINK_TOOL, { ...REPORT, tenant: "org_1" }), 404);
+      onlyT2();
+      expect(platform.issued.size).toBe(0);
+    });
+
+    test.each<[string, Record<string, string>]>([
+      ["no operator session", {}],
+      ["the operator session in the X-Apso-Operator-Token header", SESSION],
+      ["the operator session in the Authorization header", { authorization: "Bearer " + OPERATOR }],
+    ])("[500.6] gives a caller with only the service API key no storage tool: %s", async (_label, session) => {
+      platform.put("report.bin", BYTES);
+      const caller = { ...KEY, ...session };
+      expect(await service.tools("/mcp/internal", caller)).not.toContain(LINK_TOOL);
+      await expectNoStorage(service, caller);
+    });
+
+    test("[500.8] refuses each storage tool for a user token with no tenant claim", async () => {
+      const caller = { ...member(ALL, { tenant: undefined }), ...SESSION };
+      for (const name of [...FILE_TOOLS, LINK_TOOL]) {
+        // eslint-disable-next-line no-await-in-loop -- one call at a time
+        await expectRefused(service.call("/mcp", caller, name, tool(name)), 403);
+      }
+      expect(platform.requests).toEqual([]);
+    });
+
+    test("[500.9] refuses a link for a user without the download permission", async () => {
+      platform.put("report.bin", BYTES);
+      const caller = member(ALL.filter((permission) => permission !== "storage:download"));
+      await expectRefused(service.call("/mcp", { ...caller, ...SESSION }, LINK_TOOL, REPORT), 403);
+      expect(platform.requests).toEqual([]);
+    });
+
+    test("[500.10] keeps the operator session out of project files, configuration and log lines", async () => {
+      platform.put("report.bin", BYTES);
+      const caller = member();
+      const link = await expectLink(service.call("/mcp", { ...caller, ...SESSION }, LINK_TOOL, REPORT));
+      await expectRefused(service.call("/mcp", caller, LINK_TOOL, REPORT), 401);
+      expect(platform.links()).toHaveLength(1);
+      platform.operators.delete(OPERATOR);
+      await expectRefused(service.call("/mcp", { ...caller, ...SESSION }, LINK_TOOL, REPORT), 401);
+      expect(platform.links()).toHaveLength(2);
+
+      const log = await service.log();
+      // The request log is on, so the checks below examine a log with requests.
+      expect(read(dir, "src/main.ts")).toContain("useApsoLogging(app)");
+      expect(log).toContain(LINK_TOOL);
+      for (const [file, text] of Object.entries(projectFiles(dir))) if (text.includes(OPERATOR)) throw new Error(file);
+      expect(Object.values(service.env).join("\n")).not.toContain(OPERATOR);
+      const tokens = platform.requests.flatMap((request) => request.token ?? []);
+      expect(tokens.length).toBeGreaterThan(0);
+      const userToken = caller.authorization.replace("Bearer ", "");
+      for (const secret of [OPERATOR, link, userToken, platform.signingKey.split("\n")[1], ...tokens]) expect(log).not.toContain(secret);
+    });
+
+    test("[500.11] keeps the operator session out of route handler requests", async () => {
+      platform.put("report.bin", BYTES);
+      const caller = { ...member(), ...SESSION };
+      const inHeader = { ...KEY, ...SESSION };
+      const inAuthorization = { ...KEY, authorization: "Bearer " + OPERATOR };
+      const [list, link] = await service.batch("/mcp", caller, [["list_projects", {}], [LINK_TOOL, REPORT]]);
+      expect(list.isError).toBe(false);
+      await expectLink(link);
+      expect(await failed(service.call("/mcp/internal", inHeader, "list_projects"))).toBe(false);
+      expect(await failed(service.call("/mcp/internal", inAuthorization, "list_projects"))).toBe(false);
+
+      const without = await start(dir, { APSO_STORAGE_CONFIG: undefined });
+      expect(await failed(without.call("/mcp", caller, "list_projects"))).toBe(false);
+      expect(await failed(without.call("/mcp/internal", { ...inHeader, ...inAuthorization }, "list_projects"))).toBe(false);
+
+      for (const [from, calls] of [[service, 3], [without, 2]] as [Service, number][]) {
+        // eslint-disable-next-line no-await-in-loop -- one service at a time
+        const seen = await projectRequests(from);
+        for (const at of ["middleware", "handler"]) expect(seen.filter((item) => item.at === at)).toHaveLength(calls);
+        expect(JSON.stringify(seen)).not.toContain(OPERATOR);
+      }
+      await without.stop();
+    });
+
+    test("[500.15] creates a link for an older file version", async () => {
+      const [older] = platform.put("report.bin", "old", "new");
+      const link = await expectLink(service.call("/mcp", { ...member(), ...SESSION }, LINK_TOOL, { ...REPORT, version: older }));
+      expect(platform.links().map((request) => JSON.parse(request.body.toString()).version)).toEqual([older]);
+      expect(await fetchLink(link)).toEqual({ status: 200, bytes: Buffer.from("old") });
+    });
+
+    test.each<[string, Record<string, string>]>([
+      ["no user token", {}],
+      ["a user token that is not valid", { authorization: "Bearer not.a.token" }],
+      ["only the service API key", KEY],
+    ])("[500.17] refuses an operator session without a verified user: %s", (_label, credential) => expectNoUser(service, credential));
   });
 
   describe("behind the platform gateway", () => {
@@ -368,24 +455,22 @@ describe("a service with storage and entity tools", () => {
         APSO_SERVICE_ID: "service-ref",
       });
     });
+    beforeEach(prepareLinks);
 
-    test.each([
-      ["apikey:5", "service:5"],
-      ["user:9", "service:user:9"],
-    ])("[469.27] applies the internal rules to a gateway caller %s", async (sub, tokenSub) => {
+    test.each(["apikey:5", "user:9"])("[500.7] gives a gateway caller %s no storage tool", async (sub) => {
       gateway.seen.length = 0;
       platform.put("report.bin", BYTES);
-      platform.operators.set(OPERATOR, 200);
-      const caller = { ...issuer.gateway(sub), authorization: "Bearer " + OPERATOR };
-      expect(await linkOf(gateway.call("/mcp/internal", caller, "create_file_link", { name: "report.bin" }))).toBe(LINK);
-      expect(platform.requests[0].claims).toMatchObject({ tenantId: "default", sub: tokenSub });
-      const download = await gateway.call("/mcp/internal", caller, "download_file", { name: "report.bin" });
-      expect([download.isError, download.body.status]).toEqual([true, 403]);
+      const caller = { ...issuer.gateway(sub), ...SESSION, authorization: "Bearer " + OPERATOR };
+      await expectNoStorage(gateway, caller);
       expect(await failed(gateway.call("/mcp/internal", caller, "list_projects"))).toBe(false);
       const handled = await projectRequests(gateway, "handler");
       expect(handled).toHaveLength(1);
       expect(handled[0].headers).not.toHaveProperty("authorization");
+      expect(handled[0].headers).not.toHaveProperty("x-apso-operator-token");
     });
+
+    test("[500.17] refuses an operator session without a verified user: only a gateway service token", () =>
+      expectNoUser(gateway, issuer.gateway("user:9")));
   });
 });
 
@@ -523,13 +608,50 @@ describe("a service that is generated again or has other sign-in", () => {
     }
     expect(await failed(list(["storage:list"], "openid storage:list"))).toBe(false);
 
-    platform.put("report.bin", BYTES);
-    platform.operators.set(OPERATOR, 200);
-    expect(await linkOf(service.call("/mcp/internal", operator, "create_file_link", { name: "report.bin" }))).toBe(LINK);
-
     setSchema(dir, apsorc({ auth: { ...AUTH, scopes: false } }));
     await build(dir);
     expect(await metadata(await start(dir, undefined, service))).not.toContain("storage:");
+  });
+});
+
+describe("file links with other settings", () => {
+  beforeEach(prepareLinks);
+  afterEach(stopServices);
+
+  test("[500.13] gives no storage tool to a service with two buckets", async () => {
+    const dir = project(apsorc({ storage: { buckets: [{ name: "invoices" }, { name: "avatars" }] }, entities: [MCP_PROJECT] }));
+    expect(await build(dir)).toContain("need exactly one bucket");
+    const service = await start(dir);
+    const tools = await service.tools("/mcp", { ...member(), ...SESSION });
+    expect(tools).toContain("list_projects");
+    expect(tools.filter((name) => [...FILE_TOOLS, LINK_TOOL].includes(name))).toEqual([]);
+  });
+
+  describe("with auth.scopes true", () => {
+    let service: Service;
+    beforeAll(async () => {
+      const dir = project(apsorc({ auth: { ...AUTH, scopes: true } }));
+      await build(dir);
+      service = await start(dir);
+      // The afterEach above must not stop this service between the rows.
+      services.pop();
+    });
+    afterAll(() => service?.stop());
+
+    test.each<[string, string[], string, boolean]>([
+      ["permission without scope", ["storage:download"], "openid", false],
+      ["scope without permission", ALL.filter((item) => item !== "storage:download"), "openid storage:download", false],
+      ["permission and scope", ["storage:download"], "openid storage:download", true],
+    ])("[500.16] needs the download permission as an OAuth scope: %s", async (_label, permissions, scope, allowed) => {
+      platform.put("report.bin", BYTES);
+      const result = service.call("/mcp", { ...member(permissions, { scope }), ...SESSION }, LINK_TOOL, REPORT);
+      if (allowed) {
+        await expectLink(result);
+        return;
+      }
+      await expectRefused(result, 403);
+      expect(platform.requests).toEqual([]);
+    });
   });
 });
 
@@ -542,7 +664,7 @@ describe("scaffold_api", () => {
     writeProject(dir, apsorc());
     await scaffoldApi(dir);
     const { dependencies } = JSON.parse(read(dir, "package.json"));
-    expect(dependencies["@apso/mcp"]).toBe("0.6.0");
+    expect(dependencies["@apso/mcp"]).toBe("^0.7.0");
     expect(dependencies.jose).toBeDefined();
     expect(count(read(dir, "src/config/nest-app.config.ts"), "mountMcp(")).toBe(1);
 

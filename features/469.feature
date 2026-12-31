@@ -58,42 +58,6 @@ Feature: Hosted storage tools for generated TypeScript services
     When the MCP client adds tenant "default", workspace "11", service "21", environment "production" or bucket "other" to the arguments
     Then no storage request uses a value from those arguments
 
-  @e2e @critical @negative
-  Scenario: [469.5] Create no file link when the platform refuses the operator
-    Given bucket "invoices" of tenant "default" contains "report.bin"
-    When a user with each storage permission lists the tools on "/mcp"
-    Then the tool list does not contain create_file_link
-    When that user calls create_file_link on "/mcp"
-    Then the tool result is an error and the platform fixture receives no link request
-    When the platform fixture answers the link request with 401 or 403
-    And a caller with the service API key and an operator session calls create_file_link on "/mcp/internal"
-    Then the tool result is an error with that status and contains no link
-    When a caller with only the service API key calls create_file_link on "/mcp/internal"
-    Then the tool result is an error with status 401
-    And the platform fixture receives no link request for that call
-
-  @e2e @regression @positive
-  Scenario: [469.6] Create a file link after platform authorization
-    Given bucket "invoices" of tenant "default" contains "report.bin" at an older version and a current version
-    And the platform fixture authorizes the operator session
-    When a caller with the service API key and that operator session calls create_file_link on "/mcp/internal" for the older version
-    Then the platform fixture receives 1 link request with "Bearer" and the operator session
-    And the link request body has the older version
-    And the list request for that call has an application token with tenantId "default" and sub "service:" plus the API key ID
-    And the tool result contains the link that the platform fixture issued
-
-  @e2e @critical @security
-  Scenario: [469.7] Keep the operator session out of generated code and service configuration
-    Given the authorized operator session contains "operator-session-fixture"
-    And a user with each storage permission calls list_files on "/mcp"
-    When a caller creates a file link on "/mcp/internal" with that session
-    Then no project file, service environment value or log line contains "operator-session-fixture"
-    And no log line contains the link, the service API key, the signing key or an application token
-    When a second caller with only the service API key calls create_file_link on the same process
-    Then the tool result is an error with status 401
-    When the platform fixture revokes the operator and the first caller calls create_file_link again
-    Then the tool result is an error and contains no link
-
   @e2e @regression @edge-case
   Scenario: [469.8] Delete only the selected file version
     Given bucket "invoices" of tenant "default" contains "report.bin" at two versions
@@ -176,29 +140,16 @@ Feature: Hosted storage tools for generated TypeScript services
   Scenario: [469.13] Add storage tools to an existing TypeScript service
     Given an existing project declares "@apso/mcp" at "0.5.0" and has the stock bootstrap without mountMcp
     When I run "apso generate --language typescript --skip-format"
-    Then package.json declares "@apso/mcp" at "0.6.0"
+    Then package.json declares "@apso/mcp" at "^0.7.0"
     And the bootstrap file contains one mountMcp call
     And the output tells the user to run "npm install"
     When an existing project declares "@apso/mcp" at "0.5.0" and has a bootstrap with one mountMcp call
     And I run "apso generate --language typescript --skip-format"
-    Then package.json declares "@apso/mcp" at "0.6.0"
+    Then package.json declares "@apso/mcp" at "^0.7.0"
     And the bootstrap file contains one mountMcp call
     When an existing project has a bootstrap that the CLI cannot change
     And I run "apso generate --language typescript --skip-format"
     Then the command fails and gives the manual mountMcp instruction
-
-  @e2e @critical @security
-  Scenario: [469.14] Refuse file access with only the service API key
-    Given bucket "invoices" of tenant "default" contains "report.bin"
-    When a caller with the service API key calls each of upload_file, download_file, list_files and delete_file on "/mcp/internal"
-    Then each tool result is an error with status 403
-    And the platform fixture receives no storage request
-    When the caller adds an authorized operator session and calls download_file
-    Then the tool result is an error with status 403
-    When the caller with that session sends one JSON-RPC batch with create_file_link and download_file
-    Then the create_file_link result contains a link
-    And the download_file result is an error with status 403
-    And the platform fixture receives no download request
 
   @e2e @critical @security
   Scenario: [469.15] Require sign-in for a service that has only storage tools
@@ -252,8 +203,6 @@ Feature: Hosted storage tools for generated TypeScript services
     When a user token has "storage:list" in permissions and in a space-separated scope claim
     And an MCP client calls list_files on "/mcp" with that token
     Then the tool result is not an error
-    When a caller with the service API key and an authorized operator session calls create_file_link on "/mcp/internal"
-    Then the tool result contains the link that the platform fixture issued
     When the service is generated again with scopes false and starts
     And an MCP client reads "/.well-known/oauth-protected-resource/mcp"
     Then the response contains no "storage:" scope name
@@ -277,7 +226,7 @@ Feature: Hosted storage tools for generated TypeScript services
   Scenario: [469.22] Generate storage tools in a new project with scaffold_api
     Given a new project has the stock bootstrap without mountMcp
     When MCP scaffold_api generates the project
-    Then package.json declares "@apso/mcp" at "0.6.0"
+    Then package.json declares "@apso/mcp" at "^0.7.0"
     And the bootstrap file contains one mountMcp call
     When MCP scaffold_api generates a new project without an auth block
     Then the result says that storage tools need an auth block
@@ -292,24 +241,6 @@ Feature: Hosted storage tools for generated TypeScript services
     When the regenerated service starts
     Then the health route returns 200
     And a POST request to "/mcp" and a POST request to "/mcp/internal" each return 404
-
-  @e2e @critical @security
-  Scenario: [469.24] Keep the operator session out of entity tool requests
-    Given entity "Project" has mcp true
-    And bucket "invoices" of tenant "default" contains "report.bin"
-    And the platform fixture authorizes the operator session
-    And the operator session contains "operator-session-fixture"
-    When a caller with the service API key and that session calls list_projects on "/mcp/internal"
-    Then the tool result is not an error
-    And the Project route handler receives no header that contains "operator-session-fixture"
-    When that caller sends one JSON-RPC batch with list_projects and create_file_link for "report.bin"
-    Then the create_file_link result contains a link
-    And the Project route handler receives no header that contains "operator-session-fixture"
-    When a user calls list_projects on "/mcp"
-    Then the tool result is not an error
-    When the service starts again without APSO_STORAGE_CONFIG
-    And the caller with the service API key and that session calls list_projects on "/mcp/internal"
-    Then no middleware receives a "GET /Projects" request with a header that contains "operator-session-fixture"
 
   @api @regression @negative
   Scenario: [469.25] Warn when the sign-in provider maps no permissions claim
@@ -333,25 +264,6 @@ Feature: Hosted storage tools for generated TypeScript services
     When I remove the storage property from .apsorc and run "apso generate --language typescript --skip-format"
     Then the command succeeds
 
-  @e2e @critical @security
-  Scenario Outline: [469.27] Apply the internal rules to a caller with a gateway service token
-    Given APSO_SERVICE_TOKEN_JWKS_URL, APSO_SERVICE_TOKEN_ISSUER and APSO_SERVICE_ID are set and APSO_API_KEY is not set
-    And entity "Project" has mcp true
-    And bucket "invoices" of tenant "default" contains "report.bin"
-    And a caller has a valid x-apso-service-token with sub "<sub>" and an authorized operator session
-    When the caller calls create_file_link for "report.bin" on "/mcp/internal"
-    Then the tool result contains the link that the platform fixture issued
-    And the list request for that call has an application token with tenantId "default" and sub "<token_sub>"
-    When the caller calls download_file for "report.bin"
-    Then the tool result is an error with status 403
-    When the caller calls list_projects
-    Then the Project route handler receives no Authorization header
-
-    Examples:
-      | sub      | token_sub      |
-      | apikey:5 | service:5      |
-      | user:9   | service:user:9 |
-
   @api @regression @edge-case
   Scenario Outline: [469.28] Give no TypeScript storage message for another language
     Given the .apsorc has language "<language>", no auth block and entity "File" with mcp true
@@ -371,5 +283,5 @@ Feature: Hosted storage tools for generated TypeScript services
     When I run "apso generate --language typescript --skip-format"
     Then the command succeeds
     And "src/autogen/guards/storage.ts" exists and GuardsModule registers its provider
-    And package.json declares "@apso/mcp" at "0.6.0"
+    And package.json declares "@apso/mcp" at "^0.7.0"
     And the bootstrap file contains one mountMcp call
