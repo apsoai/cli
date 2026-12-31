@@ -13,7 +13,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { AuthConfig, authProviders, resolveJwtAuth } from "../types/auth";
 import { mcpScopeConfig } from "../guards";
-import { hostedStorageBuckets } from "../hosted-storage";
+import { STORAGE_PERMISSIONS, hostedStorageBuckets, typescriptStorageBucket } from "../hosted-storage";
 import { StorageConfig } from "../storage";
 import { Entity } from "../types/entity";
 import { TargetLanguage } from "../types/generator";
@@ -26,6 +26,7 @@ import {
   hasGeneratedRequestLogging,
 } from "./request-logs";
 import { StorageApi, runStorageCases, startStorageApi } from "./storage";
+import { StorageStub, startStorageStub } from "./storage-stub";
 import { Issuer, sign, startIssuer } from "./tokens";
 
 export const GATEWAY_RULES = ["R15", "R16", "R17", "R18", "R19", "R20"] as const;
@@ -316,12 +317,15 @@ export async function accessTest(
   const report = createReport(lang, log ?? (() => null));
   const notes: string[] = [];
   let issuer: Issuer | undefined;
+  let stub: StorageStub | undefined;
+  // The storage tools of a TypeScript service use a local stub in place of the platform.
+  const bucket = language === "typescript" ? typescriptStorageBucket(auth, storage) : undefined;
   // Every provider is a JWT provider. AUTH_JWT_ISSUER and AUTH_JWKS_URI point
   // the first listed one at the local issuer, so test users sign in through it.
   const providers = authProviders(auth);
   if (providers.length > 0) {
     const scope = language === "typescript" && providers.some((provider) => provider.scopes)
-      ? mcpScopeConfig(entities).supported.join(" ")
+      ? [...mcpScopeConfig(entities).supported, ...(bucket === undefined ? [] : STORAGE_PERMISSIONS)].join(" ")
       : undefined;
     issuer = await startIssuer(resolveJwtAuth(providers[0]), scope);
   }
@@ -337,11 +341,12 @@ export async function accessTest(
   let storageApi: StorageApi | undefined;
   let result;
   try {
+    if (bucket !== undefined) stub = await startStorageStub(bucket);
     if (buckets.length > 0) storageApi = await startStorageApi(buckets);
     result = await smokeTest(projectDir, entities, relationships, {
       skipBuild,
       language,
-      env: { ...issuer?.env, ...storageApi?.env },
+      env: { ...issuer?.env, ...stub?.env, ...storageApi?.env },
       check: async (base, done, readStdout) => {
         if (
           rootFolder && apiType?.toLowerCase() === "rest" &&
@@ -362,6 +367,7 @@ export async function accessTest(
           roles: issuer?.roles,
           badTokens: issuer?.badTokens(),
           mcp: (headers) => connectMcp(base, headers),
+          storage: stub && { policies: storage?.buckets[0].policies ?? [], stub },
           log,
           warn: (line) => notes.push(`Warning (not a rule failure): ${line}`),
         });
@@ -379,6 +385,7 @@ export async function accessTest(
   } finally {
     storageApi?.close();
     issuer?.close();
+    stub?.close();
   }
   const ran = result.steps.some((s) => s.name === "start" && s.ok);
   if (!ran) return { ok: result.ok && result.steps[0]?.name === "skipped", steps: result.steps, lines: [], failures: [], notes };

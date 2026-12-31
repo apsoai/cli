@@ -1,27 +1,28 @@
 @issue-500
-Feature: File links for the tenant of the user in generated TypeScript services
+Feature: File links in generated TypeScript services
   As a platform operator who uses a generated TypeScript service
-  I want create_file_link to use the tenant of the signed-in user
-  So that I can share a file that a user of that tenant uploaded
+  I want create_file_link to use the storage tenant of the service
+  So that I can share a file that a signed-in user uploaded
 
   Background:
     Given .apsorc declares bucket "invoices" with public false and versioning true
+    And bucket "invoices" has a "signed-in" policy with operations "upload", "list", "download" and "remove"
     And the .apsorc has language "typescript" and a "jwt" auth block that maps a tenant claim
     And a local platform fixture has workspace "10", service "20" and environment "staging"
-    And bucket "invoices" of tenant "org_1" in the fixture has a fixed bucket UUID
+    And bucket "invoices" of tenant "default" in the fixture has a fixed bucket UUID
     And APSO_STORAGE_CONFIG has the fixture address, those IDs and that bucket UUID
     And APSO_STORAGE_SIGNING_KEY has the ES256 private key that the fixture trusts
 
   @e2e @smoke @positive
-  Scenario: [500.1] Create and fetch a file link for a file of tenant "org_1"
+  Scenario: [500.1] Create and fetch a file link for an uploaded file
     Given the platform fixture authorizes the operator session
     And a user token for tenant "org_1" has each storage permission
     When an MCP client calls upload_file on "/mcp" with name "report.bin" and bytes 00 FF 10
     And that user calls create_file_link for "report.bin" on "/mcp" with the operator session in the header "X-Apso-Operator-Token"
     Then the tool result contains the link that the platform fixture issued
     And the platform fixture receives 1 link request with "Bearer" and the operator session
-    And the link request path contains "/tenants/org_1/"
-    And the list request for that call has an application token with tenantId "org_1" and the user ID as sub
+    And the link request path contains "/tenants/default/"
+    And the list request for that call has an application token with tenantId "default" and the user ID as sub
     When a client with no credential fetches the link
     Then the response status is 200
     And the response body has the bytes 00 FF 10
@@ -34,7 +35,7 @@ Feature: File links for the tenant of the user in generated TypeScript services
 
   @e2e @critical @negative
   Scenario: [500.3] Omit and refuse create_file_link without the operator header
-    Given bucket "invoices" of tenant "org_1" contains "report.bin"
+    Given bucket "invoices" of tenant "default" contains "report.bin"
     And the platform fixture authorizes the operator session
     When a user of tenant "org_1" with each storage permission lists the tools on "/mcp" without the header "X-Apso-Operator-Token"
     Then the tool list contains upload_file, download_file, list_files and delete_file
@@ -45,7 +46,7 @@ Feature: File links for the tenant of the user in generated TypeScript services
 
   @e2e @critical @negative
   Scenario Outline: [500.4] Create no file link when the platform refuses the operator session
-    Given bucket "invoices" of tenant "org_1" contains "report.bin"
+    Given bucket "invoices" of tenant "default" contains "report.bin"
     And the platform fixture answers the link request with <status>
     When a user of tenant "org_1" with each storage permission calls create_file_link for "report.bin" on "/mcp" with the operator session
     Then the platform fixture receives 1 link request with "Bearer" and the operator session
@@ -57,20 +58,8 @@ Feature: File links for the tenant of the user in generated TypeScript services
       | 403    |
 
   @e2e @critical @security
-  Scenario: [500.5] Refuse a file link for a file of a different tenant
-    Given bucket "invoices" of tenant "org_1" contains "report.bin"
-    And the platform fixture authorizes the operator session
-    When a user of tenant "t2" with each storage permission calls create_file_link for "report.bin" on "/mcp" with the operator session
-    Then the tool result is an error with status 404 and contains no link
-    And the platform fixture receives no link request
-    And each storage request path contains "/tenants/t2/" and each application token has tenantId "t2"
-    When that user adds tenant "org_1" to the arguments and calls create_file_link again
-    Then the tool result is an error and contains no link
-    And no storage request path contains "/tenants/org_1/"
-
-  @e2e @critical @security
   Scenario Outline: [500.6] Give a caller with only the service API key no storage tool
-    Given bucket "invoices" of tenant "org_1" contains "report.bin"
+    Given bucket "invoices" of tenant "default" contains "report.bin"
     And the platform fixture authorizes the operator session
     When a caller with the service API key and <session> lists the tools on "/mcp/internal"
     Then the tool list does not contain create_file_link
@@ -90,7 +79,7 @@ Feature: File links for the tenant of the user in generated TypeScript services
   Scenario Outline: [500.7] Give a caller with a gateway service token no storage tool
     Given APSO_SERVICE_TOKEN_JWKS_URL, APSO_SERVICE_TOKEN_ISSUER and APSO_SERVICE_ID are set and APSO_API_KEY is not set
     And entity "Project" has mcp true
-    And bucket "invoices" of tenant "org_1" contains "report.bin"
+    And bucket "invoices" of tenant "default" contains "report.bin"
     And the platform fixture authorizes the operator session
     And a caller has a valid x-apso-service-token with sub "<sub>" and the operator session in the headers "X-Apso-Operator-Token" and "Authorization"
     When that caller calls each of upload_file, download_file, list_files and delete_file on "/mcp/internal"
@@ -108,22 +97,14 @@ Feature: File links for the tenant of the user in generated TypeScript services
       | user:9   |
 
   @e2e @critical @security
-  Scenario: [500.8] Refuse each storage tool for a user token with no tenant claim
-    Given the platform fixture authorizes the operator session
-    And a user token has no tenant claim and each storage permission
-    When that user calls each of upload_file, download_file, list_files, delete_file and create_file_link on "/mcp" with the operator session
-    Then each tool result is an error with status 403
-    And the platform fixture receives no storage request
-
-  @e2e @critical @security
   Scenario Outline: [500.9] Create a file link for a user without the download permission
-    Given bucket "invoices" of tenant "org_1" contains "report.bin"
+    Given bucket "invoices" of tenant "default" contains "report.bin"
     And the platform fixture authorizes the operator session
     And a user token for tenant "org_1" has <permissions>
     When that user calls create_file_link for "report.bin" on "/mcp" with the operator session
     Then the tool result contains the link that the platform fixture issued
     And the platform fixture receives 1 link request with "Bearer" and the operator session
-    And the link request path contains "/tenants/org_1/"
+    And the link request path contains "/tenants/default/"
 
     Examples:
       | permissions                                       |
@@ -132,7 +113,7 @@ Feature: File links for the tenant of the user in generated TypeScript services
 
   @e2e @critical @security
   Scenario: [500.10] Keep the operator session out of project files, configuration and log lines
-    Given bucket "invoices" of tenant "org_1" contains "report.bin"
+    Given bucket "invoices" of tenant "default" contains "report.bin"
     And the authorized operator session contains "operator-session-fixture"
     When a user of tenant "org_1" with each storage permission creates a file link on "/mcp" with that session
     And that user calls create_file_link on the same process without the header "X-Apso-Operator-Token"
@@ -147,7 +128,7 @@ Feature: File links for the tenant of the user in generated TypeScript services
   @e2e @critical @security
   Scenario: [500.11] Keep the operator session out of route handler requests
     Given entity "Project" has mcp true
-    And bucket "invoices" of tenant "org_1" contains "report.bin"
+    And bucket "invoices" of tenant "default" contains "report.bin"
     And the authorized operator session contains "operator-session-fixture"
     When a user of tenant "org_1" with each storage permission sends one JSON-RPC batch on "/mcp" with list_projects and create_file_link for "report.bin" and that session
     Then the list_projects result is not an error
@@ -164,10 +145,10 @@ Feature: File links for the tenant of the user in generated TypeScript services
     And no middleware or route handler receives a "GET /Projects" request with a header that contains "operator-session-fixture"
 
   @api @regression @positive
-  Scenario: [500.12] Pin "@apso/mcp" to "^0.7.0" in a generated service with storage
+  Scenario: [500.12] Pin "@apso/mcp" to "^0.8.0" in a generated service with storage
     Given an existing project declares "@apso/mcp" at "0.6.0" and has a bootstrap with one mountMcp call
     When I run "apso generate --language typescript --skip-format"
-    Then package.json declares "@apso/mcp" at "^0.7.0"
+    Then package.json declares "@apso/mcp" at "^0.8.0"
     And the bootstrap file contains one mountMcp call
     And the output tells the user to run "npm install"
 
@@ -197,7 +178,7 @@ Feature: File links for the tenant of the user in generated TypeScript services
 
   @e2e @regression @positive
   Scenario: [500.15] Create a file link for an older file version
-    Given bucket "invoices" of tenant "org_1" contains "report.bin" at an older version and a current version
+    Given bucket "invoices" of tenant "default" contains "report.bin" at an older version and a current version
     And the platform fixture authorizes the operator session
     When a user of tenant "org_1" with each storage permission calls create_file_link on "/mcp" for the older version with the operator session
     Then the link request body has the older version
@@ -207,7 +188,7 @@ Feature: File links for the tenant of the user in generated TypeScript services
   @e2e @critical @security
   Scenario Outline: [500.16] Require only the download scope when auth.scopes is true
     Given the auth block has scopes true
-    And bucket "invoices" of tenant "org_1" contains "report.bin"
+    And bucket "invoices" of tenant "default" contains "report.bin"
     And the platform fixture authorizes the operator session
     And a user token for tenant "org_1" has <permissions> and scope claim "<scope>"
     When that user calls create_file_link for "report.bin" on "/mcp" with the operator session

@@ -379,7 +379,7 @@ For each `/mcp` request with this header, the service asks the platform if the o
 
 ## Storage tools in TypeScript
 
-A TypeScript service serves file tools when `.apsorc` has an `auth` block and exactly one entry in `storage.buckets` ([apsoai/cli#469](https://github.com/apsoai/cli/issues/469)). No entity needs `mcp`. `@apso/mcp` 0.7.0 supplies the tools. `apso generate` writes `src/autogen/guards/storage.ts`, which binds the tools to the caller and to the bucket. With no `auth` block, or with more than one bucket, it writes no storage tools and prints a warning. The rules are the same for a GraphQL service.
+A TypeScript service serves file tools when `.apsorc` has an `auth` block and exactly one entry in `storage.buckets` ([apsoai/cli#469](https://github.com/apsoai/cli/issues/469)). No entity needs `mcp`. `@apso/mcp` 0.8.0 supplies the tools. `apso generate` writes `src/autogen/guards/storage.ts`, which binds the tools to the caller and to the bucket. With no `auth` block, or with more than one bucket, it writes no storage tools and prints a warning. The rules are the same for a GraphQL service.
 
 | Tool | Address | OAuth scope, only with `"scopes": true` |
 |---|---|---|
@@ -418,7 +418,7 @@ These rules apply:
 - Middleware that you register before `mountMcp` can read the header. It must not log it. `@apso/logging` does not read it.
 - A caller at `/mcp/internal` cannot create a link, with or without an operator session.
 
-The `storage-mcp` Jest tests start a generated service and examine these rules. The project of `break-each-rule.mjs` has no bucket, so that script does not examine the storage branches of the guards.
+The `storage-mcp` Jest tests start a generated service and examine these rules. `break-each-rule.mjs` removes each storage policy check with the leg `storage-policies`. It does not examine the other storage branches of the guards.
 
 ## Agent roles per operation
 
@@ -453,7 +453,7 @@ To test library builds that are not on npm yet, point `APSO_CRUD_TARBALL`, `APSO
 
 Add leg names to run part of it: `node scripts/auth-smoke.mjs go generate jwt`. Each leg starts from the template settings and its own schema.
 
-To check the storage tools of a generated service, run `node scripts/auth-smoke.mjs go storage-lifecycle`. The leg also accepts `typescript` and `python`. It uses a local stub of the platform storage API (`scripts/storage-stub.mjs`), so it needs no platform account. `test/scripts/storage-lifecycle-e2e.test.ts` runs the leg for the three languages.
+To check the storage tools of a generated service, run `node scripts/auth-smoke.mjs go storage-lifecycle`. The leg also accepts `typescript` and `python`. It uses a local stub of the platform storage API (`src/lib/access/storage-stub.ts`), so it needs no platform account. The leg `storage-policies` is for TypeScript and Go. It examines the storage policies (R36 to R38). For Go, `test/scripts/go-storage-e2e.test.ts` runs it. `test/scripts/storage-lifecycle-e2e.test.ts` runs the leg for the three languages.
 
 ## Break each rule
 

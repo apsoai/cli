@@ -57,7 +57,7 @@
     "@apso/crud-request": "^1.0.4",
     "@apso/crud-typeorm": "^1.5.3",
     "@apso/logging": "^0.1.0",
-    "@apso/mcp": "0.7.0",
+    "@apso/mcp": "0.8.0",
     "@apso/postgrest-request": "^1.2.4",
     "@jest/globals": "^29.5.0",
     "@nestjs/common": "^10.4.22",

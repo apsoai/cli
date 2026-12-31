@@ -1,8 +1,10 @@
 <%~ includeFile('../header.eta') %>
 
 import { MCP_STORAGE } from '@apso/mcp';
-import type { McpStorage, McpStorageCaller, McpStorageGrant } from '@apso/mcp';
+import type { McpStorage, McpStorageAccess, McpStorageAccessRequest, McpStorageGrant, McpStorageOperation } from '@apso/mcp';
 import { SignJWT, importPKCS8 } from 'jose';
+import type { JWTPayload } from 'jose';
+import { claim } from './auth.guard';
 import type { AuthContext } from './auth.guard';
 
 /**
@@ -11,13 +13,15 @@ import type { AuthContext } from './auth.guard';
  * - The workspace, service, environment and bucket ID come from
  *   APSO_STORAGE_CONFIG, which the Apso platform sets. No tool argument
  *   changes them.
- * - A user on /mcp uses the tenant of the verified token. This is also the
- *   tenant of a file link. The user needs no storage permission: the platform
- *   checks the storage grant of this service.
- * - create_file_link is on /mcp only. It also needs the platform session of an
- *   operator in the X-Apso-Operator-Token header. @apso/mcp reads and removes
- *   that header, and the platform authorizes each link.
- * - A service caller on /mcp/internal has no tenant, so each file tool refuses it.
+ * - The policies of the bucket in .apsorc decide on each call of upload_file,
+ *   list_files, download_file and delete_file. A call that no policy permits
+ *   gets status 403, and the platform gets no request.
+ * - Each storage request and each file link uses the storage tenant "default".
+ *   The tenant claim of the user has no effect.
+ * - create_file_link is on /mcp only. The policies do not apply to it. It needs
+ *   the platform session of an operator in the X-Apso-Operator-Token header.
+ *   @apso/mcp reads and removes that header, and the platform authorizes each link.
+ * - A service caller on /mcp/internal has no user ID, so each file tool refuses it.
  * - The service signs one application token for each storage request with
  *   APSO_STORAGE_SIGNING_KEY. It never logs a token, the key or a link.
  *
@@ -29,6 +33,16 @@ const BUCKET = <%~ JSON.stringify(it.storageBucket) %>;
 const GRANTS: McpStorageGrant[] = ['upload', 'write', 'list', 'download', 'remove'];
 const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN_SECONDS = 60;
+/** The one storage tenant of the service. */
+const TENANT = 'default';
+
+interface StoragePolicy {
+  operations: McpStorageOperation[];
+  condition: { type: 'signed-in' } | { type: 'folder'; claim: string };
+}
+
+/** The policies of the bucket in .apsorc. An empty list refuses each file tool call. */
+const POLICIES: StoragePolicy[] = <%~ JSON.stringify(it.storagePolicies) %>;
 
 type Binding = Pick<McpStorage, 'baseURL' | 'workspace' | 'service' | 'environment' | 'bucket'>;
 
@@ -91,21 +105,55 @@ async function createSigner({ service, environment }: Binding) {
   return sign;
 }
 
-/** The tenant of the signed-in user and the grants the user can use. The platform checks each grant again. Undefined refuses the call. */
-function storageCaller(claims: unknown): McpStorageCaller | undefined {
+/** The grants the signed-in user can use. The platform checks each grant again. Undefined refuses the call. */
+function storageCaller(claims: unknown): { grants: McpStorageGrant[] } | undefined {
   if (!isObject(claims)) return undefined;
   const auth = claims as unknown as AuthContext;
-  // A service caller has no userId. Never supply a tenant that the token does not contain.
-  if (!auth.userId || !auth.workspaceId) return undefined;
+  // A service caller has no userId.
+  if (!auth.userId) return undefined;
 <% if (it.scopesSupported) { %>
   // auth.scopes in .apsorc: the OAuth scope claim limits the token to the grants it names.
-  const claim = auth.claims?.scope;
-  const scopes = new Set(typeof claim === 'string' ? claim.split(' ') : []);
+  const scope = auth.claims?.scope;
+  const scopes = new Set(typeof scope === 'string' ? scope.split(' ') : []);
   const grants = GRANTS.filter((grant) => scopes.has(`storage:${grant}`));
-  return { tenant: auth.workspaceId, grants };
+  return { grants };
 <% } else { %>
-  return { tenant: auth.workspaceId, grants: GRANTS };
+  return { grants: GRANTS };
 <% } %>
+}
+
+/** True when the claim value can be the first folder of a file name. */
+const isFolder = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  !['', '.', '..'].includes(value) &&
+  !/[/\\%\p{Cc}]/u.test(value) &&
+  // A lone surrogate does not survive the encoding of a query.
+  new URLSearchParams({ value }).get('value') === value;
+
+/**
+ * Decides on one file tool call by the policies of the bucket. @apso/mcp calls
+ * it before each storage request. A message never contains a claim value.
+ */
+function storageAccess(request: McpStorageAccessRequest): McpStorageAccess {
+  const policies = POLICIES.filter((policy) => policy.operations.includes(request.operation));
+  if (policies.length === 0) {
+    return { allow: false, message: `No storage policy of this bucket permits the operation "${request.operation}"` };
+  }
+  if (policies.some((policy) => policy.condition.type === 'signed-in')) return { allow: true };
+
+  // The token payload, read by the same claim name rules as auth.claims in .apsorc.
+  const payload = isObject(request.claims) && isObject(request.claims.claims) ? (request.claims.claims as JWTPayload) : {};
+  const folders = policies
+    .map(({ condition }) => (condition.type === 'folder' ? claim(payload, condition.claim) : undefined))
+    .filter(isFolder);
+  const refusal: McpStorageAccess = { allow: false, message: 'No folder policy of this bucket permits this call' };
+  if (folders.length === 0) return refusal;
+  // The library accepts one folder for a list, so the first policy with a valid claim decides.
+  if (request.operation === 'list') return { allow: true, prefix: `${folders[0]}/` };
+
+  const [folder, ...rest] = request.name.split('/');
+  if (rest.length === 0 || rest.some((part) => part === '.' || part === '..')) return refusal;
+  return folders.includes(folder) ? { allow: true } : refusal;
 }
 
 /** The user that the application token names. */
@@ -132,10 +180,12 @@ export const McpStorageProvider = {
     }
     return {
       ...binding,
+      tenant: TENANT,
       caller: storageCaller,
+      access: storageAccess,
       applicationToken: (caller, claims) => {
         const subject = subjectOf(claims);
-        if (!subject || !caller.tenant) throw new Error('The storage caller has no ID or no tenant');
+        if (!subject) throw new Error('The storage caller has no ID');
         return sign(subject, caller.tenant);
       },
     };

@@ -1,5 +1,5 @@
 import { mcpOperations, mcpToolNames } from "./guards";
-import { StorageConfig } from "./storage";
+import { StorageConfig, StoragePolicy } from "./storage";
 import { AuthConfig, Entity, ResolvedJwtAuth, resolveJwtProviders } from "./types";
 import { snakeCase } from "./utils/casing";
 import pluralize from "pluralize";
@@ -118,22 +118,32 @@ export function storageToolErrors(
 }
 
 /**
+ * Find the claims of the folder policies that decide on list_files.
+ * @param {StoragePolicy[]} policies - The policies of the bucket.
+ * @returns {string[]} The different claims, or none when a signed-in policy permits the complete list.
+ */
+function listFolderClaims(policies: StoragePolicy[]): string[] {
+  const conditions = policies.filter(({ operations }) => operations.includes("list")).map(({ condition }) => condition);
+  if (conditions.some(({ type }) => type === "signed-in")) return [];
+  return [...new Set(conditions.flatMap((condition) => (condition.type === "folder" ? [condition.claim] : [])))];
+}
+
+/**
  * The storage warnings of a TypeScript service with a sign-in provider.
- * @param {ResolvedJwtAuth[]} providers - The sign-in providers.
- * @param {number} buckets - The number of declared buckets.
+ * @param {object[]} buckets - The declared buckets.
  * @returns {string[]} The warnings.
  */
-function typescriptWarnings(providers: ResolvedJwtAuth[], buckets: number): string[] {
-  if (buckets > 1)
+function typescriptWarnings(buckets: StorageConfig["buckets"]): string[] {
+  if (buckets.length > 1)
     return [
-      `The hosted storage tools of a TypeScript service need exactly one bucket in storage.buckets, and .apsorc declares ${buckets}, so none were generated.`,
+      `The hosted storage tools of a TypeScript service need exactly one bucket in storage.buckets, and .apsorc declares ${buckets.length}, so none were generated.`,
     ];
-  return providers
-    .filter(({ claims }) => !claims.workspaceId && !claims.organizationId)
-    .map(
-      ({ provider, issuer }) =>
-        `auth provider "${provider}" (${issuer}) maps no tenant claim. The storage tools refuse tokens without a tenant. Set auth.claims.organizationId to the claim that holds the tenant.`
-    );
+  const [{ name, policies = [] }] = buckets;
+  const claims = listFolderClaims(policies);
+  if (claims.length < 2) return [];
+  return [
+    `Bucket "${name}" has folder policies on the claims ${claims.join(", ")} that permit list. list_files uses the first folder policy with a valid claim, so it does not show the files of the other folders.`,
+  ];
 }
 
 /**
@@ -151,5 +161,5 @@ export function storageToolWarnings(
   if (!providers) return [];
   if (providers.length === 0)
     return ["The storage tools need an auth block with a sign-in provider in .apsorc, so none were generated."];
-  return language === "typescript" ? typescriptWarnings(providers, storage.buckets.length) : [];
+  return language === "typescript" ? typescriptWarnings(storage.buckets) : [];
 }

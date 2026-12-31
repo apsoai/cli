@@ -9,14 +9,15 @@ Feature: Lifecycle checks for hosted storage tools in generated services
     And the stub examines the application token of each request
     And the stub examines the tenant of each request
     And the stub examines the grant of each request
-    And the stub keeps the files of "org_a", "org_b" and "default" separate
+    And the stub keeps the files of "default", "org_a" and "org_b" separate
     And APSO_STORAGE_CONFIG has the stub address
     And APSO_STORAGE_CONFIG has the environment "staging"
     And APSO_STORAGE_CONFIG has the bucket "invoices"
     And APSO_STORAGE_SIGNING_KEY has an ES256 private key
     And the stub has the public key for that private key
     And each .apsorc has the entity and the storage block of "test/apsorc-json/storage-valid.json"
-    And the storage bucket has a "signed-in" policy with "upload", "list", "download" and "remove"
+    And the storage block of a TypeScript or Go .apsorc has a "signed-in" policy with the four operations
+    And a TypeScript or Go service uses the storage tenant "default" in place of the tenant of the user
     And each .apsorc has a "jwt" auth block
     And the entity "Invoice" has the mcp value true
     And the entity "Invoice" has the scopeBy value "organizationId"
@@ -40,7 +41,7 @@ Feature: Lifecycle checks for hosted storage tools in generated services
     When the user uploads "a.bin" with the bytes [0, 255, 16, 128] through upload_file
     Then the tool result is not an error
     And the stub has the bytes [0, 255, 16, 128] for "a.bin" of the storage tenant
-    And the storage tenant is "org_a" for typescript and python, and "default" for go
+    And the storage tenant is "org_a" for python, and "default" for typescript and go
     When the user calls list_files
     Then the tool result is not an error
     And the result has the file "a.bin"
@@ -90,7 +91,7 @@ Feature: Lifecycle checks for hosted storage tools in generated services
     When the user uploads "a.bin" with the bytes [0, 255, 16, 128] through upload_file
     Then the tool result is not an error
     And the stub has the bytes [0, 255, 16, 128] for "a.bin" of the storage tenant
-    And the storage tenant is "org_a" for typescript and python, and "default" for go
+    And the storage tenant is "org_a" for python, and "default" for typescript and go
 
     Examples:
       | language   |
@@ -116,7 +117,6 @@ Feature: Lifecycle checks for hosted storage tools in generated services
 
     Examples:
       | language   |
-      | typescript |
       | python     |
 
   @e2e @critical @negative @security

@@ -107,11 +107,11 @@ Feature: Storage policies in .apsorc
     And the target file does not change
 
   @api @regression @positive
-  Scenario: [509.11] List the storage policy rules with their status for each language
+  Scenario: [509.11] List the storage policy rules with a status for each language
     When the access suite reads src/lib/access/rules.json
     Then rules "R36", "R37" and "R38" have the group "Storage"
-    And each of these rules has status "pending" for "typescript" and "python"
-    And each of these rules has status "enforced" for "go"
+    And each of these rules has status "enforced" for "typescript" and "go"
+    And each of these rules has status "pending" for "python"
     And each of these rules has the issue "apsoai/cli#508"
 
   @api @regression @negative

@@ -6,7 +6,7 @@ Use this guide if you have a deployed service without hosted storage tools. Afte
 
 | Language | Minimum @apso/cli | Minimum shared package |
 | --- | --- | --- |
-| TypeScript | 2.3.0 | `@apso/mcp` 0.7.0 |
+| TypeScript | 2.3.0 | `@apso/mcp` 0.8.0 |
 | Python | 2.3.0 | No shared Apso package. `apso generate` adds the public library `mcp>=2.3,<3`. |
 | Go | 2.3.0 | No shared Apso package. `apso generate` requires `github.com/modelcontextprotocol/go-sdk` at `v1.9.1` or later in `go.mod`. |
 

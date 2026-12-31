@@ -991,6 +991,8 @@ export class TypeScriptGenerator extends BaseGenerator {
       scopesSupported: scopes && [...scopes.supported, ...(storage ? STORAGE_PERMISSIONS : [])],
       storage,
       storageBucket,
+      // No policies property and an empty list give the same service: it refuses each file tool call.
+      storagePolicies: (storage && this.config.storage?.buckets[0].policies) || [],
       // The permission guard also keeps an agent (a token for /mcp) to the
       // routes marked as MCP tools, so it is generated with MCP sign-in too.
       permissionGuard: Boolean(permissions) || (hasAuth && mcp),
