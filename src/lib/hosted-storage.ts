@@ -1,5 +1,5 @@
 import { mcpOperations, mcpToolNames } from "./guards";
-import { StorageConfig, StoragePolicy } from "./storage";
+import { StorageConfig } from "./storage";
 import { AuthConfig, Entity, ResolvedJwtAuth, resolveJwtProviders } from "./types";
 import { snakeCase } from "./utils/casing";
 import pluralize from "pluralize";
@@ -118,17 +118,6 @@ export function storageToolErrors(
 }
 
 /**
- * Find the claims of the folder policies that decide on list_files.
- * @param {StoragePolicy[]} policies - The policies of the bucket.
- * @returns {string[]} The different claims, or none when a signed-in policy permits the complete list.
- */
-function listFolderClaims(policies: StoragePolicy[]): string[] {
-  const conditions = policies.filter(({ operations }) => operations.includes("list")).map(({ condition }) => condition);
-  if (conditions.some(({ type }) => type === "signed-in")) return [];
-  return [...new Set(conditions.flatMap((condition) => (condition.type === "folder" ? [condition.claim] : [])))];
-}
-
-/**
  * The storage warnings of a TypeScript service with a sign-in provider.
  * @param {object[]} buckets - The declared buckets.
  * @returns {string[]} The warnings.
@@ -138,12 +127,7 @@ function typescriptWarnings(buckets: StorageConfig["buckets"]): string[] {
     return [
       `The hosted storage tools of a TypeScript service need exactly one bucket in storage.buckets, and .apsorc declares ${buckets.length}, so none were generated.`,
     ];
-  const [{ name, policies = [] }] = buckets;
-  const claims = listFolderClaims(policies);
-  if (claims.length < 2) return [];
-  return [
-    `Bucket "${name}" has folder policies on the claims ${claims.join(", ")} that permit list. list_files uses the first folder policy with a valid claim, so it does not show the files of the other folders.`,
-  ];
+  return [];
 }
 
 /**

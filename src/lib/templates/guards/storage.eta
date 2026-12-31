@@ -1,5 +1,7 @@
 <%~ includeFile('../header.eta') %>
 
+import * as fs from 'fs';
+import * as path from 'path';
 import { MCP_STORAGE } from '@apso/mcp';
 import type { McpStorage, McpStorageAccess, McpStorageAccessRequest, McpStorageGrant, McpStorageOperation } from '@apso/mcp';
 import { SignJWT, importPKCS8 } from 'jose';
@@ -35,6 +37,7 @@ const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN_SECONDS = 60;
 /** The one storage tenant of the service. */
 const TENANT = 'default';
+const MIN_MULTI_PREFIX_VERSION = [0, 8, 1] as const;
 
 interface StoragePolicy {
   operations: McpStorageOperation[];
@@ -130,11 +133,29 @@ const isFolder = (value: unknown): value is string =>
   // A lone surrogate does not survive the encoding of a query.
   new URLSearchParams({ value }).get('value') === value;
 
+/** True when the installed @apso/mcp version is 0.8.1 or later and supports `prefixes`. */
+function supportsMultiPrefix(): boolean {
+  try {
+    const manifest = path.join(path.dirname(require.resolve('@apso/mcp')), '..', 'package.json');
+    const parsed: unknown = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    if (!isObject(parsed) || typeof parsed.version !== 'string') return false;
+    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(parsed.version);
+    if (!match) return false;
+    const version = [Number(match[1]), Number(match[2]), Number(match[3])];
+    for (let i = 0; i < 3; i += 1) {
+      if (version[i] !== MIN_MULTI_PREFIX_VERSION[i]) return version[i] > MIN_MULTI_PREFIX_VERSION[i];
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Decides on one file tool call by the policies of the bucket. @apso/mcp calls
  * it before each storage request. A message never contains a claim value.
  */
-function storageAccess(request: McpStorageAccessRequest): McpStorageAccess {
+function storageAccess(request: McpStorageAccessRequest, multiPrefix: boolean): McpStorageAccess {
   const policies = POLICIES.filter((policy) => policy.operations.includes(request.operation));
   if (policies.length === 0) {
     return { allow: false, message: `No storage policy of this bucket permits the operation "${request.operation}"` };
@@ -143,13 +164,22 @@ function storageAccess(request: McpStorageAccessRequest): McpStorageAccess {
 
   // The token payload, read by the same claim name rules as auth.claims in .apsorc.
   const payload = isObject(request.claims) && isObject(request.claims.claims) ? (request.claims.claims as JWTPayload) : {};
-  const folders = policies
-    .map(({ condition }) => (condition.type === 'folder' ? claim(payload, condition.claim) : undefined))
-    .filter(isFolder);
+  const folders = [
+    ...new Set(
+      policies
+        .map(({ condition }) => (condition.type === 'folder' ? claim(payload, condition.claim) : undefined))
+        .filter(isFolder)
+    ),
+  ];
   const refusal: McpStorageAccess = { allow: false, message: 'No folder policy of this bucket permits this call' };
   if (folders.length === 0) return refusal;
-  // The library accepts one folder for a list, so the first policy with a valid claim decides.
-  if (request.operation === 'list') return { allow: true, prefix: `${folders[0]}/` };
+  if (request.operation === 'list') {
+    if (folders.length === 1) return { allow: true, prefix: `${folders[0]}/` };
+    if (!multiPrefix) {
+      return { allow: false, message: 'Multiple folder list policies require @apso/mcp 0.8.1 or later' };
+    }
+    return { allow: true, prefixes: folders.map((folder) => `${folder}/`) };
+  }
 
   const [folder, ...rest] = request.name.split('/');
   if (rest.length === 0 || rest.some((part) => part === '.' || part === '..')) return refusal;
@@ -178,11 +208,12 @@ export const McpStorageProvider = {
     } catch {
       return unavailable('APSO_STORAGE_SIGNING_KEY');
     }
+    const multiPrefix = supportsMultiPrefix();
     return {
       ...binding,
       tenant: TENANT,
       caller: storageCaller,
-      access: storageAccess,
+      access: (request) => storageAccess(request, multiPrefix),
       applicationToken: (caller, claims) => {
         const subject = subjectOf(claims);
         if (!subject) throw new Error('The storage caller has no ID');
