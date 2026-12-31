@@ -16,7 +16,7 @@ import Generate from "../../src/commands/generate";
 import SchemaValidate from "../../src/commands/schema/validate";
 
 /**
- * apsoai/cli#469: generates a TypeScript service with storage, starts it as its
+ * apsoai/cli#469 and #500: generates a TypeScript service with storage, starts it as its
  * own process on PGlite, and gives it a local sign-in provider and a local
  * platform storage API. @apso/mcp is the published package.
  */
@@ -24,7 +24,6 @@ import SchemaValidate from "../../src/commands/schema/validate";
 export type Json = Record<string, any>;
 export const BUCKET_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 export const API_KEY = "service-key-fixture-0123456789";
-export const LINK = "https://apso.example/storage/links/link-fixture";
 export const STORAGE = { buckets: [{ name: "invoices", public: false, versioning: true }] };
 export const ALL = ["upload", "write", "list", "download", "remove"].map((grant) => "storage:" + grant);
 export const FILE_TOOLS = ["upload_file", "download_file", "list_files", "delete_file"];
@@ -332,8 +331,12 @@ export type PlatformRequest = { method: string; url: string; headers: http.Incom
 /** A storage API in memory for workspace 10, service 20 and environment staging. */
 export async function startPlatform() {
   const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
-  // Only tenant "default" has the bucket.
+  // The one tenant that has the bucket and its files.
+  let owner = "default";
+  let base = "";
   const files: StoredFile[] = [];
+  // The bytes of the linked version, by link URL.
+  const issued = new Map<string, Buffer>();
   const requests: PlatformRequest[] = [];
   const operators = new Map<string, number>();
   /** The status the platform answers when the key of the service environment has no storage grant. */
@@ -362,15 +365,18 @@ export async function startPlatform() {
     const url = new URL(request.url, "http://platform");
     const [, tenant, bucket, rest] = /^\/workspaces\/10\/services\/20\/environments\/staging\/tenants\/([^/]+)\/storage\/buckets\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
     if (!tenant) return refuse(404);
-    const found = tenant === "default" && bucket === BUCKET_ID;
+    const found = tenant === owner && bucket === BUCKET_ID;
     const link = /^\/objects\/([^/]+)\/links$/.exec(rest);
     if (link) {
       // The link route takes a platform session only.
       const status = operators.get(/^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "") ?? 401;
       if (status !== 200) return refuse(status);
       const { version, expiresIn } = JSON.parse(request.body.toString());
-      const known = found && files.find((file) => file.id === link[1])?.versions.some((item) => item.id === version);
-      return known ? [200, { url: LINK, expiresIn }] : refuse(404);
+      const known = found && files.find((file) => file.id === link[1])?.versions.find((item) => item.id === version);
+      if (!known) return refuse(404);
+      const address = `${base}/storage/links/${crypto.randomUUID()}`;
+      issued.set(address, known.bytes);
+      return [200, { url: address, expiresIn }];
     }
     const refusal = application(request, tenant) ? grant.refusal : 401;
     if (refusal) return refuse(refusal);
@@ -405,7 +411,7 @@ export async function startPlatform() {
     return refuse(404);
   };
 
-  /** Add versions (oldest first) to a file of tenant "default" and return their IDs. */
+  /** Add versions (oldest first) to a file of the owner tenant and return their IDs. */
   const put = (name: string, ...contents: (Buffer | string)[]): string[] => {
     let file = files.find((item) => item.name === name);
     if (!file) files.push((file = { id: crypto.randomUUID(), name, versions: [] }));
@@ -415,6 +421,13 @@ export async function startPlatform() {
   };
 
   const server = http.createServer((req, res) => {
+    if (req.url!.startsWith("/storage/links/")) {
+      // A person who has the link needs no credential. This is not a request of the service.
+      const bytes = issued.get(base + req.url);
+      res.writeHead(bytes ? 200 : 404, { "content-type": "application/octet-stream" });
+      res.end(bytes);
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -426,14 +439,20 @@ export async function startPlatform() {
       res.end(Buffer.isBuffer(body) ? body : JSON.stringify(body));
     });
   });
-  const url = await listen(server);
+  base = await listen(server);
   return {
-    url,
+    url: base,
     signingKey: pem(privateKey),
     files,
     requests,
     /** The status the link route gives an operator session. */
     operators,
+    /** Each link that the link route gave, with the bytes of its version. */
+    issued,
+    /** Give the bucket and its files to a tenant. */
+    own: (tenant: string) => {
+      owner = tenant;
+    },
     /** Answer each correctly signed storage request with 403. */
     denyGrant: () => {
       grant.refusal = 403;
@@ -444,6 +463,8 @@ export async function startPlatform() {
       files.length = 0;
       requests.length = 0;
       operators.clear();
+      issued.clear();
+      owner = "default";
       grant.refusal = undefined;
     },
     close: () => server.close(),
@@ -572,6 +593,11 @@ export async function startService(dir: string, settings: Record<string, string 
     /** The HTTP status of a tools/list request. */
     listStatus: async (address: string, headers: Record<string, string> = {}) => {
       const { status } = await post(address, headers, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+      return status;
+    },
+    /** The HTTP status of a tools/call request. */
+    callStatus: async (address: string, headers: Record<string, string>, name: string, args: Json = {}) => {
+      const { status } = await post(address, headers, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
       return status;
     },
     stop: () =>

@@ -6,7 +6,7 @@ Use this guide if you have a deployed service without hosted storage tools. Afte
 
 | Language | Minimum @apso/cli | Minimum shared package |
 | --- | --- | --- |
-| TypeScript | Not released | `@apso/mcp` 0.6.0 |
+| TypeScript | Not released | `@apso/mcp` 0.7.0 |
 | Python | Not released | No shared Apso package. `apso generate` adds the public library `mcp>=2.3,<3`. |
 | Go | Not released | No shared Apso package. `apso generate` requires `github.com/modelcontextprotocol/go-sdk` at `v1.9.1` or later in `go.mod`. |
 
@@ -142,7 +142,7 @@ A service reads its bucket configuration only when it starts. Thus, the bucket m
 
 ## Verify the storage tools
 
-You must be a signed-in user of the app. An API key at `/mcp/internal` cannot use the four tools.
+You must be a signed-in user of the app. In a TypeScript service, the token of the test user must have the tenant `default`, until the platform supplies buckets for other tenants. A user of a different tenant gets status 404. An API key at `/mcp/internal` cannot use the four tools.
 
 `apso deploy` prints the endpoint of the service. The argument names are different between languages. The input schema in the tool list gives the correct names. The TypeScript tools take no `bucket` argument. If you use `scripts/storage-validate.mjs` of the CLI repository, do not set `APSO_STORAGE_VALIDATE_BUCKET` for a TypeScript service.
 
@@ -165,7 +165,7 @@ If the four tools are absent, do these steps:
 3. Make sure that Storage is on in the dashboard for that environment.
 4. Deploy the service again.
 
-`create_file_link` is not one of the four tools. Its absence is not a failure.
+`create_file_link` is not one of the four tools. It is on `/mcp`, and the list shows it only when the request has the `X-Apso-Operator-Token` header. Its absence without that header is not a failure.
 
 ## Existing files
 

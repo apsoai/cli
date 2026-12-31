@@ -289,7 +289,7 @@ An entity with `mcp` in `.apsorc` is served as MCP tools. A TypeScript service h
 | Exists when | `.apsorc` has an `auth` block | Always for configured tools |
 
 - `/mcp` never makes a caller a service caller. A key or a service token sent there is not checked, and it is not passed on to the route a tool calls.
-- `/mcp/internal` uses the key source the REST routes use (R14). The `Authorization` header is not a credential there. Only [`create_file_link`](#file-links-in-typescript) in a TypeScript service with storage reads it.
+- `/mcp/internal` uses the key source the REST routes use (R14). The `Authorization` header is not a credential there.
 - The gateway's service token names an API key (`sub` is `apikey:<key id>`) or a member of the Apso workspace who signed in to the internal address (`sub` is `user:<Apso user id>`). Both are service callers, on the REST routes too. The request log's caller is `{ type: 'service', keyId }` or `{ type: 'service', userId }`.
 - A refused request gets 401. On `/mcp` the 401 carries `WWW-Authenticate: Bearer resource_metadata="B/.well-known/oauth-protected-resource/mcp"`, and that document (also served at `B/.well-known/oauth-protected-resource`) names the sign-in provider.
 - On `/mcp/internal` the 401 carries a challenge only when `APSO_INTERNAL_AUTH_ISSUER` is set, which the Apso platform does. Then `B/.well-known/oauth-protected-resource/mcp/internal` names that issuer. Without the variable the document is not served.
@@ -379,7 +379,7 @@ For each `/mcp` request with this header, the service asks the platform if the o
 
 ## Storage tools in TypeScript
 
-A TypeScript service serves file tools when `.apsorc` has an `auth` block and exactly one entry in `storage.buckets` ([apsoai/cli#469](https://github.com/apsoai/cli/issues/469)). No entity needs `mcp`. `@apso/mcp` 0.6.0 supplies the tools. `apso generate` writes `src/autogen/guards/storage.ts`, which binds the tools to the caller and to the bucket. With no `auth` block, or with more than one bucket, it writes no storage tools and prints a warning. The rules are the same for a GraphQL service.
+A TypeScript service serves file tools when `.apsorc` has an `auth` block and exactly one entry in `storage.buckets` ([apsoai/cli#469](https://github.com/apsoai/cli/issues/469)). No entity needs `mcp`. `@apso/mcp` 0.7.0 supplies the tools. `apso generate` writes `src/autogen/guards/storage.ts`, which binds the tools to the caller and to the bucket. With no `auth` block, or with more than one bucket, it writes no storage tools and prints a warning. The rules are the same for a GraphQL service.
 
 | Tool | Address | OAuth scope, only with `"scopes": true` |
 |---|---|---|
@@ -387,7 +387,7 @@ A TypeScript service serves file tools when `.apsorc` has an `auth` block and ex
 | `download_file` | `/mcp` | `storage:download` |
 | `list_files` | `/mcp` | `storage:list` |
 | `delete_file` | `/mcp` | `storage:remove` |
-| `create_file_link` | `/mcp/internal` | None. The platform authorizes the operator session. |
+| `create_file_link` | `/mcp` | `storage:download`. The request also needs an [operator session](#file-links-in-typescript). |
 
 - These tools are not routes. The service sends each call to the Apso storage API with an application token that expires after 60 seconds.
 - The tenant comes from the verified token of the user. A token without a tenant gets status 403. The service never uses a default tenant for a user, which is different from Go.
@@ -395,6 +395,7 @@ A TypeScript service serves file tools when `.apsorc` has an `auth` block and ex
 - Each user of a tenant can use all files of that tenant, and can permanently delete them.
 - With `"scopes": true` in the `auth` block, the token also needs the scopes of the tool in its space-separated `scope` claim. The sign-in metadata then lists the five names. Python and Go do not support this setting.
 - `/mcp/internal` lists the four file tools, but each call to them there gets status 403. An API key alone cannot read, list, change or delete a file.
+- `upload_file` and `download_file` have a limit of 1 MiB for each file. A larger file gets status 413.
 - `delete_file` without `version` deletes the complete file with all its versions.
 - An entity tool or a hand-written tool cannot have the name of a storage tool. `apso generate` refuses the entity. The service does not start with the hand-written tool.
 - With `"guards": false` in `.apsorc`, your application must import `GuardsModule`. Without it, the service has no storage tool.
@@ -403,13 +404,19 @@ The two variables are the same as in Go. Refer to [Storage configuration](#stora
 
 ### File links in TypeScript
 
-The `x-apso-operator-token` header and the operator check of the Go service do not apply. To call `create_file_link`, a client sends the service API key in `x-api-key` and a platform session in `Authorization: Bearer <session>` to `/mcp/internal`. The tool list shows the tool to each service caller. The platform authorizes the session for each link. If it refuses, the result is an error with no link.
+`create_file_link` is on `/mcp` only ([apsoai/cli#500](https://github.com/apsoai/cli/issues/500)). The MCP client sends two headers:
 
-- The `Authorization` header does not make a caller valid at `/mcp/internal`. The API key or the service token is always necessary.
-- The platform link route accepts a platform session only. It refuses the `apso_mcp_at_` token of the Apso sign-in with status 401.
-- A service caller with a Bearer value that is not valid can learn if a file name exists, because the result is 404 or 401. The caller gets no file data and no link.
-- The generated key guard removes the session before a route handler of an entity tool runs. Middleware, tracing tools and a global guard that you register earlier run before the key guard and can read the header. They must not log it. `@apso/logging` does not read it.
-- Without a valid storage configuration, the service does not send the header to entity tools.
+- `Authorization: Bearer <user token>` identifies the user. The user needs no storage permission. With `"scopes": true`, the token needs the scope `storage:download`, because a link gives the file bytes.
+- `X-Apso-Operator-Token: <platform session>` has the platform session of an operator who can create links. Do not add `Bearer`. A value with a space or a comma has the same result as no header.
+
+These rules apply:
+
+- The tenant of the link comes from the user token. The operator session does not change it.
+- The tool list shows the tool only when the request has the header. A call without the header gets status 401.
+- The service does not ask the platform before it lists the tool, which is different from Go. The platform checks the operator session for each link. If it refuses, the result is an error with no link.
+- `@apso/mcp` removes the header from each request to `/mcp` and `/mcp/internal` before the token check and before a route runs. The service sends the session only to the platform. It does not store it or log it.
+- Middleware that you register before `mountMcp` can read the header. It must not log it. `@apso/logging` does not read it.
+- A caller at `/mcp/internal` cannot create a link, with or without an operator session.
 
 The `storage-mcp` Jest tests start a generated service and examine these rules. The project of `break-each-rule.mjs` has no bucket, so that script does not examine the storage branches of the guards.
 

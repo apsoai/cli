@@ -4,7 +4,6 @@ import { MCP_STORAGE } from '@apso/mcp';
 import type { McpStorage, McpStorageCaller, McpStorageGrant } from '@apso/mcp';
 import { SignJWT, importPKCS8 } from 'jose';
 import type { AuthContext } from './auth.guard';
-import type { ServiceCaller } from './key.guard';
 
 /**
  * The hosted file tools of @apso/mcp, bound to the bucket in .apsorc.
@@ -12,10 +11,13 @@ import type { ServiceCaller } from './key.guard';
  * - The workspace, service, environment and bucket ID come from
  *   APSO_STORAGE_CONFIG, which the Apso platform sets. No tool argument
  *   changes them.
- * - A user on /mcp uses the tenant of the verified token. The user needs no
- *   storage permission: the platform checks the storage grant of this service.
- * - A service caller on /mcp/internal can call create_file_link only. The
- *   platform authorizes the operator session of each such call.
+ * - A user on /mcp uses the tenant of the verified token. This is also the
+ *   tenant of a file link. The user needs no storage permission: the platform
+ *   checks the storage grant of this service.
+ * - create_file_link is on /mcp only. It also needs the platform session of an
+ *   operator in the X-Apso-Operator-Token header. @apso/mcp reads and removes
+ *   that header, and the platform authorizes each link.
+ * - A service caller on /mcp/internal has no tenant, so each file tool refuses it.
  * - The service signs one application token for each storage request with
  *   APSO_STORAGE_SIGNING_KEY. It never logs a token, the key or a link.
  *
@@ -27,9 +29,6 @@ const BUCKET = <%~ JSON.stringify(it.storageBucket) %>;
 const GRANTS: McpStorageGrant[] = ['upload', 'write', 'list', 'download', 'remove'];
 const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN_SECONDS = 60;
-
-/** What the check on /mcp/internal returns: the service caller, and the tool of the current call. */
-type InternalCaller = ServiceCaller & { mcpTool?: () => unknown };
 
 type Binding = Pick<McpStorage, 'baseURL' | 'workspace' | 'service' | 'environment' | 'bucket'>;
 
@@ -92,24 +91,12 @@ async function createSigner({ service, environment }: Binding) {
   return sign;
 }
 
-/** A service caller has a serviceId and no userId. Each other value is a signed-in user. */
-function serviceCaller(claims: unknown): InternalCaller | undefined {
-  return isObject(claims) && typeof claims.serviceId === 'string' && !claims.userId
-    ? (claims as unknown as InternalCaller)
-    : undefined;
-}
-
-/** The tenant of the verified caller and the grants it can use. The platform checks each grant again. Undefined refuses the call. */
+/** The tenant of the signed-in user and the grants the user can use. The platform checks each grant again. Undefined refuses the call. */
 function storageCaller(claims: unknown): McpStorageCaller | undefined {
-  const service = serviceCaller(claims);
-  if (service) {
-    // An API key alone reads and changes no file. APSO_STORAGE_CONFIG has the buckets of tenant "default".
-    return service.mcpTool?.() === 'create_file_link' ? { tenant: 'default', grants: ['download'] } : undefined;
-  }
   if (!isObject(claims)) return undefined;
   const auth = claims as unknown as AuthContext;
-  // Never supply a tenant that the token does not contain.
-  if (!auth.workspaceId) return undefined;
+  // A service caller has no userId. Never supply a tenant that the token does not contain.
+  if (!auth.userId || !auth.workspaceId) return undefined;
 <% if (it.scopesSupported) { %>
   // auth.scopes in .apsorc: the OAuth scope claim limits the token to the grants it names.
   const claim = auth.claims?.scope;
@@ -121,10 +108,8 @@ function storageCaller(claims: unknown): McpStorageCaller | undefined {
 <% } %>
 }
 
-/** Who the application token names: the user, or the service caller by its key. */
+/** The user that the application token names. */
 function subjectOf(claims: unknown): string | undefined {
-  const service = serviceCaller(claims);
-  if (service) return service.serviceId ? `service:${service.serviceId}` : undefined;
   return (claims as AuthContext | undefined)?.userId;
 }
 

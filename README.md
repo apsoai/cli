@@ -208,14 +208,15 @@ A TypeScript service with an `auth` block and exactly one [storage bucket](#stor
 To add the tools to an existing service:
 
 1. Declare the bucket in `.apsorc`.
-2. Run `apso generate`. It sets `@apso/mcp` to 0.6.0 and adds the MCP endpoint if it is absent.
+2. Run `apso generate`. It sets `@apso/mcp` to `^0.7.0` and adds the MCP endpoint if it is absent.
 3. Run `npm install`.
 4. Deploy the service.
 
 - Each signed-in user of a tenant can use and permanently delete all files of that tenant. The user needs no storage permission. With `"scopes": true` in the `auth` block, the token also needs the [storage scopes](docs/hosted-storage-upgrade.md#token-claims) of the tool.
 - The tenant comes from the token. The platform supplies the bucket of the tenant `default`, so a user of a different tenant gets status 404.
 - The service needs `APSO_STORAGE_CONFIG` and `APSO_STORAGE_SIGNING_KEY` from the platform. Without them it operates with no file tools. On your own machine, give the PEM key with real line breaks, not with `\n` text.
-- `create_file_link` is at `/mcp/internal` only. It needs the service API key and a platform session.
+- `upload_file` and `download_file` have a limit of 1 MiB for each file.
+- `create_file_link` is at `/mcp`. It needs the token of a signed-in user and the platform session of an operator in the `X-Apso-Operator-Token` header. The user needs no storage permission. With `"scopes": true`, the token also needs the scope `storage:download`.
 
 See [Storage tools in TypeScript](docs/access-rules.md#storage-tools-in-typescript) for the rules and the limits.
 

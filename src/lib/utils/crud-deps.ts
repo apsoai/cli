@@ -117,7 +117,7 @@ export const TS_GRAPHQL_DEPS: Record<string, string> = {
 export const MCP_DEP: Record<string, string> = { "@apso/mcp": "0.5.0" };
 
 /** MCP library with the hosted storage tools, for a service that has them. */
-export const MCP_STORAGE_DEP: Record<string, string> = { "@apso/mcp": "0.6.0" };
+export const MCP_STORAGE_DEP: Record<string, string> = { "@apso/mcp": "^0.7.0" };
 
 const SWAGGER_SETUP = "SwaggerModule.setup('_docs', app, document);";
 
