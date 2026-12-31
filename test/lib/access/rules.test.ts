@@ -32,6 +32,16 @@ describe("the access rule list (rules.json)", () => {
     }
   });
 
+  it("[509.11] lists the storage policy rules as pending for each language", () => {
+    for (const id of ["R36", "R37", "R38"]) {
+      expect(RULES.find((rule) => rule.id === id)).toMatchObject({
+        group: "Storage",
+        status: { typescript: "pending", python: "pending", go: "pending" },
+        issue: "apsoai/cli#508",
+      });
+    }
+  });
+
   it("every case in the suite names a rule on the list", () => {
     expect(tagged.filter((id) => !known.has(id))).toEqual([]);
   });

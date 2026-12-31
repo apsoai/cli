@@ -35,6 +35,70 @@
               "versioning": {
                 "type": "boolean",
                 "description": "An absent flag makes no request to enable versioning."
+              },
+              "policies": {
+                "type": "array",
+                "description": "Rules that give users access to the files of this bucket. An absent or empty list gives no user access. One policy that permits the call is sufficient. The platform records no uploader, so there is no owner condition.",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "operations",
+                    "condition"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "operations": {
+                      "description": "The file operations that this policy permits.",
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "upload",
+                          "list",
+                          "download",
+                          "remove"
+                        ]
+                      }
+                    },
+                    "condition": {
+                      "oneOf": [
+                        {
+                          "description": "Permits any user with a verified token.",
+                          "type": "object",
+                          "required": [
+                            "type"
+                          ],
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "signed-in"
+                            }
+                          }
+                        },
+                        {
+                          "description": "Permits a file when its first folder equals the named claim of the user.",
+                          "type": "object",
+                          "required": [
+                            "type",
+                            "claim"
+                          ],
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "folder"
+                            },
+                            "claim": {
+                              "description": "The exact name of the token claim, such as sub.",
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
               }
             }
           }
