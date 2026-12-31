@@ -149,6 +149,14 @@ const expectLinkRefusal = async () => {
   expect(storageCalls()).toHaveLength(0);
 };
 
+const expectFlagRefusal = async (...flags: string[]) => {
+  const { error } = await access(...flags);
+  expect(error?.oclif?.exit).toBeGreaterThan(0);
+  expect(error?.message).toContain("--public");
+  expect(error?.message).toContain("--private");
+  expect(storageCalls()).toHaveLength(0);
+};
+
 describe("apso storage (#465)", () => {
   beforeEach(() => {
     savedEnv = { ...process.env };
@@ -682,12 +690,13 @@ describe("apso storage (#465)", () => {
       expect(patches()).toHaveLength(0);
     });
 
-    it.each<[string, () => void]>([
+    const nonInteractive: [string, () => void][] = [
       ["stdin.isTTY=false", () => setTty(process.stdin, false)],
       ["stdout.isTTY=false", () => setTty(process.stdout, false)],
       ["CI=true", () => { process.env.CI = "true"; }],
       ["APSO_NONINTERACTIVE=1", () => { process.env.APSO_NONINTERACTIVE = "1"; }],
-    ])("[478.7] refuses a public access change without --yes when %s", async (_condition, apply) => {
+    ];
+    it.each(nonInteractive)("[478.7] refuses a public access change without --yes when %s", async (_condition, apply) => {
       apply();
       const { error } = await access("--public");
       expect(error?.oclif?.exit).toBe(2);
@@ -740,15 +749,12 @@ describe("apso storage (#465)", () => {
       expect(patches()).toHaveLength(0);
     });
 
-    it.each([
-      ["[478.12] refuses the command when both --public and --private are present", ["--public", "--private", "--yes"]],
-      ["[478.13] refuses the command when --public and --private are both absent", ["--yes"]],
-    ])("%s", async (_name, flags) => {
-      const { error } = await access(...flags);
-      expect(error?.oclif?.exit).toBeGreaterThan(0);
-      expect(error?.message).toContain("--public");
-      expect(error?.message).toContain("--private");
-      expect(storageCalls()).toHaveLength(0);
+    it("[478.12] refuses the command when both --public and --private are present", async () => {
+      await expectFlagRefusal("--public", "--private", "--yes");
+    });
+
+    it("[478.13] refuses the command when --public and --private are both absent", async () => {
+      await expectFlagRefusal("--yes");
     });
 
     it("[478.14] refuses a change when the bucket is archived", async () => {
