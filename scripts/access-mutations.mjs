@@ -23,7 +23,7 @@ const TS = {
   controllers: "src/autogen/*/*.controller.ts",
   services: "src/autogen/*/*.service.ts",
 };
-const PY = { auth: "app/autogen/auth.py", permission: "app/autogen/permissions.py", services: "app/autogen/services/*.py" };
+const PY = { auth: "app/autogen/auth.py", permission: "app/autogen/permissions.py", services: "app/autogen/services/*.py", storage: "app/autogen/storage.py" };
 const GO = { auth: "autogen/middleware/auth.go", permission: "autogen/middleware/permission.go", services: "autogen/services/*.go" };
 
 export const MUTATIONS = [
@@ -395,6 +395,27 @@ export const MUTATIONS = [
     legs: ["jwt"],
     python: [["app/autogen/mcp.py", /\{b"authorization"\} if suffix else/, "set() if suffix else"]],
     go: [["autogen/routes/mcp.go", /serve\(mcpInternal, internalIssuer != "", "Authorization"\)/, 'serve(mcpInternal, internalIssuer != "")']],
+  },
+  {
+    id: "storage-no-policy",
+    removes: "the refusal of a file tool call that no storage policy of the bucket permits",
+    rules: ["R36"],
+    legs: ["storage-policies"],
+    python: [[PY.storage, /raise StorageError\(\s*f'No storage policy of bucket [^\n]*\n(?:\s*\)\n)?/, "return None\n"]],
+  },
+  {
+    id: "storage-signed-in",
+    removes: "the condition signed-in of a storage policy",
+    rules: ["R37"],
+    legs: ["storage-policies"],
+    python: [[PY.storage, /condition\["type"\] == "signed-in" for condition in conditions/, "False for condition in conditions"]],
+  },
+  {
+    id: "storage-folder",
+    removes: "the folder check of a storage policy",
+    rules: ["R38"],
+    legs: ["storage-policies"],
+    python: [[PY.storage, /return bool\(rest\) and first in folders and/, "return bool(rest) or"]],
   },
 ];
 

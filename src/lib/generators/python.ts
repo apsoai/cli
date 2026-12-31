@@ -1229,7 +1229,13 @@ ${downStatements || "    pass"}
     auth?: AuthConfig,
     relationshipMap: RelationshipMap = this.config.relationshipMap ?? {}
   ): Promise<GeneratedFile[]> {
-    const buckets = hostedStorageBuckets(auth, this.config.storage);
+    const declared = this.config.storage?.buckets ?? [];
+    // A list, because an object changes the sequence of numeric keys and "__proto__" is not a safe key.
+    // Text, lists and objects only: these have the same form in JSON and in Python.
+    const buckets = hostedStorageBuckets(auth, this.config.storage).map((name) => ({
+      name,
+      policies: declared.find((bucket) => bucket.name === name)?.policies ?? [],
+    }));
     const storage = buckets.length > 0;
     const mcp = storage || entities.some((e) => mcpToolNames(e, auth).mcp.length > 0);
     // Fails on a grants entity that would be an escalation path.

@@ -4,6 +4,11 @@ Feature: Lifecycle checks for hosted storage tools in generated services
   I want lifecycle checks for generated services with storage
   So that a generator change cannot remove or break the file tools
 
+  # A TypeScript or Go service uses the tenant of the user as the storage tenant. A Python
+  # service uses the storage tenant "default" for each user (features/511.feature), so for
+  # Python the steps of [485.1] to [485.6] with the stub apply to the tenant "default".
+  # The bucket "invoices" has a "signed-in" policy for each operation.
+
   Background:
     Given a storage API stub operates on 127.0.0.1
     And the stub examines the application token of each request
@@ -114,7 +119,6 @@ Feature: Lifecycle checks for hosted storage tools in generated services
     Examples:
       | language   |
       | typescript |
-      | python     |
       | go         |
 
   @e2e @critical @negative @security

@@ -65,6 +65,11 @@ export function sign(
 /** Auth0 namespaced claims are URLs with dots in them; any other dotted name is a path. */
 export function setClaim(payload: Record<string, any>, path: string | undefined, value: unknown): void {
   if (!path || value === undefined) return;
+  putClaim(payload, path, value);
+}
+
+/** Write one claim. An undefined value takes the claim out of the signed token. */
+function putClaim(payload: Record<string, any>, path: string, value: unknown): void {
   if (!path.includes(".") || path.includes("://")) {
     payload[path] = value;
     return;
@@ -82,6 +87,8 @@ export interface Caller {
   /** The tenant claim; leave out for a token with no tenant. */
   tenant?: string;
   roles?: string[];
+  /** More claims by name or path, written last. An undefined value removes the claim. */
+  claims?: Record<string, unknown>;
 }
 
 export interface Issuer {
@@ -120,7 +127,7 @@ export async function startIssuer(auth: ResolvedJwtAuth, scope?: string): Promis
   // A Better Auth service with no audience set expects the origin of its issuer as the audience.
   const audience = auth.audience ?? (auth.provider === "better-auth" ? new URL(issuer).origin : undefined);
 
-  const claims = ({ tenant, roles }: Caller = {}): Record<string, unknown> => {
+  const claims = ({ tenant, roles, claims: extra = {} }: Caller = {}): Record<string, unknown> => {
     const payload: Record<string, unknown> = {
       iss: issuer,
       aud: audience,
@@ -136,6 +143,7 @@ export async function startIssuer(auth: ResolvedJwtAuth, scope?: string): Promis
     // Clerk's role claim (o.rol) is one role, not a list.
     if (roles && roles.length > 0)
       setClaim(payload, auth.claims.roles, auth.provider === "clerk" ? roles[0] : roles);
+    for (const [path, value] of Object.entries(extra)) putClaim(payload, path, value);
     return payload;
   };
   const valid = claims({ tenant: "1" });

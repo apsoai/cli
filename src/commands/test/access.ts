@@ -154,7 +154,7 @@ export default class TestAccess extends BaseCommand {
         }
       );
     } else {
-      const { entities, relationshipMap, auth, language, rootFolder, apiType } =
+      const { entities, relationshipMap, auth, language, rootFolder, apiType, storage } =
         parseApsorc();
       result = await accessTest(process.cwd(), entities, relationshipMap, {
         skipBuild: flags["skip-build"],
@@ -162,6 +162,7 @@ export default class TestAccess extends BaseCommand {
         auth,
         rootFolder,
         apiType,
+        storage,
         log:
           flags.verbose && !flags.json ? (line) => this.log(line) : undefined,
       });

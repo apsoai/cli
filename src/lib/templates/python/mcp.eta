@@ -25,7 +25,7 @@ do for a REST caller. Tools never call a service or the database.
 
 The storage tools are the exception: they are not routes. A signed-in user on
 /mcp gets them next to the route tools, and storage.py sends their calls to the
-Apso storage API. A caller on /mcp/internal has no tenant, so it has none.
+Apso storage API. A caller on /mcp/internal is not a signed-in user, so it has none.
 <% } -%>
 
 Every request passes the service's own auth check first, on the credential
@@ -255,7 +255,7 @@ def _metadata_url(request: Request, suffix: str = "") -> str:
 
 <% if (it.storage) { -%>
 def _signed_in(request: Any) -> bool:
-    """True for a user, who can have a tenant; false for an API key caller."""
+    """True for a signed-in user, who can have storage tools; false for an API key caller."""
     return request is not None and bool(request.state.auth.user_id)
 
 

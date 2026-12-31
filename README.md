@@ -775,7 +775,7 @@ The optional `policies` list declares which application users can use the files 
 - An absent or empty `policies` list gives no user access.
 - The platform records no uploader, so there is no owner condition.
 
-Generated services do not enforce these policies yet. [apsoai/cli#508](https://github.com/apsoai/cli/issues/508) tracks that work.
+Generated Python services enforce these policies on each file tool call from a signed-in user. A bucket with no policy refuses each call. Generated TypeScript and Go services do not enforce these policies yet. [apsoai/cli#508](https://github.com/apsoai/cli/issues/508) tracks that work.
 
 Provider credentials never belong in `.apsorc`.
 The CLI cannot find a credential in a valid bucket name.

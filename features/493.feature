@@ -30,7 +30,7 @@ Feature: Storage application tokens in generated Python services
     When "user_1" calls list_files two times with bucket "invoices"
     Then the stub receives 2 requests with an ES256 "ApsoApplication" token that the storage signing key signed
     And each token has issuer "apso:service:2:staging" and audience "apso-storage"
-    And each token has subject "user_1" and tenantId "1"
+    And each token has subject "user_1" and tenantId "default"
     And each token has serviceId "2" and environmentId "staging"
     And each token has no other claim than iss, aud, sub, serviceId, environmentId, tenantId and exp
     And each token expires after the request, and 60 seconds or less after it

@@ -8,11 +8,11 @@ import { setClaim } from "../../../src/lib/access/tokens";
 import { parseApsorcV2 } from "../../../src/lib/apsorc-parser";
 
 describe("the storage policy rules (rules.json)", () => {
-  it("[509.11] lists the storage policy rules as pending for each language", () => {
+  it("[509.11] lists the storage policy rules as enforced for Python and pending for TypeScript and Go", () => {
     for (const id of ["R36", "R37", "R38"]) {
       expect(RULES.find((rule) => rule.id === id)).toMatchObject({
         group: "Storage",
-        status: { typescript: "pending", python: "pending", go: "pending" },
+        status: { typescript: "pending", python: "enforced", go: "pending" },
         issue: "apsoai/cli#508",
       });
     }
