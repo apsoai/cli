@@ -188,7 +188,7 @@ its foreign key `ON DELETE` or `ON UPDATE` actions.
 | [projects](#apso-projects) | | List services in a workspace |
 | [config](#apso-config) | `get`, `set`, `reset` | View or modify CLI configuration |
 | [schema](#apso-schema) | `diff`, `push`, `pull`, `validate` | Manage schema sync with platform |
-| [storage](#apso-storage-create) | `create`, `list`, `access` | Create and list storage buckets, and change their access |
+| [storage](#apso-storage-create) | `create`, `list`, `access`, `rm` | Create and list storage buckets, change their access, and remove files |
 | [mcp serve](#mcp-server-ai-editor-integration) | | Start MCP server for AI editors |
 
 ## Command reference
@@ -487,6 +487,26 @@ apso storage access invoices --private --json
 | `--json` | Output as JSON | `false` |
 
 Use one of `--public` and `--private`. The command asks for a confirmation before it changes a bucket to public access. If the terminal is not interactive, `--public` also needs `--yes`. A change to private access needs no confirmation.
+
+### `apso storage rm`
+
+Remove one file from a storage bucket of the linked service. The command removes the file and all its versions, and you cannot undo this. It does not remove a bucket. A workspace Owner or Admin with deploy access is necessary.
+
+```bash
+apso storage rm invoices 2026/january.pdf
+apso storage rm invoices 2026/january.pdf --yes
+apso storage rm invoices 2026/january.pdf --env staging --tenant acme
+apso storage rm invoices 2026/january.pdf --yes --json
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--yes`, `-y` | Skip the confirmation prompt | `false` |
+| `--env` | Environment to target (`production` or `staging`) | `production` |
+| `--tenant` | Tenant key that owns the bucket | `default` |
+| `--json` | Output as JSON | `false` |
+
+The file name must be the full, exact name. The command asks for a confirmation before it removes the file. With `--json`, or if the terminal is not interactive, add `--yes`.
 
 ## Global options
 

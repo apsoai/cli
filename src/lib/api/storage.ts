@@ -24,6 +24,14 @@ export interface StorageBucket {
   archivedAt: string | null;
 }
 
+export interface StorageObject {
+  id: string;
+  name: string;
+  versionId: string;
+  /** The byte count, or null when the server does not know it. */
+  size: number | null;
+}
+
 /** The platform server behind each web app origin. */
 const PLATFORM_SERVERS: Record<string, string> = {
   "https://app.apso.cloud": "https://api.apso.dev",
@@ -102,6 +110,22 @@ function adaptBucket(raw: Record<string, any> | null | undefined): StorageBucket
   };
 }
 
+// encodeURIComponent keeps "..", which would select a different route.
+const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+
+function uuidSegment(id: unknown): string {
+  if (typeof id !== "string" || !UUID.test(id)) throw unexpected();
+  return encodeURIComponent(id);
+}
+
+function adaptObject(raw: Record<string, any>): StorageObject {
+  const size = raw.size ?? null;
+  if (size !== null && !(Number.isSafeInteger(size) && size >= 0)) throw unexpected();
+  uuidSegment(raw.id);
+  uuidSegment(raw.versionId);
+  return { id: raw.id, name: raw.name, versionId: raw.versionId, size };
+}
+
 export const storageApi = {
   // The server returns the stored bucket when the name already exists, so the
   // result can be a bucket with public access.
@@ -121,6 +145,40 @@ export const storageApi = {
     );
     if (!Array.isArray(raw?.buckets)) throw unexpected();
     return raw.buckets.map((bucket) => adaptBucket(bucket));
+  },
+
+  // The server's filter matches a part of the name, so read each page until the
+  // name is equal.
+  async findObject(target: StorageTarget, bucketId: string, name: string): Promise<StorageObject | null> {
+    const path = `${bucketsPath(target)}/${uuidSegment(bucketId)}/objects`;
+    const used = new Set<string>();
+    let cursor: string | undefined;
+    for (;;) {
+      // Each page needs the cursor of the page before it.
+      // eslint-disable-next-line no-await-in-loop
+      const raw = await api.get<{ objects?: Record<string, any>[]; hasMore?: boolean; nextCursor?: unknown }>(path, {
+        ...requestOptions(target),
+        params: { filter: name, limit: 1000, cursor },
+      });
+      if (!Array.isArray(raw?.objects)) throw unexpected();
+      const found = raw.objects.find((object) => object?.name === name);
+      if (found) return adaptObject(found);
+      if (!raw.hasMore) return null;
+      const next = raw.nextCursor;
+      if (typeof next !== "string" || !next || used.has(next)) throw unexpected();
+      used.add(next);
+      cursor = next;
+    }
+  },
+
+  // Removes all versions of one file. An empty response has no "success", so the
+  // status alone does not confirm the removal.
+  async removeObject(target: StorageTarget, bucketId: string, objectId: string): Promise<void> {
+    const raw = await api.delete<{ success?: unknown }>(
+      `${bucketsPath(target)}/${uuidSegment(bucketId)}/objects/${uuidSegment(objectId)}`,
+      { ...requestOptions(target), params: { version: "all" } }
+    );
+    if (raw?.success !== true) throw unexpected();
   },
 
   // Public access has its own approval route. The server refuses a PATCH with isPublic true.
