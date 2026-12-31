@@ -49,7 +49,7 @@
     "shelljs": "^0.8.5",
     "typeorm": "^0.3.31",
     "typeorm-pglite": "^0.3.4",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@apso/crud": "^1.5.0",
