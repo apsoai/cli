@@ -1,0 +1,690 @@
+<%~ includeFile('./header.eta', it) %>
+
+package routes
+
+// Hosted file tools for a signed-in user on /mcp: upload, list, download and
+// delete files in the buckets .apsorc declares, through the Apso storage API.
+//
+// The platform supplies two variables, read once when the service starts:
+//
+//   - APSO_STORAGE_CONFIG names the service and the IDs of its buckets. It
+//     holds no credential.
+//   - APSO_STORAGE_SIGNING_KEY is the private key this service signs its
+//     application tokens with. It is never logged or returned.
+//
+// Without a valid value for both, the service runs with no storage tools.
+//
+// Each request has the tenant of the caller in its path and in a token that
+// expires after 60 seconds. The platform checks the service, the tenant and
+// the grant on each request, so this file has no grant rules. A caller cannot
+// name a tenant, a service or a bucket ID.
+//
+// create_file_link acts for a platform operator, who sends a platform session
+// in the x-apso-operator-token header on each request. The session is not
+// stored, logged or passed to a route.
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"app/autogen/middleware"
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// storageDeclaredBuckets are the buckets in .apsorc. The service uses no other.
+var storageDeclaredBuckets = []string{<%~ it.buckets.map((name) => JSON.stringify(name)).join(", ") %>}
+
+// storageTenantRequired is true when an entity in .apsorc has scopeBy. All
+// users of a tenant share its files, so a caller with no tenant is then
+// refused, also when the scope is a user ID or an email. With no scopeBy the
+// service has no tenants, and its files belong to the tenant "default", which
+// is the platform's tenant for a token without one.
+const storageTenantRequired = <%= it.tenantRequired %>
+
+const (
+	storageOperatorHeader  = "X-Apso-Operator-Token"
+	storageOperatorBytes   = 8192
+	storageFileBytes       = 1048576
+	storageBase64Chars     = 1398104
+	storageJSONBytes       = 4 << 20
+	storageErrorBytes      = 16 << 10
+	storageRequestBytes    = 6291456
+	storageTimeout         = 30 * time.Second
+	storageOperatorTimeout = 5 * time.Second
+)
+
+const storageUUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+var (
+	storageUUIDPattern   = regexp.MustCompile("^" + storageUUID + "$")
+	storageIDPattern     = regexp.MustCompile("^[1-9][0-9]*$")
+	storageTenantPattern = regexp.MustCompile("^[A-Za-z0-9_-]{1,128}$")
+	storageMimePattern   = regexp.MustCompile("^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$")
+	storageCodePattern   = regexp.MustCompile("^[A-Z_]{1,64}$")
+	storageURLPattern    = regexp.MustCompile("^[!-~]+$")
+)
+
+// storageError is a failure whose text is safe to show the caller.
+type storageError string
+
+func (e storageError) Error() string { return string(e) }
+
+const (
+	errStorageFailed   = storageError("Storage request failed.")
+	errStorageTooLarge = storageError("The file is larger than 1 MiB.")
+)
+
+// ---------- configuration ----------
+
+// storageBinding is this service on the platform. A nil binding serves no
+// storage tool.
+type storageBinding struct {
+	// root is the API URL up to and including the environment.
+	root        string
+	workspaceID string
+	serviceID   string
+	environment string
+	// names are the usable buckets in the .apsorc order; buckets has their IDs.
+	names   []string
+	buckets map[string]string
+	key     *ecdsa.PrivateKey
+}
+
+// readStorageBinding reads the two variables. When one is absent or not valid
+// it logs the name of the variable, never its value, and returns nil.
+func readStorageBinding() *storageBinding {
+	s := parseStorageConfig(os.Getenv("APSO_STORAGE_CONFIG"))
+	key, err := jwt.ParseECPrivateKeyFromPEM([]byte(os.Getenv("APSO_STORAGE_SIGNING_KEY")))
+	incorrect := []string{}
+	if s == nil {
+		incorrect = append(incorrect, "APSO_STORAGE_CONFIG")
+	}
+	if err != nil || key.Curve != elliptic.P256() {
+		incorrect = append(incorrect, "APSO_STORAGE_SIGNING_KEY")
+	}
+	if len(incorrect) > 0 {
+		log.Printf("[apso] The storage tools are off. Absent, not valid or without a bucket from .apsorc: %s", strings.Join(incorrect, ", "))
+		return nil
+	}
+	s.key = key
+	return s
+}
+
+func parseStorageConfig(raw string) *storageBinding {
+	var config struct {
+		APIURL      string            `json:"apiUrl"`
+		WorkspaceID string            `json:"workspaceId"`
+		ServiceID   string            `json:"serviceId"`
+		Environment string            `json:"environment"`
+		Buckets     map[string]string `json:"buckets"`
+	}
+	if json.Unmarshal([]byte(raw), &config) != nil {
+		return nil
+	}
+	origin, ok := storageOrigin(config.APIURL)
+	if !ok || !storageIDPattern.MatchString(config.WorkspaceID) || !storageIDPattern.MatchString(config.ServiceID) {
+		return nil
+	}
+	switch config.Environment {
+	case "production", "staging", "preview", "development":
+	default:
+		return nil
+	}
+	for _, id := range config.Buckets {
+		if !storageUUIDPattern.MatchString(id) {
+			return nil
+		}
+	}
+	s := &storageBinding{
+		root:        origin + "/workspaces/" + config.WorkspaceID + "/services/" + config.ServiceID + "/environments/" + config.Environment,
+		workspaceID: config.WorkspaceID,
+		serviceID:   config.ServiceID,
+		environment: config.Environment,
+		buckets:     map[string]string{},
+	}
+	for _, name := range storageDeclaredBuckets {
+		if id, bound := config.Buckets[name]; bound {
+			s.names = append(s.names, name)
+			s.buckets[name] = id
+		}
+	}
+	if len(s.names) == 0 {
+		return nil
+	}
+	return s
+}
+
+// storageOrigin is the scheme and host of the API URL. HTTP is for a local
+// platform only, because each request carries a credential.
+func storageOrigin(raw string) (string, bool) {
+	if !storageURLPattern.MatchString(raw) || strings.ContainsAny(raw, "?#@\\") {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || (u.Path != "" && u.Path != "/") {
+		return "", false
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return "", false
+		}
+	}
+	local := u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
+	if u.Scheme != "https" && !(u.Scheme == "http" && local) {
+		return "", false
+	}
+	return u.Scheme + "://" + u.Host, true
+}
+
+// ---------- caller ----------
+
+type storageOperatorKey struct{}
+
+// takeStorageOperator removes the operator header from a request to an MCP
+// address, before the auth check, so no route receives it. On the external
+// address it puts the value in the request context for this file only. The
+// value is used after AuthMiddleware accepts the user's token.
+func takeStorageOperator(c *gin.Context, external bool) {
+	values := c.Request.Header.Values(storageOperatorHeader)
+	c.Request.Header.Del(storageOperatorHeader)
+	if !external {
+		return
+	}
+	operator := ""
+	if len(values) == 1 && len(values[0]) <= storageOperatorBytes && storageURLPattern.MatchString(values[0]) && !strings.Contains(values[0], ",") {
+		operator = values[0]
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, storageRequestBytes)
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), storageOperatorKey{}, operator))
+}
+
+// storageOperator returns the operator session of a request, or "" for none.
+// ok is false for a request that did not come through the external address.
+func storageOperator(ctx context.Context) (operator string, ok bool) {
+	operator, ok = ctx.Value(storageOperatorKey{}).(string)
+	return operator, ok
+}
+
+// storageCaller returns the user AuthMiddleware verified and the user's tenant.
+func storageCaller(ctx context.Context) (userID, tenant string, err error) {
+	a, ok := middleware.FromContext(ctx)
+	if !ok || a == nil || a.UserID == "" || a.ServiceID != "" {
+		return "", "", storageError("The storage tools need a signed-in user.")
+	}
+	tenant = a.WorkspaceID
+	if tenant == "" {
+		if storageTenantRequired {
+			return "", "", storageError("No tenant in the auth context")
+		}
+		tenant = "default"
+	}
+	if !storageTenantPattern.MatchString(tenant) {
+		return "", "", storageError("The tenant in the auth context is not valid")
+	}
+	return a.UserID, tenant, nil
+}
+
+// applicationToken identifies this service, the caller and the tenant to the
+// platform for one tool call.
+func (s *storageBinding) applicationToken(userID, tenant string) (string, error) {
+	return jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
+		"iss":           "apso:service:" + s.serviceID + ":" + s.environment,
+		"aud":           "apso-storage",
+		"sub":           userID,
+		"serviceId":     s.serviceID,
+		"environmentId": s.environment,
+		"tenantId":      tenant,
+		"exp":           time.Now().Add(60 * time.Second).Unix(),
+	}).SignedString(s.key)
+}
+
+// ---------- requests ----------
+
+// storageClient sends each request one time to the platform and nowhere else:
+// no proxy from the environment, no redirect, and a new HTTP/1.1 connection
+// for each request, because Go repeats a request that fails on a reused one.
+var storageClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:              nil,
+		DisableKeepAlives:  true,
+		DisableCompression: true,
+		TLSNextProto:       map[string]func(string, *tls.Conn) http.RoundTripper{},
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+type storageRequest struct {
+	method        string
+	url           string
+	authorization string
+	headers       map[string]string
+	body          []byte
+	limit         int64
+	timeout       time.Duration
+}
+
+// send returns the body and the content type of a 200 response. Its errors
+// name no URL, token or response text.
+func (r storageRequest) send(ctx context.Context) ([]byte, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	var body io.Reader
+	if r.body != nil {
+		body = bytes.NewReader(r.body)
+	}
+	req, err := http.NewRequestWithContext(ctx, r.method, r.url, body)
+	if err != nil {
+		return nil, "", errStorageFailed
+	}
+	for name, value := range r.headers {
+		req.Header.Set(name, value)
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Authorization", r.authorization)
+	resp, err := storageClient.Do(req)
+	if err != nil {
+		return nil, "", errStorageFailed
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", storageFailure(resp)
+	}
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return nil, "", errStorageFailed
+	}
+	if resp.ContentLength > r.limit {
+		return nil, "", errStorageTooLarge
+	}
+	content, err := io.ReadAll(io.LimitReader(resp.Body, r.limit+1))
+	if int64(len(content)) > r.limit {
+		return nil, "", errStorageTooLarge
+	}
+	if err != nil || (resp.ContentLength >= 0 && int64(len(content)) != resp.ContentLength) {
+		return nil, "", errStorageFailed
+	}
+	return content, resp.Header.Get("Content-Type"), nil
+}
+
+// sendJSON returns a JSON response as the platform sent it.
+func (r storageRequest) sendJSON(ctx context.Context) (string, error) {
+	r.limit = storageJSONBytes
+	content, _, err := r.send(ctx)
+	if err == errStorageTooLarge || (err == nil && !json.Valid(content)) {
+		err = errStorageFailed
+	}
+	return string(content), err
+}
+
+// storageFailure has the status and the platform's error code. The rest of
+// the response stays here.
+func storageFailure(resp *http.Response) error {
+	var body struct {
+		Code string `json:"code"`
+	}
+	text := "Storage returned HTTP " + strconv.Itoa(resp.StatusCode)
+	content, err := io.ReadAll(io.LimitReader(resp.Body, storageErrorBytes))
+	if err == nil && json.Unmarshal(content, &body) == nil && storageCodePattern.MatchString(body.Code) {
+		text += " (" + body.Code + ")"
+	}
+	return storageError(text + ".")
+}
+
+// permitsLinks asks the platform whether the operator can create file links
+// for the caller's tenant. The answer is not kept: each request asks again.
+func (s *storageBinding) permitsLinks(ctx context.Context, operator string) bool {
+	if s == nil || operator == "" {
+		return false
+	}
+	_, tenant, err := storageCaller(ctx)
+	if err != nil {
+		return false
+	}
+	_, err = storageRequest{
+		method:        http.MethodGet,
+		url:           s.root + "/tenants/" + url.PathEscape(tenant) + "/storage/buckets",
+		authorization: "Bearer " + operator,
+		headers:       map[string]string{"X-Workspace-Id": s.workspaceID},
+		timeout:       storageOperatorTimeout,
+	}.sendJSON(ctx)
+	return err == nil
+}
+
+// ---------- arguments ----------
+
+type storageArgument struct {
+	schema map[string]interface{}
+	// rule completes the error "<argument> must be ...".
+	rule  string
+	parse func(value interface{}) (interface{}, bool)
+}
+
+func storageText(accept func(string) bool) func(interface{}) (interface{}, bool) {
+	return func(value interface{}) (interface{}, bool) {
+		text, ok := value.(string)
+		return text, ok && accept(text)
+	}
+}
+
+func storageInteger(max int64) func(interface{}) (interface{}, bool) {
+	return func(value interface{}) (interface{}, bool) {
+		number, ok := value.(json.Number)
+		if !ok {
+			return nil, false
+		}
+		// ParseInt refuses a fraction and an exponent.
+		n, err := strconv.ParseInt(number.String(), 10, 64)
+		return n, err == nil && n >= 1 && n <= max
+	}
+}
+
+func storageFileName(name string) bool {
+	if strings.ContainsAny(name, "\\%") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// storageContent checks the length first, so an oversized value is never
+// decoded. The Go decoder ignores line breaks, so they are refused before it.
+func storageContent(value interface{}) (interface{}, bool) {
+	text, ok := value.(string)
+	if !ok || len(text) > storageBase64Chars || strings.ContainsAny(text, "\r\n") {
+		return nil, false
+	}
+	content, err := base64.StdEncoding.Strict().DecodeString(text)
+	return content, err == nil && len(content) <= storageFileBytes
+}
+
+func storageUUIDArgument(description string) storageArgument {
+	return storageArgument{
+		map[string]interface{}{"type": "string", "pattern": "^" + storageUUID + "$", "description": description},
+		"one lowercase UUID",
+		storageText(storageUUIDPattern.MatchString),
+	}
+}
+
+func storageAnyText(string) bool { return true }
+
+// storageArguments has each argument except bucket, whose values depend on
+// the configuration.
+var storageArguments = map[string]storageArgument{
+	"name": {
+		map[string]interface{}{"type": "string", "minLength": 1, "description": "File name, for example reports/may.pdf"},
+		"a file name with no control character, backslash, % or empty, . or .. path part",
+		storageText(storageFileName),
+	},
+	"mimeType": {
+		map[string]interface{}{"type": "string", "description": "type/subtype without parameters, for example application/pdf"},
+		"type/subtype without parameters",
+		storageText(storageMimePattern.MatchString),
+	},
+	"contentBase64": {
+		map[string]interface{}{"type": "string", "contentEncoding": "base64", "description": "The file's bytes in Base64, 1 MiB or less"},
+		"Base64 of 1 MiB or less",
+		storageContent,
+	},
+	"attemptId": storageUUIDArgument("A new UUID for each upload. Send the same one only to retry the same upload."),
+	"objectId":  storageUUIDArgument("The file's id, from list_files or upload_file"),
+	"versionId": storageUUIDArgument("The file version's versionId, from list_files or upload_file"),
+	"limit": {
+		map[string]interface{}{"type": "integer", "minimum": 1, "maximum": 1000},
+		"an integer from 1 to 1000",
+		storageInteger(1000),
+	},
+	"cursor": {
+		map[string]interface{}{"type": "string", "description": "nextCursor of the previous page"},
+		"text",
+		storageText(storageAnyText),
+	},
+	"filter": {
+		map[string]interface{}{"type": "string", "description": "Text to find in file names"},
+		"text",
+		storageText(storageAnyText),
+	},
+	"expiresIn": {
+		map[string]interface{}{"type": "integer", "minimum": 1, "maximum": 604800, "default": 3600, "description": "Seconds"},
+		"an integer from 1 to 604800",
+		storageInteger(604800),
+	},
+}
+
+func (s *storageBinding) argument(name string) storageArgument {
+	if name != "bucket" {
+		return storageArguments[name]
+	}
+	return storageArgument{
+		map[string]interface{}{"type": "string", "enum": s.names},
+		"a bucket of this service",
+		storageText(func(bucket string) bool { return s.buckets[bucket] != "" }),
+	}
+}
+
+// ---------- tools ----------
+
+type storageTool struct {
+	description string
+	required    []string
+	optional    []string
+	readOnly    bool
+	destructive bool
+}
+
+// storageTools has every storage tool. No route tool can have one of these names.
+var storageTools = map[string]storageTool{
+	"upload_file": {
+		description: "Upload a file of up to 1 MiB. Returns the file's id and versionId.",
+		required:    []string{"bucket", "name", "mimeType", "contentBase64", "attemptId"},
+	},
+	"list_files": {
+		description: "List files with their id and versionId.",
+		required:    []string{"bucket"},
+		optional:    []string{"limit", "cursor", "filter"},
+		readOnly:    true,
+	},
+	"download_file": {
+		description: "Read one version of a file of up to 1 MiB, as Base64.",
+		required:    []string{"bucket", "objectId", "versionId"},
+		readOnly:    true,
+	},
+	"delete_file": {
+		description: "Delete one version of a file. This cannot be undone.",
+		required:    []string{"bucket", "objectId", "versionId"},
+		destructive: true,
+	},
+	"create_file_link": {
+		description: "Create a temporary link to one version of a file. Anyone with the link can read the file, so treat it as a secret.",
+		required:    []string{"bucket", "objectId", "versionId"},
+		optional:    []string{"expiresIn"},
+	},
+}
+
+// addTools registers the file tools on both servers, and create_file_link on
+// the server for operators only.
+func (s *storageBinding) addTools(external, operators *mcp.Server) {
+	if s == nil {
+		return
+	}
+	for name, tool := range storageTools {
+		name, tool := name, tool
+		properties := map[string]interface{}{}
+		for _, argument := range append(append([]string{}, tool.required...), tool.optional...) {
+			properties[argument] = s.argument(argument).schema
+		}
+		servers := []*mcp.Server{external, operators}
+		if name == "create_file_link" {
+			servers = []*mcp.Server{operators}
+		}
+		for _, server := range servers {
+			server.AddTool(&mcp.Tool{
+				Name:        name,
+				Description: tool.description,
+				InputSchema: map[string]interface{}{
+					"type":                 "object",
+					"properties":           properties,
+					"required":             tool.required,
+					"additionalProperties": false,
+				},
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: tool.readOnly, DestructiveHint: &tool.destructive},
+			}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				middleware.MarkMCPTool(ctx, name)
+				text, err := s.call(ctx, name, tool, req.Params.Arguments)
+				if err != nil {
+					return mcpText(err.Error(), true), nil
+				}
+				return mcpText(text, false), nil
+			})
+		}
+	}
+}
+
+// parse checks the arguments of a call. The MCP SDK does not check them.
+func (s *storageBinding) parse(tool storageTool, raw json.RawMessage) (map[string]interface{}, error) {
+	sent := map[string]interface{}{}
+	if len(raw) > 0 {
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		if d.Decode(&sent) != nil {
+			return nil, storageError("Arguments must be a JSON object")
+		}
+	}
+	args := map[string]interface{}{}
+	for _, name := range append(append([]string{}, tool.required...), tool.optional...) {
+		value, ok := sent[name]
+		delete(sent, name)
+		if !ok {
+			continue
+		}
+		argument := s.argument(name)
+		if args[name], ok = argument.parse(value); !ok {
+			return nil, storageError(name + " must be " + argument.rule)
+		}
+	}
+	if len(sent) > 0 {
+		unknown := []string{}
+		for name := range sent {
+			unknown = append(unknown, name)
+		}
+		sort.Strings(unknown)
+		return nil, storageError("Unknown argument " + strings.Join(unknown, ", "))
+	}
+	for _, name := range tool.required {
+		if _, ok := args[name]; !ok {
+			return nil, storageError(name + " is required")
+		}
+	}
+	return args, nil
+}
+
+// call runs one tool for the caller in ctx and returns the text of its result.
+// Its errors are safe to show the caller.
+func (s *storageBinding) call(ctx context.Context, name string, tool storageTool, raw json.RawMessage) (string, error) {
+	userID, tenant, err := storageCaller(ctx)
+	if err != nil {
+		return "", err
+	}
+	args, err := s.parse(tool, raw)
+	if err != nil {
+		return "", err
+	}
+	text := func(argument string) string { return args[argument].(string) }
+	objects := s.root + "/tenants/" + url.PathEscape(tenant) + "/storage/buckets/" + url.PathEscape(s.buckets[text("bucket")]) + "/objects"
+
+	if name == "create_file_link" {
+		operator, _ := storageOperator(ctx)
+		if operator == "" {
+			return "", storageError("create_file_link needs a platform operator.")
+		}
+		expiresIn, ok := args["expiresIn"]
+		if !ok {
+			expiresIn = 3600
+		}
+		body, err := json.Marshal(map[string]interface{}{"version": text("versionId"), "expiresIn": expiresIn})
+		if err != nil {
+			return "", errStorageFailed
+		}
+		return storageRequest{
+			method:        http.MethodPost,
+			url:           objects + "/" + url.PathEscape(text("objectId")) + "/links",
+			authorization: "Bearer " + operator,
+			headers:       map[string]string{"Content-Type": "application/json", "X-Workspace-Id": s.workspaceID},
+			body:          body,
+			timeout:       storageTimeout,
+		}.sendJSON(ctx)
+	}
+
+	token, err := s.applicationToken(userID, tenant)
+	if err != nil {
+		return "", errStorageFailed
+	}
+	request := storageRequest{method: http.MethodGet, authorization: "ApsoApplication " + token, timeout: storageTimeout}
+	query := url.Values{}
+	switch name {
+	case "upload_file":
+		content := args["contentBase64"].([]byte)
+		query.Set("name", text("name"))
+		request.method = http.MethodPost
+		request.url = objects + "?" + query.Encode()
+		request.body = content
+		request.headers = map[string]string{
+			"Content-Type":        "application/octet-stream",
+			"X-File-Content-Type": text("mimeType"),
+			"X-File-Size":         strconv.Itoa(len(content)),
+			"X-Upload-Attempt-Id": text("attemptId"),
+		}
+	case "list_files":
+		for _, argument := range tool.optional {
+			if value, ok := args[argument]; ok {
+				query.Set(argument, mcpString(value))
+			}
+		}
+		request.url = objects
+		if len(query) > 0 {
+			request.url += "?" + query.Encode()
+		}
+	case "download_file":
+		request.url = objects + "/" + url.PathEscape(text("objectId")) + "/versions/" + url.PathEscape(text("versionId")) + "/download"
+		request.limit = storageFileBytes
+		content, mimeType, err := request.send(ctx)
+		if err != nil {
+			return "", err
+		}
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		result, err := json.Marshal(map[string]string{"contentBase64": base64.StdEncoding.EncodeToString(content), "mimeType": mimeType})
+		if err != nil {
+			return "", errStorageFailed
+		}
+		return string(result), nil
+	case "delete_file":
+		query.Set("version", text("versionId"))
+		request.method = http.MethodDelete
+		request.url = objects + "/" + url.PathEscape(text("objectId")) + "?" + query.Encode()
+	default:
+		return "", errStorageFailed
+	}
+	return request.sendJSON(ctx)
+}
